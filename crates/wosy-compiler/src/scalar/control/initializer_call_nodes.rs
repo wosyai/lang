@@ -16,7 +16,7 @@ mod initializer_facts_tests;
 
 pub(crate) struct InitializerCallNodes<'a> {
     semantic_bindings: HashMap<*const ScalarBinding, BlockPosition>,
-    semantic_assignments: HashMap<*const crate::ScalarAssignment, BlockPosition>,
+    semantic_assignments: HashMap<*const crate::ScalarAssignment, super::super::SemanticFlowPoint>,
     semantic_blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
@@ -336,8 +336,7 @@ impl<'a> InitializerCallNodes<'a> {
     }
 
     pub(crate) fn semantic_assignment_install(&self, assignment: &crate::ScalarAssignment) -> Option<super::super::SemanticFlowPoint> {
-        let position = self.semantic_assignments.get(&std::ptr::from_ref(assignment))?;
-        Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
+        self.semantic_assignments.get(&std::ptr::from_ref(assignment)).copied()
     }
 
     pub(crate) fn semantic_scope_exit(&self, block: &ScalarBlock) -> Option<super::super::SemanticFlowPoint> {
@@ -459,7 +458,7 @@ struct CallableProofNodes<'a> {
     expressions: HashMap<*const ScalarExpression, OccurrenceOrdinal>,
     places: HashMap<*const ScalarPlace, OccurrenceOrdinal>,
     bindings: HashMap<*const ScalarBinding, BlockPosition>,
-    assignments: HashMap<*const crate::ScalarAssignment, BlockPosition>,
+    assignments: HashMap<*const crate::ScalarAssignment, super::super::SemanticFlowPoint>,
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
@@ -997,8 +996,7 @@ impl<'a> CallableBodyCallNodes<'a> {
     }
 
     pub(crate) fn semantic_assignment_install(&self, assignment: &crate::ScalarAssignment) -> Option<super::super::SemanticFlowPoint> {
-        let position = self.proof_nodes.assignments.get(&std::ptr::from_ref(assignment))?;
-        Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
+        self.proof_nodes.assignments.get(&std::ptr::from_ref(assignment)).copied()
     }
 
     pub(crate) fn semantic_scope_exit(&self, block: &ScalarBlock) -> Option<super::super::SemanticFlowPoint> {
@@ -1413,6 +1411,10 @@ impl<'a> Binder<'a, '_> {
                 }
             }
             ScalarExpression::Assignment(assignment) => {
+                if let Some(nodes) = &mut self.proof_nodes {
+                    nodes.assignments.insert(std::ptr::from_ref(assignment),
+                        super::super::SemanticFlowPoint::Execute(super::super::SemanticNode::Expression(ordinal.0)));
+                }
                 for (output, value) in assignment.rhs().evaluations() {
                     self.expression(parent, Edge::AssignmentExpressionRhs(output), value)?;
                 }
@@ -1635,7 +1637,8 @@ impl<'a> Binder<'a, '_> {
                 if let (Some(nodes), Parent::Block(block)) = (&mut self.proof_nodes, parent) {
                     // Module startup has no callable table, but its
                     // assignment occurs in this same checked block.
-                    nodes.assignments.insert(std::ptr::from_ref(assignment), BlockPosition { block, item });
+                    nodes.assignments.insert(std::ptr::from_ref(assignment),
+                        super::super::SemanticFlowPoint::Install { block: block.0, item });
                 }
                 for (output, value) in assignment.rhs().evaluations() {
                     self.expression(parent, Edge::AssignmentRhs { item, output }, value)?;

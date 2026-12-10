@@ -1010,9 +1010,19 @@ impl OwnershipDerivation<'_> {
                 };
                 let site = *local.point_anchors.get(transfer.commit.0)
                     .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+                let previous_site = local.point_anchors.get(previous.0).copied()
+                    .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+                use super::SemanticAssignmentSite;
+                let exact_destination = match (previous_site, site) {
+                    (SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Block { block: b, item: i }),
+                        SemanticFlowPoint::Install { block, item }) => b == block && i == item,
+                    (SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Expression { occurrence }),
+                        SemanticFlowPoint::Execute(SemanticNode::Expression(at))) => occurrence == at,
+                    _ => false,
+                };
                 if !destination.steps.is_empty()
                     || !matches!(destination.ty, SemanticType::CheckedReference { .. })
-                    || !matches!(site, SemanticFlowPoint::Install { .. })
+                    || !exact_destination
                 { return Err(Open::OpaqueCall); }
                 let mut bindings = local.bindings.iter().enumerate().filter(|(_, row)| &row.storage == storage);
                 let (index, original) = bindings.next().ok_or(Open::OpaqueCall)?;
