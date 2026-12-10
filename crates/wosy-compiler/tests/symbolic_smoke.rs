@@ -4013,8 +4013,36 @@ fn unwritten_checked_array_slots_have_a_nullable_value_without_a_referent() {
     let witness = eval.select_state(ty, &[(first.path.clone(), a.clone()), (second.path.clone(), b.clone())]).unwrap();
     assert!(matches!(witness.value, wosy_compiler::symbolic::SelectedValue::Pointer { null: true, address: true }));
 
-    let SemanticLookup::Found(raw) = eval.partition_symbolic_callable(&root("same_raw_leaf"))
+    struct CheckLiveRawMemo(usize);
+    impl RegionInputs for CheckLiveRawMemo {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn root_completed(&mut self, _: &mut PreparedExecution<'_>, partition: &wosy_compiler::symbolic::ExecutionPartition,
+            _: &wosy_compiler::symbolic::RootCall, ids: &mut EvaluationIds)
+        {
+            let boundary = ids.input_boundary();
+            for row in &partition.returns {
+                let observations = row.observations.independent_initial_reads(&boundary).collect::<Vec<_>>();
+                let [receipt] = observations.as_slice() else { panic!("one actual raw array slot"); };
+                let path = receipt.restore_domain(&row.path).expect("authentic typed observation");
+                let selected = PureOp::ComparePointers(Relation::Eq).transfer(&path, &[receipt.value.clone(), Value::Null]).unwrap();
+                assert!(matches!(&selected.values[..], [(path, Value::Bool(test))]
+                    if path.fact(test) == ConditionFact::BothPossible));
+                let different = SemanticType::Primitive(SemanticPrimitive::U8);
+                let mut replaced = observations.into_iter().next().unwrap();
+                replaced.element = &different;
+                assert!(replaced.restore_domain(&row.path).is_none(),
+                    "a different type does not inherit the original memo's authority");
+                self.0 += 1;
+            }
+        }
+    }
+    let mut memo = CheckLiveRawMemo(0);
+    let choose = Value::Bool(Condition::Input(wosy_compiler::symbolic::BooleanInput(0)));
+    let SemanticLookup::Found(raw) = eval.partition_callable_with_inputs(&root("same_raw_leaf").into(), PathCondition::default(),
+        Arc::from([RegionInput::Ready(choose)]), &mut memo)
         else { panic!("same typed raw slot on both arrivals"); };
+    assert_eq!(memo.0, 2);
     assert!(raw.pending.is_empty());
     let [first, second] = raw.returns.as_slice() else { panic!("two raw observations"); };
     assert!(matches!((first.outputs.as_slice(), second.outputs.as_slice()), (

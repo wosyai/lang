@@ -5684,10 +5684,11 @@ fn observation_coverage_domain<'a>(
     let mut universe = path.clone();
     for donor in donors {
         for receipt in initial.independent_initial_read_additions(donor, boundary)? {
-            if matches!(receipt.element, SemanticType::Primitive(_)) {
+            if matches!(receipt.element, SemanticType::Primitive(_) | SemanticType::RawPointer(_)
+                | SemanticType::CheckedReference { .. }) {
                 // A sibling may already have allocated the same canonical
                 // cell ID even though this state did not observe it yet.
-                universe = universe.with_typed_observed_domain(receipt.element, receipt.value)?;
+                universe = receipt.restore_domain(&universe)?;
             }
         }
     }

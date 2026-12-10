@@ -194,7 +194,27 @@ pub struct InitialRead<'a> {
     pub element: &'a SemanticType,
     pub index: &'a ArrayIndex,
     pub value: &'a Value,
+    origin: (&'a ArrayCells, &'a Write),
 }
+
+impl InitialRead<'_> {
+    /// Restore this actual memo's domain, not the domain of another
+    /// value with the same representation. Raw addresses themselves
+    /// still carry no pointee or storage to compare or dereference.
+    pub fn restore_domain(&self, path: &PathCondition) -> Option<PathCondition> {
+        let (memo, write) = self.origin;
+        if !std::ptr::eq(self.instance, &memo.instance) || !std::ptr::eq(self.element, &memo.element)
+            || !std::ptr::eq(self.index, &write.index) || !std::ptr::eq(self.value, &write.value)
+        {
+            return None;
+        }
+        match (self.element, self.value) {
+            (SemanticType::RawPointer(_), Value::OpaqueRawPointer(_)) => Some(path.clone()),
+            (ty, value) => path.with_typed_observed_domain(ty, value),
+        }
+    }
+}
+
 
 pub struct InitialCellOutcome {
     pub state: InitialCells,
@@ -210,7 +230,7 @@ impl InitialCells {
     pub(super) fn reads(&self) -> impl Iterator<Item = InitialRead<'_>> {
         std::iter::successors(self.memo.history.0.as_deref(), |write| write.before.as_deref())
             .map(|write| InitialRead { instance: &self.memo.instance, element: &self.memo.element,
-                index: &write.index, value: &write.value })
+                index: &write.index, value: &write.value, origin: (&self.memo, write) })
     }
 
     pub(super) fn independent_reads<'a>(
@@ -220,7 +240,7 @@ impl InitialCells {
         std::iter::successors(self.memo.history.0.as_deref(), |write| write.before.as_deref())
             .filter(move |write| existing && write.index.uses_preexisting_inputs(boundary))
             .map(|write| InitialRead { instance: &self.memo.instance, element: &self.memo.element,
-                index: &write.index, value: &write.value })
+                index: &write.index, value: &write.value, origin: (&self.memo, write) })
     }
 
     pub(super) fn independent_additions<'a>(
