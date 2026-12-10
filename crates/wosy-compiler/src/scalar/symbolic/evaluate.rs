@@ -4267,7 +4267,22 @@ impl PreparedExecution<'_> {
                         }
                     }
                     if !self.transfer(root, point, frame, &state.path, &mut state.memory, &mut state.modules, ids) {
-                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        let node = Node::Expression(ordinal);
+                        if let Some((rows, unresolved)) = self.partition_opaque_pointer_nullity(root, ordinal, frame, &state.path) {
+                            for path in unresolved {
+                                result.pending.push(PendingExecution {
+                                    root: root.clone(), trace: state.trace.clone(), point, path,
+                                });
+                            }
+                            for (path, value) in rows {
+                                let mut next = state.clone();
+                                next.path = path;
+                                next.frames.last_mut().expect("pointer result frame").values.insert(node, vec![value]);
+                                work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                            }
+                        } else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        }
                         break 'step;
                     }
                 } else if !self.transfer(root, point, frame, &state.path, &mut state.memory, &mut state.modules, ids) {
@@ -5508,12 +5523,60 @@ impl PreparedExecution<'_> {
         Some(std::str::from_utf8(bytes).ok()?.into())
     }
 
+    fn observed_binary_operands<'frame>(&mut self, root: &Root, node: Node, frame: &'frame Frame)
+        -> Option<[&'frame Value; 2]>
+    {
+        let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
+        let value = |role| one(&frame.values, operands.iter().find(|operand| operand.role == role)?.child);
+        Some([value(Role::BinaryLeft)?, value(Role::BinaryRight)?])
+    }
+
     fn transfer_observed_binary(&mut self, root: &Root, node: Node, operator: PureOp,
         frame: &Frame, path: &PathCondition,
     ) -> Option<super::PurePartition> {
-        let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
-        let value = |role| one(&frame.values, operands.iter().find(|operand| operand.role == role)?.child);
-        operator.transfer(path, &[value(Role::BinaryLeft)?.clone(), value(Role::BinaryRight)?.clone()])
+        let values = self.observed_binary_operands(root, node, frame)?.map(Value::clone);
+        operator.transfer(path, &values)
+    }
+
+    /// A nonnull alias relation may still be unresolved. Its absence does
+    /// not erase the exact both-null/one-null arrivals of this comparison.
+    /// Leave the residual open and never use it as an ownership or liveness
+    /// fact, or replace it with a fresh independent equality Boolean.
+    fn partition_opaque_pointer_nullity(
+        &mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition,
+    ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
+        let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
+        let relation = match operation.operation {
+            Op::Binary(Bin::Equal) => Relation::Eq,
+            Op::Binary(Bin::NotEqual) => Relation::Ne,
+            _ => return None,
+        };
+        let [left, right] = self.observed_binary_operands(root, Node::Expression(ordinal), frame)?;
+        if !matches!((left, right),
+            (Value::OpaqueRawPointer(_), Value::OpaqueRawPointer(_))
+            | (Value::OpaqueCheckedReference(_), Value::OpaqueCheckedReference(_)))
+        { return None; }
+        let is_null = |value: &Value| path.observed_equality_condition(value, &Value::Null);
+        let (left_null, right_null) = (is_null(left)?, is_null(right)?);
+        let args = [left.clone(), right.clone()];
+        let operation = PureOp::ComparePointers(relation);
+        let mut known = Vec::new();
+        let mut unresolved = Vec::new();
+        for left_is_null in [true, false] {
+            for arrived in path.refine(&left_null, left_is_null) {
+                for right_is_null in [true, false] {
+                    for row in arrived.refine(&right_null, right_is_null) {
+                        if let Some(result) = operation.transfer(&row, &args) {
+                            known.extend(result.values);
+                            unresolved.extend(result.arithmetic_violation);
+                        } else {
+                            unresolved.push(row);
+                        }
+                    }
+                }
+            }
+        }
+        Some((known, unresolved))
     }
 
     fn eval_observed(&mut self, root: &Root, node: Node, op: &ObservedOperation,

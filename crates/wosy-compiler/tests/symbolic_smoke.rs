@@ -3669,6 +3669,45 @@ fn ieee_negation_and_signed_bits_use_one_origin_across_the_full_finite_domain() 
 }
 
 #[test]
+fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-null-comparison.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(*?u8,*?u8) raw_equal = fn(a,b) { a == b };
+        bool(*u8,*u8) checked_equal = fn(a,b) { a == b };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    for name in ["raw_equal", "checked_equal"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("real typed comparison {name}"); };
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual opaque operands"); };
+        let entry = run.root_call.as_ref().expect("original typed call");
+        let [left, right] = entry.activation.arguments.as_slice() else { panic!("two opaque values"); };
+        let nullity = |path: &PathCondition, value: &Value| {
+            let equals = path.observed_equality_condition(value, &Value::Null).expect("observed nullity");
+            path.fact(&equals)
+        };
+        assert_eq!(run.returns.len(), 3);
+        for row in run.returns {
+            let [Value::Bool(result)] = &row.outputs[..] else { panic!("one Bool"); };
+            let left = nullity(&row.path, left);
+            let right = nullity(&row.path, right);
+            assert!(left == ConditionFact::AlwaysTrue || right == ConditionFact::AlwaysTrue);
+            assert_eq!(row.path.fact(result), if left == right { ConditionFact::AlwaysTrue } else { ConditionFact::AlwaysFalse });
+        }
+        let [unresolved] = run.pending.as_slice() else { panic!("only the unresolved nonnull aliases"); };
+        assert_eq!(nullity(&unresolved.path, left), ConditionFact::AlwaysFalse);
+        assert_eq!(nullity(&unresolved.path, right), ConditionFact::AlwaysFalse);
+    }
+}
+
+#[test]
 fn an_ordinary_foreign_boundary_does_not_treat_opaque_raw_inputs_as_null() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "extern-null-input.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
