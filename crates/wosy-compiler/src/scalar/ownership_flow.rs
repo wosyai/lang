@@ -1244,7 +1244,8 @@ pub(super) struct BodyObservations {
     pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     pub(super) captured_call_values: Vec<CapturedCallValue>,
     pub(super) captured_publications: Vec<CapturedPublication>,
-    pub(super) confined_passes: Vec<super::ownership_environment::ConfinedDescriptorPass>,
+    pub(super) confined_passes: HashMap<(SemanticFlowPoint, usize),
+        super::ownership_environment::ConfinedDescriptorPass>,
     pub(super) environment_cells: Vec<super::ownership_closures::EnvironmentCell>,
     pub(super) moved_storage: Vec<MoveCandidate>,
     pub(super) unresolved_transfers: Vec<usize>,
@@ -1271,8 +1272,7 @@ pub(super) struct BodyObservations {
 impl BodyObservations {
     fn pass_is_confined(&self, pass: Option<(SemanticFlowPoint, usize)>, cell: &SemanticCaptureFact) -> bool {
         let Some((selected, position)) = pass else { return false; };
-        self.confined_passes.iter().any(|row|
-            row.selected == selected && row.formal == position && row.cells.contains(cell))
+        self.confined_passes.get(&(selected, position)).is_some_and(|row| row.cells.contains(cell))
     }
 
     pub(super) fn escaping_captures(&self) -> impl Iterator<Item = &CapturedPublication> {
@@ -1365,7 +1365,7 @@ pub(super) fn observe_body_with_descriptors(
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver);
     BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, confined_passes: Vec::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, stats: solver.stats() }
+        captured_call_values, captured_publications, confined_passes: HashMap::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, stats: solver.stats() }
 }
 
 #[cfg(test)]

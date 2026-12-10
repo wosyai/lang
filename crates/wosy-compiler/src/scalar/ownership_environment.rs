@@ -282,12 +282,12 @@ pub(super) fn record_confined_descriptor_passes(
         if environments.is_empty() { continue; }
         let distinct = observed.descriptors.iter().filter_map(|row| descriptor_pass_site(local, row))
             .collect::<std::collections::HashSet<_>>();
-        // Preserve deterministic authored point ordering, independent
-        // of hash table insertion order and lexical cell count.
-        let mut sorted = distinct.into_iter().collect::<Vec<_>>();
-        sorted.sort_by_key(|&(selected, position)| (local.points[&selected].0, position));
-        let rows = sorted.into_iter().filter_map(|(selected, position)|
-            analysis.confined_unused_descriptor_argument(context, selected, position)).collect::<Vec<_>>();
+        // Every site is independent, and consumers address only its exact
+        // selection and formal. No global ordering or per-cell copy is needed.
+        let rows = distinct.into_iter().filter_map(|(selected, position)|
+            analysis.confined_unused_descriptor_argument(context, selected, position)
+                .map(|proof| ((selected, position), proof)))
+            .collect::<std::collections::HashMap<_, _>>();
         if !rows.is_empty() { proved.push((context.clone(), rows)); }
     }
     for (context, rows) in proved {
@@ -330,9 +330,8 @@ pub(super) fn refine_cell_placement(cell: &LexicalOwnerPlan, observed: &BodyObse
     }
     let candidates = cell.boundaries.iter().map(|boundary| {
         let EnvironmentChannel::Argument { selected, position } = boundary.channel else { return None; };
-        observed.confined_passes.iter().find(|argument|
-            argument.selected == selected && argument.formal == position && argument.cells.contains(&cell.cell))
-            .cloned()
+        observed.confined_passes.get(&(selected, position))
+            .filter(|argument| argument.cells.contains(&cell.cell)).cloned()
     }).collect::<Option<Vec<_>>>();
     if let Some(candidates) = candidates {
         proof.placement = CellPlacement::Local;
