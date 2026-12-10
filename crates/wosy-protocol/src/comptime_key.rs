@@ -43,3 +43,74 @@ impl EffectiveComptimeInputs {
 }
 
 fn valid_local_name(name: &str) -> bool { !name.is_empty() && !name.contains(':') }
+
+/// A wire identity for client-observed files, independent of how the daemon
+/// stores a watch rule or file fact in its graph.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchIdentities {
+    pub rules: Identity,
+    pub files: BTreeMap<String, Identity>,
+}
+
+impl WatchIdentities {
+    pub fn observed(
+        declaration: &ComptimeDeclaration, consumer: Identity,
+        owner_rules: &[String], consumer_rules: &[String],
+        owner_files: &BTreeMap<String, [u8; 32]>, consumer_files: &BTreeMap<String, [u8; 32]>,
+    ) -> io::Result<Self> {
+        if !valid_local_name(&declaration.identifier) || declaration.dependency_binding.as_deref()
+            .is_some_and(|binding| !valid_local_name(binding))
+            || !owner_rules.is_sorted_by(|a, b| a < b) || !consumer_rules.is_sorted_by(|a, b| a < b)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "noncanonical comptime watch rules"));
+        }
+        let rules = observation_id("Wosy comptime client watch rules v1",
+            &(declaration, consumer, owner_rules, consumer_rules))?;
+        let mut files = BTreeMap::new();
+        for (side, package, observed) in [
+            ("owner", declaration.package, owner_files),
+            ("consumer", consumer, consumer_files),
+        ] {
+            for (path, content) in observed {
+                if path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "noncanonical comptime watched path"));
+                }
+                let identity = observation_id("Wosy comptime client watched content v1", &(side, package, path, content))?;
+                files.insert(format!("{side}/{path}"), identity);
+            }
+        }
+        Ok(Self { rules, files })
+    }
+}
+
+fn observation_id(key: &'static str, value: &impl Serialize) -> io::Result<Identity> {
+    let mut hash = blake3::Hasher::new_derive_key(key);
+    hash.update(&serde_json::to_vec(value).map_err(io::Error::other)?);
+    Ok(Identity(*hash.finalize().as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watches_bind_owning_package_consumer_and_content_without_graph_addresses() {
+        let declaration = ComptimeDeclaration { package: Identity([3; 32]), dependency_binding: Some("dep".into()),
+            identifier: "schema".into() };
+        let consumer = Identity([8; 32]);
+        let mut owner = [("same.txt".into(), [7; 32])].into();
+        let consumer_files = owner.clone();
+        let owner_rules = ["same.txt".to_owned()];
+        let create = |owner: &BTreeMap<_, _>| WatchIdentities::observed(&declaration, consumer, &owner_rules,
+            &[], owner, &consumer_files).unwrap();
+        let first = create(&owner);
+        assert_ne!(first.files["owner/same.txt"], first.files["consumer/same.txt"]);
+        owner.insert("same.txt".into(), [9; 32]);
+        let changed = create(&owner);
+        assert_eq!(first.rules, changed.rules);
+        assert_ne!(first.files["owner/same.txt"], changed.files["owner/same.txt"]);
+        assert_eq!(first.files["consumer/same.txt"], changed.files["consumer/same.txt"]);
+        assert!(WatchIdentities::observed(&declaration, consumer, &[], &[],
+            &[("../foreign".into(), [9; 32])].into(), &BTreeMap::new()).is_err());
+    }
+}
