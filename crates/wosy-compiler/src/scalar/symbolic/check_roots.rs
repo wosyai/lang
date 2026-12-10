@@ -504,10 +504,9 @@ impl PreparedExecution<'_> {
         {
             return false;
         }
-        let SemanticLookup::Found(flow) = self.flow(&root) else { return false; };
-        let mut seen = std::collections::HashSet::new();
-        flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).chain([flow.entry, flow.completion])
-            .filter(|point| seen.insert(*point)).all(|point| self.flow_point_stays_in_frame(&root, point))
+        let SemanticLookup::Found(graph) = self.graph(&root) else { return false; };
+        let local = graph.entry_points().all(|point| self.flow_point_stays_in_frame(&root, point));
+        local
     }
 
     fn root_order(
@@ -531,11 +530,8 @@ impl PreparedExecution<'_> {
             let mut visited = BTreeSet::new();
             while let Some(root) = lexical_regions.pop() {
                 if !visited.insert(root.clone()) { continue; }
-                let SemanticLookup::Found(flow) = self.flow(&root) else { continue; };
-                let mut seen = std::collections::HashSet::new();
-                for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to])
-                    .filter(|point| seen.insert(*point))
-                {
+                let SemanticLookup::Found(graph) = self.graph(&root) else { continue; };
+                for point in graph.entry_points() {
                     match point {
                         SemanticFlowPoint::SelectInvocation { occurrence } => {
                             let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { continue; };

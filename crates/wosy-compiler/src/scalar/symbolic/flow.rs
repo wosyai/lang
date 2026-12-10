@@ -34,6 +34,22 @@ impl ExecutionGraph {
         self.successors.get(&point).map_or(&[], Vec::as_slice)
     }
 
+    /// Traverse the actual executable component in deterministic successor
+    /// order, including every guard. Descriptive occurrence islands are
+    /// never runtime corridors. This says nothing about a guard's truth.
+    pub(super) fn entry_points(&self) -> impl Iterator<Item = SemanticFlowPoint> + '_ {
+        let mut work = vec![self.entry];
+        let mut seen = HashSet::new();
+        std::iter::from_fn(move || {
+            while let Some(point) = work.pop() {
+                if !seen.insert(point) { continue; }
+                work.extend(self.successors(point).iter().rev().map(|edge| edge.to));
+                return Some(point);
+            }
+            None
+        })
+    }
+
     /// An intentionally guard-agnostic forward closure: unresolved work
     /// may take every prepared continuation, but cannot jump to a point
     /// absent from this graph. Reuse the indexed semantic adjacency.

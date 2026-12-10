@@ -4357,11 +4357,7 @@ impl PreparedExecution<'_> {
             // entry. Descriptive-only occurrences (e.g. an allocation's
             // query placeholder) can have disconnected internal edges but
             // cannot contribute an effect to this execution.
-            let mut points = vec![graph.entry()];
-            let mut visited = HashSet::new();
-            while let Some(point) = points.pop() {
-                if !visited.insert(point) { continue; }
-                points.extend(graph.successors(point).iter().rev().map(|edge| edge.to));
+            for point in graph.entry_points() {
                 match point {
                     Point::SelectInvocation { occurrence } => {
                         let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { return None; };
@@ -4772,11 +4768,10 @@ impl PreparedExecution<'_> {
             Some(call) => (call.activation.target.root(), Some(call.activation.id().clone())),
             None if matches!(execution.entry_root, Root::ModuleInitialization(_)) => {
                 let root = execution.entry_root.clone();
-                let SemanticLookup::Found(flow) = self.flow(&root) else { return None; };
+                let SemanticLookup::Found(graph) = self.graph(&root) else { return None; };
                 // A startup region has no ActivationId. Do not collapse
                 // any other module entry routed by namespace dispatch.
-                if flow.edges.iter().flat_map(|edge| [edge.from, edge.to])
-                    .any(|point| matches!(point, Point::Dispatch { .. }))
+                if graph.entry_points().any(|point| matches!(point, Point::Dispatch { .. }))
                 { return None; }
                 (root, None)
             }
