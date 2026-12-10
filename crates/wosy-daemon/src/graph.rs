@@ -459,6 +459,9 @@ pub struct GraphRead<'a> {
 }
 
 impl GraphRead<'_> {
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn selected_root(&self) -> SnapshotId { SnapshotId(self.root) }
+
     pub fn selected_snapshot(&self) -> Result<Snapshot, Error> {
         Ok(self.snapshot.clone())
     }

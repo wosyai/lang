@@ -111,6 +111,19 @@ pub struct ComptimeDraft {
     pub occurrence_context: crate::graph::RevisionEvent,
 }
 
+/// Capability for the result batch that this command just admitted.
+/// A producer must not substitute an earlier accepted snapshot of the
+/// same draft after a newer watch observation or another session runs.
+pub struct AcceptedDraftBatch {
+    draft: SnapshotId,
+    accepted: SnapshotId,
+}
+
+impl AcceptedDraftBatch {
+    pub fn draft(&self) -> SnapshotId { self.draft }
+    pub fn snapshot(&self) -> SnapshotId { self.accepted }
+}
+
 /// Only the compiler can declare closure. If evaluating one selected
 /// input exposes another demand, return the same typed draft and the
 /// cumulative selection (old bindings plus newly reached invocations).
@@ -150,7 +163,7 @@ pub trait CompilerProducers {
         requested: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
 
     fn finish_draft(
-        &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant,
+        &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: AcceptedDraftBatch, grant: LeaseGrant,
     ) -> impl std::future::Future<Output = Result<DraftProgress, Error>>;
 
     fn admit_watches<'a>(
@@ -414,7 +427,8 @@ impl<P: CompilerProducers> Session<P> {
                         ).await?;
                         let draft_id = draft.snapshot;
                         let occurrence = draft.occurrence_context;
-                        let prepared = match self.producers.finish_draft(&self.store, draft, accepted, scope.prepared).await? {
+                        let batch = AcceptedDraftBatch { draft: draft_id, accepted };
+                        let prepared = match self.producers.finish_draft(&self.store, draft, batch, scope.prepared).await? {
                             DraftProgress::Final(prepared) => prepared,
                             DraftProgress::Next { draft, reached } => {
                                 let mut next = BTreeSet::new();

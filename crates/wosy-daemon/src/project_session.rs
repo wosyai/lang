@@ -3,10 +3,10 @@
 //! verdict lives in this transport adapter.
 use crate::{
     canonical_check::{CheckAttempt, FinishedCheck}, comptime::{ComptimeValue, ExpectedInvocation},
-    graph::{CasStore, Error, GraphStore, LeaseGrant, Node, NodeId, SnapshotId},
+    graph::{CasStore, Error, GraphStore, LeaseGrant, Node, NodeId},
     prepare::{PreparationRequest, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
     project_route::{BuildEnvironment, CommandPlan}, projection::ReadyProjection,
-    session::{CompilerProducers, ComptimeDraft, DraftProgress, DeriveAttempt, ProjectionResult, SelectedComptime}, source_metadata::LanguageAuthority,
+    session::{AcceptedDraftBatch, CompilerProducers, ComptimeDraft, DraftProgress, DeriveAttempt, ProjectionResult, SelectedComptime}, source_metadata::LanguageAuthority,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, io, path::{Path, PathBuf}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
@@ -42,7 +42,7 @@ pub trait Engines {
     fn validate_draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
         draft: &ComptimeDraft, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
     fn finish_draft(&mut self, store: &GraphStore, command: &CommandPlan,
-        draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant)
+        draft: ComptimeDraft, accepted: AcceptedDraftBatch, grant: LeaseGrant)
         -> impl std::future::Future<Output = Result<DraftProgress, Error>>;
     fn validate_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
         prepared: &PreparedRevision, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
@@ -113,7 +113,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     }
 
     async fn finish_draft(
-        &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant,
+        &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: AcceptedDraftBatch, grant: LeaseGrant,
     ) -> Result<DraftProgress, Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
         self.engines.finish_draft(store, plan, draft, accepted, grant).await
