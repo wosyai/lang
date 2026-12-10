@@ -1966,6 +1966,48 @@ fn independent_wrapping_factors_keep_only_a_proved_invariant_residue() {
 }
 
 #[test]
+fn a_truncating_quotient_keeps_the_relation_of_two_independent_actual_inputs() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "two-dividend-origins.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64, u64) positive = fn(numerator, divisor) {
+            if (divisor > 0) {
+                u64 quotient = core.div_trunc<u64>(numerator, divisor);
+                ((quotient == 0) == (numerator < divisor)) && ((quotient >= 1) == (numerator >= divisor))
+            } else { true }
+        };
+        bool(i64, i64) negative = fn(numerator, divisor) {
+            if (numerator > 0 && divisor < 0) {
+                i64 quotient = core.div_trunc<i64>(numerator, divisor);
+                quotient <= 0
+            } else { true }
+        };
+        bool(i64, i64) mixed = fn(numerator, divisor) {
+            if (divisor > 0) {
+                i64 quotient = core.div_trunc<i64>(numerator, divisor);
+                if (numerator < 0) { quotient <= 0 } else { quotient >= 0 }
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for name in ["positive", "negative", "mixed"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed division {name}"); };
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual division {name}"); };
+        assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!run.returns.is_empty());
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+}
+
+#[test]
 fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

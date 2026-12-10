@@ -1,34 +1,70 @@
-//! A monotonically projected truncating quotient with fixed numerator
-//! and an actual affine divisor whose sign is known on the current path.
+//! Exact truncating quotients over signed affine observations. When the
+//! numerator is fixed the inverse simplifies to thresholds on the divisor.
 use super::{Condition, ConditionFact, InputBoundary, IntegerBounds, IntegerType, PathCondition, Relation, ScaledInteger, Value};
 use num_bigint::{BigInt, BigUint};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ReciprocalQuotient {
-    numerator: BigInt,
+    numerator: Numerator,
     denominator: ScaledInteger,
     negative: bool,
     scale: BigInt,
     bias: BigInt,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Numerator {
+    Fixed(BigInt),
+    Affine(ScaledInteger),
+}
+
+impl Numerator {
+    fn bounds(&self, path: &PathCondition) -> IntegerBounds {
+        match self {
+            Self::Fixed(value) => IntegerBounds { low: Some(value.clone()), high: Some(value.clone()) },
+            Self::Affine(value) => value.bounds(path),
+        }
+    }
+
+    fn exact(&self, path: &PathCondition) -> Option<BigInt> {
+        let IntegerBounds { low, high } = self.bounds(path);
+        let low = low?;
+        (Some(&low) == high.as_ref()).then_some(low)
+    }
+
+    fn uses_preexisting_inputs(&self, boundary: &InputBoundary) -> bool {
+        match self {
+            Self::Fixed(_) => true,
+            Self::Affine(value) => value.term.left.uses_preexisting_inputs(boundary)
+                && value.term.right.uses_preexisting_inputs(boundary),
+        }
+    }
+}
+
+fn magnitude(path: &PathCondition, value: &Value) -> Option<(ScaledInteger, bool)> {
+    let input = match value {
+        Value::ScaledInteger(value) => value.clone(),
+        _ => ScaledInteger { term: super::pure::as_difference(value)?, scale: 1.into(), bias: BigInt::ZERO },
+    };
+    let bounds = input.bounds(path);
+    if bounds.low? >= BigInt::ZERO { Some((input, false)) }
+    else if bounds.high? < BigInt::ZERO { Some((input.negated(), true)) }
+    else { None }
+}
+
 impl ReciprocalQuotient {
-    pub(super) fn observed(ty: &IntegerType, path: &PathCondition, numerator: BigInt, denominator: &Value)
+    pub(super) fn observed(ty: &IntegerType, path: &PathCondition, numerator: &Value, denominator: &Value)
         -> Option<Self>
     {
-        let denominator = match denominator {
-            Value::ScaledInteger(denominator) => denominator.clone(),
-            _ => ScaledInteger {
-                term: super::pure::as_difference(denominator)?, scale: 1.into(), bias: BigInt::ZERO,
-            },
+        let (numerator, numerator_negative) = if let Some(exact) = super::pure::exact_integer_value(path, numerator) {
+            let negative = exact < BigInt::ZERO;
+            (Numerator::Fixed(BigInt::from(exact.magnitude().clone())), negative)
+        } else {
+            let (value, negative) = magnitude(path, numerator)?;
+            (Numerator::Affine(value), negative)
         };
-        let bounds = denominator.bounds(path);
-        let divisor_negative = if bounds.low? > BigInt::ZERO { false }
-            else if bounds.high? < BigInt::ZERO { true }
-            else { return None; };
-        let negative = (numerator < BigInt::ZERO) != divisor_negative;
-        let divisor = if divisor_negative { denominator.negated() } else { denominator };
-        let value = Self { numerator: BigInt::from(numerator.magnitude().clone()), denominator: divisor, negative,
+        let (denominator, denominator_negative) = magnitude(path, denominator)?;
+        let value = Self { numerator, denominator, negative: numerator_negative != denominator_negative,
             scale: 1.into(), bias: BigInt::ZERO };
         let limits = value.bounds(path)?;
         (limits.low.as_ref()? >= ty.low() && limits.high.as_ref()? <= ty.high()).then_some(value)
@@ -38,7 +74,10 @@ impl ReciprocalQuotient {
         let IntegerBounds { low, high } = self.denominator.bounds(path);
         let (low, high) = (low?, high?);
         if low <= BigInt::ZERO { return None; }
-        let (a, b) = (&self.numerator / high, &self.numerator / low);
+        let numerator = self.numerator.bounds(path);
+        let (min, max) = (numerator.low?, numerator.high?);
+        if min < BigInt::ZERO { return None; }
+        let (a, b) = (min / high, max / low);
         let (a, b) = if self.negative { (-b, -a) } else { (a, b) };
         let (a, b) = if self.scale < BigInt::ZERO { (b, a) } else { (a, b) };
         Some(IntegerBounds { low: Some(a * &self.scale + &self.bias), high: Some(b * &self.scale + &self.bias) })
@@ -71,14 +110,15 @@ impl ReciprocalQuotient {
         } else { (self.denominator.clone(), relation) };
         let equal = super::pure::integer_comparison(path, factor, &Value::ScaledInteger(expected), Relation::Eq)?;
         if path.fact(&equal) != ConditionFact::AlwaysTrue { return None; }
+        let numerator = self.numerator.exact(path)?;
         // d <= floor(n/d) iff d² <= n, and
         // d >= floor(n/d) iff d(d+1) > n, for positive integer d.
         let le = || {
-            let bound = square_root(&self.numerator);
+            let bound = square_root(&numerator);
             self.denominator.compare_to(&bound, Relation::Le)
         };
         let ge = || {
-            let limit = (square_root(&(&self.numerator * 4_u8 + 1_u8)) - 1_u8) / 2_u8;
+            let limit = (square_root(&(&numerator * 4_u8 + 1_u8)) - 1_u8) / 2_u8;
             self.denominator.compare_to(&limit, Relation::Gt)
         };
         Some(match relation {
@@ -99,7 +139,7 @@ impl ReciprocalQuotient {
         { return None; }
         let relation = if self.scale < BigInt::ZERO { super::scalar_order::reverse_relation(relation) } else { relation };
         if self.denominator.bounds(path).low? <= BigInt::ZERO
-            || other.denominator.bounds(path).low? <= BigInt::ZERO
+            || other.denominator.bounds(path).low? <= BigInt::ZERO || self.numerator.bounds(path).low? < BigInt::ZERO
         { return None; }
         let compare_divisors = |relation| {
             super::pure::integer_comparison(path, &Value::ScaledInteger(self.denominator.clone()),
@@ -122,7 +162,8 @@ impl ReciprocalQuotient {
     }
 
     pub(super) fn uses_preexisting_inputs(&self, boundary: &InputBoundary) -> bool {
-        self.denominator.term.left.uses_preexisting_inputs(boundary)
+        self.numerator.uses_preexisting_inputs(boundary)
+            && self.denominator.term.left.uses_preexisting_inputs(boundary)
             && self.denominator.term.right.uses_preexisting_inputs(boundary)
     }
 
@@ -153,24 +194,43 @@ impl ReciprocalQuotient {
     }
 
     fn compare_basis(&self, path: &PathCondition, point: &BigInt, relation: Relation) -> Option<Condition> {
-        if self.denominator.bounds(path).low? <= BigInt::ZERO { return None; }
+        if self.denominator.bounds(path).low? <= BigInt::ZERO || self.numerator.bounds(path).low? < BigInt::ZERO {
+            return None;
+        }
         let (point, relation) = if self.negative {
             (-point, super::scalar_order::reverse_relation(relation))
         } else { (point.clone(), relation) };
         // For an integer d > 0:
         //   floor(n/d) <= k  iff  d > floor(n/(k+1))  (k >= 0)
         //   floor(n/d) >= k  iff  d <= floor(n/k)      (k > 0)
-        let at_most = |bound: &BigInt| if bound < &BigInt::ZERO { Condition::Constant(false) }
-            else { self.denominator.compare_to(&(&self.numerator / (bound + 1_u8)), Relation::Gt) };
-        let at_least = |bound: &BigInt| if bound <= &BigInt::ZERO { Condition::Constant(true) }
-            else { self.denominator.compare_to(&(&self.numerator / bound), Relation::Le) };
+        let compare = |numerator: &ScaledInteger, factor: &BigInt, relation| {
+            let deadline = ScaledInteger { term: self.denominator.term.clone(),
+                scale: &self.denominator.scale * factor, bias: &self.denominator.bias * factor };
+            super::pure::integer_comparison(path, &Value::ScaledInteger(numerator.clone()),
+                &Value::ScaledInteger(deadline), relation)
+        };
+        let at_most = |bound: &BigInt| {
+            if bound < &BigInt::ZERO { return Some(Condition::Constant(false)); }
+            let next = bound + 1_u8;
+            match &self.numerator {
+                Numerator::Fixed(n) => Some(self.denominator.compare_to(&(n / next), Relation::Gt)),
+                Numerator::Affine(n) => compare(n, &next, Relation::Lt),
+            }
+        };
+        let at_least = |bound: &BigInt| {
+            if bound <= &BigInt::ZERO { return Some(Condition::Constant(true)); }
+            match &self.numerator {
+                Numerator::Fixed(n) => Some(self.denominator.compare_to(&(n / bound), Relation::Le)),
+                Numerator::Affine(n) => compare(n, bound, Relation::Ge),
+            }
+        };
         Some(match relation {
-            Relation::Le => at_most(&point),
-            Relation::Lt => at_most(&(point - 1_u8)),
-            Relation::Ge => at_least(&point),
-            Relation::Gt => at_least(&(point + 1_u8)),
+            Relation::Le => at_most(&point)?,
+            Relation::Lt => at_most(&(point - 1_u8))?,
+            Relation::Ge => at_least(&point)?,
+            Relation::Gt => at_least(&(point + 1_u8))?,
             Relation::Eq | Relation::Ne => {
-                let equals = Condition::And(Box::new(at_most(&point)), Box::new(at_least(&point)));
+                let equals = Condition::And(Box::new(at_most(&point)?), Box::new(at_least(&point)?));
                 if relation == Relation::Eq { equals } else { Condition::Not(Box::new(equals)) }
             }
         })

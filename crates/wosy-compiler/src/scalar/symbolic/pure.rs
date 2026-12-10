@@ -417,9 +417,17 @@ impl PureOp {
                     // still be computed from those same live operands.
                     let Some(quotient) = fixed_varying_quotient(ty, path, left, right) else {
                         if remainder { return None; }
-                        let numerator = exact_integer_value(path, left)?;
-                        let value = super::ReciprocalQuotient::observed(ty, path, numerator, right)?;
-                        return one(Value::ReciprocalQuotient(std::sync::Arc::new(value)));
+                        let quotient_on = |row: &PathCondition| super::ReciprocalQuotient::observed(ty, row, left, right)
+                            .map(|value| Value::ReciprocalQuotient(std::sync::Arc::new(value)));
+                        if let Some(value) = quotient_on(path) { return one(value); }
+                        // The ordinary sign cut is a partition of the
+                        // *existing* numerator, not a fresh magnitude or
+                        // license to ignore an unmodeled quotient branch.
+                        let negative = integer_comparison(path, left, &zero, Relation::Lt)?;
+                        let values = [false, true].into_iter().flat_map(|sign| path.refine(&negative, sign))
+                            .map(|row| { let value = quotient_on(&row)?; Some((row, value)) })
+                            .collect::<Option<Vec<_>>>()?;
+                        return Some(PurePartition { values, arithmetic_violation: Vec::new() });
                     };
                     if !remainder { return one(Value::Integer(Term::constant(quotient))); }
                     if quotient == BigInt::ZERO { return one(left.clone()); }
