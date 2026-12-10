@@ -72,6 +72,10 @@ pub trait ProofEngine {
     type SummaryDependency: Ord;
     type Failure;
 
+    /// Internal projection of a closed returning branch. The consumer
+    /// may publish it only after the enclosing derivation succeeds.
+    fn record_closed_return(&mut self, _: &Self::State) {}
+
     /// Include verified-summary receipts inherited from ordinary execution.
     /// Automatic application, like explicit use, remains subject to the
     /// authority's declaration cycle and contextual invalidation checks.
@@ -305,9 +309,14 @@ pub fn verify_returning_states<E: ProofEngine>(
                     if closed.is_empty() { return Err(missing_partition(goal_span)); }
                     for state in closed {
                         engine.record_observed_dependencies(&state, &mut dependencies);
+                        engine.record_closed_return(&state);
                     }
                 }
-                GoalState::Established => engine.record_observed_dependencies(&branch.state, &mut dependencies),
+                GoalState::Established => {
+                    engine.record_observed_dependencies(&branch.state, &mut dependencies);
+                    engine.record_closed_return(&branch.state);
+                }
+
             }
             applicable = true;
         }
