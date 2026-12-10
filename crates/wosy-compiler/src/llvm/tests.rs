@@ -514,6 +514,39 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_recursion_keeps_backings_in_their_own_activations() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+*u8() make = fn {
+    Packet packet = { .pad = 2; .value = 7; };
+    &packet.value
+};
+u8(u8) inspect = fn(remaining) {
+    *u8 item = make();
+    u8 value = if (item != null) { *item } else { 0 };
+    if (value != 7) { core.system_panic(); };
+    if (remaining == 0) { value } else { inspect(remaining - 1) }
+};
+if (inspect(3) != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let plan = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = plan.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        assert_eq!(rows[0].calls.len(), 1, "{target:?}");
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(plan.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans).unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("recursion-exact-backing-per-activation", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_value_only_array_does_not_call_its_selected_allocator() {
     let source = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
