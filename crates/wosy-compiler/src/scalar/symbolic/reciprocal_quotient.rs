@@ -90,6 +90,19 @@ impl ReciprocalQuotient {
         Some(Self { scale: &self.scale * factor, bias: &self.bias * factor + bias, ..self.clone() })
     }
 
+    pub(super) fn combine(&self, other: &Self, subtract: bool) -> Option<Value> {
+        if self.numerator != other.numerator || self.denominator != other.denominator
+            || self.negative != other.negative
+        { return None; }
+        let sign = if subtract { -1_i8 } else { 1_i8 };
+        let scale = &self.scale + &other.scale * sign;
+        let bias = &self.bias + &other.bias * sign;
+        if scale == BigInt::ZERO {
+            return Some(Value::Integer(super::Term::constant(bias)));
+        }
+        Some(Value::ReciprocalQuotient(std::sync::Arc::new(Self { scale, bias, ..self.clone() })))
+    }
+
     pub(super) fn affine_parts(value: &std::sync::Arc<Self>) -> (std::sync::Arc<Self>, &BigInt, &BigInt) {
         let basis = if value.is_basis() { std::sync::Arc::clone(value) }
             else { std::sync::Arc::new(Self { scale: 1.into(), bias: BigInt::ZERO, ..value.as_ref().clone() }) };
@@ -134,10 +147,7 @@ impl ReciprocalQuotient {
     }
 
     pub(super) fn compare_related(&self, path: &PathCondition, other: &Self, relation: Relation) -> Option<Condition> {
-        if self.numerator != other.numerator || self.negative != other.negative
-            || self.scale != other.scale || self.bias != other.bias
-        { return None; }
-        let relation = if self.scale < BigInt::ZERO { super::scalar_order::reverse_relation(relation) } else { relation };
+        if self.numerator != other.numerator || self.negative != other.negative { return None; }
         if self.denominator.bounds(path).low? <= BigInt::ZERO
             || other.denominator.bounds(path).low? <= BigInt::ZERO || self.numerator.bounds(path).low? < BigInt::ZERO
         { return None; }
@@ -147,8 +157,17 @@ impl ReciprocalQuotient {
                 .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue)
         };
         if compare_divisors(Relation::Eq) {
-            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+            let bias = &self.bias - &other.bias;
+            let scale = &self.scale - &other.scale;
+            if scale == BigInt::ZERO {
+                let delta = IntegerBounds { low: Some(bias.clone()), high: Some(bias) };
+                return delta.decide_zero(relation).map(Condition::Constant);
+            }
+            let basis = Self { scale: 1.into(), bias: BigInt::ZERO, ..self.clone() };
+            return basis.compare_scaled_zero(path, &scale, &bias, relation);
         }
+        if self.bias != other.bias || self.scale != other.scale { return None; }
+        let relation = if self.scale < BigInt::ZERO { super::scalar_order::reverse_relation(relation) } else { relation };
         // Positive reciprocal quotients reverse nonstrict denominator
         // order. A negative quotient reverses it once more. A strict
         // divisor relation cannot rule out an integer-quotient plateau.

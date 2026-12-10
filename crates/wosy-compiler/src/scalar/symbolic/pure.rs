@@ -257,6 +257,27 @@ impl PureOp {
                     _ => None,
                 };
                 if let Some(residue) = translated_residue { return one(Value::MachineResidue(residue)); }
+                if let (Value::ReciprocalQuotient(a), Value::ReciprocalQuotient(b)) = (left, right) {
+                    if let Some(combined) = a.combine(b, subtract) {
+                        return match combined {
+                            Value::ReciprocalQuotient(value) =>
+                                reciprocal_arithmetic(ty, path, value.as_ref().clone(), wraps),
+                            Value::Integer(term) if wraps =>
+                                one(Value::Integer(wrap_constant(ty, term.exact_constant()?.clone()))),
+                            Value::Integer(term) =>
+                                Some(checked_difference(ty, path, Difference::new(term, Term::constant(0)))),
+                            _ => None,
+                        };
+                    }
+                }
+                let reciprocal = match (left, right) {
+                    (Value::ReciprocalQuotient(value), other) => exact_integer_value(path, other)
+                        .and_then(|delta| value.affine_image(&BigInt::from(1_u8), &if subtract { -delta } else { delta })),
+                    (other, Value::ReciprocalQuotient(value)) => exact_integer_value(path, other)
+                        .and_then(|delta| value.affine_image(&BigInt::from(if subtract { -1_i8 } else { 1_i8 }), &delta)),
+                    _ => None,
+                };
+                if let Some(value) = reciprocal { return reciprocal_arithmetic(ty, path, value, wraps); }
                 if let (Value::IntegerQuotient(left), Value::IntegerQuotient(right)) = (left, right) {
                     if let Some(combined) = left.combine(right, subtract) {
                         return match combined {
@@ -337,6 +358,9 @@ impl PureOp {
                 }
                 if factor == BigInt::from(-1) {
                     if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }
+                }
+                if let Value::ReciprocalQuotient(value) = other {
+                    return reciprocal_arithmetic(ty, path, value.affine_image(&factor, &BigInt::ZERO)?, true);
                 }
                 if matches!(other, Value::IntegerProduct(_)) {
                     return one(Value::IntegerProduct(super::IntegerProduct::in_single_wrap_band(path, ty, left, right)?));
@@ -1164,6 +1188,38 @@ fn divide_affine(
         }).collect()
     };
     Some(PurePartition { values, arithmetic_violation: vec![] })
+}
+
+pub(super) fn single_machine_wrap_shift(ty: &IntegerType, bounds: &super::IntegerBounds) -> Option<BigInt> {
+    let period = ty.high() - ty.low() + 1_u8;
+    let band = |value: &BigInt| super::scaled_integer::floor_quotient(value - ty.low(), &period);
+    let first = band(bounds.low.as_ref()?);
+    (first == band(bounds.high.as_ref()?)).then(|| first * period)
+}
+
+fn reciprocal_arithmetic(ty: &IntegerType, path: &PathCondition, value: super::ReciprocalQuotient, wraps: bool)
+    -> Option<PurePartition>
+{
+    if wraps {
+        let shift = single_machine_wrap_shift(ty, &value.bounds(path)?)?;
+        let image = if shift == BigInt::ZERO { value } else {
+            value.affine_image(&BigInt::from(1_u8), &-shift)?
+        };
+        return Some(PurePartition {
+            values: vec![(path.clone(), Value::ReciprocalQuotient(std::sync::Arc::new(image)))],
+            arithmetic_violation: Vec::new(),
+        });
+    }
+    let invalid = Condition::Or(
+        Box::new(value.compare_constant(path, ty.low(), Relation::Lt)?),
+        Box::new(value.compare_constant(path, ty.high(), Relation::Gt)?),
+    );
+    let value = std::sync::Arc::new(value);
+    Some(PurePartition {
+        values: path.refine(&invalid, false).into_iter().map(|row|
+            (row, Value::ReciprocalQuotient(std::sync::Arc::clone(&value)))).collect(),
+        arithmetic_violation: path.refine(&invalid, true),
+    })
 }
 
 fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger) -> Option<PurePartition> {

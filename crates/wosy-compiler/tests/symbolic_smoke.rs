@@ -2044,6 +2044,13 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
                 a <= b && !(a > b)
             } else { true }
         };
+        bool(u64) scaled = fn(divisor) {
+            if (divisor >= 334 && divisor <= 1000) {
+                u64 quotient = core.div_trunc<u64>(1000, divisor);
+                u64 twice = core.mul_wrapping<u64>(quotient, 2);
+                twice > quotient && core.sub_wrapping<u64>(twice, quotient) == quotient
+            } else { true }
+        };
         bool(u64) selects = fn(divisor) {
             if (divisor >= 334) {
                 u16[3] values = [17, 19, 23];
@@ -2059,7 +2066,7 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    for name in ["unsigned", "signed", "selects", "monotone", "unsigned_square", "signed_square"] {
+    for name in ["unsigned", "signed", "selects", "monotone", "unsigned_square", "signed_square", "scaled"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed {name}"); };
@@ -6523,7 +6530,8 @@ fn a_custom_array_allocator_receives_the_real_scaled_reciprocal_extent() {
                 };
                 $heap u64[] generated =? [factory; count];
                 bool ok = if (&generated == null) { backing == null } else { unsafe {
-                    bool known = core.array_len(&generated) == count && generated[0] == 0;
+                    u64 tail = core.sub_wrapping<u64>(count, 1);
+                    bool known = core.array_len(&generated) == count && generated[0] == 0 && generated[tail] == tail;
                     bool second = if (divisor <= 500) { generated[1] == 1 } else { true };
                     core.invalidate(&generated);
                     known && second

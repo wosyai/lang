@@ -18,15 +18,8 @@ impl IntegerProduct {
         let square = same_factor(path, left, right);
         let lhs = super::pure::integer_bounds(path, left)?;
         let bounds = if square { squared(lhs) } else { multiply(lhs, super::pure::integer_bounds(path, right)?) }?;
-        let period = ty.high() - ty.low() + 1_u8;
-        let band = |value: &BigInt| {
-            let input = value - ty.low();
-            let index = &input / &period;
-            if input % &period < BigInt::ZERO { index - 1_u8 } else { index }
-        };
-        let first = band(bounds.low.as_ref()?);
-        if first != band(bounds.high.as_ref()?) { return None; }
-        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square, shift: first * period }))
+        let shift = super::pure::single_machine_wrap_shift(ty, &bounds)?;
+        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square, shift }))
     }
 
     pub(super) fn same_product(&self, path: &PathCondition, other: &Self) -> bool {
