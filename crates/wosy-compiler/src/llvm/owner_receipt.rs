@@ -896,14 +896,15 @@ impl<'p> ProjectedProducerDefinition<'p> {
     pub(super) fn validate(&self, project: &ScalarProject) -> Result<(), String> {
         use crate::scalar::OwnerResultSlot as Shape;
         let (module, item) = self.definition;
-        let template = self.prepared.bind_emission_template(module, item, None);
-        let matches = template.as_ref().is_some_and(|template| match self.scope {
-            crate::SemanticExecutionAddress::Callable(candidate) => template == candidate,
-            crate::SemanticExecutionAddress::Closure { root: crate::SemanticLexicalRoot::Callable(candidate), path } =>
-                template == candidate && path.len() == 1,
-            _ => false,
-        });
-        let concrete = template.as_ref().is_some_and(|template| match self.instance {
+        let template = match self.scope {
+            crate::SemanticExecutionAddress::Callable(candidate) => Some(candidate),
+            crate::SemanticExecutionAddress::Closure { root: crate::SemanticLexicalRoot::Callable(candidate), path }
+                if path.len() == 1 => Some(candidate),
+            _ => None,
+        };
+        let matches = template.and_then(|candidate| self.prepared.emission_definition_slot(candidate))
+            == Some((module, item, None));
+        let concrete = template.is_some_and(|template| match self.instance {
             Some(instance) if self.is_named() && template.generic_arity != 0 =>
                 template.instance(instance.type_arguments.clone()).as_ref() == Some(instance),
             None => template.generic_arity == 0,

@@ -364,6 +364,12 @@ impl PreparedScalarProject {
         selected.next().is_none().then_some(template)
     }
 
+    pub(crate) fn emission_definition_slot(
+        &self, exact: &super::SemanticTemplateId,
+    ) -> Option<(usize, usize, Option<usize>)> {
+        self.semantic_modules().emission_definition_slot(&self.project, &self.calls, exact)
+    }
+
     /// Authenticate an emitter's already selected substitution using the
     /// same nominal resolver as Prepare call receipts. Equal layouts,
     /// symbol spelling, and the iteration order of the substitutions

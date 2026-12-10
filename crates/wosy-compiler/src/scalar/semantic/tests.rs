@@ -366,7 +366,14 @@ fn overload_template_keys_do_not_use_source_arm_order() {
     let receipts = reads.finish();
     assert!(receipts.changed(&after).is_empty());
     assert_eq!(receipts.changed(&added), vec![query]);
-    let SemanticLookup::Found(before) = before.semantic_templates(&id).result else { panic!("original arms"); };
+    let SemanticLookup::Found(sample) = before.semantic_templates(&id).result else { panic!("original arms"); };
+    let low_id = &sample[0].id;
+    let high_id = &sample[1].id;
+    assert_eq!(before.emission_definition_slot(low_id), Some((0, 0, Some(0))));
+    assert_eq!(before.emission_definition_slot(high_id), Some((0, 0, Some(1))));
+    assert_eq!(after.emission_definition_slot(low_id), Some((0, 0, Some(1))));
+    assert_eq!(after.emission_definition_slot(high_id), Some((0, 0, Some(0))));
+    let before = sample;
     let SemanticLookup::Found(after) = after.semantic_templates(&id).result else { panic!("reordered arms"); };
     assert_eq!(before.len(), 2);
     assert_ne!(before[0].id, before[1].id);

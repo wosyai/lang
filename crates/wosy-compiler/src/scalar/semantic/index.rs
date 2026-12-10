@@ -235,6 +235,25 @@ impl SemanticModuleIndex {
         SemanticLookup::Found(templates)
     }
 
+    /// Backend addresses are valid only in this accepted Prepare snapshot.
+    /// Never use an overload's source position as its semantic identity.
+    #[allow(dead_code)]
+    pub(in crate::scalar) fn emission_definition_slot(
+        &self, project: &ScalarProject, calls: &reference::ProjectCallSiteResults,
+        exact: &SemanticTemplateId,
+    ) -> Option<(usize, usize, Option<usize>)> {
+        let SemanticLookup::Found((module, item)) = self.function_slot(&exact.function) else { return None; };
+        let SemanticLookup::Found(list) = self.lookup_templates(project, calls, &exact.function) else { return None; };
+        let selected = list.into_iter().find(|entry| &entry.id == exact)?;
+        let ScalarItem::Function(function) = &project.modules[module].items[item] else { return None; };
+        let mut arms = std::iter::once(None).filter(|_| function.overload_arms.is_empty())
+            .chain((0..function.overload_arms.len()).map(Some))
+            .filter(|&arm| calls.function_body(module, item, arm)
+                .is_some_and(|body| std::ptr::eq(body, selected.body.prepared)));
+        let arm = arms.next()?;
+        arms.next().is_none().then_some((module, item, arm))
+    }
+
     pub(super) fn exact_source<'a>(
         &self, project: &'a ScalarProject, source: &SourceIdentity,
     ) -> Option<&'a ScalarModule> {
