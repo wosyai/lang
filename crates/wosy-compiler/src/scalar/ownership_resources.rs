@@ -1985,15 +1985,17 @@ fn route_owner(
                     (installed, open)
                 });
                 let installed_field = address.storage_root().and_then(|root| installed.get(root))
-                    .is_some_and(|paths| paths.iter().any(|path| path.contains(&address)));
+                    .is_some_and(|paths| paths.iter().any(|path| path.contains(&address) || address.contains(path)));
                 let unresolved = !open.is_empty() && site.place.steps.iter().any(|step| match step {
                     super::ownership_prepare::PlaceStep::Field(super::SemanticProjection::Field { owner, name, .. }) =>
                         open.contains(&(owner, name.as_str())),
                     _ => false,
                 });
                 if installed_field || unresolved {
-                    // The containing root is not evidence of the
-                    // separate field's allocation or release authority.
+                    // A returned subplace can borrow this backing; a
+                    // returned ancestor can carry its entire descriptor.
+                    // Neither relationship authenticates the field's
+                    // independent release via the outer binding receipt.
                     return Err(PendingRoute::IndependentFieldPublication { output: position });
                 }
             }
