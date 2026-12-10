@@ -3,7 +3,7 @@
 
 use num_bigint::BigInt;
 use super::super::BinaryOperator;
-use super::{Condition, Difference, IntegerType, PathCondition, Relation, SymbolicPlace, Term, Value};
+use super::{Condition, Difference, IntegerType, PathCondition, Relation, ScaledInteger, SymbolicPlace, Term, Value};
 
 #[derive(Clone, Debug)]
 pub enum PureOp {
@@ -46,14 +46,17 @@ impl PureOp {
         match (self, inputs) {
             (Not, [Value::Bool(cond)]) => one(Value::Bool(Condition::Not(Box::new(cond.clone())))),
             (BitwiseNot(ty), [operand]) => {
-                let input = as_difference(operand)?;
                 let bounds = integer_bounds(path, operand)?;
                 if bounds.low.as_ref()? < ty.low() || bounds.high.as_ref()? > ty.high() {
                     return None;
                 }
                 // For both signed and unsigned N-bit integers, complement
                 // equals MIN + MAX - input in the mathematical domain.
-                one(difference_value(path, &input.negate().translate(ty.low() + ty.high())))
+                let bias = ty.low() + ty.high();
+                one(match operand {
+                    Value::ScaledInteger(value) => scaled_value(path, &value.negated().translated(bias)),
+                    _ => difference_value(path, &as_difference(operand)?.negate().translate(bias)),
+                })
             },
             (Bitwise(operator, ty), [left, right]) => {
                 use BinaryOperator::{BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight};
@@ -147,6 +150,22 @@ impl PureOp {
                 };
                 one(Value::Bool(if *op == Relation::Eq { same } else { Condition::Not(Box::new(same)) }))
             }
+            (AddChecked(ty) | SubChecked(ty) | AddWrapping(ty) | SubWrapping(ty), [left, right])
+                if matches!(left, Value::ScaledInteger(_)) || matches!(right, Value::ScaledInteger(_)) =>
+            {
+                let subtract = matches!(self, SubChecked(_) | SubWrapping(_));
+                let scaled = combine_scaled(path, left, right, subtract)?;
+                if matches!(self, AddWrapping(_) | SubWrapping(_)) { return wrap_scaled(ty, path, scaled); }
+                let invalid = Condition::Or(
+                    Box::new(scaled.compare_to(ty.low(), Relation::Lt)),
+                    Box::new(scaled.compare_to(ty.high(), Relation::Gt)),
+                );
+                Some(PurePartition {
+                    values: path.refine(&invalid, false).into_iter().map(|path|
+                        { let value = scaled_value(&path, &scaled); (path, value) }).collect(),
+                    arithmetic_violation: path.refine(&invalid, true),
+                })
+            }
             (AddChecked(ty), [Value::Integer(left), Value::Integer(right)]) => {
                 if let Some(displacement) = exact(path, right) {
                     Some(checked(ty, path, left.translate(displacement)))
@@ -172,12 +191,20 @@ impl PureOp {
             (MulWrapping(ty), [left, right]) => {
                 let (factor, other) = exact_integer_value(path, left).map(|factor| (factor, right))
                     .or_else(|| exact_integer_value(path, right).map(|factor| (factor, left)))?;
-                let other_difference = as_difference(other)?;
+                if !other.is_integer() { return None; }
                 if factor == BigInt::ZERO { return one(Value::Integer(Term::constant(0))); }
                 if factor == BigInt::from(1) { return one(other.clone()); }
-                if factor == BigInt::from(-1) { return wrap_difference(ty, path, other_difference.negate()); }
-                let result = factor * exact_integer_value(path, other)?;
-                one(Value::Integer(wrap_constant(ty, result)))
+                if let Some(exact) = exact_integer_value(path, other) {
+                    return one(Value::Integer(wrap_constant(ty, factor * exact)));
+                }
+                if factor == BigInt::from(-1) {
+                    if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }
+                }
+                let (term, scale, bias) = match other {
+                    Value::ScaledInteger(value) => (value.term.clone(), &value.scale * &factor, &value.bias * &factor),
+                    _ => (as_difference(other)?, factor, BigInt::ZERO),
+                };
+                wrap_scaled(ty, path, ScaledInteger { term, scale, bias })
             }
             (DivTrunc(ty) | Remainder(ty), [left, right]) => {
                 let remainder = matches!(self, Remainder(_));
@@ -306,6 +333,40 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    match (left, right) {
+        (Value::ScaledInteger(left), Value::ScaledInteger(right)) if left.term == right.term =>
+            return Some(super::scaled_integer::compare_scaled(
+                left.term.clone(), &left.scale - &right.scale, &left.bias - &right.bias, relation)),
+        (Value::ScaledInteger(left), Value::ScaledInteger(right)) if left.scale == right.scale => {
+            if let Some(term) = difference(path, &Value::IntegerDifference(left.term.clone()),
+                &Value::IntegerDifference(right.term.clone()))
+            {
+                return Some(super::scaled_integer::compare_scaled(
+                    term, left.scale.clone(), &left.bias - &right.bias, relation));
+            }
+        }
+        (Value::ScaledInteger(scaled), _) => {
+            if let Some(point) = exact_integer_value(path, right) { return Some(scaled.compare_to(&point, relation)); }
+        }
+        (_, Value::ScaledInteger(scaled)) => {
+            if let Some(point) = exact_integer_value(path, left) {
+                let reverse = match relation {
+                    Relation::Lt => Relation::Gt, Relation::Le => Relation::Ge,
+                    Relation::Gt => Relation::Lt, Relation::Ge => Relation::Le, same => same,
+                };
+                return Some(scaled.compare_to(&point, reverse));
+            }
+        }
+        _ => (),
+    }
+    if matches!(left, Value::ScaledInteger(_)) || matches!(right, Value::ScaledInteger(_)) {
+        let lhs = integer_bounds(path, left)?;
+        let rhs = integer_bounds(path, right)?;
+        return super::IntegerBounds {
+            low: lhs.low.zip(rhs.high).map(|(left, right)| left - right),
+            high: lhs.high.zip(rhs.low).map(|(left, right)| left - right),
+        }.decide_zero(relation).map(Condition::Constant);
+    }
     if let Some(exact) = difference(path, left, right) {
         return Some(Condition::Compare(exact, relation));
     }
@@ -331,7 +392,10 @@ fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {
     let bounds = integer_bounds(path, value)?;
     if bounds.low? >= BigInt::ZERO { return Some(value.clone()); }
     if bounds.high? > BigInt::ZERO { return None; }
-    Some(difference_value(path, &as_difference(value)?.negate()))
+    Some(match value {
+        Value::ScaledInteger(value) => scaled_value(path, &value.negated()),
+        _ => difference_value(path, &as_difference(value)?.negate()),
+    })
 }
 
 fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
@@ -348,11 +412,15 @@ fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
     for count in low..=high {
         let selected = Condition::Compare(as_difference(right)?.translate(-BigInt::from(count)), Relation::Eq);
         for path in path.refine(&selected, true) {
+            if count != 0 && operator == BinaryOperator::ShiftLeft {
+                let factor = Value::Integer(Term::constant(BigInt::from(1) << count));
+                rows.values.extend(PureOp::MulWrapping(ty.clone()).transfer(&path, &[left.clone(), factor])?.values);
+                continue;
+            }
             let value = if count == 0 {
                 left.clone()
             } else {
                 let value = match operator {
-                    BinaryOperator::ShiftLeft => exact_integer_value(&path, left)? << count,
                     BinaryOperator::ShiftRight => {
                         let bounds = integer_bounds(&path, left)?;
                         let (min, max) = (bounds.low? >> count, bounds.high? >> count);
@@ -373,6 +441,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
     match value {
         Value::Integer(term) => Some(path.integers().bounds(term)),
         Value::IntegerDifference(term) => Some(path.integers().difference_bounds(term)),
+        Value::ScaledInteger(value) => Some(value.bounds(path)),
         _ => None,
     }
 }
@@ -425,6 +494,71 @@ pub(super) fn difference_value(path: &PathCondition, difference: &Difference) ->
         return Value::Integer(difference.left.translate(-constant));
     }
     Value::IntegerDifference(difference.clone())
+}
+
+fn combine_scaled(path: &PathCondition, left: &Value, right: &Value, subtract: bool) -> Option<ScaledInteger> {
+    match (left, right) {
+        (Value::ScaledInteger(a), Value::ScaledInteger(b)) if a.term == b.term => {
+            let b = if subtract { b.negated() } else { b.clone() };
+            Some(ScaledInteger { term: a.term.clone(), scale: &a.scale + b.scale, bias: &a.bias + b.bias })
+        }
+        (Value::ScaledInteger(scaled), other) => {
+            let offset = exact_integer_value(path, other)?;
+            Some(scaled.translated(if subtract { -offset } else { offset }))
+        }
+        (other, Value::ScaledInteger(scaled)) => {
+            let offset = exact_integer_value(path, other)?;
+            let scaled = if subtract { scaled.negated() } else { scaled.clone() };
+            Some(scaled.translated(offset))
+        }
+        _ => None,
+    }
+}
+
+fn wrap_scaled(ty: &IntegerType, path: &PathCondition, scaled: ScaledInteger) -> Option<PurePartition> {
+    let bounds = scaled.bounds(path);
+    let first = bounds.low?;
+    let last = bounds.high?;
+    if first == last {
+        return Some(PurePartition { values: vec![(path.clone(), Value::Integer(wrap_constant(ty, first)))],
+            arithmetic_violation: vec![] });
+    }
+    let lower = wrap_constant(ty, first.clone());
+    let upper = wrap_constant(ty, last.clone());
+    let low_shift = lower.exact_constant()? - first;
+    let high_shift = upper.exact_constant()? - last;
+    let low_band = scaled.translated(low_shift.clone());
+    if high_shift == low_shift {
+        return Some(PurePartition { values: vec![(path.clone(), scaled_value(path, &low_band))],
+            arithmetic_violation: vec![] });
+    }
+    // A proved single modular boundary can be split without enumerating
+    // inputs. More general periodic relations need a stronger domain.
+    let cardinality = ty.high() - ty.low() + 1_u8;
+    if &low_shift - high_shift != cardinality { return None; }
+    let before = low_band.compare_to(ty.high(), Relation::Le);
+    let high_band = low_band.translated(-cardinality);
+    let mut values = Vec::new();
+    for (when, value) in [(true, low_band), (false, high_band)] {
+        values.extend(path.refine(&before, when).into_iter().map(|row| {
+            let output = scaled_value(&row, &value);
+            (row, output)
+        }));
+    }
+    Some(PurePartition { values, arithmetic_violation: vec![] })
+}
+
+fn scaled_value(path: &PathCondition, value: &ScaledInteger) -> Value {
+    if value.scale == BigInt::ZERO { return Value::Integer(Term::constant(value.bias.clone())); }
+    if value.scale == BigInt::from(1) { return difference_value(path, &value.term.translate(value.bias.clone())); }
+    if value.scale == BigInt::from(-1) {
+        return difference_value(path, &value.term.negate().translate(value.bias.clone()));
+    }
+    let bounds = value.bounds(path);
+    if let Some(exact) = bounds.low.filter(|low| Some(low) == bounds.high.as_ref()) {
+        return Value::Integer(Term::constant(exact));
+    }
+    Value::ScaledInteger(value.clone())
 }
 
 fn numeric_bounds(ty: &IntegerType, value: &Difference) -> (Condition, Condition) {

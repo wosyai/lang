@@ -32,6 +32,7 @@ pub enum Value {
     RawAllocation(super::RawAllocation),
     Integer(Term),
     IntegerDifference(super::Difference),
+    ScaledInteger(super::ScaledInteger),
     Char(char),
     Float32(u32),
     Float64(u64),
@@ -335,7 +336,9 @@ impl PathCondition {
     pub fn observed_equality_condition(&self, left: &Value, right: &Value) -> Option<Condition> {
         use Value::*;
         match (left, right) {
-            (Bool(_), Bool(_)) | (Integer(_) | IntegerDifference(_), Integer(_) | IntegerDifference(_)) => {
+            (left, right) if matches!((left, right), (Bool(_), Bool(_)))
+                || left.is_integer() && right.is_integer() =>
+            {
                 let op = if matches!(left, Bool(_)) { PureOp::CompareBooleans(Relation::Eq) }
                     else { PureOp::CompareIntegers(Relation::Eq) };
                 let partition = op.transfer(self, &[left.clone(), right.clone()])?;
@@ -375,8 +378,8 @@ impl PathCondition {
                 (Text(left), Text(right)) if Arc::ptr_eq(left, right) => (),
                 (ArtifactId(left), ArtifactId(right)) if left == right => (),
                 (Bool(_), Bool(_)) if entails(PureOp::CompareBooleans(Relation::Eq), left, right) => (),
-                (Integer(_) | IntegerDifference(_), Integer(_) | IntegerDifference(_))
-                    if entails(PureOp::CompareIntegers(Relation::Eq), left, right) => (),
+                (left, right) if left.is_integer() && right.is_integer()
+                    && entails(PureOp::CompareIntegers(Relation::Eq), left, right) => (),
                 (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. },
                  Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. }) => {
                     let (Some((l_order, l)), Some((r_order, r))) =
@@ -488,6 +491,12 @@ impl SymbolicPlace {
 }
 
 impl Value {
+    /// Recognition of an integer observation without exposing its internal
+    /// term representation to a Proof or Build consumer.
+    pub fn is_integer(&self) -> bool {
+        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::ScaledInteger(_))
+    }
+
     pub fn input_bool(input: BooleanInput) -> Self { Self::Bool(Condition::Input(input)) }
     pub fn as_bool(&self) -> Option<&Condition> {
         match self { Self::Bool(value) => Some(value), _ => None }
@@ -821,7 +830,7 @@ enum FrozenIndex {
 impl FrozenIndex {
     fn record(&mut self, value: Option<&Value>) {
         *self = match (&*self, value) {
-            (Self::NotReached, Some(value @ (Value::Integer(_) | Value::IntegerDifference(_)))) =>
+            (Self::NotReached, Some(value)) if value.is_integer() =>
                 Self::Captured(value.clone()),
             _ => Self::Ambiguous,
         };
@@ -3991,7 +4000,7 @@ impl PreparedExecution<'_> {
                     }))]);
                 }
                 let op = match (left, right) {
-                    (Value::Integer(_) | Value::IntegerDifference(_), Value::Integer(_) | Value::IntegerDifference(_)) =>
+                    (left, right) if left.is_integer() && right.is_integer() =>
                         PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
                     (Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. },

@@ -254,6 +254,13 @@ fn encode(state: &SelectedState) -> Option<Json> {
             [single] => interval_json(single)?,
             several => json!({ "kind": "alternatives", "values": several.iter().map(interval_json).collect::<Option<Vec<_>>>()? }),
         },
+        SelectedValue::IntegerProgressions { intervals, strides } =>
+            alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(|value| {
+                let mut range = interval_json(&IntegerInterval { low: value.low.clone(), high: value.high.clone() })?;
+                range.as_object_mut()?.insert("stride".into(),
+                    Json::Number(Number::from_str(&value.step.to_str_radix(10)).ok()?));
+                Some(range)
+            })))?,
         SelectedValue::Record(fields) => Json::Object(fields.iter().map(|(name, field)|
             Some((name.clone(), encode(field)?))).collect::<Option<Map<_, _>>>()?),
         SelectedValue::Array(elements) => Json::Array(elements.iter().map(encode).collect::<Option<Vec<_>>>()?),

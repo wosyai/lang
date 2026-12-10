@@ -15,6 +15,13 @@ pub struct IntegerInterval {
     pub high: BigInt,
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct IntegerProgression {
+    pub low: BigInt,
+    pub high: BigInt,
+    pub step: BigInt,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SelectedValue {
     Unit,
@@ -29,6 +36,9 @@ pub enum SelectedValue {
     /// Ordered, non-overlapping intervals. A singleton is exact and
     /// separated intervals preserve alternatives across disjunctive paths.
     Integer(Vec<IntegerInterval>),
+    /// A union of dense intervals and exact arithmetic progressions.
+    /// The stride is part of the selected value, not hidden path metadata.
+    IntegerProgressions { intervals: Vec<IntegerInterval>, strides: Vec<IntegerProgression> },
     Record(Vec<(String, SelectedState)>),
     Array(Vec<SelectedState>),
     /// An address is not a runtime integer or a diagnostic payload. Retain
@@ -82,11 +92,23 @@ impl PreparedExecution<'_> {
             }
             SemanticType::Primitive(primitive) if super::IntegerType::from_primitive(*primitive).is_some() => {
                 let mut intervals = Vec::with_capacity(values.len());
+                let mut strides = BTreeSet::new();
                 for (path, value) in values {
                     let bounds = super::pure::integer_bounds(path, value)?;
-                    intervals.push(IntegerInterval { low: bounds.low?, high: bounds.high? });
+                    let low = bounds.low?;
+                    let high = bounds.high?;
+                    if let Value::ScaledInteger(scaled) = value {
+                        let step = if scaled.scale < BigInt::ZERO { -&scaled.scale } else { scaled.scale.clone() };
+                        if low != high && step > BigInt::from(1) {
+                            strides.insert(IntegerProgression { low, high, step });
+                            continue;
+                        }
+                    }
+                    intervals.push(IntegerInterval { low, high });
                 }
-                SelectedValue::Integer(disjoint(intervals))
+                let intervals = disjoint(intervals);
+                if strides.is_empty() { SelectedValue::Integer(intervals) }
+                else { SelectedValue::IntegerProgressions { intervals, strides: strides.into_iter().collect() } }
             }
             SemanticType::Primitive(SemanticPrimitive::Char) => {
                 if let Some(exact) = unique(values, |value| match value { Value::Char(ch) => Some(*ch), _ => None }) {
@@ -242,7 +264,7 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
             if span.low != span.high { return None; }
             Literal::Scalar(Scalar::Integer(span.low))
         }
-        SelectedValue::ArtifactId(_) => return None,
+        SelectedValue::ArtifactId(_) | SelectedValue::IntegerProgressions { .. } => return None,
         SelectedValue::Text(values) => Literal::Scalar(Scalar::Utf8(only(values)?.into_bytes())),
         SelectedValue::Char(values) => Literal::Scalar(Scalar::Char(only(values)?)),
         SelectedValue::Float32(values) =>

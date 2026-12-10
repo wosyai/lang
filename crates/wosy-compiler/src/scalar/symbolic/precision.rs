@@ -22,8 +22,8 @@ pub fn observe_scalar(ty: &SemanticType, value: &Value, path: &PathCondition) ->
     let known = match (primitive, value) {
         (SemanticPrimitive::Unit, Value::Unit) => ScalarPrecision::Unit,
         (SemanticPrimitive::Bool, Value::Bool(formula)) => ScalarPrecision::Boolean(path.fact(formula)),
-        (numeric, Value::Integer(term)) if super::IntegerType::from_primitive(*numeric).is_some() =>
-            ScalarPrecision::Integer(path.integers().bounds(term)),
+        (numeric, _) if super::IntegerType::from_primitive(*numeric).is_some() =>
+            ScalarPrecision::Integer(super::pure::integer_bounds(path, value)?),
         _ => return None,
     };
     Some(TypedObservation { ty: ty.clone(), known })

@@ -1951,3 +1951,84 @@ fn a_symbolic_raw_index_reads_the_selected_lane_of_a_typed_array_store() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn strided_integer_values_preserve_source_constraints_without_enumerating() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "scaled-integers.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) observed = fn(input) {
+            if (input >= -1000000000000000 && input <= 1000000000000000) {
+                i64 doubled = core.mul_wrapping<i64>(2, input);
+                i64 flipped = core.mul_wrapping<i64>(-3, input);
+                i64 shifted = core.add_wrapping<i64>(doubled, 1);
+                doubled != 1 && shifted != 8 && (doubled >= 0 || flipped >= 0)
+                    && (doubled != 4 || input == 2) && (shifted > doubled)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+}
+
+
+#[test]
+fn scaled_wrapping_crosses_one_boundary_without_losing_residue() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U8).unwrap();
+    let input = Term::variable(Variable(601));
+    let path = PathCondition::default().constrain_integer(&input, 0, 255).unwrap();
+    let output = PureOp::MulWrapping(ty).transfer(&path, &[
+        Value::Integer(Term::constant(2)), Value::Integer(input),
+    ]).expect("complete two wrapping bands");
+    assert_eq!(output.values.len(), 2);
+    for (path, actual) in output.values {
+        let condition = PureOp::CompareIntegers(Relation::Ne).transfer(&path,
+            &[actual, Value::Integer(Term::constant(255))]).expect("known odd residue");
+        assert!(matches!(&condition.values[..], [(path, Value::Bool(test))]
+            if path.fact(test) == ConditionFact::AlwaysTrue));
+    }
+}
+
+#[test]
+fn authored_numeric_output_preserves_the_observed_stride() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "strided-witness.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit(u8) observed = fn(input) {
+            u8 doubled = core.mul_wrapping<u8>(input, 2);
+            core.require(doubled == 255, {
+                .stdout = "";
+                .stderr = "odd result is impossible";
+                .code = 1;
+                .files = [{.path = "selected.json"; .state = {.doubled = doubled;};}];
+            });
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed roots"); };
+    let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the authored requirement is false"); };
+    let [file] = output.files.as_slice() else { panic!("one authored selection"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed state"); };
+    let doubled = &state["value"]["doubled"]["value"];
+    assert_eq!(doubled["minimum"], 0);
+    assert_eq!(doubled["maximum"], 254);
+    assert_eq!(doubled["stride"], 2);
+    assert!(state.get("trace").is_none());
+}

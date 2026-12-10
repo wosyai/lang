@@ -33,6 +33,15 @@ impl RawByteAddress {
         }
         let index = match index {
             Value::Integer(index) => index,
+            Value::ScaledInteger(value) => {
+                let mut shifted = self.translated(&value.bias * stride);
+                let extra = shifted.extra.get_or_insert_with(|| Arc::new(Vec::new()));
+                let extra = Arc::make_mut(extra);
+                let scale = &value.scale * stride;
+                extra.push((value.term.left.clone(), scale.clone()));
+                extra.push((value.term.right.clone(), -scale));
+                return Some(shifted);
+            }
             Value::IntegerDifference(value) => {
                 let mut shifted = self.clone();
                 let extra = shifted.extra.get_or_insert_with(|| Arc::new(Vec::new()));
@@ -197,17 +206,7 @@ impl RawByteAddress {
             Ok(exact) => exact,
             Err(limits) => return limits.decide_zero(relation).map(Condition::Constant),
         };
-        let (term, step) = if step < BigInt::ZERO { (term.negate(), -step) } else { (term, step) };
-        let ceiling = -bias;
-        let le = |maximum: BigInt| Condition::Compare(term.translate(-maximum), Relation::Le);
-        Some(match relation {
-            Relation::Le => le(floor_quotient(ceiling, &step)),
-            Relation::Lt => le(floor_quotient(ceiling - 1_u8, &step)),
-            Relation::Ge => Condition::Not(Box::new(le(floor_quotient(ceiling - 1_u8, &step)))),
-            Relation::Gt => Condition::Not(Box::new(le(floor_quotient(ceiling, &step)))),
-            Relation::Eq | Relation::Ne if &ceiling % &step != BigInt::ZERO => Condition::Constant(relation == Relation::Ne),
-            Relation::Eq | Relation::Ne => Condition::Compare(term.translate(-(ceiling / step)), relation),
-        })
+        Some(super::scaled_integer::compare_scaled(term, step, bias, relation))
     }
 }
 
@@ -248,10 +247,6 @@ fn singleton(bounds: IntegerBounds) -> Option<BigInt> {
     (bounds.high? == low).then_some(low)
 }
 
-fn floor_quotient(numerator: BigInt, divisor: &BigInt) -> BigInt {
-    let (integral, remainder) = (&numerator / divisor, &numerator % divisor);
-    if remainder < BigInt::ZERO { integral - 1_u8 } else { integral }
-}
 
 #[cfg(test)]
 mod tests {
