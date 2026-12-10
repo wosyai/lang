@@ -903,7 +903,8 @@ impl<'p> ProjectedProducerDefinition<'p> {
             _ => None,
         };
         let matches = template.and_then(|candidate| self.prepared.emission_definition_slot(candidate))
-            == Some((module, item, None));
+            .is_some_and(|(actual_module, actual_item, arm)| (actual_module, actual_item) == (module, item)
+                && (arm.is_none() || self.is_named()));
         let concrete = template.is_some_and(|template| match self.instance {
             Some(instance) if self.is_named() && template.generic_arity != 0 =>
                 template.instance(instance.type_arguments.clone()).as_ref() == Some(instance),
@@ -970,6 +971,11 @@ impl<'p> ProjectedProducerDefinition<'p> {
             return Err("each call must discharge all owners in the exact producer ABI".into());
         }
         Ok(())
+    }
+
+    fn overload_arm(&self) -> Option<usize> {
+        let crate::SemanticExecutionAddress::Callable(template) = self.scope else { return None; };
+        self.prepared.emission_definition_slot(template)?.2
     }
 
     pub(super) fn is_named(&self) -> bool {
@@ -1066,9 +1072,18 @@ fn bind_projected_producer_body<'ctx, 'p>(
 /// Exact prepared origins in one emitted partition. Independent
 /// producers are not given one common ABI or ordered by emitted name.
 #[cfg(test)]
+#[derive(Default)]
+struct OverloadTransport<'p> {
+    plain: Option<&'p ProjectedProducerDefinition<'p>>,
+    generic: BTreeMap<&'p crate::SemanticInstanceId, &'p ProjectedProducerDefinition<'p>>,
+}
+
+#[cfg(test)]
 pub(super) struct ProjectedPartition<'p> {
     named: HashMap<(usize, usize), &'p ProjectedProducerDefinition<'p>>,
     generic: HashMap<(usize, usize), BTreeMap<&'p crate::SemanticInstanceId, &'p ProjectedProducerDefinition<'p>>>,
+    overloaded: HashMap<(usize, usize, usize), OverloadTransport<'p>>,
+    declared_overloads: HashMap<(&'p crate::SemanticExecutionAddress, Option<&'p crate::SemanticInstanceId>), std::sync::Arc<str>>,
     specialized: HashMap<String, &'p ProjectedProducerDefinition<'p>>,
     declared: HashMap<(&'p crate::SemanticExecutionAddress, &'p crate::SemanticInstanceId), std::sync::Arc<str>>,
     lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
@@ -1084,6 +1099,7 @@ impl<'p> ProjectedPartition<'p> {
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
     ) -> Result<Self, String> {
         let mut rows = Self { named: HashMap::new(), generic: HashMap::new(), specialized: HashMap::new(),
+            overloaded: HashMap::new(), declared_overloads: HashMap::new(),
             declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), generic_callers: HashMap::new(),
             specialized_callers: HashMap::new(), startup: HashMap::new() };
         let mut scopes = HashSet::new();
@@ -1092,7 +1108,13 @@ impl<'p> ProjectedPartition<'p> {
             if !scopes.insert((definition.scope, definition.instance)) {
                 return Err("multiple projected producers target the same prepared execution scope".into());
             }
-            if let Some(instance) = definition.instance {
+            if let Some(arm) = definition.overload_arm() {
+                let (module, item) = definition.definition;
+                let entries = rows.overloaded.entry((module, item, arm)).or_default();
+                if let Some(instance) = definition.instance {
+                    entries.generic.insert(instance, definition);
+                } else { entries.plain = Some(definition); }
+            } else if let Some(instance) = definition.instance {
                 rows.generic.entry(definition.definition).or_default().insert(instance, definition);
             } else if definition.is_named() {
                 rows.named.insert(definition.definition, definition);
@@ -1131,7 +1153,27 @@ impl<'p> ProjectedPartition<'p> {
         &mut self, site: (usize, usize), arm: Option<usize>,
         substitutions: &BTreeMap<String, ScalarType>, emitted: &str,
     ) -> Result<Option<&'p ProjectedProducerDefinition<'p>>, String> {
-        if arm.is_some() { return Ok(None); }
+        if let Some(arm) = arm {
+            let Some(variants) = self.overloaded.get(&(site.0, site.1, arm)) else { return Ok(None); };
+            let prepared = variants.plain.or_else(|| variants.generic.values().next().copied())
+                .ok_or("missing prepared overload reservation")?.prepared;
+            let template = prepared.bind_emission_template(site.0, site.1, Some(arm))
+                .ok_or("emitted overload has no exact Prepare arm")?;
+            let (instance, plan) = if template.generic_arity == 0 {
+                if !substitutions.is_empty() { return Err("non-generic overload received a substitution".into()); }
+                let Some(plan) = variants.plain else { return Ok(None); };
+                (None, plan)
+            } else {
+                let exact = prepared.bind_emission_instance(site.0, site.1, Some(arm), substitutions)
+                    .ok_or("emitted overload substitutions do not bind to the exact Prepare template")?;
+                let Some((&instance, &plan)) = variants.generic.get_key_value(&exact) else { return Ok(None); };
+                (Some(instance), plan)
+            };
+            if self.specialized.insert(emitted.to_owned(), plan).is_some()
+                || self.declared_overloads.insert((plan.scope, instance), emitted.into()).is_some()
+            { return Err("duplicate emitted definition for one Ownership overload arm".into()); }
+            return Ok(Some(plan));
+        }
         let variants = self.generic.get(&site);
         let callers = self.generic_callers.get_mut(&site);
         let prepared = variants.and_then(|rows| rows.values().next().map(|plan| plan.prepared))
@@ -1157,11 +1199,17 @@ impl<'p> ProjectedPartition<'p> {
         if self.generic.values().map(BTreeMap::len).sum::<usize>() != self.declared.len() {
             return Err("required projected specialization has no authorized emitted definition".into());
         }
+        if self.overloaded.values().map(|row| usize::from(row.plain.is_some()) + row.generic.len()).sum::<usize>() != self.declared_overloads.len() {
+            return Err("required projected overload has no authorized emitted definition".into());
+        }
         if self.generic_callers.values().any(|rows| !rows.is_empty()) {
             return Err("projected call belongs to a specialization not emitted by Prepare".into());
         }
         for case in self.callers.values_mut().chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
-            if let Some(instance) = case.definition.instance {
+            if case.definition.overload_arm().is_some() {
+                case.specialized_symbol = Some(self.declared_overloads.get(&(case.definition.scope, case.definition.instance))
+                    .ok_or("projected call has no matching overload LLVM entry")?.clone());
+            } else if let Some(instance) = case.definition.instance {
                 case.specialized_symbol = Some(self.declared.get(&(case.definition.scope, instance))
                     .ok_or("projected call has no matching specialized LLVM entry")?.clone());
             }
@@ -1239,7 +1287,7 @@ impl<'p> ProjectedCallerCase<'p> {
             .ok_or("projected caller lacks its exact receiver installation")?;
         let (module, _) = definition.definition;
         let source = &definition.prepared.project().modules[module].source;
-        let symbol = if definition.instance.is_some() {
+        let symbol = if definition.instance.is_some() || definition.overload_arm().is_some() {
             self.specialized_symbol.ok_or("missing prepared specialized producer symbol")?.to_string()
         } else { crate::llvm::project_function_name(source, &template.function.name) };
         Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope,

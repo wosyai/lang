@@ -1725,11 +1725,19 @@ fn emit_project_llvm_inner<'a>(
                 substitutions,
             } = specialization;
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
-            let value = module.add_function(
-                &name,
-                aggregate_transfer::definition_type(&context, &function, cfg, target_layout, &inline_results, &layouts, aggregates.body(module_ordinal, item_ordinal, arm_index))?,
-                aggregate_transfer::linkage(aggregates.body(module_ordinal, item_ordinal, arm_index)),
-            );
+            let ordinary = || aggregate_transfer::definition_type(&context, &function, cfg,
+                target_layout, &inline_results, &layouts, aggregates.body(module_ordinal, item_ordinal, arm_index));
+            #[cfg(test)]
+            let ty = if let Some(selected) = projected.reserve_specialization(
+                (module_ordinal, item_ordinal), arm_index, &substitutions, &name)?
+            {
+                authored_function_type_with_owner_slots(&context, &function.signature,
+                    target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
+            } else { ordinary()? };
+            #[cfg(not(test))]
+            let ty = ordinary()?;
+            let value = module.add_function(&name, ty,
+                aggregate_transfer::linkage(aggregates.body(module_ordinal, item_ordinal, arm_index)));
             for (index, parameter) in function.parameters.iter().enumerate() {
                 if let Some(argument) = value.get_nth_param(index as u32) {
                     argument.set_name(parameter);

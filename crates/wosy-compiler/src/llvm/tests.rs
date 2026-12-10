@@ -117,6 +117,53 @@ Z(Z) choose = fn(value) { value };
 }
 
 #[test]
+fn prepared_projected_transport_chooses_the_exact_overload_not_an_equal_width_arm() {
+    let text = r#"%%start
+struct Packet { u8 first; u8 payload; }
+make = overload {
+    u8(i8) => fn(other) { 2 };
+    *u8(u8) => fn(tag) {
+        Packet packet = { .first = 3; .payload = tag; };
+        &packet.payload
+    };
+};
+u8() inspect = fn {
+    u8 key = 7;
+    *u8 value = make(key);
+    if (value != null) { *value } else { 0 }
+};
+u8() other_arm = fn { i8 key = 1; make(key) };
+if (inspect() != 7 || other_arm() != 2) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedRetainedFixture::derive(&prepared, make, inspect, 0)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let crate::SemanticExecutionAddress::Callable(template) = &fixture.body.scope else {
+            panic!("expected the actual named overload template");
+        };
+        assert_eq!(prepared.emission_definition_slot(template), Some((make.0, make.1, Some(1))));
+        let layout = fixture.body.resolved(&prepared).unwrap();
+        use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
+        let plan = ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
+            ordinary_callers: vec![(ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                ProjectedCallUse::Retain(fixture.authorization()))],
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("typed-overload-producer", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_discard_binds_only_the_actual_generic_producer() {
     let text = r#"%%start
 struct Packet { u8 first; u32 payload; }

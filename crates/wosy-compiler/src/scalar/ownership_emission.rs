@@ -565,8 +565,6 @@ fn projected_call_fixture_in<'p>(
     instance: Option<&super::SemanticInstanceId>, output: usize,
 ) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
     use super::SemanticExecutionAddress::{Callable, Closure};
-    let named = producer.map(|(module, item)| prepared.bind_emission_template(module, item, None)
-        .map(Callable).ok_or("missing prepared producer template")).transpose()?;
     let caller_context = Context::validated(&caller, instance).map_err(|why| format!("{why:?}"))?;
     let closed = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()], |_, _|
         super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
@@ -576,10 +574,13 @@ fn projected_call_fixture_in<'p>(
     let [call] = local.calls.as_slice() else { return Err("expected one authored invocation".into()); };
     let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
     let scope = context.scope.clone();
-    if named.as_ref().is_some_and(|expected| expected != &scope)
-        || (named.is_none() && !matches!(scope, Closure { .. })) {
-        return Err("the prepared call chose a different producer".into());
-    }
+    let matches = match (producer, &scope) {
+        (Some((module, item)), Callable(template)) => prepared.emission_definition_slot(template)
+            .is_some_and(|(actual_module, actual_item, _)| (actual_module, actual_item) == (module, item)),
+        (None, Closure { .. }) => true,
+        _ => false,
+    };
+    if !matches { return Err("the prepared call chose a different producer".into()); }
     let abi = analysis.owner_result_abi_for_direct_local_return(&context, output).map_err(|why| format!("{why:?}"))?;
     let selected = call.invocation.selection;
     Ok((ProjectedBodyFixture { scope, context, abi }, analysis, caller_context, selected))
