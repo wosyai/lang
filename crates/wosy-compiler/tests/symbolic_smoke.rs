@@ -455,7 +455,11 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
     }).expect("real fixed destination guard invocation");
     assert!(matches!(prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
         root: call.caller.clone(), occurrence, type_arguments: Vec::new(),
-    }), SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedAssignmentExtent { length: 2, .. }))));
+    }), SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedAuthoredExtent {
+        length: 2, author: wosy_compiler::SemanticAuthoredIndexedPlace {
+            origin: wosy_compiler::SemanticAuthoredIndexUse::BlockAssignment { .. }, ..
+        }, ..
+    }))));
     assert!(run.pending.is_empty() && !run.returns.is_empty());
     let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
         else { panic!("out-of-extent state reaches the actual patched rule"); };

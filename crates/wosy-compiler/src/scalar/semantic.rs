@@ -295,7 +295,6 @@ pub struct SemanticOperand {
 #[derive(Debug, Default)]
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
-    assignment_places: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
     qualified_array_fields: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     authored_indexed_places: std::sync::OnceLock<BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>>>,
     binding_allocator_sites: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
@@ -340,16 +339,6 @@ fn operand_index(
             row.sort_unstable();
         }
         index
-    })
-}
-
-fn assignment_places(structure: &reference::OccurrenceStructure) -> &std::collections::BTreeSet<usize> {
-    structure.semantic_operands.assignment_places.get_or_init(|| {
-        structure.edges.iter().filter_map(|((_, role), child)| match (role, child) {
-            (SemanticOperandRole::AssignmentDestination { .. } | SemanticOperandRole::AssignmentExpressionDestination(_),
-             reference::OccurrenceNode::Place(place)) => Some(place.0),
-            _ => None,
-        }).collect()
     })
 }
 

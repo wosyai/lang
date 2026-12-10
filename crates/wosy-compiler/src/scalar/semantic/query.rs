@@ -199,7 +199,7 @@ pub enum SemanticCheckedAccessSite {
     MatchNonNull { pointer: SemanticNode },
     AllocatorNonNull { pointer: SemanticNode, acquisition: SemanticFlowPoint },
     RuntimeExtent { base: SemanticNode, index: SemanticNode },
-    FixedAssignmentExtent { base: SemanticNode, index: SemanticNode, length: u64 },
+    FixedAuthoredExtent { base: SemanticNode, index: SemanticNode, length: u64, author: SemanticAuthoredIndexedPlace },
     FixedValueFieldExtent { projection: usize, position: usize, index: SemanticNode, length: u64 },
 }
 
@@ -210,7 +210,7 @@ impl SemanticCheckedAccessSite {
             Self::NonNull { .. } => SemanticFlowPoint::Execute(place),
             Self::AllocatorNonNull { acquisition, .. } => acquisition,
             Self::ArrayLengthNonNull { .. } => SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)),
-            Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } => SemanticFlowPoint::Leave(place),
+            Self::RuntimeExtent { .. } | Self::FixedAuthoredExtent { .. } => SemanticFlowPoint::Leave(place),
             Self::FixedValueFieldExtent { .. } | Self::MatchNonNull { .. } => SemanticFlowPoint::Leave(SemanticNode::Expression(occurrence)),
         }
     }
@@ -218,7 +218,7 @@ impl SemanticCheckedAccessSite {
     pub fn target(self, policy: SemanticCheckedAccessPolicy) -> SemanticInstanceId {
         match self {
             Self::NonNull { .. } | Self::ArrayLengthNonNull { .. } | Self::MatchNonNull { .. } | Self::AllocatorNonNull { .. } => policy.non_null,
-            Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } | Self::FixedValueFieldExtent { .. } => policy.in_extent,
+            Self::RuntimeExtent { .. } | Self::FixedAuthoredExtent { .. } | Self::FixedValueFieldExtent { .. } => policy.in_extent,
         }
     }
 }
@@ -830,19 +830,17 @@ impl<'a> Execution<'a> {
                         if ty(index) != Some(SemanticType::Primitive(SemanticPrimitive::U64)) { return SemanticLookup::Unavailable; }
                         SemanticLookup::Found(Access::RuntimeExtent { base, index })
                     }
-                    Some(SemanticType::Array { length, .. }) if super::assignment_places(structure).contains(&ordinal) => {
-                        // The ordinary fixed aggregate assignment emits
-                        // a guard for a direct indexed aggregate destination,
-                        // not for every fixed-array pointer computation.
-                        match ty(SemanticNode::Place(ordinal)) {
-                            Some(SemanticType::Struct { .. } | SemanticType::Array { .. }) => {
-                                if ty(index) != Some(SemanticType::Primitive(SemanticPrimitive::U64)) {
-                                    return SemanticLookup::Unavailable;
-                                }
-                                SemanticLookup::Found(Access::FixedAssignmentExtent { base, index, length })
-                            }
-                            Some(_) => SemanticLookup::Absent,
-                            None => SemanticLookup::Unavailable,
+                    Some(SemanticType::Array { length, .. }) => {
+                        // Indexed read/call/address and assignments use the
+                        // same authored PlaceBase chain. Internal GEPs, raw
+                        // address formations, and bare place inspection do not.
+                        match super::authored_indexed_places(structure, occurrences).get(&ordinal) {
+                            Some(Some(author)) if ty(index) == Some(SemanticType::Primitive(SemanticPrimitive::U64)) =>
+                                SemanticLookup::Found(Access::FixedAuthoredExtent {
+                                    base, index, length, author: *author,
+                                }),
+                            Some(_) => SemanticLookup::Unavailable,
+                            None => SemanticLookup::Absent,
                         }
                     }
                     Some(_) => SemanticLookup::Absent,

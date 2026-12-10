@@ -6275,8 +6275,6 @@ impl PreparedExecution<'_> {
     }
 }
 
-/// Inspect only the operands of this exact prepared guard arrival.
-/// Neither byte contents nor the address/index producers are evaluated again.
 /// Install into the exact backing the allocator returned. Both a binding
 /// and a qualified aggregate field must preserve that array identity,
 /// typed byte range, release callback and sparse generation history.
@@ -6303,6 +6301,8 @@ fn initialize_raw_array(
         .then(|| Value::ReboundArray(Arc::new(view)))
 }
 
+/// Inspect only operands at this exact prepared guard arrival, without
+/// re-evaluating any pointer or logical array coordinate.
 fn checked_access_arguments(
     site: super::super::SemanticCheckedAccessSite, occurrence: usize, frame: &Frame, memory: &Memory<Value>,
 ) -> Option<Vec<Value>> {
@@ -6313,7 +6313,7 @@ fn checked_access_arguments(
                 Some(vec![observed.clone()]),
             _ => None,
         },
-        Access::FixedAssignmentExtent { index, length, .. } | Access::FixedValueFieldExtent { index, length, .. } =>
+        Access::FixedAuthoredExtent { index, length, .. } | Access::FixedValueFieldExtent { index, length, .. } =>
             Some(vec![one(&frame.values, index)?.clone(), Value::Integer(Term::constant(length))]),
         Access::RuntimeExtent { .. } => {
             let Value::Place(SymbolicPlace::Index { source, index }) = one(&frame.values, Node::Place(occurrence))?
