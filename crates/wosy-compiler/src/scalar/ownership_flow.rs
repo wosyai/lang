@@ -800,7 +800,6 @@ pub(super) struct ResourceProvenance {
     pub(super) exact_binding_roots: BTreeMap<Loan, usize>,
     pub(super) projected_roots: BTreeMap<Loan, super::ownership_subplaces::Path>,
     pub(super) external: BTreeSet<Loan>,
-    pub(super) parents: BTreeMap<Loan, Vec<Loan>>,
     pub(super) operand: Vec<Loan>,
     pub(super) incomplete: bool,
 }
@@ -835,9 +834,10 @@ fn resource_provenance(
     solver: &mut Origins<'_>,
 ) -> Vec<(ResourceObservation, Option<ResourceProvenance>)> {
     let binding_roots = binding_root_index(facts);
+    let mut parent_loans = HashMap::new();
     facts.resource_observations.iter().copied().map(|observation| {
         let trace = observation.checked_origin.map(|origin| {
-            checked_provenance(facts, solver, &binding_roots, observation.point, origin)
+            checked_provenance(facts, solver, &binding_roots, &mut parent_loans, observation.point, origin)
         });
         (observation, trace)
     }).collect()
@@ -847,13 +847,15 @@ fn checked_provenance(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
     binding_roots: &HashMap<&SemanticStorageFact, Option<usize>>,
+    parent_loans: &mut HashMap<Loan, Vec<Loan>>,
     point: Point,
     origin: Origin,
 ) -> ResourceProvenance {
     let operand = reaching_loans(solver, point, origin);
-    let mut work = VecDeque::from(operand.clone());
+    let mut work = operand.iter().copied().collect::<VecDeque<_>>();
     let mut trace = ResourceProvenance { incomplete: operand.is_empty(), operand, ..Default::default() };
     let mut seen = BTreeSet::new();
+    let mut issued_grants = Vec::new();
     while let Some(loan) = work.pop_front() {
         if !seen.insert(loan) {
             continue;
@@ -872,11 +874,12 @@ fn checked_provenance(
                 }
                 PlaceRoot::Captured(_) => { trace.roots.insert(loan); }
                 PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } => {
-                    let parents = facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })
-                        .map_or_else(Vec::new, |&origin| reaching_loans(solver, site.creation, origin));
+                    let parents = parent_loans.entry(loan).or_insert_with(||
+                        facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })
+                            .map_or_else(Vec::new, |&origin| reaching_loans(solver, site.creation, origin)));
                     trace.incomplete |= parents.is_empty();
                     work.extend(parents.iter().copied());
-                    trace.parents.insert(loan, parents);
+                    issued_grants.push(loan);
                 }
                 PlaceRoot::CheckedReference { .. } | PlaceRoot::RawPointer { .. } =>
                     trace.incomplete = true,
@@ -896,9 +899,9 @@ fn checked_provenance(
     // point. Retain those edges and require a later path-sensitive
     // consumer rather than claiming a timeless release authority.
     let mut active = BTreeMap::new();
-    for (&child, parents) in &trace.parents {
+    for child in issued_grants {
         active.entry(child).or_insert(0usize);
-        for &parent in parents {
+        for &parent in &parent_loans[&child] {
             *active.entry(parent).or_default() += 1;
         }
     }
@@ -906,8 +909,8 @@ fn checked_provenance(
     let mut unprocessed = active.len();
     while let Some(loan) = leaves.pop_front() {
         unprocessed -= 1;
-        for parent in trace.parents.get(&loan).into_iter().flatten() {
-            let count = active.get_mut(parent).expect("parent counted");
+        for parent in parent_loans.get(&loan).into_iter().flatten() {
+            let Some(count) = active.get_mut(parent) else { continue; };
             *count -= 1;
             if *count == 0 {
                 leaves.push_back(*parent);
@@ -2285,13 +2288,12 @@ u8() inspect = fn {
 };
 "#);
         let mut pass = Origins::new(&facts.graph);
-        let trace = checked_provenance(&facts, &mut pass, &binding_root_index(&facts), point, origin);
+        let trace = checked_provenance(&facts, &mut pass, &binding_root_index(&facts), &mut HashMap::new(), point, origin);
         let loan = facts.sites[0].loan;
         assert_eq!(trace.operand, vec![loan]);
         assert_eq!(trace.roots, BTreeSet::from([loan]));
         let binding = &facts.bindings[trace.exact_binding_roots[&loan]];
         assert!(matches!(&facts.sites[0].place.root, PlaceRoot::Storage(storage) if storage == &binding.storage));
-        assert!(trace.parents.is_empty());
         assert!(trace.external.is_empty());
         assert!(!trace.incomplete);
     }
