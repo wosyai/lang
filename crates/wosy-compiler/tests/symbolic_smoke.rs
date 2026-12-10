@@ -420,3 +420,96 @@ fn a_certified_repeat_keeps_nonreturn_separate_from_possible_return() {
     let [(_, trace)] = result.terminal_paths.as_slice() else { panic!("one nonreturn path"); };
     assert!(trace.steps().iter().any(|step| matches!(step, TraceStep::ProvenNonReturn { .. })));
 }
+
+#[test]
+fn same_width_signed_bitcasts_roundtrip_the_entire_i128_domain() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i128) same_bits = fn(value) {
+            u128 opaque = core.bitcast<u128>(value);
+            core.bitcast<i128>(opaque) == value
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "same_bits".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let template = body.template_id().expect("template");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(result) = engine.partition_symbolic_callable(template) else { panic!("typed input domain"); };
+    assert!(result.pending.is_empty() && result.terminal_paths.is_empty());
+    assert_eq!(result.returns.len(), 2, "one exact path band for each sign");
+    assert!(result.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(prop)] if row.path.fact(prop) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn exact_division_identities_require_the_original_numeric_guards() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::I64).unwrap();
+    let (all, term) = ty.constrain_input(&PathCondition::default(), Variable(99)).unwrap();
+    let input = Value::Integer(term.clone());
+    let negative_one = Value::Integer(Term::constant(-1));
+    let div = PureOp::DivTrunc(ty.clone());
+    let rem = PureOp::Remainder(ty);
+    assert!(div.transfer(&all, &[input.clone(), input.clone()]).is_none());
+    assert!(div.transfer(&all, &[input.clone(), negative_one.clone()]).is_none());
+
+    let positive = all.constrain_integer(&term, 1, i64::MAX).unwrap();
+    let same = div.transfer(&positive, &[input.clone(), input.clone()]).unwrap();
+    assert!(matches!(&same.values[..], [(_, Value::Integer(quotient))] if *quotient == Term::constant(1)));
+    let remainder = rem.transfer(&positive, &[input.clone(), negative_one.clone()]).unwrap();
+    assert!(matches!(&remainder.values[..], [(_, Value::Integer(zero))] if *zero == Term::constant(0)));
+    let quotient = div.transfer(&positive, &[input.clone(), negative_one]).unwrap();
+    let [(_, negated)] = quotient.values.as_slice() else { panic!("one exact negated difference"); };
+    let total = PureOp::AddWrapping(IntegerType::from_primitive(SemanticPrimitive::I64).unwrap())
+        .transfer(&positive, &[input, negated.clone()]).unwrap();
+    assert!(matches!(&total.values[..], [(_, Value::Integer(zero))] if *zero == Term::constant(0)));
+}
+
+#[test]
+fn a_known_bit_prefix_preserves_unknown_low_bits_without_enumeration() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
+    let (all, term) = ty.constrain_input(&PathCondition::default(), Variable(42)).unwrap();
+    let base = 1_u128 << 100;
+    let path = all.constrain_integer(&term, base, base + 255).unwrap();
+    let input = Value::Integer(term.clone());
+    let n = |x: u128| Value::Integer(Term::constant(x));
+    let op = |operation, fixed| PureOp::Bitwise(operation, ty.clone())
+        .transfer(&path, &[input.clone(), n(fixed)]);
+    for operation in [BinaryOperator::BitAnd, BinaryOperator::BitXor] {
+        let mask = if operation == BinaryOperator::BitAnd { 255 } else { base };
+        let output = op(operation, mask).unwrap();
+        let [(_, result)] = output.values.as_slice() else { panic!("one exact band"); };
+        let compared = PureOp::CompareIntegers(Relation::Eq)
+            .transfer(&path, &[result.clone(), Value::Integer(term.translate(-num_bigint::BigInt::from(base)))])
+            .unwrap();
+        assert!(matches!(&compared.values[..], [(_, Value::Bool(prop))]
+            if path.fact(prop) == ConditionFact::AlwaysTrue));
+    }
+    let shifted = op(BinaryOperator::ShiftRight, 8).unwrap();
+    assert!(matches!(&shifted.values[..], [(_, Value::Integer(result))] if *result == Term::constant(base >> 8)));
+    assert!(op(BinaryOperator::BitAnd, 1).is_none(), "mixed varying bits need a different exact relation");
+}
+
+#[test]
+fn truncation_normalizes_a_distant_wide_band_before_splitting() {
+    let wide = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
+    let narrow = IntegerType::from_primitive(SemanticPrimitive::U8).unwrap();
+    let (all, term) = wide.constrain_input(&PathCondition::default(), Variable(1)).unwrap();
+    let base = 1_u128 << 100;
+    let band = all.constrain_integer(&term, base + 255, base + 256).unwrap();
+    let output = PureOp::IntTrunc(narrow).transfer(&band, &[Value::Integer(term.clone())]).unwrap();
+    assert!(output.arithmetic_violation.is_empty());
+    assert_eq!(output.values.len(), 2);
+    for (branch, value) in &output.values {
+        let first = branch.integers().bounds(&term).low.unwrap();
+        let expected = if first == (base + 255).into() { 255 } else {
+            assert_eq!(first, (base + 256).into());
+            0
+        };
+        assert!(matches!(value, Value::Integer(term) if *term == Term::constant(expected)));
+    }
+}

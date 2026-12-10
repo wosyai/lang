@@ -3381,6 +3381,9 @@ fn mechanical_core(
         return Some(vec![(path.clone(), Value::Integer(extent))]);
     }
     if let ([input], [argument]) = (input_types, arguments) {
+        if operation == CoreOperationId::Bitcast {
+            return super::machine_scalar::bitcast_partition(path, input, ty, argument);
+        }
         if let Some(value) = super::machine_scalar::transfer(operation, path, input, ty, argument) {
             return Some(vec![(path.clone(), value)]);
         }

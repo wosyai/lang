@@ -66,6 +66,12 @@ impl PureOp {
                     let width = usize::try_from((ty.high() - ty.low() + 1_u8).bits()).ok()?.checked_sub(1)?;
                     if count >= width { return None; } // A selected shift outside the machine domain is not a value.
                     if count == 0 { return one(left.clone()); }
+                    if *operator == ShiftRight {
+                        let bounds = integer_bounds(path, left)?;
+                        let low = bounds.low? >> count;
+                        let high = bounds.high? >> count;
+                        if low == high { return one(Value::Integer(Term::constant(low))); }
+                    }
                     let value = match operator {
                         ShiftLeft => a? << count,
                         ShiftRight => a? >> count,
@@ -88,6 +94,11 @@ impl PureOp {
                     if operator == &BitXor && (a.as_ref() == Some(&all) || b.as_ref() == Some(&all)) {
                         let operand = if a.as_ref() == Some(&all) { right } else { left };
                         return BitwiseNot(ty.clone()).transfer(path, std::slice::from_ref(operand));
+                    }
+                }
+                if let Some((fixed, symbolic)) = a.as_ref().map(|a| (a, right)).or_else(|| b.as_ref().map(|b| (b, left))) {
+                    if let Some(result) = bitwise_same_prefix(path, *operator, ty, fixed, symbolic) {
+                        return one(result);
                     }
                 }
                 let (a, b) = (a?, b?);
@@ -180,19 +191,37 @@ impl PureOp {
                 let result = factor * exact_integer_value(path, other)?;
                 one(Value::Integer(wrap_constant(ty, result)))
             }
-            (DivTrunc(ty) | Remainder(ty), [Value::Integer(left), Value::Integer(right)]) => {
-                let right = exact(path, right)?;
-                if right == BigInt::from(0) { return None; }
-                if right == BigInt::from(1) {
-                    return one(Value::Integer(if matches!(self, Remainder(_)) { Term::constant(0) } else { left.clone() }));
-                }
-                let left = exact(path, left)?;
-                // The ordinary selected stdlib branch must handle this
-                // before executing a signed core division or remainder.
-                if ty.low() < &BigInt::from(0) && &left == ty.low() && right == BigInt::from(-1) {
+            (DivTrunc(ty) | Remainder(ty), [left, right]) => {
+                let remainder = matches!(self, Remainder(_));
+                let compare = |left: &Value, right: &Value, relation| {
+                    Some(path.fact(&Condition::Compare(difference(path, left, right)?, relation)))
+                };
+                let zero = Value::Integer(Term::constant(0));
+                let right_fixed = exact_integer_value(path, right);
+                // Use only a received valid numeric domain. A possible
+                // zero divisor is neither a hidden guard nor a returned value.
+                if compare(right, &zero, Relation::Ne)? != super::ConditionFact::AlwaysTrue {
                     return None;
                 }
-                let result = if matches!(self, DivTrunc(_)) { left / right } else { left % right };
+                if compare(left, &zero, Relation::Eq)? == super::ConditionFact::AlwaysTrue {
+                    return one(zero);
+                }
+                if compare(left, right, Relation::Eq) == Some(super::ConditionFact::AlwaysTrue) {
+                    return one(if remainder { zero } else { Value::Integer(Term::constant(1)) });
+                }
+                let right = right_fixed?;
+                if right == BigInt::from(1) {
+                    return one(if remainder { zero } else { left.clone() });
+                }
+                if right == BigInt::from(-1) && ty.low() < &BigInt::ZERO {
+                    let minimum = Value::Integer(Term::constant(ty.low().clone()));
+                    if compare(left, &minimum, Relation::Ne)? != super::ConditionFact::AlwaysTrue {
+                        return None;
+                    }
+                    return one(if remainder { zero } else { difference_value(path, &as_difference(left)?.negate()) });
+                }
+                let left = exact_integer_value(path, left)?;
+                let result = if remainder { left % right } else { left / right };
                 one(Value::Integer(Term::constant(result)))
             }
             (IntExtend(ty) | IntTrunc(ty), [input]) => {
@@ -210,6 +239,49 @@ impl PureOp {
             _ => None,
         }
     }
+}
+
+/// If every potentially varying bit is kept, cleared, or inverted together,
+/// the result is exactly a translation, a constant, or a reflection of the
+/// original value. Only the interval's fixed prefix is inspected.
+fn bitwise_same_prefix(
+    path: &PathCondition, op: BinaryOperator, ty: &IntegerType, fixed: &BigInt, source: &Value,
+) -> Option<Value> {
+    use BinaryOperator::{BitAnd, BitOr, BitXor};
+    let bounds = integer_bounds(path, source)?;
+    let (low, high) = (bounds.low?, bounds.high?);
+    if &low < ty.low() || &high > ty.high() || fixed < ty.low() || fixed > ty.high()
+        || (low < BigInt::ZERO && high >= BigInt::ZERO) {
+        return None;
+    }
+    let modulus = ty.high() - ty.low() + BigInt::from(1);
+    let unsigned = |v: &BigInt| if v < &BigInt::ZERO { v + &modulus } else { v.clone() };
+    let (least, greatest, fixed) = (unsigned(&low), unsigned(&high), unsigned(fixed));
+    let span = usize::try_from((&least ^ &greatest).bits()).ok()?;
+    let varying = (BigInt::from(1) << span) - BigInt::from(1);
+    let changed = &fixed & &varying;
+    let keep = match op {
+        BitAnd if changed == varying => true,
+        BitOr | BitXor if changed == BigInt::ZERO => true,
+        _ => false,
+    };
+    let constant = match op {
+        BitAnd if changed == BigInt::ZERO => true,
+        BitOr if changed == varying => true,
+        _ => false,
+    };
+    let invert = op == BitXor && changed == varying;
+    if !keep && !constant && !invert { return None; }
+    let transformed = match op {
+        BitAnd => least & fixed, BitOr => least | fixed, BitXor => least ^ fixed,
+        _ => return None,
+    };
+    let transformed = wrap_constant(ty, transformed);
+    let exact = transformed.exact_constant()?;
+    if constant { return Some(Value::Integer(transformed)); }
+    let input = as_difference(source)?;
+    let output = if keep { input.translate(exact - &low) } else { input.negate().translate(exact + &low) };
+    Some(difference_value(path, &output))
 }
 
 fn as_difference(value: &Value) -> Option<Difference> {
@@ -298,15 +370,19 @@ fn checked_difference(ty: &IntegerType, path: &PathCondition, value: Difference)
 fn wrap_difference(ty: &IntegerType, path: &PathCondition, value: Difference) -> Option<PurePartition> {
     let width = ty.high() - ty.low() + BigInt::from(1);
     let endpoints = path.integers().difference_bounds(&value);
-    if endpoints.low? < ty.low() - &width || endpoints.high? > ty.high() + &width { return None; }
-    let (below, above) = numeric_bounds(ty, &value);
-    let invalid = Condition::Or(Box::new(below.clone()), Box::new(above.clone()));
-    let mut rows = vec![];
-    for (test, positive, outcome) in [
-        (invalid, false, value.clone()), (below, true, value.translate(width.clone())),
-        (above, true, value.translate(-width)),
-    ] {
-        rows.extend(path.refine(&test, positive).into_iter().map(|path| {
+    let first = endpoints.low?;
+    let last = endpoints.high?;
+    // Normalize the lowest reachable wrap band, even if its displacement
+    // is far larger than the destination's entire machine range.
+    let base = wrap_constant(ty, first.clone());
+    let shift = base.exact_constant()? - first;
+    if last + &shift > ty.high() + &width { return None; }
+    let direct = value.translate(shift);
+    let fits = Condition::Compare(direct.translate(-ty.high()), Relation::Le);
+    let wrapped = direct.translate(-width);
+    let mut rows = Vec::new();
+    for (keep, outcome) in [(true, direct), (false, wrapped)] {
+        rows.extend(path.refine(&fits, keep).into_iter().map(|path| {
             let value = difference_value(&path, &outcome);
             (path, value)
         }));

@@ -84,13 +84,41 @@ fn trunc_integer(value: f64) -> BigInt {
     if bits >> 63 == 0 { magnitude } else { -magnitude }
 }
 
+/// Same-width integer reinterpretation preserves the input identity on
+/// at most two signedness bands. No scalar enumeration, no lossy cast.
+pub(super) fn bitcast_partition(
+    path: &PathCondition, input: &SemanticType, output: &SemanticType, value: &Value,
+) -> Option<Vec<(PathCondition, Value)>> {
+    let (SemanticType::Primitive(source), SemanticType::Primitive(target)) = (input, output)
+        else { return None; };
+    if source == target {
+        // Canonical Prepare already validates the primitive signature, and
+        // same-type bitcasts preserve IEEE signed zero exactly.
+        if bits(*source).is_some() || *source == P::Bool {
+            return Some(vec![(path.clone(), value.clone())]);
+        }
+        return None;
+    }
+    if let (Some(source_type), Some(target_type)) =
+        (IntegerType::from_primitive(*source), IntegerType::from_primitive(*target))
+    {
+        if bits(*source)? != bits(*target)? { return None; }
+        let limits = super::pure::integer_bounds(path, value)?;
+        if limits.low.as_ref()? < source_type.low() || limits.high.as_ref()? > source_type.high() {
+            return None;
+        }
+        let result = super::PureOp::IntTrunc(target_type).transfer(path, std::slice::from_ref(value))?;
+        return result.arithmetic_violation.is_empty().then_some(result.values);
+    }
+    Some(vec![(path.clone(), bitcast_numeric(path, input, output, value)?)])
+}
+
 pub(super) fn transfer(
     operation: CoreOperationId, path: &PathCondition, input: &SemanticType, output: &SemanticType, value: &Value,
 ) -> Option<Value> {
     use CoreOperationId::*;
     let SemanticType::Primitive(output_primitive) = output else { return None; };
     match operation {
-        Bitcast => bitcast_numeric(path, input, output, value),
         UintToFloat | SintToFloat => {
             let integer = super::pure::exact_integer_value(path, value)?;
             Some(match (operation, output_primitive) {
