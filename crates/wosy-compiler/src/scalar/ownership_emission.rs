@@ -1149,6 +1149,21 @@ impl<'p> PreparedProjectedTransport<'p> {
                 .flat_map(|producer| producer.fields.values().map(|(plan, _)| &plan.reads)))
     }
 
+    /// Lowering may use only exclusions for the exact selected body.
+    /// A mock result without its Prepare reads is not a codegen input.
+    pub(crate) fn runtime_unreachable_edges(&self) -> impl Iterator<
+        Item = (&super::SemanticExecutionAddress, Option<&super::SemanticInstanceId>, SemanticFlowEdge, &super::SemanticReads),
+    > {
+        self.observations.iter().flat_map(|(context, observations)| observations.iter().filter_map(move |row| {
+            let ownership_analysis::RuntimeEvidence::Edge { query, relation: ownership_analysis::EdgeEvidence::Impossible } =
+                row.result else { return None; };
+            let reads = row.reads.as_deref()?;
+            let has_flow = reads.reads().any(|(query, _)| matches!(query,
+                super::SemanticQuery::Flow(scope) if scope == &context.scope));
+            has_flow.then_some((&context.scope, context.instance.as_ref(), query, reads))
+        }))
+    }
+
     pub(crate) fn derive_for_validation(prepared: &'p PreparedScalarProject) -> Result<Self, String> {
         use super::ownership_prepare::IndexRelation;
         Self::from_ownership(prepared, [], ownership_analysis::runtime_observer(
