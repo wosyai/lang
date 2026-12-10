@@ -261,6 +261,23 @@ mod tests {
     }
 
     #[test]
+    fn equal_compiler_fact_is_shared_without_collapsing_its_receipts() {
+        let (prepared, module) = prepared("u8 left = 1; u8 right = 2;", "two-members");
+        let mut session = prepared.semantic_queries();
+        for name in ["left", "right"] {
+            let observed = session.read(SemanticQuery::ModuleMember { module: module.clone(), name: name.into() });
+            assert!(matches!(observed, SemanticLookup::Found(SemanticFact::MemberType(_))));
+        }
+        let observations = capture(&session.finish(), |_| None).unwrap();
+        let (a, fact_a) = observations[0].graph_nodes().unwrap();
+        let (b, fact_b) = observations[1].graph_nodes().unwrap();
+        assert_ne!(a.id().unwrap(), b.id().unwrap());
+        assert_eq!(fact_a.as_ref().unwrap().id().unwrap(), fact_b.as_ref().unwrap().id().unwrap());
+        let round_trip = Observation::from_graph(&a, fact_a.as_ref()).unwrap();
+        assert_eq!(round_trip, observations[0]);
+    }
+
+    #[test]
     fn real_prepare_negative_lookup_is_invalidated_by_new_declaration() {
         let (first, module) = prepared("u8 value = 7;", "first");
         let (after, _) = prepared("u8 value = 7; u8 added = 8;", "after");
