@@ -529,6 +529,17 @@ pub(super) fn transfer(
         }
         (Core::Free, [Value::Null, Value::GlobalRegion]) =>
             RawTransfer { values: vec![(path.clone(), Value::Unit, memory.clone())], open: vec![] },
+        (Core::Free, [pointer @ Value::OpaqueRawPointer(_), Value::GlobalRegion]) => {
+            // The null portion is an exact no-op. Equality or nonnullness
+            // is not proof that the remaining carrier owns any allocation.
+            let Some(is_null) = path.observed_equality_condition(pointer, &Value::Null)
+                else { return Some(open()); };
+            RawTransfer {
+                values: path.refine(&is_null, true).into_iter()
+                    .map(|row| (row, Value::Unit, memory.clone())).collect(),
+                open: path.refine(&is_null, false),
+            }
+        }
         (Core::Free, [Value::Place(SymbolicPlace::Raw { allocation, offset }), Value::GlobalRegion]) => {
             if current(allocation).is_none() { return Some(open()); }
             let Some(valid) = offset.compare(&RawByteAddress::zero(), path, Relation::Eq) else { return Some(open()); };

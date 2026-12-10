@@ -3788,6 +3788,34 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
 }
 
 #[test]
+fn raw_free_distinguishes_null_noop_from_an_unknown_owner() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-free.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(*?u8) release = fn(pointer) {
+            unsafe { core.free(pointer,core.global_region()); 7 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "release".into(),
+    }).result else { panic!("typed release"); };
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual raw pointer input"); };
+    let [argument] = &run.root_call.as_ref().unwrap().activation.arguments[..] else { panic!("typed opaque value"); };
+    let [returned] = run.returns.as_slice() else { panic!("null no-op returns"); };
+    assert!(returned.path.same_observed_value(argument, &Value::Null));
+    assert!(matches!(&returned.outputs[..], [Value::Integer(value)] if value == &Term::constant(7)));
+    let [unresolved] = run.pending.as_slice() else { panic!("nonnull owner is unproved"); };
+    let is_null = unresolved.path.observed_equality_condition(argument, &Value::Null).unwrap();
+    assert_eq!(unresolved.path.fact(&is_null), ConditionFact::AlwaysFalse);
+}
+
+#[test]
 fn an_ordinary_foreign_boundary_does_not_treat_opaque_raw_inputs_as_null() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "extern-null-input.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
