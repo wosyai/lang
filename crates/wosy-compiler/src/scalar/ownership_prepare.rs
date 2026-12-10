@@ -531,6 +531,8 @@ pub(super) struct PreparedAccesses {
     pub(super) value_sources: Vec<ValueTransport>,
     pub(super) resource_intents: Vec<(SemanticFlowPoint, ResourceIntent)>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
+    pub(super) expression_assignments: Vec<ExpressionAssignment>,
+    pub(super) aggregate_inputs: Vec<AggregateInput>,
     pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
     pub(super) fallible_materializations: Vec<FallibleMaterialization>,
     pub(super) qualifiers: Vec<AllocationQualifier>,
@@ -587,6 +589,85 @@ impl PreparedAccesses {
         }
         Ok(windows)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AggregateInput {
+    pub(super) producer: usize,
+    pub(super) consumer: usize,
+    pub(super) member: SemanticOperandRole,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ExpressionAssignment {
+    pub(super) occurrence: usize,
+    pub(super) compound: Option<super::BinaryOperator>,
+    pub(super) previous: SemanticFlowPoint,
+    pub(super) install: SemanticFlowPoint,
+    pub(super) destinations: Vec<PreparedPlace>,
+    pub(super) replacements: Vec<(usize, usize)>,
+}
+
+fn prepare_expression_assignment(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    occurrence: usize,
+    compound: Option<super::BinaryOperator>,
+) -> Result<ExpressionAssignment, MissingPlaceFact> {
+    use SemanticOperandRole as Role;
+    let node = SemanticNode::Expression(occurrence);
+    let SemanticFact::Operands(operands) = read(session, SemanticQuery::Operands {
+        root: root.clone(), parent: node,
+    })? else { return Err(MissingPlaceFact::InvalidShape); };
+    let mut destinations = Vec::new();
+    let mut ordered_values = Vec::new();
+    for operand in operands {
+        match (operand.role, operand.child) {
+            (Role::AssignmentExpressionDestination(position), SemanticNode::Place(place)) =>
+                destinations.push((position, prepare_place(session, root, place)?)),
+            (Role::AssignmentExpressionRhs(position), SemanticNode::Expression(value)) =>
+                ordered_values.push((position, value)),
+            _ => return Err(MissingPlaceFact::InvalidShape),
+        }
+    }
+    destinations.sort_unstable_by_key(|row| row.0);
+    ordered_values.sort_unstable_by_key(|row| row.0);
+    if destinations.iter().enumerate().any(|(index, row)| row.0 != index)
+        || ordered_values.iter().enumerate().any(|(index, row)| row.0 != index)
+    {
+        return Err(MissingPlaceFact::InvalidShape);
+    }
+    let mut replacements = Vec::new();
+    for (_, producer) in ordered_values {
+        let node = SemanticNode::Expression(producer);
+        let (tag, _, _) = operation(session, root, producer)?;
+        let outputs = match tag {
+            SemanticOperation::InvokeName => {
+                let SemanticFact::Invocation(invocation) = read(session, SemanticQuery::Invocation {
+                    root: root.clone(), ordinal: producer,
+                })? else { return Err(MissingPlaceFact::InvalidShape); };
+                invocation.signature.outputs.len()
+            }
+            SemanticOperation::Assign(_) => {
+                let SemanticFact::Operands(nested) = read(session, SemanticQuery::Operands {
+                    root: root.clone(), parent: node,
+                })? else { return Err(MissingPlaceFact::InvalidShape); };
+                nested.iter().filter(|row| matches!(row.role, Role::AssignmentExpressionDestination(_))).count()
+            }
+            _ => 1,
+        };
+        replacements.extend((0..outputs).map(|projection| (producer, projection)));
+    }
+    if replacements.len() < destinations.len() {
+        return Err(MissingPlaceFact::Unavailable);
+    }
+    Ok(ExpressionAssignment {
+        occurrence, compound,
+        previous: SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Expression { occurrence }),
+        install: SemanticFlowPoint::Execute(node),
+        destinations: destinations.into_iter().map(|(_, place)| place).collect(),
+        replacements,
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -674,6 +755,8 @@ pub(super) fn place_accesses(
     let mut calls = Vec::new();
     let mut value_sources = Vec::new();
     let mut qualifiers = Vec::new();
+    let mut expression_assignments = Vec::new();
+    let mut aggregate_inputs = Vec::new();
     for ordinal in ordinals {
         let (tag, ty) = match operation(session, root, ordinal) {
             Ok((operation, ty, _)) => (operation, ty),
@@ -691,27 +774,27 @@ pub(super) fn place_accesses(
         if matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace) {
             calls.push(prepare_call(session, root, ordinal)?);
         }
-        if let SemanticOperation::Assign(compound) = tag {
-            let SemanticFact::Operands(operands) = read(session,
-                SemanticQuery::Operands { root: root.clone(), parent: node },
-            )? else { return Err(MissingPlaceFact::InvalidShape); };
+        if matches!(tag, SemanticOperation::ConstructStruct | SemanticOperation::ConstructEnum | SemanticOperation::ConstructArray) {
+            let SemanticFact::Operands(operands) = read(session, SemanticQuery::Operands {
+                root: root.clone(), parent: node,
+            })? else { return Err(MissingPlaceFact::InvalidShape); };
             for operand in operands {
-                if !matches!(operand.role, SemanticOperandRole::AssignmentExpressionDestination(_)) {
+                if !matches!(operand.role, SemanticOperandRole::AggregateField(_) | SemanticOperandRole::AggregateElement(_)) {
                     continue;
                 }
-                let SemanticNode::Place(destination) = operand.child else {
-                    return Err(MissingPlaceFact::InvalidShape);
-                };
-                let place = prepare_place(session, root, destination)?;
-                places.push(AccessOccurrence {
-                    point: SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Expression { occurrence: ordinal }),
-                    intent: if compound.is_some() { AccessIntent::Observe } else { AccessIntent::Snapshot },
-                    place: place.clone(),
-                });
-                places.push(AccessOccurrence {
-                    point: SemanticFlowPoint::Execute(node), intent: AccessIntent::Write, place,
-                });
+                let SemanticNode::Expression(producer) = operand.child else { return Err(MissingPlaceFact::InvalidShape); };
+                aggregate_inputs.push(AggregateInput { producer, consumer: ordinal, member: operand.role });
             }
+        }
+        if let SemanticOperation::Assign(compound) = tag {
+            let group = prepare_expression_assignment(session, root, ordinal, compound)?;
+            for place in &group.destinations {
+                places.push(AccessOccurrence { point: group.previous, place: place.clone(),
+                    intent: if compound.is_some() { AccessIntent::Observe } else { AccessIntent::Snapshot },
+                });
+                places.push(AccessOccurrence { point: group.install, intent: AccessIntent::Write, place: place.clone() });
+            }
+            expression_assignments.push(group);
             continue;
         }
         let (point, role, intent) = match tag {
@@ -779,7 +862,7 @@ pub(super) fn place_accesses(
     }).collect::<Result<_, _>>()?;
     Ok(PreparedAccesses {
         flow, places, calls, value_sources, resource_intents, block_assignments, bindings,
-        fallible_materializations: materializations, qualifiers,
+        fallible_materializations: materializations, qualifiers, expression_assignments, aggregate_inputs,
     })
 }
 

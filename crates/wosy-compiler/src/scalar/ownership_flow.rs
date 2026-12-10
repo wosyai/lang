@@ -132,6 +132,8 @@ pub(super) enum TransferTarget {
     Binding(SemanticStorageFact),
     Assignment { previous: Point, destination: PreparedPlace },
     Argument { selection: Point, position: usize },
+    Aggregate { occurrence: usize, member: SemanticOperandRole },
+    DiscardedOutput { occurrence: usize },
     Published { block: usize, output: usize },
 }
 
@@ -189,6 +191,23 @@ fn transfer_uses(
             records.push(TransferUse { producer, projection, commit,
                 target: TransferTarget::Assignment { previous, destination: destination.clone() } });
         }
+    }
+    for group in &access.expression_assignments {
+        let previous = point(group.previous)?;
+        let commit = point(group.install)?;
+        for (position, &(producer, projection)) in group.replacements.iter().enumerate() {
+            let target = group.destinations.get(position).map_or(
+                TransferTarget::DiscardedOutput { occurrence: group.occurrence },
+                |destination| TransferTarget::Assignment { previous, destination: destination.clone() },
+            );
+            records.push(TransferUse { producer, projection, commit, target });
+        }
+    }
+    for row in &access.aggregate_inputs {
+        let commit = point(SemanticFlowPoint::Execute(SemanticNode::Expression(row.consumer)))?;
+        records.push(TransferUse { producer: row.producer, projection: 0, commit,
+            target: TransferTarget::Aggregate { occurrence: row.consumer, member: row.member },
+        });
     }
     for call in &access.calls {
         let selection = point(call.selection)?;
