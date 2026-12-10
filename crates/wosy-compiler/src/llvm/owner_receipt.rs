@@ -241,6 +241,39 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         }
     }
 
+    /// Move a projected output into an empty prepared owner slot. Do not
+    /// load a nonexistent original backing; clear only the old ownership
+    /// bit, leaving the checked value's representation untouched.
+    pub(super) fn transfer_projected_to_empty(
+        self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
+    ) -> Result<(), String> {
+        let (Self::Projected { owner: old, backing }, Self::Projected { owner: new, backing: next }) =
+            (self, destination) else { return Err("projected transfer requires matching result shapes".into()); };
+        if old == *new {
+            if backing.pointer() != next.pointer() {
+                return Err("the owner parameter and backing parameter must move as one receipt".into());
+            }
+            return Ok(());
+        }
+        if backing.pointer() == next.pointer() {
+            return Err("different owners cannot share one live backing slot".into());
+        }
+        let receipt = OwnerReceipt::read(context, builder, old)?;
+        let function = builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("projected owner transfer outside a function")?;
+        let move_storage = context.append_basic_block(function, "projected_transfer.live");
+        let done = context.append_basic_block(function, "projected_transfer.done");
+        builder.build_conditional_branch(receipt.owned, move_storage, done).map_err(builder_error)?;
+        builder.position_at_end(move_storage);
+        backing.forward_live(context, builder, next)?;
+        OwnerReceipt::write_release(context, builder, *new, receipt.release)?;
+        OwnerReceipt::write_owned(context, builder, *new, context.bool_type().const_int(1, false))?;
+        OwnerReceipt::write_owned(context, builder, old, context.bool_type().const_zero())?;
+        builder.build_unconditional_branch(done).map_err(builder_error)?;
+        builder.position_at_end(done);
+        Ok(())
+    }
+
     /// Consume a discarded projected output using the publication's
     /// ownership bit. Only the live path reads the backing companion;
     /// the checked address is neither inspected nor kept for retirement.
@@ -426,6 +459,30 @@ mod projected_backing_tests {
         assert_eq!(backing.pointer(), callable.get_nth_param(2).unwrap().into_pointer_value());
         assert_eq!(position, 3);
         assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::Whole).is_err());
+    }
+
+    #[test]
+    fn moving_receipts_disarms_the_old_slot_only_on_actual_ownership() {
+        let context = Context::create();
+        let module = context.create_module("ownership_move");
+        let builder = context.create_builder();
+        let pointer = context.ptr_type(AddressSpace::default());
+        let function = module.add_function("transfer", context.void_type().fn_type(&[pointer.into(); 4], false), None);
+        let mut cursor = 0;
+        let shape = crate::scalar::OwnerResultSlot::Projected;
+        let source = BoundOwnerResultSlot::receive(function, &mut cursor, shape).unwrap().unwrap();
+        let receiver = BoundOwnerResultSlot::receive(function, &mut cursor, shape).unwrap().unwrap();
+        builder.position_at_end(context.append_basic_block(function, "entry"));
+        source.transfer_projected_to_empty(&receiver, &context, &builder).unwrap();
+        builder.build_return(None).unwrap();
+        module.verify().unwrap();
+        let ir = module.print_to_string().to_string();
+        let mut flow = ir.split("projected_transfer.live:");
+        let before = flow.next().unwrap();
+        let actual = flow.next().unwrap().split("projected_transfer.done:").next().unwrap();
+        assert!(!before.contains("store i1"));
+        assert!(actual.contains("store i1 true") && actual.contains("store i1 false"));
+        assert!(!ir.contains("call void"));
     }
 
     #[test]
