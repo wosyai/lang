@@ -456,6 +456,56 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
 }
 
 #[test]
+fn array_length_uses_the_evaluated_checked_reference_before_loading_extent() {
+    use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for (body, guard, rejected) in [
+        ("core.array_len(&values)", false, false),
+        ("ref_value = &values; core.array_len(ref_value)", true, false),
+        ("ref_value = &values; ref_value = null; core.array_len(ref_value)", true, true),
+    ] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "array-length-access.w".into(), "r1".into());
+        let authored = format!("%%start u64() probe = fn {{ u8[3] values = [1, 2, 3]; {body} }}; probe(); %%end");
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w").into(),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("typed std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let checked = run.calls.iter().filter_map(|call| {
+            let ObservedCallSite::CheckedAccess { occurrence } = call.site else { return None; };
+            Some((call, occurrence))
+        }).collect::<Vec<_>>();
+        assert_eq!(checked.len(), usize::from(guard));
+        if let Some((call, occurrence)) = checked.first() {
+            assert!(matches!(prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
+                root: call.caller.clone(), occurrence: *occurrence, type_arguments: Vec::new(),
+            }), SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::ArrayLengthNonNull { .. }))));
+        }
+        if rejected {
+            assert!(matches!(engine.finish_closed_contracts(&roots).unwrap(),
+                Some(ClosedContracts::FirstViolation(_))));
+        } else {
+            assert!(run.contract_failures.is_empty());
+            let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+                target.template.function.name == "probe")).expect("actual call");
+            assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+                && matches!(&row.outputs[..], [Value::Integer(value)] if *value == Term::constant(3))));
+        }
+    }
+}
+
+#[test]
 fn a_fixed_value_field_guard_precedes_the_next_real_index_call() {
     use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
     use wosy_compiler::symbolic::ObservedCallSite;

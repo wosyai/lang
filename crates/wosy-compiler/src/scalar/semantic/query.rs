@@ -161,6 +161,7 @@ pub enum SemanticFact {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SemanticCheckedAccessSite {
     NonNull { pointer: SemanticNode },
+    ArrayLengthNonNull { pointer: SemanticNode },
     RuntimeExtent { base: SemanticNode, index: SemanticNode },
     FixedAssignmentExtent { base: SemanticNode, index: SemanticNode, length: u64 },
     FixedValueFieldExtent { projection: usize, position: usize, index: SemanticNode, length: u64 },
@@ -171,6 +172,7 @@ impl SemanticCheckedAccessSite {
         let place = SemanticNode::Place(occurrence);
         match self {
             Self::NonNull { .. } => SemanticFlowPoint::Execute(place),
+            Self::ArrayLengthNonNull { .. } => SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)),
             Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } => SemanticFlowPoint::Leave(place),
             Self::FixedValueFieldExtent { .. } => SemanticFlowPoint::Leave(SemanticNode::Expression(occurrence)),
         }
@@ -178,7 +180,7 @@ impl SemanticCheckedAccessSite {
 
     pub fn target(self, policy: SemanticCheckedAccessPolicy) -> SemanticInstanceId {
         match self {
-            Self::NonNull { .. } => policy.non_null,
+            Self::NonNull { .. } | Self::ArrayLengthNonNull { .. } => policy.non_null,
             Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } | Self::FixedValueFieldExtent { .. } => policy.in_extent,
         }
     }
@@ -683,6 +685,28 @@ impl<'a> Execution<'a> {
             { return SemanticLookup::Unavailable; }
             return SemanticLookup::Found(Access::FixedValueFieldExtent {
                 projection, position, index: SemanticNode::Expression(ordinal), length: *length,
+            });
+        }
+        if let Some(row) = occurrences.get(ordinal).filter(|row| row.role == reference::OccurrenceRole::Expression) {
+            if !matches!(row.operation, Op::InvokeName | Op::InvokePlace) { return SemanticLookup::Absent; }
+            return self.invocation(ordinal).bind(|call| {
+                if call.target != SemanticInvocationTarget::Core(CoreOperationId::ArrayLen) {
+                    return SemanticLookup::Absent;
+                }
+                let Some(operands) = self.operands(SemanticNode::Expression(ordinal)) else { return SemanticLookup::Unavailable; };
+                let Some(pointer @ SemanticNode::Expression(producer)) = operands.iter()
+                    .find(|operand| operand.role == SemanticOperandRole::CallArgument(0)).map(|operand| operand.child)
+                    else { return SemanticLookup::Unavailable; };
+                let Some(operation) = occurrences.get(producer) else { return SemanticLookup::Unavailable; };
+                if matches!(operation.operation, Op::CheckedAddress(_)) { return SemanticLookup::Absent; }
+                // Ordinary ArrayLen checks the evaluated reference (but
+                // omits the guard for a direct checked-address operand).
+                match self.ty(producer).and_then(|ty| ty.substitute_arguments(arguments)) {
+                    Some(SemanticType::CheckedReference { inner, .. }) if matches!(inner.as_ref(),
+                        SemanticType::Array { .. } | SemanticType::RuntimeArray { .. }) =>
+                        SemanticLookup::Found(Access::ArrayLengthNonNull { pointer }),
+                    _ => SemanticLookup::Unavailable,
+                }
             });
         }
         let Some(row) = occurrences.get(ordinal).filter(|row|

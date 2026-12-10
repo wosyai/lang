@@ -2827,6 +2827,9 @@ impl PreparedExecution<'_> {
                 let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
                 let checked_at = match point {
                     Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) => Some(occurrence),
+                    Point::Execute(Node::Expression(occurrence)) if selected_access && matches!(
+                        frame.selected.get(&occurrence), Some(Selected::Core { operation: CoreOperationId::ArrayLen, .. })) =>
+                        Some(occurrence),
                     Point::Leave(Node::Expression(occurrence)) if selected_access =>
                         match self.is_checked_value_field_index(root, occurrence) {
                             Some(true) => Some(occurrence),
@@ -4826,6 +4829,19 @@ impl PreparedExecution<'_> {
                             // induction/entry observations stay stricter.
                             SemanticInvocationTarget::Core(CoreOperationId::SystemPanic)
                                 if observed_repeat && !observation => {},
+                            SemanticInvocationTarget::Core(CoreOperationId::ArrayLen)
+                                if self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some() =>
+                            {
+                                match self.checked_access_site(&root, occurrence, arguments) {
+                                    SemanticLookup::Found(access) => {
+                                        let SemanticLookup::Found(policy) = self.effective_checked_access_policy() else { return None; };
+                                        let helper = access.target(policy);
+                                        work.push(Visit::Enter(helper.template, helper.type_arguments));
+                                    }
+                                    SemanticLookup::Absent => (),
+                                    _ => return None,
+                                }
+                            }
                             SemanticInvocationTarget::Core(operation) if operation.integer_arithmetic().is_some()
                                 || matches!(operation, CoreOperationId::ArrayLen | CoreOperationId::IntTrunc
                                     | CoreOperationId::IntExtend | CoreOperationId::Require | CoreOperationId::Narrow
@@ -6201,7 +6217,7 @@ fn checked_access_arguments(
 ) -> Option<Vec<Value>> {
     use super::super::SemanticCheckedAccessSite as Access;
     match site {
-        Access::NonNull { pointer } => match one(&frame.values, pointer)? {
+        Access::NonNull { pointer } | Access::ArrayLengthNonNull { pointer } => match one(&frame.values, pointer)? {
             observed @ (Value::Null | Value::Place(_) | Value::OpaqueCheckedReference(_)) =>
                 Some(vec![observed.clone()]),
             _ => None,
