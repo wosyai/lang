@@ -79,6 +79,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) projected_formal_inputs: Vec<super::ownership_subplaces::ProjectedInput>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
     pub(super) projected_returns: Vec<(ProjectedReturnDemand, Point, Origin)>,
+    pub(super) projected_arguments: Vec<(ProjectedArgumentDemand, Point, Origin)>,
     pub(super) resource_observations: Vec<ResourceObservation>,
     pub(super) region_releases: Vec<ownership_prepare::AllocatorSelection>,
     pub(super) completion: Point,
@@ -332,7 +333,7 @@ pub(super) fn lower_origins_in_context(
     root: &SemanticExecutionAddress,
     instance: Option<&super::SemanticInstanceId>,
 ) -> Result<LocalOriginFacts, LoweringError> {
-    lower_origins_with_demand(session, root, instance, &[])
+    lower_origins_with_demand(session, root, instance, &[], &[])
 }
 
 /// A concrete caller asks only for the leaves it actually consumes.
@@ -342,11 +343,19 @@ pub(super) struct ProjectedReturnDemand {
     pub(super) suffix: Vec<super::ownership_subplaces::Segment>,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ProjectedArgumentDemand {
+    pub(super) invocation: usize,
+    pub(super) position: usize,
+    pub(super) suffix: Vec<super::ownership_subplaces::Segment>,
+}
+
 pub(super) fn lower_origins_with_demand(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
     instance: Option<&super::SemanticInstanceId>,
     projected_outputs: &[ProjectedReturnDemand],
+    projected_inputs: &[ProjectedArgumentDemand],
 ) -> Result<LocalOriginFacts, LoweringError> {
     use SemanticFlowPoint as Flow;
     let context = Context::validated(root, instance)?;
@@ -458,8 +467,22 @@ pub(super) fn lower_origins_with_demand(
             Ok((demand.clone(), path))
         }).collect::<Result<Vec<_>, _>>()?
     };
+    let projected_arguments = projected_inputs.iter().map(|demand| {
+        let call = calls.get(demand.invocation).ok_or(LoweringError::InvalidPoint)?;
+        let Some((_, SemanticNode::Expression(occurrence))) = call.invocation.arguments.iter()
+            .find(|(position, _)| *position == demand.position) else {
+            return Err(LoweringError::UnsupportedReferenceTransport);
+        };
+        if demand.suffix.is_empty() {
+            return Err(LoweringError::InvalidPoint);
+        }
+        let path = super::ownership_subplaces::Path::selected_output(*occurrence, 0, &demand.suffix);
+        Ok((demand.clone(), call.invocation.execution, path))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let demand = projected_returns.iter().map(|(_, path)| path.clone())
+        .chain(projected_arguments.iter().map(|(_, _, path)| path.clone()));
     let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &context,
-        &ordered_points, &points, projected_returns.iter().map(|(_, path)| path.clone()))?;
+        &ordered_points, &points, demand)?;
     for (timing, destination, source) in subplaces.transfers {
         use super::ownership_subplaces::Timing;
         let value = lower.origin(source);
@@ -664,6 +687,11 @@ pub(super) fn lower_origins_with_demand(
         lower.uses.insert((access.flow.completion, origin));
         (demand, completion, origin)
     }).collect();
+    let projected_arguments = projected_arguments.into_iter().map(|(demand, point, path)| {
+        let origin = lower.origin(path.origin());
+        lower.uses.insert((point, origin));
+        (demand, points[&point], origin)
+    }).collect();
     let produced = lower.effects.values().flat_map(|effects| &effects.assignments)
         .chain(lower.edge_copies.values().flatten())
         .map(|assignment| assignment.destination)
@@ -700,7 +728,7 @@ pub(super) fn lower_origins_with_demand(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, resource_observations,
+        projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
     })
