@@ -79,6 +79,22 @@ fn fill(
             type_arguments: type_arguments.clone(),
             operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
         },
+        F::Invoke { callee, operands } => F::Invoke {
+            callee: callee.clone(),
+            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
+        F::IndexedInvoke { place, operands } => F::IndexedInvoke {
+            place: Box::new(fill(place, replacement, seen)?),
+            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
+        F::ValueField { name, receiver, indices } => F::ValueField {
+            name: name.clone(), receiver: Box::new(fill(receiver, replacement, seen)?),
+            indices: indices.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
+        F::EnumConstruct { enumeration, variant, operands } => F::EnumConstruct {
+            enumeration: enumeration.clone(), variant: variant.clone(),
+            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
         F::Dereference { pointer, raw_explicit } => F::Dereference {
             pointer: Box::new(fill(pointer, replacement, seen)?),
             raw_explicit: *raw_explicit,
@@ -117,6 +133,14 @@ fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedPr
         (F::Core { operation: a, type_arguments: ta, operands: lhs },
             F::Core { operation: b, type_arguments: tb, operands: rhs }) =>
             a == b && ta == tb && equal_operands(lhs, rhs),
+        (F::Invoke { callee: a, operands: lhs }, F::Invoke { callee: b, operands: rhs }) =>
+            a == b && equal_operands(lhs, rhs),
+        (F::IndexedInvoke { place: a, operands: lhs }, F::IndexedInvoke { place: b, operands: rhs }) =>
+            same_shape(a, b, terms) && equal_operands(lhs, rhs),
+        (F::ValueField { name: a, receiver: r, indices: lhs }, F::ValueField { name: b, receiver: s, indices: rhs }) =>
+            a == b && same_shape(r, s, terms) && equal_operands(lhs, rhs),
+        (F::EnumConstruct { enumeration: a, variant: ar, operands: lhs }, F::EnumConstruct { enumeration: b, variant: br, operands: rhs }) =>
+            a == b && ar == br && equal_operands(lhs, rhs),
         (F::Dereference { pointer: a, raw_explicit: ar },
             F::Dereference { pointer: b, raw_explicit: br }) => ar == br && same_shape(a, b, terms),
         (F::Index { array: a, index: i }, F::Index { array: b, index: j }) =>

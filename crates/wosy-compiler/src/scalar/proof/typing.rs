@@ -9,7 +9,7 @@ use wosy_syntax::WosyLanguage;
 use super::*;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
-    ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability,
+    ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability, ScalarOverloadSelection,
     is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
     ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarPlace, scalar_place_target_span, span_of,
 };
@@ -117,6 +117,18 @@ pub struct ProofTypedNode {
     pub form: ProofTypedForm,
 }
 
+/// Occurrence identity used only for structural proof rewriting. Actual
+/// evaluation of the invocation goes through the prepared invocation query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofInvocationShape {
+    pub name: String,
+    pub receiver: Option<String>,
+    pub binding: Option<PreparedProofInput>,
+    pub type_arguments: Vec<ScalarType>,
+    pub overload: Option<ScalarOverloadSelection>,
+    pub overload_origin: Option<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProofTypedForm {
     Constant(SemanticConstant),
@@ -124,6 +136,10 @@ pub enum ProofTypedForm {
     Bound(PreparedProofInput),
     Logical(ProofLogicalBinding),
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
+    Invoke { callee: ProofInvocationShape, operands: Vec<ProofTypedNode> },
+    IndexedInvoke { place: Box<ProofTypedNode>, operands: Vec<ProofTypedNode> },
+    ValueField { name: String, receiver: Box<ProofTypedNode>, indices: Vec<ProofTypedNode> },
+    EnumConstruct { enumeration: String, variant: String, operands: Vec<ProofTypedNode> },
     Index { array: Box<ProofTypedNode>, index: Box<ProofTypedNode> },
     Dereference { pointer: Box<ProofTypedNode>, raw_explicit: bool },
     Core { operation: CoreOperationId, type_arguments: Vec<ScalarType>, operands: Vec<ProofTypedNode> },
@@ -195,6 +211,44 @@ fn form_for(
                     ProofTypedForm::Structured(expression.clone())
                 }
             }
+            ScalarExpression::Call { receiver, name, type_arguments, arguments, overload_selection, .. } => {
+                let checked = occurrence.call_signature(expression);
+                let resolved = match receiver {
+                    Some(receiver) => scope.parameters.get(receiver).cloned(),
+                    None => scope.parameters.get(name).cloned(),
+                };
+                ProofTypedForm::Invoke {
+                    callee: ProofInvocationShape {
+                        name: name.clone(), receiver: receiver.clone(), binding: resolved,
+                        type_arguments: type_arguments.iter().map(|argument| argument.ty.clone()).collect(),
+                        overload: checked.and_then(|call| call.overload.clone()).or_else(|| overload_selection.clone()),
+                        overload_origin: checked.and_then(|call| call.overload_origin),
+                    },
+                    operands: arguments.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
+                }
+            }
+            ScalarExpression::IndexedCall { place, arguments, .. } => {
+                if let Some(place) = projected_place(place, occurrence, scope, special, base) {
+                    ProofTypedForm::IndexedInvoke {
+                        place: Box::new(place),
+                        operands: arguments.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
+                    }
+                } else {
+                    ProofTypedForm::Structured(expression.clone())
+                }
+            }
+            ScalarExpression::ValueField { receiver, indices, name, .. } => ProofTypedForm::ValueField {
+                receiver: Box::new(form_for(receiver, occurrence, scope, special, base)), name: name.clone(),
+                indices: indices.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
+            },
+            ScalarExpression::EnumConstructor { enumeration, variant, arguments, .. } => ProofTypedForm::EnumConstruct {
+                enumeration: enumeration.clone(), variant: variant.clone(),
+                operands: arguments.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
+            },
+            ScalarExpression::ArrayLiteral { elements, .. } => ProofTypedForm::Apply {
+                operation: SemanticOperation::expression(expression),
+                operands: elements.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
+            },
             _ => ProofTypedForm::Structured(expression.clone()),
         }
     };

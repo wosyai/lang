@@ -11,7 +11,7 @@ pub use diagnostic::{RefutedProofObligation, proof_obligation_diagnostic};
 pub use rewrite::{ProofRewriteFailure, rewrite_prepared_goal, RewriteOperand, select_prepared_rewrite};
 pub use domain::{ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain};
 pub use verify::{ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning};
-pub use typing::{PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermEvaluation, PreparedProofTermType, PreparedProofUse, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
+pub use typing::{PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermEvaluation, PreparedProofTermType, PreparedProofUse, ProofInvocationShape, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
 use std::collections::HashSet;
 use rowan::{GreenNode, NodeOrToken};
 use super::{ScalarItem, ScalarModule, ScalarProject, ScalarType, Diagnostic, DiagnosticLabel,

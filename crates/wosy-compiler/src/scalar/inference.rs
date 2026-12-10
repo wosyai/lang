@@ -129,6 +129,10 @@ impl PreparationOccurrenceTyping {
             .into_iter()
     }
 
+    pub(super) fn call_signature(&self, expression: &ScalarExpression) -> Option<&CheckedCallSignature> {
+        self.calls.get(&std::ptr::from_ref(expression))
+    }
+
     pub(super) fn take_call(
         &mut self,
         expression: &ScalarExpression,
