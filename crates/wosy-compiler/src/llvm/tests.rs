@@ -611,6 +611,42 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_nested_producer_keeps_its_authored_descriptor_scope() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+u8() inspect = fn {
+    u8() inner = fn {
+        *u8() make = fn {
+            Packet packet = { .pad = 2; .value = 7; };
+            &packet.value
+        };
+        *u8 item = make();
+        if (item != null) { *item } else { 0 }
+    };
+    inner()
+};
+if (inspect() != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let plan = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = plan.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        assert!(matches!(rows[0].scope, crate::SemanticExecutionAddress::Closure { path, .. } if path.len() == 2));
+        assert!(matches!(rows[0].calls.as_slice(), [(crate::scalar::PreparedTransportCaller::Lexical(_, _, _),
+            crate::scalar::PreparedTransportUse::Retain(_))]));
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(plan.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans).unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("nested-lexical-producer", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_named_wasm_export_uses_the_same_owner_transport_partition() {
     let source = r#"%%start
 struct Packet { u32 pad; u32 value; }

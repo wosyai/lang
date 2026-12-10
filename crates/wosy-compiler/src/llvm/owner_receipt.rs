@@ -933,9 +933,9 @@ impl<'p> ProjectedProducerDefinition<'p> {
             (Positions::Callable(module, item), Scope::Callable(template)) =>
                 self.valid_nominal_position(module, item, template, true),
             (Positions::Callable(module, item), Scope::Closure { root: Root::Callable(template), path })
-                if path.len() == 1 => self.valid_nominal_position(module, item, template, false),
+                if !path.is_empty() => self.valid_nominal_position(module, item, template, false),
             (Positions::StartupLexical(module), Scope::Closure { root: Root::ModuleInitialization(actual), path })
-                if path.len() == 1 && self.instance.is_none() =>
+                if !path.is_empty() && self.instance.is_none() =>
                     project.modules.get(module).is_some_and(|source|
                         crate::SemanticModuleId::from(&source.source) == *actual),
             _ => false,
@@ -991,7 +991,8 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 ProjectedCallerDefinition::Callable(..) | ProjectedCallerDefinition::Specialized(..) | ProjectedCallerDefinition::Overload(..) =>
                     return Err("projected caller requires an exact supported prepared template instance".into()),
                 ProjectedCallerDefinition::Lexical(module, item, arm)
-                    if self.is_named() && !matches!(authorization, ProjectedCallUse::Relay(_)) => {
+                    if (self.is_named() || self.exact_lexical_parent(authorization.caller(), authorization.caller_instance()))
+                        && !matches!(authorization, ProjectedCallUse::Relay(_)) => {
                     let parent = self.prepared.bind_emission_template(module, item, arm)
                         .filter(|row| match authorization.caller_instance() {
                             None => row.generic_arity == 0,
@@ -1005,7 +1006,8 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 }
                 ProjectedCallerDefinition::Lexical(..) =>
                     return Err("projected lexical caller has no exact supported entry".into()),
-                ProjectedCallerDefinition::StartupLexical(module) if self.is_named()
+                ProjectedCallerDefinition::StartupLexical(module)
+                    if (self.is_named() || self.exact_lexical_parent(authorization.caller(), authorization.caller_instance()))
                     && authorization.caller_instance().is_none()
                     && !matches!(authorization, ProjectedCallUse::Relay(_)) => {
                     let expected = self.prepared.project().modules.get(module)
@@ -1027,11 +1029,8 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 ProjectedCallerDefinition::Startup(_) =>
                     return Err("retained startup backing requires module shutdown ownership".into()),
             };
-            let permitted_descriptor = match self.definition {
-                Positions::Callable(module, item) =>
-                    (caller == ProjectedCallerDefinition::Callable(module, item)) != self.is_named(),
-                Positions::StartupLexical(module) => caller == ProjectedCallerDefinition::Startup(module),
-            };
+            let permitted_descriptor = self.is_named()
+                || self.exact_lexical_parent(authorization.caller(), authorization.caller_instance());
             if scope.as_ref() != Some(authorization.caller()) || !permitted_descriptor
                 || (authorization.caller() == self.scope && authorization.caller_instance() == self.instance)
             {
@@ -1044,6 +1043,22 @@ impl<'p> ProjectedProducerDefinition<'p> {
             return Err("each call must discharge all owners in the exact producer ABI".into());
         }
         Ok(())
+    }
+
+    fn exact_lexical_parent(
+        &self, caller: &crate::SemanticExecutionAddress, caller_instance: Option<&crate::SemanticInstanceId>,
+    ) -> bool {
+        use crate::{SemanticExecutionAddress as Address, SemanticLexicalRoot as Root};
+        if self.instance != caller_instance { return false; }
+        let Address::Closure { root, path } = self.scope else { return false; };
+        let Some((_, enclosing)) = path.split_last() else { return false; };
+        match (caller, root) {
+            (Address::Callable(actual), Root::Callable(expected)) => enclosing.is_empty() && actual == expected,
+            (Address::ModuleInitialization(actual), Root::ModuleInitialization(expected)) =>
+                enclosing.is_empty() && actual == expected,
+            (Address::Closure { root: actual, path }, expected) => actual == expected && path == enclosing,
+            _ => false,
+        }
     }
 
     fn valid_nominal_position(

@@ -1313,9 +1313,9 @@ impl<'p> PreparedProjectedTransport<'p> {
                 .ok_or("ownership producer has no exact emitted body");
             let definition = match &context.scope {
                 Scope::Callable(id) => nominal(id)?,
-                Scope::Closure { root: SemanticLexicalRoot::Callable(id), path } if path.len() == 1 => nominal(id)?,
+                Scope::Closure { root: SemanticLexicalRoot::Callable(id), path } if !path.is_empty() => nominal(id)?,
                 Scope::Closure { root: SemanticLexicalRoot::ModuleInitialization(id), path }
-                    if path.len() == 1 && context.instance.is_none() => {
+                    if !path.is_empty() && context.instance.is_none() => {
                         let module = self.prepared.project().modules.iter().position(|module|
                             &super::SemanticModuleId::from(&module.source) == id)
                             .ok_or("ownership producer has no exact startup module")?;
