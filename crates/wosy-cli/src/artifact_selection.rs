@@ -16,14 +16,17 @@ impl From<ArtifactSelection> for LocalArtifact {
     }
 }
 
-pub fn remember(
+pub fn remember<'a>(
     state: &mut ClientState, worktree: &str, revision: &Revision, root: Identity,
-    artifact: &Artifact, verified_binary: Identity,
+    materialized: impl IntoIterator<Item = (&'a Artifact, Identity)>,
 ) -> io::Result<()> {
-    let selection = ArtifactSelection { variant: artifact.variant.0, graph_key: artifact.key.0,
-        codegen: artifact.codegen.0, partition: artifact.partition.0, binary: verified_binary.0 };
-    if !state.remember_artifact(worktree, revision, root.0, &selection).map_err(io::Error::other)? {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "Build result was superseded before artifact selection"));
+    let selections = materialized.into_iter().map(|(artifact, verified_binary)| ArtifactSelection {
+        variant: artifact.variant.0, graph_key: artifact.key.0,
+        codegen: artifact.codegen.0, partition: artifact.partition.0, binary: verified_binary.0,
+    }).collect::<Vec<_>>();
+    if !state.remember_artifacts(worktree, revision, root.0, &selections).map_err(io::Error::other)? {
+        return Err(io::Error::new(io::ErrorKind::Interrupted,
+            "Build was superseded or did not materialize its entire artifact set"));
     }
     Ok(())
 }

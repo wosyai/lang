@@ -64,6 +64,20 @@ CREATE TABLE IF NOT EXISTS incremental_observed_file_v1 (
     syntax_context BLOB NOT NULL,
     PRIMARY KEY(workspace,package,path)
 );
+CREATE TABLE IF NOT EXISTS incremental_build_candidate_v1 (
+    worktree TEXT PRIMARY KEY,
+    lineage TEXT NOT NULL,
+    event INTEGER NOT NULL,
+    root BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS incremental_build_member_v1 (
+    worktree TEXT NOT NULL,
+    variant BLOB NOT NULL,
+    graph_key BLOB NOT NULL,
+    codegen BLOB NOT NULL,
+    partition BLOB NOT NULL,
+    PRIMARY KEY(worktree,variant)
+);
 CREATE TABLE IF NOT EXISTS incremental_artifact_v2 (
     worktree TEXT NOT NULL,
     variant BLOB NOT NULL,
@@ -154,6 +168,20 @@ pub struct FileRoots {
     pub statements: i64,
     pub raw_content: Identity,
     pub syntax_context: Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactExpectation {
+    pub variant: Identity,
+    pub graph_key: Identity,
+    pub codegen: Identity,
+    pub partition: Identity,
+}
+
+pub enum BuildAcknowledgement<'a> {
+    Preserve,
+    Rejected,
+    Accepted(&'a [ArtifactExpectation]),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -268,6 +296,7 @@ impl ClientState {
         &mut self, worktree: &str, revision: &Revision, root: Identity,
         edited_files: &[FileRoots], removed: &[(Identity, String)],
         lease: Identity,
+        build: BuildAcknowledgement<'_>,
     ) -> Result<bool, Error> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count = tx.execute(
@@ -302,6 +331,24 @@ impl ClientState {
                  raw_content=excluded.raw_content,syntax_context=excluded.syntax_context",
                 params![worktree, &file.package, &file.path, &file.executable, &file.annotations, file.statements, &file.raw_content, &file.syntax_context],
             )?;
+        }
+        if !matches!(build, BuildAcknowledgement::Preserve) {
+            tx.execute("DELETE FROM incremental_build_member_v1 WHERE worktree=?1", params![worktree])?;
+            tx.execute("DELETE FROM incremental_build_candidate_v1 WHERE worktree=?1", params![worktree])?;
+            if let BuildAcknowledgement::Accepted(artifacts) = build {
+                if artifacts.is_empty() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "successful Build has no selected artifacts").into());
+                }
+                tx.execute(
+                    "INSERT INTO incremental_build_candidate_v1 (worktree,lineage,event,root) VALUES (?1,?2,?3,?4)",
+                    params![worktree, &revision.lineage, revision.event, &root],
+                )?;
+                for item in artifacts {
+                    tx.execute("INSERT INTO incremental_build_member_v1
+                        (worktree,variant,graph_key,codegen,partition) VALUES (?1,?2,?3,?4,?5)",
+                        params![worktree, item.variant, item.graph_key, item.codegen, item.partition])?;
+                }
+            }
         }
         tx.commit()?;
         Ok(true)
@@ -435,30 +482,68 @@ impl ClientState {
         Ok(self.db.query_row(
             "SELECT a.graph_key,a.codegen,a.partition,a.binary FROM incremental_artifact_v2 a
              JOIN incremental_worktree_v1 w ON w.name=a.worktree AND w.lineage=a.lineage AND w.event=a.event
-             WHERE a.worktree=?1 AND a.variant=?2 AND w.lineage=?3 AND w.event=?4 AND w.input=?5",
+             JOIN incremental_build_candidate_v1 c ON c.worktree=w.name AND c.lineage=w.lineage AND c.event=w.event
+             JOIN incremental_build_member_v1 m ON m.worktree=c.worktree AND m.variant=a.variant
+                AND m.graph_key=a.graph_key AND m.codegen=a.codegen AND m.partition=a.partition
+             WHERE a.worktree=?1 AND a.variant=?2 AND w.lineage=?3 AND w.event=?4 AND w.input=?5
+                AND NOT EXISTS (
+                    SELECT 1 FROM incremental_build_member_v1 required
+                    LEFT JOIN incremental_artifact_v2 built ON built.worktree=required.worktree
+                        AND built.lineage=c.lineage AND built.event=c.event AND built.variant=required.variant
+                        AND built.graph_key=required.graph_key AND built.codegen=required.codegen AND built.partition=required.partition
+                    WHERE required.worktree=c.worktree AND built.variant IS NULL
+                )",
             params![worktree, &variant, &observed.lineage, observed.event, &observed.roots.input],
             |row| Ok(ArtifactSelection { variant, graph_key: row.get(0)?,
                 codegen: row.get(1)?, partition: row.get(2)?, binary: row.get(3)? }),
         ).optional()?)
     }
 
-    /// The external builder may have run long enough for a different source
-    /// revision to become active. Do not silently select an obsolete binary.
-    pub fn remember_artifact(
-        &mut self, worktree: &str, revision: &Revision, root: Identity, selected: &ArtifactSelection,
-    ) -> Result<bool, Error> {
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
-            "INSERT INTO incremental_artifact_v2 (worktree,variant,lineage,event,graph_key,codegen,partition,binary)
-             SELECT ?1,?2,lineage,event,?3,?4,?5,?6 FROM incremental_worktree_v1
-             WHERE name=?1 AND lineage=?7 AND event=?8 AND daemon_root=?9
-             ON CONFLICT(worktree,variant) DO UPDATE SET graph_key=excluded.graph_key,
-             codegen=excluded.codegen, partition=excluded.partition,binary=excluded.binary",
-            params![worktree, &selected.variant, &selected.graph_key, &selected.codegen,
-                &selected.partition, &selected.binary, &revision.lineage, revision.event, &root],
+    pub fn current_build_candidate(&self, worktree: &str, revision: &Revision, root: Identity) -> Result<bool, Error> {
+        let selected: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM incremental_build_candidate_v1 c
+              JOIN incremental_worktree_v1 w ON w.name=c.worktree AND w.lineage=c.lineage AND w.event=c.event
+              WHERE c.worktree=?1 AND c.lineage=?2 AND c.event=?3 AND c.root=?4 AND w.input=?5)",
+            params![worktree, &revision.lineage, revision.event, &root, &revision.roots.input], |row| row.get(0),
         )?;
+        Ok(selected)
+    }
+
+    /// Expose all selected binaries in one SQLite transaction. A Check
+    /// publication for the same event does not supersede a Build candidate.
+    pub fn remember_artifacts(
+        &mut self, worktree: &str, revision: &Revision, root: Identity, selected: &[ArtifactSelection],
+    ) -> Result<bool, Error> {
+        if selected.is_empty() { return Ok(false); }
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM incremental_build_candidate_v1 c
+              JOIN incremental_worktree_v1 w ON w.name=c.worktree AND w.lineage=c.lineage AND w.event=c.event
+              WHERE c.worktree=?1 AND c.lineage=?2 AND c.event=?3 AND c.root=?4 AND w.input=?5)",
+            params![worktree, &revision.lineage, revision.event, &root, &revision.roots.input], |row| row.get(0),
+        )?;
+        if !candidate { return Ok(false); }
+        let expected: usize = tx.query_row(
+            "SELECT count(*) FROM incremental_build_member_v1 WHERE worktree=?1",
+            params![worktree], |row| row.get(0),
+        )?;
+        if expected != selected.len() { return Ok(false); }
+        let mut variants = std::collections::BTreeSet::new();
+        for item in selected {
+            if !variants.insert(item.variant) { return Ok(false); }
+            let changed = tx.execute(
+                "INSERT INTO incremental_artifact_v2 (worktree,variant,lineage,event,graph_key,codegen,partition,binary)
+                 SELECT worktree,variant,?6,?7,graph_key,codegen,partition,?8 FROM incremental_build_member_v1
+                 WHERE worktree=?1 AND variant=?2 AND graph_key=?3 AND codegen=?4 AND partition=?5
+                 ON CONFLICT(worktree,variant) DO UPDATE SET lineage=excluded.lineage,event=excluded.event,
+                    graph_key=excluded.graph_key,codegen=excluded.codegen,partition=excluded.partition,binary=excluded.binary",
+                params![worktree, item.variant, item.graph_key, item.codegen, item.partition,
+                    &revision.lineage, revision.event, item.binary],
+            )?;
+            if changed != 1 { return Ok(false); }
+        }
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(true)
     }
 
     /// The daemon has lost an eventual publication after recovery. Resubmit
@@ -605,6 +690,42 @@ fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_needs_a_complete_verified_target_and_check_preserves_its_build_candidate() {
+        let root = std::env::temp_dir().join(format!("wosy-target-selection-{}", uuid::Uuid::now_v7()));
+        let _cleanup = Cleanup(root.clone());
+        let mut state = ClientState::open(&root).unwrap();
+        let input = SourceRoots { input: [1; 32], executable: [2; 32], annotations: [3; 32] };
+        let observed = state.observe("working", input.clone()).unwrap();
+        let expected = [1, 2].map(|id| ArtifactExpectation {
+            variant: [id; 32], graph_key: [id + 10; 32], codegen: [id + 20; 32], partition: [id + 30; 32],
+        });
+        let built = expected.clone().map(|expected| ArtifactSelection {
+            variant: expected.variant, graph_key: expected.graph_key, codegen: expected.codegen,
+            partition: expected.partition, binary: [99; 32],
+        });
+        assert!(state.acknowledge_files("working", &observed, [4; 32], &[], &[], [6; 32],
+            BuildAcknowledgement::Accepted(&expected)).unwrap());
+        let prior = state.current("working").unwrap().unwrap();
+        assert!(state.acknowledge_files("working", &prior, [5; 32], &[], &[], [7; 32],
+            BuildAcknowledgement::Preserve).unwrap());
+        assert!(!state.remember_artifacts("working", &observed, [4; 32], &built[..1]).unwrap());
+        assert!(state.runnable_artifact("working", &observed, built[0].variant).unwrap().is_none());
+        assert!(state.remember_artifacts("working", &observed, [4; 32], &built).unwrap());
+        assert_eq!(state.runnable_artifact("working", &observed, built[0].variant).unwrap(), Some(built[0].clone()));
+        let mut edited = input;
+        edited.input = [8; 32];
+        let current = state.observe("working", edited).unwrap();
+        assert!(state.runnable_artifact("working", &current, built[0].variant).unwrap().is_none());
+        assert!(!state.remember_artifacts("working", &observed, [4; 32], &built).unwrap());
+    }
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+
     use super::*;
 
     #[test]

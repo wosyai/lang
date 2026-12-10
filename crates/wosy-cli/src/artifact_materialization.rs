@@ -7,13 +7,14 @@ use crate::{
     incremental_project::Completed,
 };
 use std::{
-    ffi::OsStr, fs::{self, File, OpenOptions}, io::{self, Read}, path::{Component, Path, PathBuf},
+    collections::BTreeMap, ffi::OsStr, fs::{self, File, OpenOptions}, io::{self, Read}, path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 use wosy_project::incremental_state::ClientState;
-use wosy_protocol::{Identity, Outcome};
+use wosy_protocol::{Artifact, Identity, Outcome};
 
 pub struct Materialized {
+    pub variant: Identity,
     pub executable: PathBuf,
     pub digest: Identity,
     pub rebuilt: bool,
@@ -29,44 +30,64 @@ pub struct BranchRetention<'a> {
 pub struct BuildOutput<'a> {
     pub project: &'a Path,
     pub worktree: &'a str,
-    pub variant: Identity,
-    /// The canonical executable name from the selected build profile.
-    pub executable_name: &'a OsStr,
+    /// Canonical executable name for each declared reachable variant.
+    pub variants: BTreeMap<Identity, &'a OsStr>,
     pub transfer_chunk: u32,
     pub maximum_ir_bytes: u64,
     pub retention: Option<BranchRetention<'a>>,
 }
 
+/// Preserve physical per-variant reuse while publishing Run selection only
+/// for a complete Build target. A failed last builder cannot leave the
+/// successfully assembled main artifact appearing runnable on its own.
 pub async fn materialize(
     daemon: &mut DaemonClient,
     selected: BuildOutput<'_>,
     completed: &Completed,
-    build: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<Materialized> {
-    validate_name(selected.executable_name)?;
+    mut build: impl FnMut(&Artifact, &Path, &Path) -> io::Result<()>,
+) -> io::Result<Vec<Materialized>> {
     if completed.preparation_rejected || completed.result.outcome != Outcome::Accepted
         || completed.result.witness.is_some()
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot materialize a rejected Build"));
     }
-    let mut variants = completed.result.artifacts.iter().filter(|a| a.variant == selected.variant);
-    let artifact = variants.next().ok_or_else(|| io::Error::new(
-        io::ErrorKind::NotFound, "Build did not select this artifact variant"))?;
-    if variants.next().is_some() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Build selected the artifact variant twice"));
+    let variants = &completed.result.artifacts;
+    let expected: std::collections::BTreeSet<_> = variants.iter().map(|artifact| artifact.variant).collect();
+    if expected.is_empty() || expected.len() != variants.len() || !expected.iter().eq(selected.variants.keys()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "client does not have exactly the Build artifact set"));
     }
+    for name in selected.variants.values() { validate_name(name)?; }
     let mut state = ClientState::open(selected.project).map_err(io::Error::other)?;
-    let existing = state.artifact_selection(selected.worktree, selected.variant.0)
+    if !state.current_build_candidate(selected.worktree, &completed.revision, completed.result.snapshot.0)
+        .map_err(io::Error::other)?
+    {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Build result no longer selects this target"));
+    }
+    let mut artifacts = Vec::with_capacity(variants.len());
+    for artifact in variants {
+        let name = selected.variants[&artifact.variant];
+        artifacts.push(materialize_variant(daemon, &selected, completed, artifact, name, &state,
+            |ir, output| build(artifact, ir, output)).await?);
+    }
+    artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
+        completed.result.snapshot, variants.iter().zip(&artifacts).map(|(requested, built)| (requested, built.digest)))?;
+    retain_branch(daemon, &mut state, &selected, completed).await?;
+    Ok(artifacts)
+}
+
+async fn materialize_variant(
+    daemon: &mut DaemonClient, selected: &BuildOutput<'_>, completed: &Completed,
+    artifact: &Artifact, executable_name: &OsStr, state: &ClientState,
+    build: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<Materialized> {
+    let existing = state.artifact_selection(selected.worktree, artifact.variant.0)
         .map_err(io::Error::other)?.map(LocalArtifact::from);
     let store = selected.project.join(".wosy/artifacts/content");
-    let executable_for = |digest| artifact_path(&store, selected.executable_name, digest);
+    let executable_for = |digest| artifact_path(&store, executable_name, digest);
     if let Some(old) = &existing {
         let executable = executable_for(old.binary);
         if let Selection::RetainLocal { binary, .. } = artifact_selection::select(artifact, Some(old), &executable)? {
-            artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
-                completed.result.snapshot, artifact, binary)?;
-            retain_branch(daemon, &mut state, &selected, completed).await?;
-            return Ok(Materialized { executable, digest: binary, rebuilt: false });
+            return Ok(Materialized { variant: artifact.variant, executable, digest: binary, rebuilt: false });
         }
     }
     fs::create_dir_all(&store)?;
@@ -80,7 +101,7 @@ pub async fn materialize(
     let output = staging.0.join("output");
     fs::create_dir(&output)?;
     build(&ir_path, &output)?;
-    let binary = output.join(selected.executable_name);
+    let binary = output.join(executable_name);
     let digest = digest_file(&binary)?;
     File::open(&binary)?.sync_all()?;
     let executable = executable_for(digest);
@@ -97,10 +118,7 @@ pub async fn materialize(
     }
     File::open(destination)?.sync_all()?;
     File::open(&store)?.sync_all()?;
-    artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
-        completed.result.snapshot, artifact, digest)?;
-    retain_branch(daemon, &mut state, &selected, completed).await?;
-    Ok(Materialized { executable, digest, rebuilt: true })
+    Ok(Materialized { variant: artifact.variant, executable, digest, rebuilt: true })
 }
 
 /// Call only after the verified binary has been selected on this source
@@ -109,9 +127,8 @@ async fn retain_branch(
     daemon: &mut DaemonClient, state: &mut ClientState, selected: &BuildOutput<'_>, completed: &Completed,
 ) -> io::Result<()> {
     let Some(retention) = &selected.retention else { return Ok(()); };
-    let current = state.current(selected.worktree).map_err(io::Error::other)?;
-    if current.is_some_and(|revision| revision.event_id() == completed.revision.event_id()
-            && revision.daemon_root == Some(completed.result.snapshot.0))
+    if state.current_build_candidate(selected.worktree, &completed.revision, completed.result.snapshot.0)
+        .map_err(io::Error::other)?
     {
         crate::retention::set_automatic(daemon, state,
             wosy_protocol::AutomaticPin::LatestBuild { branch: retention.branch.to_owned() },

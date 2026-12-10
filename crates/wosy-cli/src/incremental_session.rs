@@ -77,7 +77,7 @@ where
             Response::Published { snapshot, lease, projection: Projection::Parse, outcome, diagnostics, artifacts, witness }
                 if artifacts.is_empty() && witness.is_none() =>
             {
-                if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease)? {
+                if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease, wosy_project::incremental_state::BuildAcknowledgement::Preserve)? {
                     return Ok(Attempt::Superseded);
                 }
                 Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts, witness }))
@@ -101,7 +101,7 @@ where
         let (preparation, fragments) = match response {
             Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
             Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
-                if !acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed, lease)? {
+                if !acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed, lease, build_response(projection, Outcome::Rejected, &[]))? {
                     return Ok(Attempt::Superseded);
                 }
                 return Ok(Attempt::PreparationRejected(Published {
@@ -137,7 +137,11 @@ where
             {
                 // Even rejected commands can have an accepted source snapshot.
                 // Source retention is not the command's semantic verdict.
-                if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease)? {
+                let expected = artifacts.iter().map(|artifact| wosy_project::incremental_state::ArtifactExpectation {
+                    variant: artifact.variant.0, graph_key: artifact.key.0,
+                    codegen: artifact.codegen.0, partition: artifact.partition.0,
+                }).collect::<Vec<_>>();
+                if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease, build_response(projection, outcome, &expected))? {
                     return Ok(Attempt::Superseded);
                 }
                 return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts, witness }));
@@ -158,7 +162,20 @@ fn acknowledge(
     edits: &[wosy_project::incremental_state::FileRoots],
     removals: &[([u8; 32], String)],
     lease: RootLease,
+    build: wosy_project::incremental_state::BuildAcknowledgement<'_>,
 ) -> io::Result<bool> {
-    state.acknowledge_files(worktree, revision, snapshot.0, edits, removals, lease.id.0)
+    state.acknowledge_files(worktree, revision, snapshot.0, edits, removals, lease.id.0, build)
         .map_err(io::Error::other)
+}
+
+
+fn build_response(
+    projection: Projection, outcome: Outcome, expected: &[wosy_project::incremental_state::ArtifactExpectation],
+) -> wosy_project::incremental_state::BuildAcknowledgement<'_> {
+    use wosy_project::incremental_state::BuildAcknowledgement;
+    match (projection, outcome) {
+        (Projection::Build, Outcome::Accepted) => BuildAcknowledgement::Accepted(expected),
+        (Projection::Build, Outcome::Rejected) => BuildAcknowledgement::Rejected,
+        _ => BuildAcknowledgement::Preserve,
+    }
 }
