@@ -2215,9 +2215,15 @@ fn route_owner(
     };
     let argument = match departure { Some(OwnerDeparture::Argument(site)) => Some(site), _ => None };
     let returned_alias_outputs = returned_references.keys().copied().collect();
-    let mut seen_addresses = HashSet::new();
-    let returned_addresses = returned_references.into_values().flat_map(|row| row.addresses)
-        .filter(|address| seen_addresses.insert(address.clone())).collect();
+    let returned_addresses = if returned_references.len() <= 1 {
+        returned_references.into_values().next().map_or_else(Vec::new, |row| row.addresses)
+    } else {
+        // Index alternatives only for multi-alias results. The normal
+        // single receipt already contains its unique authored addresses.
+        let mut seen = HashSet::new();
+        returned_references.into_values().flat_map(|row| row.addresses)
+            .filter(|address| seen.insert(address.clone())).collect()
+    };
     Ok(LocalReleaseRoute { holders: reached_holders, published,
         returned_addresses, returned_alias_outputs, returned_allocator_version, argument, obligations, terminal_states })
 }
