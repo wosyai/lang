@@ -144,11 +144,13 @@ fn authored_regular_integer_policies_prove_contracts_without_runtime_guards() {
           i8 higher = checked_add_signed(-127, 5);\n\
           i8 lower = checked_sub_signed(-120, 8);\n\
           i8 signed_div = checked_div_signed(-7, 3, -128);\n\
-          u8 unsigned_div = checked_div_unsigned(12, 4);", None),
+          u8 unsigned_div = checked_div_unsigned(12, 4);\n\
+          i8 remainder_value = checked_rem_signed(-128, -1, -128);", None),
         ("i8 outside = checked_sub_signed(-120, 9);", Some("integer subtraction overflows")),
         ("u8 outside = checked_add_unsigned(255, 1);", Some("integer addition overflows")),
         ("u8 outside = checked_div_unsigned(9, 0);", Some("integer division by zero")),
         ("i8 outside = checked_div_signed(-128, -1, -128);", Some("integer division overflows")),
+        ("u8 outside = checked_rem_unsigned(9, 0);", Some("integer remainder divisor is zero")),
     ] {
         let source = SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "regular".into());
         let parsed = parse_source(source.clone(), format!("{definitions}{statements}\n%%end"), &[]);
@@ -193,6 +195,7 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
             u16(u16, u16) computed = fn(left, right) { left + right };
             i32(i32, i32) subtracted = fn(left, right) { left - right };
             i32(i32, i32) divided = fn(left, right) { left / right };
+            i32(i32, i32) remainder = fn(left, right) { left % right };
             u16(u16, u16) adjusted = fn(left, right) {
                 u16 accumulator = left;
                 accumulator += right;
@@ -203,7 +206,10 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
             i32 difference = subtracted(7, 2);
             u16 compound = adjusted(2, 3);
             i32 quotient = divided(-7, 3);
-            core.require(observed == 19 && difference == 5 && compound == 16 && quotient == -2, {.stdout = ""; .stderr = "selected regular std"; .code = 1; .files = [];});
+            i32 residue = remainder(-7, 3);
+            i32 extreme_residue = remainder(-2147483648, -1);
+            core.require(observed == 19 && difference == 5 && compound == 16 && quotient == -2
+                && residue == -1 && extreme_residue == 0, {.stdout = ""; .stderr = "selected regular std"; .code = 1; .files = [];});
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let source = include_str!("../../../stdlib/src/integer_modes.w")
@@ -230,6 +236,7 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
         assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_add_u16"))), "{ir}");
         assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_sub_i32"))), "{ir}");
         assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_sub_u16"))), "{ir}");
+        assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_rem_i32"))), "{ir}");
         assert!(!ir.contains("selected regular std"));
         for name in ["__wosy_std_integer_mode_checked_add_u16_policy",
                      "__wosy_std_integer_mode_checked_sub_i32_policy",
