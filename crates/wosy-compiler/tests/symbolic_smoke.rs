@@ -1841,7 +1841,7 @@ fn a_selected_sparse_value_keeps_its_variable_length_instead_of_choosing_one() {
 }
 
 #[test]
-fn an_unchanged_whole_typed_backing_is_reported_as_the_selected_array() {
+fn an_observed_typed_backing_and_its_final_overlay_form_the_selected_array() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "whole-rebound-report.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         unit(u64) report = fn(count) {
@@ -1853,6 +1853,7 @@ fn an_unchanged_whole_typed_backing_is_reported_as_the_selected_array() {
                     *?u8[4] target = core.pointer_cast<*?u8[4]>(raw);
                     core.store<u8[4]>(target, stored);
                     core.rebind(&bytes, raw, 4);
+                    bytes[2] = 19;
                     core.require(false, {.stdout = ""; .stderr = "selected entire typed view"; .code = 1;
                         .files = [{.path = "selected.json"; .state = {.selected = bytes;};}];});
                     core.free(raw, core.global_region());
@@ -1875,7 +1876,7 @@ fn an_unchanged_whole_typed_backing_is_reported_as_the_selected_array() {
     let AuthoredFileContent::State(state) = &file.content else { panic!("typed selected rebound array"); };
     let selected = &state["value"]["selected"]["value"];
     let lanes: Vec<_> = selected.as_array().unwrap().iter().map(|lane| lane["value"].as_u64().unwrap()).collect();
-    assert_eq!(lanes, [4, 5, 6, 7]);
+    assert_eq!(lanes, [4, 5, 19, 7]);
 }
 
 #[test]

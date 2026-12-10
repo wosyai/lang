@@ -126,10 +126,10 @@ impl RawAllocation {
         })
     }
 
-    /// A complete typed image can be retained without lane-by-lane
-    /// decoding. Only the latest overlapping entry is eligible, and it
-    /// must itself cover this view with its exact element ABI.
-    pub(super) fn report_complete_view(
+    /// Recover a complete typed image with the exact newer element
+    /// writes. This is shared by ordinary aggregate reads and reports.
+    /// Ambiguous byte overlays remain to the normal per-lane decoder.
+    pub(super) fn complete_typed_array_view(
         &self, path: &PathCondition, base: &RawByteAddress, extent: &super::ArrayIndex,
         element: &SemanticType, layout: &ScalarLayout,
     ) -> Option<Value> {
@@ -137,6 +137,7 @@ impl RawAllocation {
         let end = base.index(path, &extent.value(), layout.size)?;
         let entails = |test: Option<Condition>| test.is_some_and(|test| path.fact(&test) == AlwaysTrue);
         let mut node = self.history.0.as_deref();
+        let mut overlays = Vec::new();
         while let Some(write) = node {
             node = write.prior.as_deref();
             let write_end = match &write.content {
@@ -147,17 +148,30 @@ impl RawAllocation {
             if entails(write_end.compare(base, path, Relation::Le))
                 || entails(end.compare(&write.offset, path, Relation::Le))
             { continue; }
+            if let RawWriteValue::Typed { ty, width, value } = &write.content {
+                if ty == element && *width == layout.size {
+                    let index = write.offset.relative_element(base, path, layout.size)?;
+                    if !entails(index.within_extent(path, extent)) { return None; }
+                    overlays.push((index, value.clone()));
+                    continue;
+                }
+            }
             if !entails(write.offset.compare(base, path, Relation::Eq))
                 || !entails(end.compare(&write_end, path, Relation::Le))
             { return None; }
+            let apply = |mut array: super::SparseArray| {
+                array.extent = extent.clone();
+                for (index, value) in overlays.iter().rev() {
+                    array.cells = array.cells.written(index.clone(), value.clone());
+                }
+                Value::SparseArray(array)
+            };
             return match &write.content {
                 RawWriteValue::Generated { array, layout: written, .. }
                     if &array.cells.element == element && written.size == layout.size
                         && written.alignment == layout.alignment =>
                 {
-                    Some(Value::SparseArray(super::SparseArray {
-                        extent: extent.clone(), cells: array.cells.clone(),
-                    }))
+                    Some(apply(array.clone()))
                 }
                 RawWriteValue::Typed { ty: SemanticType::Array { element: item, length }, width, value }
                     if item.as_ref() == element && *width == layout.size.checked_mul(*length)?
@@ -165,10 +179,11 @@ impl RawAllocation {
                 {
                     match value {
                         Value::Array(array) if u64::try_from(array.authored_length()).ok()? == *length =>
-                            Some(value.clone()),
+                            Some(Value::Array(overlays.into_iter().rev().fold(array.clone(),
+                                |array, (index, value)| array.written(index, value)))),
                         Value::SparseArray(array) if &array.cells.element == element
                             && array.extent.singleton(path)? == (*length).into() =>
-                            Some(value.clone()),
+                            Some(apply(array.clone())),
                         _ => None,
                     }
                 }
@@ -226,7 +241,7 @@ impl RawAllocation {
         if let SemanticType::Array { element, length } = ty {
             let mut unresolved = Vec::new();
             for path in open {
-                if let Some(array) = self.read_array_with_overlays(&path, offset, ty, layout, element, *length) {
+                if let Some(array) = self.read_array_with_overlays(&path, offset, layout, element, *length) {
                     values.push((path, Value::Array(array)));
                 } else {
                     unresolved.push(path);
@@ -279,11 +294,8 @@ impl RawAllocation {
         Some((values, unresolved))
     }
 
-    /// A recent scalar store changes an authored array lane, not the rest
-    /// of the original snapshot. Reconstruct only the observed writes in
-    /// order; never scan every element to recover a large aggregate.
     fn read_array_with_overlays(
-        &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
+        &self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout,
         element: &SemanticType, length: u64,
     ) -> Option<super::InitializedArray> {
         use super::ConditionFact::AlwaysTrue;
@@ -293,38 +305,10 @@ impl RawAllocation {
         if stride == 0 || stride.checked_mul(length)? != layout.size
             || path.fact(&self.span(path, offset, layout)?) != AlwaysTrue
         { return None; }
-        let mut overlays = Vec::new();
-        let mut node = self.history.0.as_deref();
-        while let Some(write) = node {
-            node = write.prior.as_deref();
-            let Some(write) = write.typed() else {
-                let RawWriteValue::Generated { end, .. } = &write.content else { unreachable!() };
-                if generated_disjoint(&write.offset, end, offset, layout.size, path)
-                    .is_some_and(|disjoint| path.fact(&disjoint) == AlwaysTrue)
-                { continue; }
-                return None;
-            };
-            if write.width == 0 { continue; }
-            let disjoint = [
-                offset.translated(layout.size).compare(write.offset, path, Relation::Le),
-                write.offset.translated(write.width).compare(offset, path, Relation::Le),
-            ].into_iter().flatten().any(|test| path.fact(&test) == AlwaysTrue);
-            if disjoint { continue; }
-            if write.ty == ty && write.width == layout.size
-                && offset.compare(write.offset, path, Relation::Eq)
-                    .is_some_and(|test| path.fact(&test) == AlwaysTrue)
-            {
-                let Value::Array(base) = write.value else { return None; };
-                if u64::try_from(base.authored_length()).ok()? != length { return None; }
-                return Some(overlays.into_iter().rev().fold(base.clone(), |array, (index, value)| array.written(index, value)));
-            }
-            if write.ty != element || write.width != stride { return None; }
-            let index = write.offset.relative_element(offset, path, stride)?;
-            let range = index.within(path, &Term::constant(length))?;
-            if path.fact(&range) != AlwaysTrue { return None; }
-            overlays.push((index, write.value.clone()));
-        }
-        None
+        let element_layout = ScalarLayout { size: stride, alignment: layout.alignment };
+        let Value::Array(array) = self.complete_typed_array_view(path, offset, &Term::constant(length).into(),
+            element, &element_layout)? else { return None; };
+        Some(array)
     }
 
     fn read_projected(

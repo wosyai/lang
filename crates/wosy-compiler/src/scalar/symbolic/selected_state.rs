@@ -493,7 +493,7 @@ impl PreparedExecution<'_> {
             let (backing, base, layout, extent) = view.authored_backing((*observations)?, element, self.prepared)?;
             let inside = backing.backing_range_for_value(path, base, &extent.value(), layout)?;
             if path.fact(&inside) != ConditionFact::AlwaysTrue { return None; }
-            if let Some(value) = backing.report_complete_view(path, base, extent, element, layout) {
+            if let Some(value) = backing.complete_typed_array_view(path, base, extent, element, layout) {
                 if let Some(projected) = self.select_observed_state(ty, &[(path.clone(), value, *observations)]) {
                     if !complete.contains(&projected.value) { complete.push(projected.value); }
                     continue;
