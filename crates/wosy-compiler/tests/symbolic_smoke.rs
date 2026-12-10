@@ -629,6 +629,56 @@ fn selected_access_uses_an_ordinary_delegated_gate_not_a_hypothetical_require() 
 }
 
 #[test]
+fn a_qualified_widening_does_not_copy_a_source_snapshot_invalidated_by_the_allocator() {
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for changed in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-copy-after-alloc.w".into(), "r1".into());
+        let mutation = if changed { "carried[0] = 19;" } else { "" };
+        let authored = format!(r#"%%start
+            struct Allocator {{ *?u8(u64, u64) alloc; unit() free_all; }}
+            struct Packet {{ u8[] body; }}
+            bool() probe = fn {{
+                u8[2] carried = [7, 9];
+                Allocator heap = {{
+                    .alloc = fn(size, alignment) {{
+                        {mutation}
+                        unsafe {{ core.alloc(size, alignment, core.global_region()) }}
+                    }};
+                    .free_all = fn {{}};
+                }};
+                Packet packet = {{$heap .body = carried;}};
+                packet.body[0] == 7 && packet.body[1] == 9
+            }};
+            probe();
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.contract_failures.is_empty());
+        assert!(run.calls.iter().any(|call| matches!(call.site, ObservedCallSite::FieldAllocation { .. })));
+        let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+            target.template.function.name == "probe")).expect("actual call");
+        let returned = run.call_returns.iter().find(|row| &row.activation == probe.activation.id());
+        if changed {
+            assert!(returned.is_none(), "a stale copied payload is not a returning witness");
+            assert!(run.pending.iter().any(|row| matches!(row.point,
+                wosy_compiler::SemanticFlowPoint::MaterializeQualifiedArray { .. })));
+        } else {
+            assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+            assert!(matches!(returned, Some(row) if matches!(&row.outputs[..],
+                [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+        }
+    }
+}
+
+#[test]
 fn a_qualified_generator_observes_replaced_owned_allocator_callbacks_after_count() {
     use wosy_compiler::symbolic::ObservedCallSite;
     let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-slot-after-count.w".into(), "r1".into());
