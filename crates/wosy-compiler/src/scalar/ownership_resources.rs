@@ -817,18 +817,29 @@ impl<'a> ActualRegionArguments<'a> {
         Self { facts, selections, topology, sources }
     }
 
-    pub(super) fn resolve(&self, operand: SemanticNode) -> ActualRegionAllocator {
+    pub(super) fn resolve(&self, operand: SemanticNode, invocation: SemanticFlowPoint) -> ActualRegionAllocator {
         let SemanticNode::Expression(occurrence) = operand else { return ActualRegionAllocator::Unresolved; };
         let Some(&at) = self.facts.points.get(&SemanticFlowPoint::Execute(operand))
             else { return ActualRegionAllocator::Unresolved; };
+        let Some(&used) = self.facts.points.get(&invocation) else { return ActualRegionAllocator::Unresolved; };
+        if self.topology.reachable_avoiding(self.facts.graph.entry, used, &[at]) {
+            return ActualRegionAllocator::Unresolved;
+        }
         if let Some(storage) = self.selections.exact_checked.get(&at).copied().flatten() {
-            return lexical_allocator_storage_at(self.facts, &self.selections, &self.topology, storage, at)
+            // The argument can be a borrowed address, not a snapshot of
+            // the allocator value. Later operands can replace the cell
+            // before the selected callee sees it. Both actual points
+            // must identify the same active version.
+            let captured = lexical_allocator_storage_at(self.facts, &self.selections, &self.topology, storage, at);
+            let used = lexical_allocator_storage_at(self.facts, &self.selections, &self.topology, storage, used);
+            return captured.filter(|version| Some(*version) == used)
                 .map_or(ActualRegionAllocator::Unresolved, ActualRegionAllocator::Local);
         }
         match self.sources.get(&occurrence) {
             Some(ValueSource::Named(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(
                 SemanticLocalSlot::Parameter { position }))))
-                if self.selections.stable_at(storage, at, &[self.facts.graph.entry]) =>
+                if self.selections.stable_at(storage, at, &[self.facts.graph.entry])
+                    && self.selections.stable_at(storage, used, &[self.facts.graph.entry]) =>
                     ActualRegionAllocator::BorrowedFormal(*position),
             _ => ActualRegionAllocator::Unresolved,
         }

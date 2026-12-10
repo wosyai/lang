@@ -474,7 +474,7 @@ fn bind_borrowed_region_calls(
             let allocation_ports = borrowed_region_returns.iter().filter_map(|member| {
                 let ResourcePort::Formal { position } = &member.allocator_formal else { return None; };
                 let &(_, actual) = call.arguments.iter().find(|(argument, _)| argument == position)?;
-                let allocator = match resolver.resolve(actual) {
+                let allocator = match resolver.resolve(actual, call.execution) {
                     ActualRegionAllocator::Local(version) => ports.bindings.get(version.binding).cloned()
                         .map_or(ReceivingAllocator::Unresolved, ReceivingAllocator::Local),
                     ActualRegionAllocator::BorrowedFormal(position) => ports.formals.get(position).cloned()
@@ -595,7 +595,7 @@ impl OwnershipDerivation {
             .ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let resolver = ActualRegionArguments::new(local, observed);
         let ports = local.resource_ports();
-        let actual = match resolver.resolve(value) {
+        let actual = match resolver.resolve(value, call.execution) {
             ActualRegionAllocator::Local(version) => ports.bindings.get(version.binding),
             ActualRegionAllocator::BorrowedFormal(position) => ports.formals.get(position),
             ActualRegionAllocator::Unresolved => None,
