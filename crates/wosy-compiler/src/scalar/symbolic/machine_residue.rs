@@ -290,27 +290,50 @@ impl MachineResidue {
         self.project_band(low)
     }
 
-    /// Use the same canonical integer comparisons for a retained value
-    /// whose row now crosses exactly one wrap. The two sides are expressed
-    /// on the original input, not by introducing an independently chosen
-    /// remainder; every state belongs to precisely one side.
-    fn compare_two_bands(&self, path: &PathCondition, other: &Value, relation: Relation,
-        reverse: bool) -> Option<Condition>
-    {
+    /// Partitions induced by an actual adjacent wrap, not a search cap:
+    /// neither lane gets a new free value. Wider images retain their
+    /// periodic representation and use its algebraic transfers.
+    fn adjacent_bands(&self, path: &PathCondition) -> Option<Vec<(Condition, Value)>> {
         let (lo, hi) = self.band_origins(path)?;
+        if lo == hi {
+            return Some(vec![(Condition::Constant(true), self.project_band(lo)?)]);
+        }
         if &hi - &lo != self.modulus { return None; }
         let lower = self.project_band(lo)?;
         let upper = self.project_band(hi)?;
         let end = Value::Integer(super::Term::constant(self.high.clone()));
-        let cut = super::pure::integer_comparison(path, &lower, &end, Relation::Le)?;
-        let matches_side = |use_lower| -> Option<Condition> {
-            let test = if use_lower { &lower } else { &upper };
-            let observed = if reverse { super::pure::integer_comparison(path, other, test, relation) }
-                else { super::pure::integer_comparison(path, test, other, relation) }?;
-            let guard = if use_lower { cut.clone() } else { Condition::Not(Box::new(cut.clone())) };
-            Some(Condition::And(Box::new(guard), Box::new(observed)))
+        let split = super::pure::integer_comparison(path, &lower, &end, Relation::Le)?;
+        Some(vec![(split.clone(), lower), (Condition::Not(Box::new(split)), upper)])
+    }
+
+    fn compare_adjacent_bands(
+        path: &PathCondition, left: &Value, right: &Value, relation: Relation,
+    ) -> Option<Condition> {
+        let lanes = |value: &Value| match value {
+            Value::MachineResidue(image) => image.adjacent_bands(path),
+            _ => Some(vec![(Condition::Constant(true), value.clone())]),
         };
-        Some(Condition::Or(Box::new(matches_side(true)?), Box::new(matches_side(false)?)))
+        let lhs = lanes(left)?;
+        let rhs = lanes(right)?;
+        let mut result = Condition::Constant(false);
+        for (l, left) in &lhs {
+            for (r, right) in &rhs {
+                let pairing = Condition::And(Box::new(l.clone()), Box::new(r.clone()));
+                // Compare on the actual intersection; incompatible bands
+                // cannot force a fake open branch. Keep each intersection
+                // in the resulting formula, including DBM disjunctions.
+                let active = path.refine(&pairing, true);
+                if active.is_empty() { continue; }
+                // The paired guards are single comparisons (or negations
+                // of single comparisons), hence their intersection has
+                // at most one active conjunction.
+                let [row] = active.as_slice() else { return None; };
+                let test = super::pure::integer_comparison(row, left, right, relation)?;
+                let observed = Condition::And(Box::new(pairing), Box::new(test));
+                result = Condition::Or(Box::new(result), Box::new(observed));
+            }
+        }
+        Some(result)
     }
 
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
@@ -377,12 +400,7 @@ impl MachineResidue {
         if let Some(answer) = order(precise(left)?, precise(right)?) {
             return Some(Condition::Constant(answer));
         }
-        match (left, right) {
-            (Value::MachineResidue(_), Value::MachineResidue(_)) => None,
-            (Value::MachineResidue(image), other) => image.compare_two_bands(path, other, relation, false),
-            (other, Value::MachineResidue(image)) => image.compare_two_bands(path, other, relation, true),
-            _ => None,
-        }
+        Self::compare_adjacent_bands(path, left, right, relation)
     }
 }
 
