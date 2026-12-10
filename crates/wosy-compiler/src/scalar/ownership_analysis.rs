@@ -189,6 +189,82 @@ impl OwnershipDerivation<'_> {
     }
 }
 
+/// The point-sensitive pass did not discharge this compiler obligation.
+/// An unresolved alias is a reason not to qualify Build, not a claim
+/// that a concrete execution necessarily exhibits a conflicting access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StructuralOwnershipProblem {
+    OverlappingLiveLoan,
+    UnresolvedDisjointness,
+    UseOfMovedPlace,
+}
+
+pub(super) struct StructuralOwnershipFinding {
+    pub(super) kind: StructuralOwnershipProblem,
+    pub(super) issue: SemanticFlowPoint,
+    pub(super) primary: Option<super::SourceSpan>,
+    pub(super) related: Option<super::SourceSpan>,
+}
+
+impl OwnershipDerivation<'_> {
+    fn structural_source_span(&self, context: &Context, point: SemanticFlowPoint) -> Option<super::SourceSpan> {
+        let node = match point {
+            SemanticFlowPoint::Enter(node) | SemanticFlowPoint::Execute(node)
+            | SemanticFlowPoint::Leave(node) => node,
+            _ => return None,
+        };
+        match self.prepared.semantic_queries().current_source_span(&context.scope, node) {
+            super::SemanticLookup::Found(span) => Some(span),
+            _ => None,
+        }
+    }
+
+    /// Expose facts remaining after ownership's own graph/refinement,
+    /// not the first conservative scan. A missing anchor remains a
+    /// finding; dropping it would incorrectly qualify that activation.
+    pub(super) fn structural_findings(&self)
+        -> impl Iterator<Item = (&Context, StructuralOwnershipFinding)>
+    {
+        use super::ownership_prepare::PlaceRelation;
+        self.outstanding_observations().filter_map(|(context, request, subject)| {
+            let (kind, issue, primary, related) = match request {
+                ProofRequest::BorrowConflict { at, .. } | ProofRequest::AccessConflict { at, .. } => {
+                    let overlap = subject.as_ref().map(|row| row.overlap);
+                    let kind = match overlap {
+                        Some(PlaceRelation::Equal | PlaceRelation::AncestorOverlap) =>
+                            StructuralOwnershipProblem::OverlappingLiveLoan,
+                        Some(PlaceRelation::Disjoint) => return None,
+                        Some(PlaceRelation::Unknown) | None =>
+                            StructuralOwnershipProblem::UnresolvedDisjointness,
+                    };
+                    let location = self.conflict_provenance(context, request);
+                    let primary = location.as_ref().map(|span| span.primary.clone())
+                        .or_else(|| self.structural_source_span(context, at));
+                    (kind, at, primary, location.and_then(|span| span.related))
+                }
+                ProofRequest::MovedUse { at, .. } => {
+                    let moved = self.moved_subject(context, request);
+                    let kind = match moved.as_ref().map(|row| row.overlap) {
+                        Some(PlaceRelation::Equal | PlaceRelation::AncestorOverlap) =>
+                            StructuralOwnershipProblem::UseOfMovedPlace,
+                        Some(PlaceRelation::Disjoint) => return None,
+                        Some(PlaceRelation::Unknown) | None =>
+                            StructuralOwnershipProblem::UnresolvedDisjointness,
+                    };
+                    (kind, at, self.structural_source_span(context, at),
+                        moved.and_then(|row| self.structural_source_span(context, row.moved_at)))
+                }
+                // These have separate semantic authorities/obligations:
+                // an index read is not itself a borrow conflict, and a
+                // region demand is not itself proof of a missing release.
+                _ => return None,
+            };
+            let related = related.filter(|span| Some(span) != primary.as_ref());
+            Some((context, StructuralOwnershipFinding { kind, issue, primary, related }))
+        })
+    }
+}
+
 /// A source-facing address, independent of the dense loan/point table
 /// used by a particular derivation. Occurrence sites still belong to
 /// this Prepare snapshot: persistence must re-anchor them using real
