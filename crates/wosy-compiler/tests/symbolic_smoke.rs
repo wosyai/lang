@@ -3057,7 +3057,7 @@ fn a_parametric_layout_query_does_not_guess_a_concrete_size() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-layout.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         generic T;
-        u64(T) needs_layout = fn(_) { core.size_of<T>() };
+        bool(T) needs_layout = fn(_) { core.size_of<T>() == 1 };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -3079,7 +3079,7 @@ fn a_prepared_open_layout_leaf_does_not_fabricate_elsewhere_reachability() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "open-leaf-root.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         generic T;
-        u64(T) z_layout = fn(_) { core.size_of<T>() };
+        bool(T) z_layout = fn(_) { core.size_of<T>() == 1 };
         u8() a_independent = fn { 7 };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -3097,4 +3097,32 @@ fn a_prepared_open_layout_leaf_does_not_fabricate_elsewhere_reachability() {
     assert!(matches!(&independent.contexts[0].execution, SemanticLookup::Found(run) if run.pending.is_empty()
         && matches!(&run.returns[..], [row] if matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(7)))));
     assert!(!roots.is_closed(), "an open root remains open even after its neighbors run");
+}
+
+#[test]
+fn parametric_caller_and_callee_observe_the_same_layout_without_guessing_its_size() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-layout-origin.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        u64(T) measure = fn(_) { core.size_of<T>() };
+        generic T;
+        bool(T) inspected = fn(value) {
+            core.align_of<T>() > 0 && core.size_of<T>() == measure<T>(value)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "inspected".into(),
+    }).result else { panic!("typed parametric layout root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual abstract layout flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(matches!(&run.call_returns[..], [row] if matches!(&row.outputs[..], [Value::DependentLayout(_)])));
+    assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }

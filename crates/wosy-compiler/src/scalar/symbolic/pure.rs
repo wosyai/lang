@@ -326,6 +326,21 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::DependentLayout(_)) || matches!(right, Value::DependentLayout(_)) {
+        if matches!((left, right), (Value::DependentLayout(a), Value::DependentLayout(b)) if a == b) {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        let bounds = |value: &Value| match value {
+            Value::DependentLayout(layout) => Some(layout.comparison_bounds()),
+            value => integer_bounds(path, value),
+        };
+        let a = bounds(left)?;
+        let b = bounds(right)?;
+        return super::IntegerBounds {
+            low: a.low.zip(b.high).map(|(left, right)| left - right),
+            high: a.high.zip(b.low).map(|(left, right)| left - right),
+        }.decide_zero(relation).map(Condition::Constant);
+    }
     if matches!(left, Value::ScaledInteger(_)) || matches!(right, Value::ScaledInteger(_)) {
         if let Some(delta) = combine_scaled(path, left, right, true) {
             return Some(delta.compare_to(&BigInt::ZERO, relation));

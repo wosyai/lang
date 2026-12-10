@@ -26,6 +26,7 @@ pub enum Value {
     /// An arbitrary value whose type is universally quantified. It has
     /// identity for transport only: two different IDs need not be unequal.
     Parametric { parameter: usize, origin: GeneratedSymbol },
+    DependentLayout(DependentLayout),
     GlobalRegion,
     /// Logical identity only, not a cache key or encoded wire value.
     ArtifactId(Arc<str>),
@@ -557,11 +558,33 @@ impl SymbolicPlace {
     }
 }
 
+/// A U64 layout observation of the exact same formal type and target.
+/// It carries no guessed size, alignment, or interval. The scope is a
+/// live type environment, not a persisted source/activation identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DependentLayout {
+    scope: GeneratedSymbol,
+    target: crate::ScalarTargetLayout,
+    parameter: usize,
+    operation: CoreOperationId,
+}
+
+impl DependentLayout {
+    /// The ABI query returns U64; an actual alignment is nonzero. These
+    /// are universal decision bounds, never a chosen or published layout.
+    pub(super) fn comparison_bounds(&self) -> super::IntegerBounds {
+        super::IntegerBounds {
+            low: Some(num_bigint::BigInt::from(u64::from(self.operation == CoreOperationId::AlignOf))),
+            high: Some(num_bigint::BigInt::from(u64::MAX)),
+        }
+    }
+}
+
 impl Value {
     /// Recognition of an integer observation without exposing its internal
     /// term representation to a Proof or Build consumer.
     pub fn is_integer(&self) -> bool {
-        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::ScaledInteger(_))
+        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::ScaledInteger(_) | Self::DependentLayout(_))
     }
 
     pub fn input_bool(input: BooleanInput) -> Self { Self::Bool(Condition::Input(input)) }
@@ -1054,6 +1077,7 @@ struct Arrival {
     initialized: InitializedModules,
     evidence: Arc<BTreeSet<RefinementEvidence>>,
     operand_receipts: Arc<BTreeSet<OperandObservationId>>,
+    layout_scope: Option<GeneratedSymbol>,
     snapshot_verified: Option<Memory<Value>>,
     trace: PathTrace,
 }
@@ -1932,6 +1956,10 @@ impl PreparedExecution<'_> {
                 .map(|instance| (ActivationTarget::from(instance), None)),
             (_, None) => None,
         };
+        let mut observations = observations;
+        if purpose == EvalPurpose::ParametricRoot {
+            observations.layout_scope = Some(ids.next());
+        }
         let root_call = select_root
             .zip(arguments.iter().map(RegionInput::ready).map(|value| value.cloned()).collect::<Option<Vec<_>>>())
             .map(|((target, selector), values)| RootCall {
@@ -1951,7 +1979,7 @@ impl PreparedExecution<'_> {
         let mut work = CallScheduler::new((graph.entry(), Arrival {
             path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays,
             initialized, evidence: observations.evidence, operand_receipts: observations.operand_receipts,
-            snapshot_verified: immutable_entry.clone(),
+            layout_scope: observations.layout_scope, snapshot_verified: immutable_entry.clone(),
             trace: PathTrace::default(),
         }));
         let mut result = ExecutionPartition {
@@ -3192,16 +3220,24 @@ impl PreparedExecution<'_> {
                                 if matches!(operation, CoreOperationId::SizeOf | CoreOperationId::AlignOf) {
                                     let observed = match type_arguments.as_slice() {
                                         [requested] if args.is_empty() => match self.type_layout(root, requested) {
-                                            SemanticLookup::Found(layout) => Some(match operation {
+                                            SemanticLookup::Found(layout) => Some(Value::Integer(Term::constant(match operation {
                                                 CoreOperationId::SizeOf => layout.size, _ => layout.alignment,
-                                            }),
+                                            }))),
+                                            SemanticLookup::Unavailable => (|| {
+                                                let SemanticType::TypeParameter(parameter) = requested else { return None; };
+                                                let scope = state.layout_scope.as_ref()?.clone();
+                                                let SemanticLookup::Found(target) = self.target_layout(root) else { return None; };
+                                                Some(Value::DependentLayout(DependentLayout {
+                                                    scope, target, parameter: *parameter, operation,
+                                                }))
+                                            })(),
                                             _ => None,
                                         },
                                         _ => None,
                                     };
-                                    if let Some(number) = observed {
+                                    if let Some(value) = observed {
                                         let node = Node::Expression(ordinal);
-                                        frame.values.insert(node, vec![Value::Integer(Term::constant(number))]);
+                                        frame.values.insert(node, vec![value]);
                                         work.schedule((Point::Leave(node), state), current_activation.as_ref());
                                     } else {
                                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -3624,7 +3660,7 @@ impl PreparedExecution<'_> {
                             path: state.path, outputs, memory: state.memory, trace: state.trace,
                             observations: PlaceObservations { initial_arrays: state.initial_arrays,
                                 modules: state.modules, initialized: state.initialized, evidence: state.evidence,
-                                operand_receipts: state.operand_receipts },
+                                operand_receipts: state.operand_receipts, layout_scope: state.layout_scope },
                         }),
                     }
                     break 'step;
@@ -5425,6 +5461,7 @@ pub struct PlaceObservations {
     initialized: InitializedModules,
     evidence: Arc<BTreeSet<RefinementEvidence>>,
     operand_receipts: Arc<BTreeSet<OperandObservationId>>,
+    layout_scope: Option<GeneratedSymbol>,
 }
 
 /// All returned partitions are interpreted against the same ambient space.
@@ -5456,7 +5493,7 @@ impl PlaceObservations {
     fn capture(state: &Arrival) -> Self {
         Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(),
             initialized: state.initialized.clone(), evidence: Arc::clone(&state.evidence),
-            operand_receipts: Arc::clone(&state.operand_receipts) }
+            operand_receipts: Arc::clone(&state.operand_receipts), layout_scope: state.layout_scope.clone() }
     }
 
     /// Keep the entry module bindings while sharing known initial cells
@@ -5468,7 +5505,7 @@ impl PlaceObservations {
         merge_evidence(&mut evidence, &donor.evidence);
         Some(Self {
             initial_arrays, modules: self.modules.clone(), initialized: self.initialized.clone(), evidence,
-            operand_receipts: Arc::clone(&self.operand_receipts),
+            operand_receipts: Arc::clone(&self.operand_receipts), layout_scope: self.layout_scope.clone(),
         })
     }
 
@@ -5595,7 +5632,7 @@ impl PlaceObservations {
         PlaceObservation {
             values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone(),
                 initialized: self.initialized.clone(), evidence: Arc::clone(&self.evidence),
-                operand_receipts: Arc::clone(&self.operand_receipts) })).collect(),
+                operand_receipts: Arc::clone(&self.operand_receipts), layout_scope: self.layout_scope.clone() })).collect(),
             outside: read.outside,
         }
     }
