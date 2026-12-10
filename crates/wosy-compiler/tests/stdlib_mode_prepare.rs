@@ -48,6 +48,35 @@ i32 value = 3; value;
 }
 
 #[test]
+fn ordinary_checked_access_traps_keep_the_same_llvm_after_authoring_requirements() {
+    use wosy_compiler::{derive_scalar_program_with_layout, emit_scalar_llvm_text};
+    let ordinary = r#"%%start
+        unit(*?u8) check_non_null_address = fn(address) {
+            if (address == null) { core.system_panic(); };
+        };
+        unit(u64, u64) check_index_in_extent = fn(index, count) {
+            if (index >= count) { core.system_panic(); };
+        };
+    %%end"#;
+    let source = SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "fixture".into());
+    let selected = include_str!("../../../stdlib/src/checked_access.w");
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let lower = |text: &str| {
+            let parsed = parse_source(source.clone(), text.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let resolved = derive_scalar_program_with_layout(&parsed.result, target);
+            assert!(resolved.diagnostics.is_empty(), "{:?}", resolved.diagnostics);
+            emit_scalar_llvm_text(&resolved).expect("ordinary std checked-access LLVM")
+        };
+        let reference = lower(ordinary);
+        let actual = lower(selected);
+        assert!(actual.contains("check_non_null_address") && actual.contains("check_index_in_extent"));
+        assert!(actual.contains("system_panic"), "the ordinary traps remain");
+        assert_eq!(actual, reference, "analysis requirements must have no ordinary instructions");
+    }
+}
+
+#[test]
 fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "fixture".into());
