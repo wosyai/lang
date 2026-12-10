@@ -97,13 +97,16 @@ pub async fn complete(
                 partitioned_ir: partition.id()?, ir_content: uploaded.id(),
                 comptime_values: variant.comptime_values, build_inputs: variant.build_inputs, parameters: variant.parameters,
             };
+            let recipe = selection.recipe_node()?;
             artifacts.push(ArtifactSelection {
+                recipe: recipe.id()?,
                 variant: selection.variant_identity()?, key: Identity(selection.key()?.0),
                 codegen: selection.codegen_identity()?, partition: selection.partitioned_ir.wire(),
             });
             evidence.push(partition.id()?);
-            evidence.extend(selection.patches.iter().copied());
+            evidence.push(recipe.id()?);
             nodes.push(partition);
+            nodes.push(recipe);
             leases.push(uploaded);
         }
     }

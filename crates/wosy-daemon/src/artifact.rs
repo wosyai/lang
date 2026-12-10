@@ -54,6 +54,31 @@ impl ArtifactInputs {
         Ok(wosy_protocol::Identity(*hash.finalize().as_bytes()))
     }
 
+    /// Preserve the exact inputs for later signature verification. The
+    /// variant/key returned to the client is not itself a build receipt.
+    pub fn recipe_node(&self) -> Result<Node, Error> {
+        let inputs = [
+            self.source, self.dependencies, self.partitioned_ir, self.comptime_values, self.build_inputs,
+        ].into_iter().chain(self.patches.iter().copied());
+        let links = inputs.enumerate().map(|(slot, to)| Ok(Edge {
+            kind: EdgeKind::DerivedFrom,
+            slot: u32::try_from(slot).map_err(|_| Error::Invalid("artifact recipe input index exceeds format"))?,
+            to,
+        })).collect::<Result<Vec<_>, Error>>()?;
+        Node::new(NodeKind::ArtifactRecipe, serde_json::to_vec(self)?, links)
+    }
+
+    pub(crate) fn from_recipe(node: &Node) -> Result<Self, Error> {
+        if node.kind() != NodeKind::ArtifactRecipe {
+            return Err(Error::Invalid("selected graph node is not an artifact recipe"));
+        }
+        let value: Self = serde_json::from_slice(node.data())?;
+        if value.recipe_node()?.id()? != node.id()? {
+            return Err(Error::Invalid("artifact recipe disagrees with its typed dependencies"));
+        }
+        Ok(value)
+    }
+
     /// Keeping a verified local binary does not authorize it under a new
     /// signed provenance record. Remote acceptance still checks the full key.
     pub fn can_retain(&self, selected: &VerifiedArtifact) -> Result<bool, Error> {

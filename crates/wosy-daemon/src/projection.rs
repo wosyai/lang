@@ -27,6 +27,7 @@ pub struct BuildRecord {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ArtifactSelection {
+    pub recipe: NodeId,
     pub variant: wosy_protocol::Identity,
     pub key: wosy_protocol::Identity,
     pub codegen: wosy_protocol::Identity,
@@ -47,11 +48,26 @@ impl ProjectionPublication {
         let evidence: Vec<_> = evidence.into_iter().collect();
         let partitions: BTreeSet<_> = evidence.iter().map(|id| id.wire()).collect();
         let mut variants = BTreeSet::new();
-        if (result.outcome == wosy_protocol::Outcome::Rejected && !result.artifacts.is_empty())
-            || result.artifacts.iter().any(|artifact|
-                !partitions.contains(&artifact.partition) || !variants.insert(artifact.variant))
-        {
-            return Err(Error::Invalid("Build artifact variants are not closed by the selected projection"));
+        if result.outcome == wosy_protocol::Outcome::Rejected && !result.artifacts.is_empty() {
+            return Err(Error::Invalid("rejected Build selected artifacts"));
+        }
+        let recipes = nodes.iter().filter(|node| node.kind() == NodeKind::ArtifactRecipe)
+            .map(|node| Ok((node.id()?, node))).collect::<Result<std::collections::BTreeMap<_, _>, Error>>()?;
+        for artifact in &result.artifacts {
+            if !partitions.contains(&artifact.partition) || !partitions.contains(&artifact.recipe.wire())
+                || !variants.insert(artifact.variant)
+            {
+                return Err(Error::Invalid("Build variant is not closed by the selected projection"));
+            }
+            let recipe = recipes.get(&artifact.recipe)
+                .ok_or(Error::Invalid("Build selected no canonical recipe for an artifact"))?;
+            let inputs = crate::artifact::ArtifactInputs::from_recipe(recipe)?;
+            if inputs.variant_identity()? != artifact.variant || inputs.codegen_identity()? != artifact.codegen
+                || inputs.key()?.0 != artifact.key.0 || inputs.partitioned_ir.wire() != artifact.partition
+                || inputs.producer != version
+            {
+                return Err(Error::Invalid("Build artifact disagrees with its canonical recipe"));
+            }
         }
         Self::new(snapshot, Producer::Build { version }, comptime, result, evidence, nodes)
     }

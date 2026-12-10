@@ -41,8 +41,16 @@ pub(crate) async fn read(
     let Some(build_node) = read.component_async(RootKind::Build).await? else { return Ok(Response::MissingBase); };
     let (producer, build): (Producer, BuildRecord) = serde_json::from_slice(build_node.data())?;
     let Producer::Build { version } = producer else { return Err(Error::Invalid("artifact root is not a Build")); };
-    if !build.artifacts.iter().any(|entry| entry.key == selected.artifact && entry.partition == selected.partition) {
-        return Err(Error::Invalid("artifact partition is not selected by this Build"));
+    let Some(selection) = build.artifacts.iter().find(|entry|
+        entry.key == selected.artifact && entry.partition == selected.partition)
+    else { return Err(Error::Invalid("artifact partition is not selected by this Build")); };
+    let recipe = read.selected_child_async(&build_node, selection.recipe.wire()).await?
+        .ok_or(Error::Invalid("selected artifact lacks a rooted recipe"))?;
+    let inputs = crate::artifact::ArtifactInputs::from_recipe(&recipe)?;
+    if inputs.key()?.0 != selected.artifact.0 || inputs.partitioned_ir.wire() != selected.partition
+        || inputs.producer != version
+    {
+        return Err(Error::Invalid("rooted artifact recipe disagrees with the requested partition"));
     }
     let node = read.selected_child_async(&build_node, selected.partition).await?
         .ok_or(Error::Invalid("Build could not locate its retained partition"))?;
@@ -50,7 +58,7 @@ pub(crate) async fn read(
         return Err(Error::Invalid("invalid partition selection"));
     }
     let partition: Partition = serde_json::from_slice(node.data())?;
-    if node.blobs() != [partition.blob] || partition.producer != version {
+    if node.blobs() != [partition.blob] || partition.producer != version || partition.blob != inputs.ir_content {
         return Err(Error::Invalid("partition CAS address does not belong to its graph node"));
     }
     // Keep the graph read barrier live until the requested bytes are read.
