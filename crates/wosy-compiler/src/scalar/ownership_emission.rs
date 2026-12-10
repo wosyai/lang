@@ -257,9 +257,11 @@ impl<'p> ProjectedRetainedFixture<'p> {
         let analysis = roots.analysis;
         let Some(BodyDerivation::Observed { local: destination, .. }) = analysis.bodies.get(&caller_context)
             else { return Err("missing prepared caller".into()); };
-        let [call] = destination.calls.as_slice() else { return Err("expected one prepared producer call".into()); };
-        let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
-        if context != expected { return Err("call selected another field producer".into()); }
+        let mut candidates = destination.calls.iter().enumerate().filter(|(index, _)|
+            analysis.unique_observed_callee(&caller_context, *index).is_ok_and(|context| context == expected));
+        let (_, call) = candidates.next().ok_or("expected one prepared producer call")?;
+        if candidates.next().is_some() { return Err("field producer call is ambiguous in this fixture".into()); }
+        let context = expected;
         let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&context)
             else { return Err("missing field producer".into()); };
         let [site] = local.qualified_fields.as_slice() else { return Err("expected one qualified field".into()); };
