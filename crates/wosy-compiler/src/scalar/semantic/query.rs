@@ -49,6 +49,8 @@ pub enum SemanticLexicalRoot {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticExecutionAddress {
     Callable(SemanticTemplateId),
+    /// Exact ABI declaration with no Wosy implementation body.
+    External(SemanticSymbolId),
     ModuleInitialization(SemanticModuleId),
     Closure { root: SemanticLexicalRoot, path: Vec<SemanticClosureSite> },
 }
@@ -274,6 +276,7 @@ fn execution<'a>(
     use SemanticExecutionAddress as Address;
     match subject {
         Address::Callable(template) => template_body(prepared, template).map(Execution::Body),
+        Address::External(_) => SemanticLookup::Absent,
         Address::ModuleInitialization(module) => prepared.semantic_initialization(module).result.map(Execution::Initialization),
         Address::Closure { root, path } => {
             let Some((first, rest)) = path.split_first() else { return SemanticLookup::Absent; };

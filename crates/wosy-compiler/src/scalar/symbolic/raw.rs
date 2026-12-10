@@ -1,8 +1,10 @@
 //! Raw allocation identity and byte ranges. Allocation choices and writes
 //! occur in the uninterrupted interpreter, not in proof observations.
 
-use super::{Condition, Difference, IntegerType, PathCondition, Relation, Term, Value};
-use super::super::{ScalarLayout, SemanticPrimitive, SemanticType};
+use super::{CellState, Condition, Difference, EvaluationIds, IntegerType, Memory,
+    PathCondition, PreparedExecution, Relation, SymbolicPlace, Term, Value};
+use super::super::{CoreOperationId as Core, ScalarLayout, SemanticExecutionAddress as Root,
+    SemanticLookup, SemanticPrimitive, SemanticType};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -110,6 +112,99 @@ impl RawAllocation {
         open.extend(remaining);
         Some((exact, open))
     }
+}
+
+/// A typed primitive may split the arriving path. Memory writes are
+/// returned on only the paths on which the exact destination was observed.
+#[derive(Default)]
+pub(super) struct RawTransfer {
+    pub values: Vec<(PathCondition, Value, Memory<Value>)>,
+    pub open: Vec<PathCondition>,
+}
+
+pub(super) fn transfer(
+    evaluator: &mut PreparedExecution<'_>, root: &Root, operation: Core, output: &SemanticType,
+    type_arguments: &[SemanticType], arguments: &[Value], path: &PathCondition, memory: &Memory<Value>,
+    ids: &mut EvaluationIds,
+) -> Option<RawTransfer> {
+    let open = || RawTransfer { open: vec![path.clone()], ..RawTransfer::default() };
+    let current = |allocation| match memory.observe(allocation)?.state {
+        CellState::Initialized(Value::RawAllocation(data)) => Some(data),
+        _ => None,
+    };
+    Some(match (operation, arguments) {
+        (Core::Alloc, [Value::Integer(extent), align, Value::GlobalRegion]) => {
+            let Some(requests) = allocation_requests(path, extent, align) else { return Some(open()); };
+            let mut result = RawTransfer::default();
+            // Capacity failure is a possible actual result even for a
+            // valid request. Invalid requests have only this result.
+            result.values.push((path.clone(), Value::Null, memory.clone()));
+            for (path, alignment) in requests {
+                let mut next = memory.clone();
+                let allocation = next.reserve(ids);
+                let data = Value::RawAllocation(RawAllocation::allocate(extent.clone(), alignment));
+                if next.write(ids, &allocation, data) {
+                    result.values.push((path, Value::Place(SymbolicPlace::Raw {
+                        allocation, offset: Term::constant(0),
+                    }), next));
+                } else {
+                    result.open.push(path);
+                }
+            }
+            result
+        }
+        (Core::Alloc, _) => open(),
+        (Core::Load, [Value::Place(SymbolicPlace::Raw { allocation, offset })]) => {
+            let Some(data) = current(allocation) else { return Some(open()); };
+            let SemanticLookup::Found(layout) = evaluator.type_layout(root, output) else { return Some(open()); };
+            let Some((rows, open)) = data.read(path, offset, output, &layout) else { return Some(open()); };
+            RawTransfer { values: rows.into_iter().map(|(path, value)| (path, value, memory.clone())).collect(), open }
+        }
+        (Core::Store, [Value::Place(SymbolicPlace::Raw { allocation, offset }), value]) => {
+            let (Some(data), [ty]) = (current(allocation), type_arguments) else { return Some(open()); };
+            let SemanticLookup::Found(layout) = evaluator.type_layout(root, ty) else { return Some(open()); };
+            let Some((rows, pending)) = data.written(path, offset, ty, &layout, value) else { return Some(open()); };
+            let mut result = RawTransfer { open: pending, ..RawTransfer::default() };
+            for (path, written) in rows {
+                let mut next = memory.clone();
+                if next.write(ids, allocation, Value::RawAllocation(written)) {
+                    result.values.push((path, Value::Unit, next));
+                } else {
+                    result.open.push(path);
+                }
+            }
+            result
+        }
+        (Core::Free, [Value::Null, Value::GlobalRegion]) =>
+            RawTransfer { values: vec![(path.clone(), Value::Unit, memory.clone())], open: vec![] },
+        (Core::Free, [Value::Place(SymbolicPlace::Raw { allocation, offset }), Value::GlobalRegion]) => {
+            if current(allocation).is_none() { return Some(open()); }
+            let valid = compare(offset.clone(), Term::constant(0), Relation::Eq);
+            let mut result = RawTransfer { open: path.refine(&valid, false), ..RawTransfer::default() };
+            for path in path.refine(&valid, true) {
+                let mut next = memory.clone();
+                if next.release(ids, allocation) { result.values.push((path, Value::Unit, next)); }
+                else { result.open.push(path); }
+            }
+            result
+        }
+        (Core::Offset, [Value::Place(SymbolicPlace::Raw { allocation, offset }), index]) => {
+            let (Some(data), [element]) = (current(allocation), type_arguments) else { return Some(open()); };
+            let SemanticLookup::Found(layout) = evaluator.type_layout(root, element) else { return Some(open()); };
+            let Some(offset) = relative_offset(path, offset, index, layout.size) else { return Some(open()); };
+            let valid = Condition::And(
+                Box::new(compare(offset.clone(), Term::constant(0), Relation::Ge)),
+                Box::new(compare(offset.clone(), data.extent.clone(), Relation::Le)),
+            );
+            let pointer = Value::Place(SymbolicPlace::Raw { allocation: allocation.clone(), offset });
+            RawTransfer {
+                values: path.refine(&valid, true).into_iter().map(|path| (path, pointer.clone(), memory.clone())).collect(),
+                open: path.refine(&valid, false),
+            }
+        }
+        (Core::Offset, _) => open(),
+        _ => return None,
+    })
 }
 
 pub(super) fn allocation_requests(path: &PathCondition, extent: &Term, align: &Value)

@@ -2,7 +2,7 @@
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
 use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
-use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
+use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
     SemanticStorageFact, SemanticCaptureFact, SemanticClosureSite, SemanticDefinition, SemanticPrimitive, SemanticProjection, SemanticBodyId, SemanticInvocation, SemanticSymbolKind, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
@@ -144,6 +144,24 @@ pub struct SymbolicRecord {
 }
 
 impl PathCondition {
+    /// Project the freshly generated leaves of a typed record or enum
+    /// alternative. The caller still joins the distinct nominal branches.
+    /// Sparse arrays require their cell constraints and are not products
+    /// of the handful of indices that happened to be observed.
+    pub fn project_product_input_out(&self, value: &Value) -> Option<Self> {
+        let mut path = self.clone();
+        let mut leaves = vec![value];
+        while let Some(value) = leaves.pop() {
+            match value {
+                Value::Unit => (),
+                Value::Record(record) => leaves.extend(record.fields.values()),
+                Value::Enumeration(row) => leaves.extend(row.payload.iter()),
+                _ => path = path.project_input_out(value)?,
+            }
+        }
+        Some(path)
+    }
+
     /// Condition selecting identical observed scalar values. A strong
     /// aggregate identity may return true; unknown aggregate alternatives
     /// remain unresolved rather than collapsing a larger state space.
@@ -441,6 +459,7 @@ pub(super) fn ready_inputs(values: &[Value]) -> Arc<[RegionInput]> {
 #[derive(Clone)]
 enum Selected {
     Concrete { callee: SelectedCallee, selector: SemanticInvocationTarget, outputs: Vec<SemanticType> },
+    External { symbol: SemanticSymbolId, link: SemanticExternLink, inputs: Vec<SemanticType>, outputs: Vec<SemanticType> },
     Core { operation: CoreOperationId, ty: SemanticType, inputs: Vec<SemanticType>, type_arguments: Vec<SemanticType> },
 }
 
@@ -583,7 +602,7 @@ impl RootCall {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ObservationEffectKind { EntryStorage, Explicit(CoreOperationId) }
+pub enum ObservationEffectKind { EntryStorage, Explicit(CoreOperationId), External }
 
 pub struct ObservationEffect {
     pub root: Root,
@@ -761,6 +780,12 @@ impl PreparedExecution<'_> {
         Some(inputs)
     }
 
+    pub fn typed_value_partitions(
+        &mut self, ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds,
+    ) -> Option<Vec<(PathCondition, Value)>> {
+        self.complete_value(ty, path, ids)
+    }
+
     fn complete_value(&mut self, ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds)
         -> Option<Vec<(PathCondition, Value)>>
     {
@@ -773,8 +798,11 @@ impl PreparedExecution<'_> {
             }
             SemanticType::Struct { module, name } => {
                 let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
-                let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) =
+                let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing, .. }) =
                     self.nominal_definition(&owner) else { return None; };
+                if bit_backing.is_some() || fields.iter().any(|field| field.bits.is_some()) {
+                    return None; // A packed domain is not the product of its displayed field types.
+                }
                 let types = fields.iter().map(|field| field.ty.clone()).collect::<Vec<_>>();
                 let mut alternatives = Vec::new();
                 for (path, values) in self.complete_inputs(&types, path.clone(), ids)? {
@@ -1049,6 +1077,7 @@ impl PreparedExecution<'_> {
             };
             let current_activation = active_activation(&state).cloned();
             let before = (result.pending.len(), result.terminal_paths.len());
+            let mut immediate = None;
             'step: {
                 let frame = state.frames.last_mut().expect("live execution frame");
                 if let (Some(entry), Some(verified)) = (&immutable_entry, &mut state.snapshot_verified) {
@@ -1296,6 +1325,13 @@ impl PreparedExecution<'_> {
                             };
                             Selected::Concrete { callee: SelectedCallee::Nominal(instance), selector, outputs }
                         }
+                        SemanticInvocationTarget::External { symbol, link } => {
+                            let Some(inputs) = instantiate_types(&invocation.signature.inputs) else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            };
+                            Selected::External { symbol, link, inputs, outputs }
+                        }
                         SemanticInvocationTarget::Core(op @ (CoreOperationId::Require | CoreOperationId::Narrow)) => {
                             if purpose == EvalPurpose::RuntimeObservation {
                                 let node = Node::Expression(occurrence);
@@ -1353,6 +1389,63 @@ impl PreparedExecution<'_> {
                         };
                         let (callee, selector, output_types) = match selected {
                             Selected::Concrete { callee, selector, outputs } => (callee, selector, outputs),
+                            Selected::External { symbol, link, inputs, outputs } => {
+                                if purpose == EvalPurpose::SnapshotObservation {
+                                    result.observation_effects.push(ObservationEffect {
+                                        root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
+                                        kind: ObservationEffectKind::External,
+                                    });
+                                    result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                                    break 'step;
+                                }
+                                // This boundary covers scalar-only ordinary
+                                // ABI exchange. The reachable memory and
+                                // returned raw pointers of unsafe ABIs
+                                // cannot be left unchanged by assumption.
+                                if link.requires_unsafe || inputs.iter().chain(&outputs).any(|ty|
+                                    !matches!(ty, SemanticType::Primitive(p) if !matches!(p,
+                                        SemanticPrimitive::ArtifactId | SemanticPrimitive::StorageRegion)))
+                                {
+                                    result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                                    break 'step;
+                                }
+                                let Some(domains) = self.complete_inputs(&outputs, state.path.clone(), ids) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                                    break 'step;
+                                };
+                                state.trace.push(TraceStep::External { caller: root.clone(), occurrence: ordinal,
+                                    target: symbol.clone() });
+                                let selector = SemanticInvocationTarget::External { symbol: symbol.clone(), link: link.clone() };
+                                let target = ActivationTarget::External { symbol, link };
+                                let activation = CallActivation::new(ids, target, args, (), state.path.clone(), &state.memory);
+                                let id = activation.id().clone();
+                                let observation = result.calls.len();
+                                result.register_call(ObservedCall {
+                                    caller: root.clone(), occurrence: ordinal, selector, activation,
+                                    parent_activation: current_activation.clone().or_else(||
+                                        result.root_call.as_ref().map(|row| row.activation.id().clone())),
+                                    observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                                });
+                                let mut parked = Vec::new();
+                                let node = Node::Expression(ordinal);
+                                for (path, values) in domains {
+                                    let mut next = state.clone();
+                                    next.path = path;
+                                    let row = result.call_returns.len();
+                                    result.call_returns.push(ReturningState {
+                                        activation: id.clone(), outputs: values.clone(), path: next.path.clone(),
+                                        memory: next.memory.clone(), observations: PlaceObservations::capture(&next),
+                                        trace: next.trace.clone(),
+                                    });
+                                    next.frames.last_mut().expect("external result frame").values.insert(node, values);
+                                    parked.push((row, (Point::Leave(node), next)));
+                                }
+                                // An ABI declaration does not promise that
+                                // its implementation returns.
+                                result.terminal_paths.push((state.path, state.trace));
+                                immediate = Some(work.classified_boundary(id, current_activation.as_ref(), observation, parked, 1));
+                                break 'step;
+                            }
                             Selected::Core { operation, ty, inputs, type_arguments } => {
                                 if purpose == EvalPurpose::SnapshotObservation && matches!(operation,
                                     CoreOperationId::Store | CoreOperationId::Free | CoreOperationId::FreeAll
@@ -1371,65 +1464,24 @@ impl PreparedExecution<'_> {
                                     result.terminal_paths.push((state.path, state.trace));
                                     break 'step;
                                 }
-                                if operation == CoreOperationId::Alloc {
-                                    let [Value::Integer(extent), align, Value::GlobalRegion] = args.as_slice() else {
-                                        result.pending.push(PendingExecution { root: root.clone(), point,
-                                            trace: state.trace, path: state.path });
-                                        break 'step;
-                                    };
-                                    if super::pure::integer_bounds(&state.path, align).is_none() {
-                                        result.pending.push(PendingExecution { root: root.clone(), point,
-                                            trace: state.trace, path: state.path });
-                                        break 'step;
-                                    }
+                                if let Some(transfer) = super::raw::transfer(self, root, operation, &ty,
+                                    &type_arguments, &args, &state.path, &state.memory, ids)
+                                {
                                     let node = Node::Expression(ordinal);
-                                    let Some(requests) = super::raw::allocation_requests(&state.path, extent, align) else {
+                                    for path in transfer.open {
                                         result.pending.push(PendingExecution { root: root.clone(), point,
-                                            trace: state.trace, path: state.path });
-                                        break 'step;
-                                    };
-                                    for (path, alignment) in requests {
+                                            trace: state.trace.clone(), path });
+                                    }
+                                    for (path, value, memory) in transfer.values {
                                         let mut next = state.clone();
                                         next.path = path;
-                                        let allocation = next.memory.reserve(ids);
-                                        let value = Value::RawAllocation(super::RawAllocation::allocate(extent.clone(), alignment));
-                                        assert!(next.memory.write(ids, &allocation, value));
-                                        let pointer = Value::Place(SymbolicPlace::Raw { allocation, offset: Term::constant(0) });
-                                        next.frames.last_mut().expect("raw allocation frame").values.insert(node, vec![pointer]);
+                                        next.memory = memory;
+                                        next.frames.last_mut().expect("raw operation frame").values.insert(node, vec![value]);
                                         work.schedule((Point::Leave(node), next), current_activation.as_ref());
                                     }
-                                    // Capacity failure is a possible actual
-                                    // result even for a valid requested span.
-                                    state.frames.last_mut().expect("raw allocation frame").values.insert(node, vec![Value::Null]);
-                                    work.schedule((Point::Leave(node), state), current_activation.as_ref());
                                     break 'step;
                                 }
                                 if operation == CoreOperationId::Load {
-                                    if let [Value::Place(SymbolicPlace::Raw { allocation, offset })] = args.as_slice() {
-                                        let raw = match (initialized_cell(allocation, &state.memory), self.type_layout(root, &ty)) {
-                                            (Some(Value::RawAllocation(raw)), SemanticLookup::Found(layout)) =>
-                                                raw.read(&state.path, offset, &ty, &layout),
-                                            _ => None,
-                                        };
-                                        match raw {
-                                            Some((rows, pending)) => {
-                                                let node = Node::Expression(ordinal);
-                                                for path in pending {
-                                                    result.pending.push(PendingExecution { root: root.clone(), point,
-                                                        trace: state.trace.clone(), path });
-                                                }
-                                                for (path, value) in rows {
-                                                    let mut next = state.clone();
-                                                    next.path = path;
-                                                    next.frames.last_mut().expect("raw read frame").values.insert(node, vec![value]);
-                                                    work.schedule((Point::Leave(node), next), current_activation.as_ref());
-                                                }
-                                            }
-                                            None => result.pending.push(PendingExecution { root: root.clone(), point,
-                                                trace: state.trace, path: state.path }),
-                                        }
-                                        break 'step;
-                                    }
                                     let loaded = match args.as_slice() {
                                         [Value::Place(place)] => self.read_place_from_prepare(place, &state.path, &state.memory, &state.initial_arrays, ids),
                                         _ => None,
@@ -1452,40 +1504,6 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
-                                if operation == CoreOperationId::Store {
-                                    if let [Value::Place(SymbolicPlace::Raw { allocation, offset }), value] = args.as_slice() {
-                                        let raw = match (initialized_cell(allocation, &state.memory), type_arguments.as_slice()) {
-                                            (Some(Value::RawAllocation(raw)), [requested]) => match self.type_layout(root, requested) {
-                                                SemanticLookup::Found(layout) => raw.written(&state.path, offset, requested, &layout, value),
-                                                _ => None,
-                                            },
-                                            _ => None,
-                                        };
-                                        match raw {
-                                            Some((rows, pending)) => {
-                                                let node = Node::Expression(ordinal);
-                                                for path in pending {
-                                                    result.pending.push(PendingExecution { root: root.clone(), point,
-                                                        trace: state.trace.clone(), path });
-                                                }
-                                                for (path, written) in rows {
-                                                    let mut next = state.clone();
-                                                    next.path = path;
-                                                    if next.memory.write(ids, allocation, Value::RawAllocation(written)) {
-                                                        next.frames.last_mut().expect("raw write frame").values.insert(node, vec![Value::Unit]);
-                                                        work.schedule((Point::Leave(node), next), current_activation.as_ref());
-                                                    } else {
-                                                        result.pending.push(PendingExecution { root: root.clone(), point,
-                                                            trace: next.trace, path: next.path });
-                                                    }
-                                                }
-                                            }
-                                            None => result.pending.push(PendingExecution { root: root.clone(), point,
-                                                trace: state.trace, path: state.path }),
-                                        }
-                                        break 'step;
-                                    }
-                                }
                                 if matches!(operation, CoreOperationId::Store | CoreOperationId::Free
                                     | CoreOperationId::Invalidate)
                                 {
@@ -1496,15 +1514,6 @@ impl PreparedExecution<'_> {
                                         ),
                                         (CoreOperationId::Free | CoreOperationId::Invalidate, [Value::Place(SymbolicPlace::Cell(cell))]) =>
                                             state.memory.release(ids, cell),
-                                        // The raw two-argument form permits null. Neither an
-                                        // unknown raw address nor a projected allocation is an
-                                        // authority to retire this entire managed cell.
-                                        (CoreOperationId::Free, [Value::Null, Value::GlobalRegion]) => true,
-                                        (CoreOperationId::Free, [Value::Place(SymbolicPlace::Raw { allocation, offset }), Value::GlobalRegion])
-                                            if matches!(initialized_cell(allocation, &state.memory), Some(Value::RawAllocation(_)))
-                                                && state.path.fact(&super::raw::compare(offset.clone(), Term::constant(0), Relation::Eq))
-                                                    == ConditionFact::AlwaysTrue =>
-                                                state.memory.release(ids, allocation),
                                         _ => false,
                                     };
                                     if written {
@@ -1513,41 +1522,6 @@ impl PreparedExecution<'_> {
                                         work.schedule((Point::Leave(node), state), current_activation.as_ref());
                                     } else {
                                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
-                                    }
-                                    break 'step;
-                                }
-                                if operation == CoreOperationId::Offset {
-                                    let computed = match (args.as_slice(), type_arguments.as_slice()) {
-                                        ([Value::Place(SymbolicPlace::Raw { allocation, offset }), index], [element]) =>
-                                            match (initialized_cell(allocation, &state.memory), self.type_layout(root, element)) {
-                                                (Some(Value::RawAllocation(raw)), SemanticLookup::Found(layout)) =>
-                                                    super::raw::relative_offset(&state.path, offset, index, layout.size)
-                                                        .map(|target| (allocation.clone(), raw.extent.clone(), target)),
-                                                _ => None,
-                                            },
-                                        _ => None,
-                                    };
-                                    if let Some((allocation, extent, offset)) = computed {
-                                        let valid = Condition::And(
-                                            Box::new(super::raw::compare(offset.clone(), Term::constant(0), Relation::Ge)),
-                                            Box::new(super::raw::compare(offset.clone(), extent, Relation::Le)),
-                                        );
-                                        let node = Node::Expression(ordinal);
-                                        for path in state.path.refine(&valid, false) {
-                                            result.pending.push(PendingExecution { root: root.clone(), point,
-                                                trace: state.trace.clone(), path });
-                                        }
-                                        for path in state.path.refine(&valid, true) {
-                                            let mut next = state.clone();
-                                            next.path = path;
-                                            next.frames.last_mut().expect("offset frame").values.insert(node, vec![
-                                                Value::Place(SymbolicPlace::Raw { allocation: allocation.clone(), offset: offset.clone() }),
-                                            ]);
-                                            work.schedule((Point::Leave(node), next), current_activation.as_ref());
-                                        }
-                                    } else {
-                                        result.pending.push(PendingExecution { root: root.clone(), point,
-                                            trace: state.trace, path: state.path });
                                     }
                                     break 'step;
                                 }
@@ -1752,6 +1726,7 @@ impl PreparedExecution<'_> {
                             ActivationTarget::Nominal(instance) => TraceStep::Call {
                                 caller: root.clone(), occurrence: ordinal, target: instance.clone(),
                             },
+                            ActivationTarget::External { .. } => unreachable!("external target is scheduled by its ABI boundary"),
                             ActivationTarget::Lexical { root: target, type_arguments, .. } => TraceStep::LexicalCall {
                                 caller: root.clone(), occurrence: ordinal, target: target.clone(),
                                 type_arguments: Arc::clone(type_arguments),
@@ -1924,8 +1899,11 @@ impl PreparedExecution<'_> {
                     }
                 }
             }
-            let mut settled = work.finish(current_activation, result.pending.len() != before.0,
-                result.terminal_paths.len() - before.1);
+            let attributed_to_boundary = immediate.is_some();
+            let ended = work.finish(current_activation, !attributed_to_boundary && result.pending.len() != before.0,
+                if attributed_to_boundary { 0 } else { result.terminal_paths.len() - before.1 });
+            debug_assert!(immediate.is_none() || ended.is_none());
+            let mut settled = immediate.or(ended);
             while let Some(group) = settled {
                 let placement = result.call_completions.len();
                 let open = group.completion.open;
@@ -3214,6 +3192,38 @@ mod tests {
         assert!(write.returns.is_empty() && !write.pending.is_empty());
         assert!(matches!(&write.observation_effects[..], [effect]
             if effect.kind == ObservationEffectKind::Explicit(CoreOperationId::Store)));
+    }
+
+    #[test]
+    fn ordinary_scalar_ffi_observes_a_complete_abi_result_without_a_fake_body() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            env = extern wasm "env" { u8() read; };
+            u8() sample = fn { env.read() };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "sample".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+        let root = body.template_id().unwrap().clone().into();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = evaluator.partition_callable(&root, PathCondition::default(), &[])
+            else { panic!("prepared flow"); };
+        assert!(run.pending.is_empty());
+        let [observed] = run.calls.as_slice() else { panic!("external activation"); };
+        let external = observed.activation.target.root();
+        assert!(matches!(external, Root::External(_)));
+        assert!(matches!(evaluator.flow(&external), SemanticLookup::Absent));
+        let [finished] = run.call_completions.as_slice() else { panic!("closed ABI outcomes"); };
+        assert_eq!((finished.returning, finished.terminating), (1, 1));
+        let [row] = run.returns.as_slice() else { panic!("one domain"); };
+        let [Value::Integer(value)] = row.outputs.as_slice() else { panic!("byte"); };
+        assert_eq!(row.path.integers().bounds(value), super::super::IntegerBounds {
+            low: Some(0.into()), high: Some(255.into()),
+        });
     }
 
     #[test]

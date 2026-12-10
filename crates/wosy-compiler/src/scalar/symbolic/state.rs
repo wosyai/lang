@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use num_bigint::BigUint;
 
-use super::super::{SemanticExecutionAddress, SemanticInstanceId, SemanticType};
+use super::super::{SemanticExecutionAddress, SemanticExternLink, SemanticInstanceId, SemanticSymbolId, SemanticType};
 use super::{ArrayInstance, PathCondition};
 
 // Not serialized: the live execution authority is never a cross-process key.
@@ -360,6 +360,7 @@ fn insert<V>(tree: &Link<V>, id: CellId, version: CellVersion, state: Arc<CellSt
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActivationTarget {
     Nominal(SemanticInstanceId),
+    External { symbol: SemanticSymbolId, link: SemanticExternLink },
     Lexical {
         root: SemanticExecutionAddress,
         type_arguments: Arc<[SemanticType]>,
@@ -380,12 +381,13 @@ impl From<SemanticInstanceId> for ActivationTarget {
 
 impl ActivationTarget {
     pub fn nominal(&self) -> Option<&SemanticInstanceId> {
-        match self { Self::Nominal(instance) => Some(instance), Self::Lexical { .. } => None }
+        match self { Self::Nominal(instance) => Some(instance), Self::External { .. } | Self::Lexical { .. } => None }
     }
 
     pub fn root(&self) -> SemanticExecutionAddress {
         match self {
             Self::Nominal(instance) => instance.template.clone().into(),
+            Self::External { symbol, .. } => SemanticExecutionAddress::External(symbol.clone()),
             Self::Lexical { root, .. } => root.clone(),
         }
     }
@@ -393,6 +395,7 @@ impl ActivationTarget {
     pub fn type_arguments(&self) -> &[SemanticType] {
         match self {
             Self::Nominal(instance) => &instance.type_arguments,
+            Self::External { .. } => &[],
             Self::Lexical { type_arguments, .. } => type_arguments,
         }
     }

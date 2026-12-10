@@ -4,6 +4,7 @@
 use clap::Args;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use wosy_compiler::symbolic::{AuthoredCheckOutput, AuthoredFileContent};
@@ -51,6 +52,29 @@ pub(crate) struct SelectedOutputFile {
 }
 
 impl CheckOutput {
+    /// Decode only the staged witness accepted by the incremental client's
+    /// full transport digest check. No requested file exists at this step.
+    pub fn decode_verified(staged: impl Read) -> Result<Self, String> {
+        let mut decoder = serde_json::Deserializer::from_reader(staged);
+        decoder.disable_recursion_limit();
+        let output = <AuthoredCheckOutput as serde::Deserialize>::deserialize(&mut decoder)
+            .map_err(|error| error.to_string())?;
+        decoder.end().map_err(|error| error.to_string())?;
+        Self::from_published(output)
+    }
+
+    pub fn publish(
+        self, mut stdout: impl Write, mut stderr: impl Write,
+        publish_selected: impl FnOnce(&[SelectedOutputFile]) -> io::Result<()>,
+    ) -> io::Result<i32> {
+        publish_selected(&self.files)?;
+        stdout.write_all(self.stdout.as_bytes())?;
+        stderr.write_all(self.stderr.as_bytes())?;
+        stdout.flush()?;
+        stderr.flush()?;
+        Ok(self.code)
+    }
+
     /// Validate the whole published witness before emitting any part of its
     /// output. Canonicalized relative names must be unique; the client
     /// neither writes an implicit witness nor creates files on Check success.
@@ -58,6 +82,9 @@ impl CheckOutput {
         let mut files = Vec::with_capacity(output.files.len());
         let mut selected = BTreeSet::new();
         for file in output.files {
+            if file.path.contains('\0') || (cfg!(windows) && file.path.contains(':')) {
+                return Err(format!("Check output path {:?} is not a literal file", file.path));
+            }
             let source = Path::new(&file.path);
             let path = source.components().map(|part| match part {
                 Component::Normal(component) => Ok(component),
@@ -80,6 +107,9 @@ impl CheckOutput {
                     serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
             };
             files.push(SelectedOutputFile { path, bytes });
+        }
+        if selected.iter().any(|path| path.ancestors().skip(1).any(|parent| selected.contains(parent))) {
+            return Err("a selected Check output file is also a directory prefix".into());
         }
         Ok(Self { stdout: output.stdout, stderr: output.stderr, code: output.code, files })
     }
@@ -124,6 +154,19 @@ mod tests {
         assert_eq!(file.bytes, b"authored");
         assert!(CheckOutput::from_published(output(&["../outside.txt"])).is_err());
         assert!(CheckOutput::from_published(output(&["results//test", "results/test"])).is_err());
+        assert!(CheckOutput::from_published(output(&["results", "results/test"])).is_err());
+        let staged = serde_json::to_vec(&output(&["selected/input.txt"])).unwrap();
+        let parsed = CheckOutput::decode_verified(staged.as_slice()).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = parsed.publish(&mut stdout, &mut stderr, |files| {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].bytes, b"authored");
+            Ok(())
+        }).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(stdout, b"\nexplicit");
+        assert_eq!(stderr, b"no newline");
         assert!(CheckOutput::from_published(output(&[])).unwrap().files.is_empty());
     }
 }

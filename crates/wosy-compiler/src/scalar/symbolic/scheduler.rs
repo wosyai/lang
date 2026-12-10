@@ -60,6 +60,24 @@ impl<W> CallScheduler<W> {
         self.queue.push_back(first);
     }
 
+    /// An ABI boundary has a classified return partition but no internal Wosy
+    /// graph to run. The caller is parked until the same observer barrier.
+    pub(super) fn classified_boundary(
+        &mut self, activation: ActivationId, parent: Option<&ActivationId>,
+        observation: usize, parked: Vec<(usize, W)>, terminating: usize,
+    ) -> Settled<W> {
+        self.retain(parent);
+        Settled {
+            completion: CallCompletion {
+                activation, observation, returning: parked.len(),
+                return_rows: parked.iter().map(|(row, _)| *row).collect(),
+                terminating, open: false,
+            },
+            parent: parent.cloned(),
+            parked,
+        }
+    }
+
     pub(super) fn returned(&mut self, id: &ActivationId, row: usize, successor: W) {
         self.calls.get_mut(id).expect("returning activation").parked.push((row, successor));
     }
