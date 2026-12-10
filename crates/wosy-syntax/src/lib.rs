@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize, Serializer};
 #[grammar = "grammar.pest"]
 struct WosyParser;
 
+/// Bytes and contract whose change invalidates a retained syntax receipt.
+pub const BASE_GRAMMAR: &[u8] = include_bytes!("grammar.pest");
+pub const CANONICAL_CST_CONTRACT: u32 = 1;
+
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[repr(u16)]
 pub enum SyntaxKind {

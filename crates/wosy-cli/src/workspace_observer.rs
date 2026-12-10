@@ -172,15 +172,7 @@ fn sized(hash: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 pub(crate) fn file_context(inputs: &Inputs, file: &SelectedFile) -> (Identity, Identity) {
-    (Identity(*blake3::hash(file.text.as_bytes()).as_bytes()), syntax_context(inputs, &file.comment_categories))
-}
-
-fn syntax_context(inputs: &Inputs, categories: &[String]) -> Identity {
-    let mut hash = blake3::Hasher::new_derive_key("Wosy local parser and lowering context v1");
-    hash.update(&inputs.grammar.0);
-    hash.update(&inputs.lowering.0);
-    for category in categories { sized(&mut hash, category.as_bytes()); }
-    Identity(*hash.finalize().as_bytes())
+    (Identity(*blake3::hash(file.text.as_bytes()).as_bytes()), crate::cst_store::syntax_context(inputs.grammar, inputs.lowering, &file.comment_categories))
 }
 
 fn raw_input(
@@ -239,7 +231,7 @@ mod tests {
             grammar: Identity([3; 32]),
             lowering: Identity([4; 32]),
             profile: Identity([5; 32]),
-            statement_limit: 1000, parameter_overrides: BTreeMap::new(),
+            statement_limit: 1000, target: None, parameter_overrides: BTreeMap::new(),
         };
         let file = || SelectedFile {
             package: Identity([6; 32]),

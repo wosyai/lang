@@ -29,6 +29,27 @@ pub struct ToolingEntry<'a> {
     pub path: &'a str,
 }
 
+/// The parser grammar and executable CST rewrite rule identity shared by
+/// local tooling and incremental compiler requests. The current parser
+/// accepts base CST directly, with no extra high-to-base rewrite here.
+pub fn base_schema() -> (Identity, Identity) {
+    let grammar = Identity(*blake3::hash(wosy_syntax::BASE_GRAMMAR).as_bytes());
+    let mut lowering = blake3::Hasher::new_derive_key("Wosy base canonical CST schema v1");
+    lowering.update(&wosy_syntax::CANONICAL_CST_CONTRACT.to_be_bytes());
+    (grammar, Identity(*lowering.finalize().as_bytes()))
+}
+
+pub fn syntax_context(grammar: Identity, lowering: Identity, categories: &[String]) -> Identity {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy local parser and lowering context v1");
+    hash.update(&grammar.0);
+    hash.update(&lowering.0);
+    for category in categories {
+        hash.update(&(category.len() as u64).to_be_bytes());
+        hash.update(category.as_bytes());
+    }
+    Identity(*hash.finalize().as_bytes())
+}
+
 pub struct CstStore {
     nodes: PathBuf,
 }
@@ -60,24 +81,61 @@ impl CstStore {
         state.with_acknowledged_files(worktree, event.0, |_, files| {
             let file = files.iter().find(|file| file.package == entry.package.0 && file.path == entry.path)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tooling entry is absent from selected CST"))?;
-            let mut storage_failure = None;
-            let root = wosy_protocol::source::restore_lowered(Identity(file.executable),
-                Some(Identity(file.annotations)), |node| match self.get(node) {
-                    Ok(element) => element,
-                    Err(error) => { storage_failure = Some(error); None }
-                });
-            if let Some(error) = storage_failure { return Err(error); }
             let source = wosy_syntax::SourceIdentity::new(entry.project_name.to_owned(), entry.package_name.to_owned(),
                 file.path.clone(), blake3::Hash::from_bytes(file.raw_content).to_hex().to_string());
-            let cst = wosy_syntax::CanonicalCstRoot::from_snapshot(wosy_syntax::CanonicalCstSnapshot { source, root: root? });
-            let mut checksum = blake3::Hasher::new();
-            cst.visit_source_tokens(|text| { checksum.update(text.as_bytes()); });
-            if checksum.finalize().as_bytes() != &file.raw_content {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "tooling CST did not recover the original bytes and positions"));
-            }
+            let cst = self.restore(source, file)?;
             let publication = canonical_publication(&cst)?;
             self.replace_view("current.json", &publication)
         }).map_err(io::Error::other)
+    }
+
+    /// Restore previously validated syntax, not an authority to type-check
+    /// or run a program. Configured comment categories are part of context.
+    pub fn retained_local(
+        &self, source: wosy_syntax::SourceIdentity, raw: Identity, syntax: Identity,
+    ) -> io::Result<Option<wosy_syntax::CanonicalCstRoot>> {
+        let Some(file) = self.structure_for(Identity([0; 32]), &source.path, raw, syntax)? else { return Ok(None); };
+        match self.restore(source, &file) {
+            Ok(cst) => Ok(Some(cst)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn remember_local(
+        &self, canonical: &wosy_syntax::CanonicalCstRoot, raw: Identity, syntax: Identity,
+    ) -> io::Result<()> {
+        let mut planner = crate::source_plan::SourcePlan::new(None, Vec::new(), i64::MAX)?;
+        planner.changed_file(self, Identity([0; 32]), raw, syntax, canonical)?;
+        let delta = planner.complete();
+        for file in &delta.edited_files { self.remember_structure(file)?; }
+        Ok(())
+    }
+
+    pub fn publish_parse(
+        &self, state: &mut ClientState, worktree: &str, event: Identity, publication: &impl serde::Serialize,
+    ) -> io::Result<bool> {
+        state.publish_local_tools(worktree, event.0, || self.replace_view("current.json", publication))
+            .map_err(io::Error::other)
+    }
+
+    fn restore(&self, source: wosy_syntax::SourceIdentity, file: &FileRoots) -> io::Result<wosy_syntax::CanonicalCstRoot> {
+        let mut failure = None;
+        let root = wosy_protocol::source::restore_lowered(Identity(file.executable), Some(Identity(file.annotations)), |node| {
+            match self.get(node) {
+                Ok(Some(element)) => Some(element),
+                Ok(None) => { failure.get_or_insert_with(|| io::Error::new(io::ErrorKind::NotFound, "stored CST element unavailable")); None }
+                Err(error) => { failure = Some(error); None }
+            }
+        });
+        if let Some(error) = failure { return Err(error); }
+        let cst = wosy_syntax::CanonicalCstRoot::from_snapshot(wosy_syntax::CanonicalCstSnapshot { source, root: root? });
+        let mut checksum = blake3::Hasher::new();
+        cst.visit_source_tokens(|text| { checksum.update(text.as_bytes()); });
+        if checksum.finalize().as_bytes() != &file.raw_content {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "tooling CST did not recover the original bytes and positions"));
+        }
+        Ok(cst)
     }
 
     fn write_view(&self, root: [u8; 32], event: Identity, files: &[FileRoots]) -> io::Result<()> {
@@ -264,4 +322,32 @@ fn install_receipt(path: &Path, receipt: &impl serde::Serialize) -> io::Result<(
     #[cfg(unix)]
     fs::File::open(directory)?.sync_all()?;
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_exact_typed_comments_without_reparsing_the_saved_source() {
+        let directory = std::env::temp_dir().join(format!("wosy-local-cst-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Remove(PathBuf);
+        impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _remove = Remove(directory.clone());
+        let text = "%%start\n#WHY: UTF-8 ê\nu8 value = 7;\n%%end\n".to_owned();
+        let raw = blake3::hash(text.as_bytes());
+        let source = wosy_syntax::SourceIdentity::new("project".into(), "main".into(), "src/main.w".into(), raw.to_hex().into());
+        let categories = vec![String::from("WHY")];
+        let parsed = wosy_syntax::parse(source.clone(), text, &categories);
+        assert!(parsed.errors.is_empty());
+        let (grammar, lowering) = base_schema();
+        let syntax = syntax_context(grammar, lowering, &categories);
+        let store = CstStore::open(&directory).unwrap();
+        store.remember_local(parsed.canonical_cst(), Identity(*raw.as_bytes()), syntax).unwrap();
+        let retained = store.retained_local(source, Identity(*raw.as_bytes()), syntax).unwrap().unwrap();
+        assert_eq!(retained.typed_annotations(&categories).unwrap(), parsed.comments);
+        assert_eq!(retained.root.text().to_string(), parsed.text);
+    }
 }

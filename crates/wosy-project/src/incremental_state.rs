@@ -340,6 +340,20 @@ impl ClientState {
         Ok(true)
     }
 
+    /// A local Parse may render recovery diagnostics without asking the
+    /// daemon to accept malformed syntax. Serialize its view replacement with
+    /// newer local observations, but do not manufacture a daemon receipt.
+    pub fn publish_local_tools(
+        &mut self, worktree: &str, event: Identity, publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<bool, Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx.query_row(SELECT, params![worktree], read_revision).optional()?;
+        if !current.is_some_and(|revision| revision.event_id() == event) { return Ok(false); }
+        publish()?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// The latest complete observed CST catalog is separate from daemon
     /// acknowledgements, so restart can resume an unacknowledged source edit.
     pub fn observed_files(&self, worktree: &str) -> Result<Vec<FileRoots>, Error> {

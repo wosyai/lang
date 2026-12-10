@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wosy_compiler::{
     analyze_scalar_build, derive_scalar_declarations_from_cst, emit_scalar_build_cli_artifact_llvm,
-    parse_source_with_snapshot, prepare_scalar_project, publication, serialize_publication,
+    parse_source_with_snapshot, prepare_scalar_project, publication, publication_for_validated_cst,
     LlvmPartition, ParseOutput, ResolvedStdlibPolicies, ScalarNamespaceBinding, ScalarPreparationInputs,
     ScalarTargetLayout, StdlibPolicySource,
 };
@@ -163,36 +163,42 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
         .map_err(|error| error.to_string())?
         .to_string_lossy()
         .replace('\\', "/");
-    let revision = blake3::hash(text.as_bytes()).to_hex().to_string();
+    use wosy_cli::cst_store::{base_schema, syntax_context, CstStore};
+    use wosy_project::incremental_state::ClientState;
+    use wosy_protocol::Identity;
+    let raw = blake3::hash(text.as_bytes());
     let source = SourceIdentity::new(
-        root.to_string_lossy().into_owned(),
-        project.package,
-        relative,
-        revision,
+        root.to_string_lossy().into_owned(), project.package, relative, raw.to_hex().to_string(),
     );
-    let (fresh, diagnostics) = parse_source_with_snapshot(source, text, &project.comment_categories);
-    persist_cst(
-        &root,
-        &fresh.result().source,
-        &fresh.snapshot_json_serializable(),
-    )?;
-    let output = ParseOutput {
-        result: fresh.into_result(),
-        diagnostics,
+    let (grammar, lowering) = base_schema();
+    let syntax = syntax_context(grammar, lowering, &project.comment_categories);
+    let mut input = blake3::Hasher::new_derive_key("Wosy local tooling observation v1");
+    input.update(raw.as_bytes());
+    input.update(&syntax.0);
+    input.update(&serde_json::to_vec(&source).map_err(|error| error.to_string())?);
+    let mut state = ClientState::open(&root).map_err(|error| error.to_string())?;
+    let worktree = "tooling:parse";
+    let event = state.begin_cst_observation(worktree, *input.finalize().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let cst = CstStore::open(&root).map_err(|error| error.to_string())?;
+    let kept = cst.retained_local(source.clone(), Identity(*raw.as_bytes()), syntax)
+        .map_err(|error| error.to_string())?;
+    let (view, text) = if let Some(kept) = kept {
+        (publication_for_validated_cst(&kept, &project.comment_categories)
+            .map_err(|error| error.message)?, text)
+    } else {
+        let (fresh, diagnostics) = parse_source_with_snapshot(source.clone(), text, &project.comment_categories);
+        if diagnostics.is_empty() {
+            cst.remember_local(fresh.result().canonical_cst(), Identity(*raw.as_bytes()), syntax)
+                .map_err(|error| error.to_string())?;
+        }
+        let output = ParseOutput { result: fresh.into_result(), diagnostics };
+        (publication(&output), output.result.text)
     };
-    let view = publication(&output);
-    let json = serialize_publication(&view).map_err(|error| error.to_string())?;
-    let output_path = root.join(".wosy/cst/current.json");
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    fs::write(&output_path, format!("{json}\n")).map_err(|error| error.to_string())?;
-    render_diagnostics(
-        &output.result.text,
-        &output.diagnostics,
-        &output.result.source,
-    );
-    Ok(output.diagnostics.is_empty())
+    cst.publish_parse(&mut state, worktree, Identity(event.event_id()), &view)
+        .map_err(|error| error.to_string())?;
+    render_diagnostics(&text, &view.diagnostics, &source);
+    Ok(view.diagnostics.is_empty())
 }
 
 fn artifact_executable_name(windows: bool, backend: &str, output: &str) -> &'static str {
