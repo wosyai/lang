@@ -123,7 +123,14 @@ where
         let mut comptime = Vec::new();
         for fragment in fragments {
             let expected = (fragment.fragment, fragment.specialization, fragment.expected_inputs);
-            let value = execute_comptime(preparation, fragment).await?;
+            let value = match execute_comptime(preparation, fragment).await {
+                Ok(value) => value,
+                // Do not submit a partial batch to Derive. The command
+                // reobserves the project on a fresh authenticated connection.
+                Err(error) if crate::comptime_runner::is_inputs_changed(&error) =>
+                    return Ok(Attempt::Reobserve),
+                Err(error) => return Err(error),
+            };
             if (value.fragment, value.specialization, value.effective_inputs) != expected || value.preparation != preparation {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
             }

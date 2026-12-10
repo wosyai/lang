@@ -17,6 +17,24 @@ use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity, comptime_key::Ef
 // object format. A selected runner receives that same manifest.
 const MODULE_NAME: &str = "evaluator";
 
+#[derive(Debug)]
+struct InputsChanged;
+
+impl std::fmt::Display for InputsChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("effective comptime inputs changed")
+    }
+}
+
+impl std::error::Error for InputsChanged {}
+
+fn inputs_changed() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, InputsChanged) }
+
+pub(crate) fn is_inputs_changed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<InputsChanged>())
+}
+
+
 pub struct SelectedEnvironment<'a> {
     pub root: &'a Path,
     pub builder: &'a BuilderConfig,
@@ -120,7 +138,7 @@ pub fn evaluate(
     }
     let verify_inputs = || -> io::Result<()> {
         if fragment.expected_inputs != effective || &reobserve_inputs()? != selected.effective_inputs {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "effective comptime inputs changed"));
+            return Err(inputs_changed());
         }
         Ok(())
     };
