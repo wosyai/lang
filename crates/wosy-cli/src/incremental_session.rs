@@ -48,6 +48,26 @@ where
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "wire snapshot and local observation disagree"));
     }
+    if projection == Projection::Parse {
+        return match daemon.request(Request::PublishSyntax {
+            base: source.base, revision: wire, lowered: source.deltas,
+        }).await? {
+            Response::Published { snapshot, lease, projection: Projection::Parse, outcome, diagnostics, artifacts }
+                if artifacts.is_empty() =>
+            {
+                acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed)?;
+                Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }))
+            }
+            Response::MissingBase => {
+                if let Some(base) = source.base {
+                    state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+                }
+                Ok(Attempt::ReconcileBase)
+            }
+            Response::Failed { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "daemon returned no syntax publication")),
+        };
+    }
     let prepare_request = Request::Prepare { base: source.base, revision: wire, lowered: source.deltas };
     // A reconnect can lose its transient preparation while the prior
     // acknowledged source remains usable. Repeat the same observation and

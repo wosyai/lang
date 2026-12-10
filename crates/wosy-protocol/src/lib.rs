@@ -113,6 +113,13 @@ pub enum Request {
     Pin { root: Identity, name: String },
     Unpin { name: String },
     ListPins,
+    /// The client has recognized the canonical CST. This does not ask
+    /// for type checks, comptime or a compiler projection.
+    PublishSyntax {
+        base: Option<Identity>,
+        revision: WorkspaceRevision,
+        lowered: Vec<CstDelta>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

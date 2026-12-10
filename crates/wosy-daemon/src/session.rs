@@ -101,6 +101,26 @@ impl<P: CompilerProducers> Session<P> {
             return Err(Error::Invalid("session requires distinct active leases of the authenticated workspace"));
         }
         match request {
+            Request::PublishSyntax { base, revision, lowered } => {
+                let previous = if let Some(base) = base {
+                    let Some((_, selected)) = self.store.read_authorized(
+                        base, self.principal, scope.now_unix_millis,
+                    ).await? else { return Ok(Response::MissingBase); };
+                    Some(selected)
+                } else {
+                    None
+                };
+                let source = crate::source_revision::SourcePublication::prepare(
+                    previous.as_ref(), &revision, &lowered, scope.schema, [],
+                )?;
+                drop(previous);
+                let snapshot = source.publish_for_session(&self.store, scope.result).await?;
+                Ok(Response::Published {
+                    snapshot: snapshot.wire(), lease: wire_lease(scope.result),
+                    projection: Projection::Parse, outcome: Outcome::Accepted,
+                    diagnostics: Vec::new(), artifacts: Vec::new(),
+                })
+            }
             Request::Prepare { base, revision, lowered } => {
                 if self.pending.is_some() {
                     return Err(Error::Invalid("prior preparation has not been consumed"));
@@ -128,6 +148,9 @@ impl<P: CompilerProducers> Session<P> {
                 }
             }
             Request::Derive { preparation, comptime, projection } => {
+                if projection == Projection::Parse {
+                    return Err(Error::Invalid("Parse does not consume Comptime or a typed Prepare"));
+                }
                 let Some(pending) = self.pending.take() else { return Ok(Response::MissingPreparation); };
                 if pending.prepared.snapshot.wire() != preparation {
                     self.pending = Some(pending);
