@@ -2,7 +2,7 @@
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
 use super::cells::ArrayInitial;
-use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue, SelectedCompileParameter};
+use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue, RuntimeResolvedParameterDefault, SelectedCompileParameter};
 use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayIndex, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
@@ -963,7 +963,18 @@ pub(super) enum EvalPurpose {
     SummaryProbe,
     RuntimeObservation,
     SnapshotObservation,
+    StaticParameter,
     ProofConditioned,
+}
+
+impl EvalPurpose {
+    fn observes_snapshot(self) -> bool {
+        matches!(self, Self::SnapshotObservation | Self::StaticParameter)
+    }
+
+    fn erases_analysis_contracts(self) -> bool {
+        matches!(self, Self::RuntimeObservation | Self::StaticParameter)
+    }
 }
 
 pub(super) struct NoDemands;
@@ -972,6 +983,28 @@ impl RegionInputs for NoDemands {
     fn demand(
         &mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds,
     ) -> Option<Vec<RegionInputOutcome>> { None }
+}
+
+/// A default may receive the same already-authenticated compile options
+/// as the target, not an observational proof result or a demanded runtime
+/// input. Ordinary closures and read-only helpers use the shared engine.
+struct StaticParameterInputs<'a>(&'a mut dyn RegionInputs);
+
+impl RegionInputs for StaticParameterInputs<'_> {
+    fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+        -> Option<Vec<RegionInputOutcome>> { None }
+
+    fn compile_parameter(&mut self, site: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+        self.0.compile_parameter(site)
+    }
+
+    fn source_metadata(&mut self, site: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> {
+        self.0.source_metadata(site)
+    }
+
+    fn current_artifact(&mut self, site: PreparedSourceSite<'_>) -> Option<Arc<str>> {
+        self.0.current_artifact(site)
+    }
 }
 
 pub(super) fn ready_inputs(values: &[Value]) -> Arc<[RegionInput]> {
@@ -1162,6 +1195,12 @@ impl Frame {
     }
 }
 
+struct EvaluationSlice {
+    frame: Frame,
+    start: Point,
+    finish: Point,
+}
+
 #[derive(Clone)]
 struct Arrival {
     path: PathCondition,
@@ -1310,6 +1349,7 @@ pub struct ExecutionPartition {
     completions_by_observation: Vec<Option<std::num::NonZeroUsize>>,
     pub contract_failures: Vec<ContractFailure>,
     pub parameter_diagnostics: Vec<crate::Diagnostic>,
+    pub(super) resolved_parameter_defaults: BTreeMap<(Root, usize, Vec<SemanticType>), Option<RuntimeResolvedParameterDefault>>,
     pub(super) declared_artifacts: BTreeMap<(Root, usize), Option<Arc<str>>>,
     pub narrow_discards: Vec<NarrowDiscard>,
     pub deferred_cycles: Vec<DeferredCycle>,
@@ -1451,6 +1491,10 @@ impl ExecutionPartition {
 
     pub fn is_proof_conditioned(&self) -> bool { self.purpose == EvalPurpose::ProofConditioned }
 
+    pub(super) fn parameter_defaults_are_uniform(&self) -> bool {
+        self.resolved_parameter_defaults.values().all(Option::is_some)
+    }
+
     /// When an unfinished operation is in this same nonrecursive root,
     /// its future is contained in the prepared CFG walk from its point.
     /// A pending child may eventually resume an unknown caller site;
@@ -1548,7 +1592,7 @@ impl PreparedExecution<'_> {
         trace.push(TraceStep::TargetEntry { startup: module.clone(), target: target.clone() });
         self.evaluate_core_from_trace(EvalPurpose::Check, &root, returned.path.clone(), Arc::from([]),
             ids, returned.memory.clone(), returned.observations.clone(), resolver,
-            Some(target), None, Arc::from([]), None, trace, None)
+            Some(target), None, Arc::from([]), None, trace, None, None)
     }
 
     /// Continue only from an actual returning row of the selected target
@@ -1599,7 +1643,7 @@ impl PreparedExecution<'_> {
         trace.push(TraceStep::TargetCompletion { producer: producer.entry_root.clone(), policy: target.clone() });
         self.evaluate_core_from_trace(EvalPurpose::Check, &root, returned.path.clone(),
             ready_inputs(&arguments), ids, returned.memory.clone(), returned.observations.clone(), resolver,
-            Some(target), None, Arc::from([]), None, trace, Some(policy.require_ordinal))
+            Some(target), None, Arc::from([]), None, trace, Some(policy.require_ordinal), None)
     }
 
     /// Start an unused ordinary callable with typed arbitrary inputs. Types
@@ -2166,7 +2210,37 @@ impl PreparedExecution<'_> {
         runtime_probe: Option<RuntimeProbe<'_>>,
     ) -> SemanticLookup<ExecutionPartition> {
         self.evaluate_core_from_trace(purpose, root, path, arguments, ids, memory, observations,
-            resolver, explicit_instance, binding_entry, root_captures, runtime_probe, PathTrace::default(), None)
+            resolver, explicit_instance, binding_entry, root_captures, runtime_probe, PathTrace::default(), None, None)
+    }
+
+    fn resolve_compiled_parameter_default(
+        &mut self, root: &Root, default: usize, expected: &SemanticType, path: &PathCondition,
+        memory: &Memory<Value>, observations: PlaceObservations, frame: Frame,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> Option<CompileParameterValue> {
+        let node = Node::Expression(default);
+        let start = Point::Enter(node);
+        let finish = Point::Leave(node);
+        if frame.graph.root() != root || frame.graph.successors(start).is_empty() { return None; }
+        let slice = EvaluationSlice { frame, start, finish };
+        let SemanticLookup::Found(value) = self.evaluate_core_from_trace(
+            EvalPurpose::StaticParameter, root, path.clone(), Arc::from([]), ids,
+            memory.clone(), observations, &mut StaticParameterInputs(resolver), None, None,
+            Arc::from([]), None, PathTrace::default(), None, Some(slice),
+        ) else { return None; };
+        if !value.pending.is_empty() || !value.terminal_paths.is_empty()
+            || !value.observation_effects.is_empty() || !value.parameter_diagnostics.is_empty()
+        { return None; }
+        let mut constant = None;
+        for returned in value.returns {
+            let [output]: [Value; 1] = returned.outputs.try_into().ok()?;
+            let [typed]: [super::ConcreteCompileValue; 1] = self.concrete_compile_tuple(&returned.path,
+                [(expected.clone(), output)])?.try_into().ok()?;
+            let output = CompileParameterValue::from_compile_observation(typed)?;
+            if constant.as_ref().is_some_and(|previous| previous != &output) { return None; }
+            constant = Some(output);
+        }
+        constant
     }
 
     fn evaluate_core_from_trace(
@@ -2179,6 +2253,7 @@ impl PreparedExecution<'_> {
         mut runtime_probe: Option<RuntimeProbe<'_>>,
         trace: PathTrace,
         selected_target_requirement: Option<usize>,
+        slice: Option<EvaluationSlice>,
     ) -> SemanticLookup<ExecutionPartition> {
         if purpose == EvalPurpose::RuntimeObservation && self.is_check_policy_scope() {
             return SemanticLookup::Unavailable;
@@ -2189,7 +2264,7 @@ impl PreparedExecution<'_> {
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
-        let select_root = match (root, binding_entry) {
+        let select_root = if slice.is_some() { None } else { match (root, binding_entry) {
             (_, Some((target, symbol))) if target.root() == *root =>
                 Some((target, Some(SemanticInvocationTarget::Symbol(symbol)))),
             (_, Some(_)) => return SemanticLookup::Unavailable,
@@ -2204,7 +2279,7 @@ impl PreparedExecution<'_> {
             (Root::Callable(template), None) => explicit_instance.cloned().or_else(|| template.instance(vec![]))
                 .map(|instance| (ActivationTarget::from(instance), None)),
             (_, None) => None,
-        };
+        } };
         let mut observations = observations;
         if purpose == EvalPurpose::ParametricRoot {
             observations.layout_scope = Some(ids.next());
@@ -2216,16 +2291,27 @@ impl PreparedExecution<'_> {
                 selector,
                 observations: observations.clone(),
             });
-        let demand_authority = Arc::new(());
-        let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None, Arc::clone(&demand_authority));
-        root_frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
-        root_frame.attach_captures(root_captures);
+        let (root_frame, entry_point, slice_finish) = match slice {
+            Some(mut slice) => {
+                if !Arc::ptr_eq(&graph, &slice.frame.graph) { return SemanticLookup::Unavailable; }
+                slice.frame.returns_to = None;
+                slice.frame.contracts.clear();
+                (slice.frame, slice.start, Some(slice.finish))
+            }
+            None => {
+                let mut frame = Frame::new(Arc::clone(&graph), arguments, None, Arc::new(()));
+                frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
+                frame.attach_captures(root_captures);
+                (frame, graph.entry(), None)
+            }
+        };
+        let demand_authority = Arc::clone(&root_frame.demand_authority);
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root {
             if !initialized.contains(module) { Arc::make_mut(&mut initialized).insert(module.clone()); }
         }
-        let immutable_entry = (purpose == EvalPurpose::SnapshotObservation).then(|| memory.clone());
-        let mut work = CallScheduler::new((graph.entry(), Arrival {
+        let immutable_entry = (purpose.observes_snapshot()).then(|| memory.clone());
+        let mut work = CallScheduler::new((entry_point, Arrival {
             path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays,
             initialized, evidence: observations.evidence, operand_receipts: observations.operand_receipts,
             layout_scope: observations.layout_scope, snapshot_verified: immutable_entry.clone(),
@@ -2235,6 +2321,7 @@ impl PreparedExecution<'_> {
             entry_root: root.clone(),
             root_call,
             returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
+            resolved_parameter_defaults: BTreeMap::new(),
             declared_artifacts: BTreeMap::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
@@ -2521,7 +2608,7 @@ impl PreparedExecution<'_> {
                     break 'step;
                 }
                 if let Point::MaterializeGenerator { occurrence } = point {
-                    if purpose == EvalPurpose::SnapshotObservation {
+                    if purpose.observes_snapshot() {
                         result.observation_effects.push(ObservationEffect {
                             root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
                             kind: ObservationEffectKind::Explicit(CoreOperationId::Alloc),
@@ -2780,7 +2867,7 @@ impl PreparedExecution<'_> {
                     break 'step;
                 }
                 if let Point::MaterializeBinding { block, item } = point {
-                    if purpose == EvalPurpose::SnapshotObservation {
+                    if purpose.observes_snapshot() {
                         result.observation_effects.push(ObservationEffect {
                             root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
                             kind: ObservationEffectKind::Explicit(CoreOperationId::Alloc),
@@ -3082,12 +3169,40 @@ impl PreparedExecution<'_> {
                                         result.parameter_diagnostics.push(diagnostic);
                                     }
                                 }
-                                let SelectedCompileParameter::Constant(value) = selected else { return None; };
+                                let value = match selected {
+                                    SelectedCompileParameter::Constant(value) => value,
+                                    SelectedCompileParameter::EvaluateDefault { occurrence: default }
+                                        if purpose == EvalPurpose::RuntimeObservation =>
+                                    {
+                                        let lexical = frame.clone();
+                                        let type_arguments = substitutions.to_vec();
+                                        let observations = PlaceObservations {
+                                            initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(),
+                                            initialized: state.initialized.clone(), evidence: Arc::clone(&state.evidence),
+                                            operand_receipts: Arc::clone(&state.operand_receipts), layout_scope: state.layout_scope.clone(),
+                                        };
+                                        let value = self.resolve_compiled_parameter_default(root, default, &prepared.expected,
+                                            &state.path, &state.memory, observations, lexical, ids, resolver)?;
+                                        let key = (root.clone(), occurrence, type_arguments.clone());
+                                        let observed = RuntimeResolvedParameterDefault {
+                                            root: root.clone(), occurrence, type_arguments,
+                                            location: prepared.location.clone(), name: prepared.name.clone(),
+                                            expected: prepared.expected.clone(), outcome: value.clone(),
+                                        };
+                                        result.resolved_parameter_defaults.entry(key).and_modify(|previous| {
+                                            if previous.as_ref().is_some_and(|before| before != &observed) {
+                                                *previous = None;
+                                            }
+                                        }).or_insert(Some(observed));
+                                        value
+                                    }
+                                    _ => return None,
+                                };
                                 compile_parameter_value(&prepared.expected, value)
                             })();
                             if let Some(value) = resolved {
                                 let node = Node::Expression(occurrence);
-                                frame.values.insert(node, vec![value]);
+                                state.frames.last_mut().expect("compiled parameter caller").values.insert(node, vec![value]);
                                 work.schedule((Point::Leave(node), state), current_activation.as_ref());
                             } else {
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace,
@@ -3096,7 +3211,7 @@ impl PreparedExecution<'_> {
                             break 'step;
                         }
                         SemanticInvocationTarget::Core(op @ (CoreOperationId::Require | CoreOperationId::Narrow)) => {
-                            if purpose == EvalPurpose::RuntimeObservation {
+                            if purpose.erases_analysis_contracts() {
                                 let node = Node::Expression(occurrence);
                                 frame.values.insert(node, vec![Value::Unit]);
                                 work.schedule((Point::Leave(node), state), current_activation.as_ref());
@@ -3179,7 +3294,7 @@ impl PreparedExecution<'_> {
                                 SelectedCallee::Nominal(target.clone()), SemanticInvocationTarget::Instance(target), outputs,
                             ),
                             Selected::External { symbol, link, inputs, outputs } => {
-                                if purpose == EvalPurpose::SnapshotObservation {
+                                if purpose.observes_snapshot() {
                                     result.observation_effects.push(ObservationEffect {
                                         root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
                                         kind: ObservationEffectKind::External,
@@ -3245,7 +3360,7 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             }
                             Selected::Core { operation: CoreOperationId::Free, .. }
-                                if purpose != EvalPurpose::SnapshotObservation && has_owned_backing(&args, &state.memory) =>
+                                if !purpose.observes_snapshot() && has_owned_backing(&args, &state.memory) =>
                             {
                                 let Some((release, raw, descriptor)) = owned_backing_release(&args, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -3257,7 +3372,7 @@ impl PreparedExecution<'_> {
                                     vec![SemanticType::Primitive(SemanticPrimitive::Unit)])
                             }
                             Selected::Core { operation: CoreOperationId::FreeAll, inputs, .. }
-                                if purpose != EvalPurpose::SnapshotObservation =>
+                                if !purpose.observes_snapshot() =>
                             {
                                 let Some(callee) = self.observed_free_all(&inputs, &args) else {
                                     result.pending.push(PendingExecution {
@@ -3273,7 +3388,7 @@ impl PreparedExecution<'_> {
                                     vec![SemanticType::Primitive(SemanticPrimitive::Unit)])
                             }
                             Selected::Core { operation, ty, inputs, type_arguments } => {
-                                if purpose == EvalPurpose::SnapshotObservation && matches!(operation,
+                                if purpose.observes_snapshot() && matches!(operation,
                                     CoreOperationId::Store | CoreOperationId::Free | CoreOperationId::FreeAll
                                     | CoreOperationId::Alloc | CoreOperationId::Rebind | CoreOperationId::Invalidate
                                     | CoreOperationId::SystemPanic | CoreOperationId::DeclareArtifact)
@@ -3869,7 +3984,9 @@ impl PreparedExecution<'_> {
                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                     break 'step;
                 }
-                if point == graph.completion() {
+                let finish = if state.frames.len() == 1 { slice_finish.unwrap_or_else(|| graph.completion()) }
+                    else { graph.completion() };
+                if point == finish {
                     let Point::Leave(node) = point else { unreachable!("Prepare completion is a leave"); };
                     let mut returned = state.frames.pop().expect("returning frame");
                     let outputs = returned.values.remove(&node).expect("successful block exit has outputs");

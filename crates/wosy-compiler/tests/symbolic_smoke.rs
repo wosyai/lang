@@ -5988,3 +5988,80 @@ fn runtime_artifact_inventory_uses_selected_root_without_check_narrowing() {
         assert!(declarations.iter().all(|row| row.location.source == source));
     }
 }
+
+#[test]
+fn a_missing_compile_parameter_observes_its_default_in_the_actual_lexical_frame() {
+    use wosy_compiler::symbolic::{
+        RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection, observe_runtime_base_artifacts,
+    };
+    struct Configuration(Option<u8>);
+    impl RuntimeArtifactInputs for Configuration {
+        fn compile_parameter(&mut self, site: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            if site.name == "increment" {
+                assert!(self.0.is_none(), "a configured parameter must not read its default's dependencies");
+                return Some(CompileParameterSelection::Absent);
+            }
+            assert_eq!(site.name, "calculation");
+            Some(self.0.map_or(CompileParameterSelection::Absent, |input|
+                CompileParameterSelection::Configured(CompileParameterValue::Scalar(
+                    wosy_compiler::SemanticConstant::Integer(input.into())))))
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        u8 offset = 9;
+        u8 chosen = core.comp_param("calculation", core.add_wrapping<u8>(offset, core.comp_param("increment", 10)));
+        core.declare_artifact(if (chosen == 19) { "Calculated" } else { "Configured" });
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    for (configured, expected) in [(None, "Calculated"), (Some(20), "Configured")] {
+        let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
+            profile: "dev".into(), artifact: "Primary".into() };
+        let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection, &mut Configuration(configured))
+            else { panic!("prepared parameter observation"); };
+        let RuntimeArtifactDiscovery::Complete(declarations) = run.outcome
+            else { panic!("compile default should close"); };
+        let [actual] = declarations.as_slice() else { panic!("selected declaration only"); };
+        assert_eq!(actual.name.as_ref(), expected);
+        if configured.is_some() {
+            assert!(run.parameter_defaults.is_empty(), "the configured path never opens a default");
+        } else {
+            let [default] = run.parameter_defaults.as_slice() else { panic!("exact one default receipt"); };
+            assert_eq!(default.name, "calculation");
+            assert_eq!(default.location.source, source);
+            assert!(matches!(&default.outcome, CompileParameterValue::Scalar(wosy_compiler::SemanticConstant::Integer(n)) if *n == 19.into()));
+        }
+    }
+}
+
+#[test]
+fn a_check_narrow_is_not_a_compile_time_default_input() {
+    struct Missing;
+    impl RegionInputs for Missing {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            Some(CompileParameterSelection::Absent)
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        bool(u8) analyze = fn(input) {
+            core.narrow(input == 7, {.stdout = ""; .stderr = "runtime input is not a configuration"; .code = 1; .files = [];});
+            u8 constrained = core.add_wrapping<u8>(input, 0);
+            u8 selected = core.comp_param("choice", constrained);
+            selected == 7
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    let id = SemanticBodyId { module: (&source).into(), name: "analyze".into() };
+    let SemanticLookup::Found(typed) = prepared.semantic_ordinary_body(&id).result else { panic!("typed analyze"); };
+    let mut interpreter = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = interpreter.partition_symbolic_callable_with_inputs(typed.template_id().unwrap(), &mut Missing)
+        else { panic!("actual abstract caller"); };
+    assert!(!run.pending.is_empty() && run.returns.is_empty(), "Narrow did not supply a compiled literal");
+}

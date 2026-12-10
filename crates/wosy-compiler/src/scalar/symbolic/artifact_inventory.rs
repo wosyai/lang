@@ -4,7 +4,7 @@
 use super::{
     CompileParameterSelection, CompileParameterSite, EvaluationIds, Memory, PathCondition,
     PlaceObservations, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
-    RegionInputs, StaticSourceMetadata,
+    RegionInputs, RuntimeResolvedParameterDefault, StaticSourceMetadata,
 };
 use super::evaluate::EvalPurpose;
 use super::super::{
@@ -43,6 +43,9 @@ pub enum RuntimeArtifactDiscovery {
 pub struct RuntimeArtifactObservation {
     pub selection: RuntimeArtifactSelection,
     pub outcome: RuntimeArtifactDiscovery,
+    /// Usable for emission only when the overall observation is Complete.
+    /// Distinct concrete specializations retain their actual type arguments.
+    pub parameter_defaults: Vec<RuntimeResolvedParameterDefault>,
     pub reads: SemanticReads,
 }
 
@@ -100,7 +103,9 @@ pub fn observe_runtime_base_artifacts(
         RuntimeArtifactDiscovery::InvalidConfiguration(std::mem::take(&mut execution.parameter_diagnostics))
     } else if let Some(((root, occurrence), _)) = execution.declared_artifacts.iter().find(|(_, name)| name.is_none()) {
         RuntimeArtifactDiscovery::NonUniform { root: root.clone(), occurrence: *occurrence }
-    } else if !execution.pending.is_empty() || (execution.returns.is_empty() && execution.terminal_paths.is_empty()) {
+    } else if !execution.pending.is_empty() || !execution.parameter_defaults_are_uniform()
+        || (execution.returns.is_empty() && execution.terminal_paths.is_empty())
+    {
         RuntimeArtifactDiscovery::Open
     } else {
         let declarations = execution.declared_artifacts.into_iter().map(|((root, occurrence), name)| {
@@ -112,5 +117,8 @@ pub fn observe_runtime_base_artifacts(
             None => RuntimeArtifactDiscovery::Open,
         }
     };
-    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, reads: evaluator.take_reads() })
+        let parameter_defaults = if matches!(outcome, RuntimeArtifactDiscovery::Complete(_)) {
+        execution.resolved_parameter_defaults.into_values().flatten().collect()
+    } else { Vec::new() };
+    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults, reads: evaluator.take_reads() })
 }

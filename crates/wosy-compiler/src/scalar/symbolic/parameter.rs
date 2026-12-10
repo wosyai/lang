@@ -24,6 +24,20 @@ pub struct PreparedCompileParameter {
     snapshot: std::sync::Arc<()>,
 }
 
+/// One literal selected by executing the actual default expression on
+/// a closed lexical snapshot. Occurrences are live Prepare addresses;
+/// translation to a durable source anchor belongs to the consumer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeResolvedParameterDefault {
+    pub root: Root,
+    pub occurrence: usize,
+    pub type_arguments: Vec<SemanticType>,
+    pub location: wosy_syntax::SourceSpan,
+    pub outcome: CompileParameterValue,
+    pub name: String,
+    pub expected: SemanticType,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum SelectedCompileParameter {
     Constant(CompileParameterValue),
@@ -151,6 +165,16 @@ pub enum CompileParameterValue {
 }
 
 impl CompileParameterValue {
+    pub(super) fn from_compile_observation(value: super::ConcreteCompileValue) -> Option<Self> {
+        use super::ConcreteCompileLiteral;
+        Some(match value.value {
+            ConcreteCompileLiteral::Scalar(value) => Self::Scalar(value),
+            ConcreteCompileLiteral::Array(values) => Self::Array(values.into_iter()
+                .map(Self::from_compile_observation).collect::<Option<Vec<_>>>()?),
+            _ => return None,
+        })
+    }
+
     /// Interpret a text override in the requested language type using the
     /// same finite number parser as authored Wosy expressions. No coercion
     /// from an invalid override into an absent configuration is allowed.

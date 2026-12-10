@@ -41,7 +41,7 @@ mod evaluate;
 pub use evaluate::{RuntimeCorridorEvidence, RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, OpaqueCallable, OpaqueCheckedReference, ObservationEffect, ObservationEffectKind, ObservedCall, ObservedCallSite, PendingExecution, PlaceObservation, PlaceObservations, PreparedSourceSite, StaticSourceMetadata, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, RegionObservedOperand, RegionOperandObservation, RegionMatchObservation, ReturnFacts, ReturnRefinement, RootCall, ReboundArray, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod parameter;
-pub use parameter::{CompileParameterInput, CompileParameterSelection, CompileParameterSite, CompileParameterValue, PreparedCompileParameter, SelectedCompileParameter};
+pub use parameter::{CompileParameterInput, CompileParameterSelection, CompileParameterSite, CompileParameterValue, PreparedCompileParameter, SelectedCompileParameter, RuntimeResolvedParameterDefault};
 
 mod scalar_order;
 mod integer_float;
