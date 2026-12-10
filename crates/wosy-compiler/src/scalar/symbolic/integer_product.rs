@@ -7,26 +7,23 @@ use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
 #[derive(Debug)]
 pub struct IntegerProduct {
     factors: [Value; 2],
+    square: bool,
 }
 
 impl IntegerProduct {
     pub(super) fn without_wrap(path: &PathCondition, ty: &IntegerType, left: &Value, right: &Value)
         -> Option<Arc<Self>>
     {
-        let bounds = multiply(super::pure::integer_bounds(path, left)?,
-            super::pure::integer_bounds(path, right)?)?;
+        let square = same_factor(path, left, right);
+        let lhs = super::pure::integer_bounds(path, left)?;
+        let bounds = if square { squared(lhs) } else { multiply(lhs, super::pure::integer_bounds(path, right)?) }?;
         if bounds.low.as_ref()? < ty.low() || bounds.high.as_ref()? > ty.high() { return None; }
-        Some(Arc::new(Self { factors: [left.clone(), right.clone()] }))
+        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square }))
     }
 
     pub(super) fn same_product(&self, path: &PathCondition, other: &Self) -> bool {
         if std::ptr::eq(self, other) { return true; }
-        let same_factor = |left: &Value, right: &Value| match (left, right) {
-            (Value::IntegerProduct(a), Value::IntegerProduct(b)) => Arc::ptr_eq(a, b),
-            (Value::IntegerProduct(_), _) | (_, Value::IntegerProduct(_)) => false,
-            (a, b) => super::pure::integer_comparison(path, a, b, super::Relation::Eq)
-                .is_some_and(|test| path.fact(&test) == super::ConditionFact::AlwaysTrue),
-        };
+        let same_factor = |left: &Value, right: &Value| same_factor(path, left, right);
         (same_factor(&self.factors[0], &other.factors[0]) && same_factor(&self.factors[1], &other.factors[1]))
             || (same_factor(&self.factors[0], &other.factors[1]) && same_factor(&self.factors[1], &other.factors[0]))
     }
@@ -82,8 +79,9 @@ impl IntegerProduct {
 
     pub(super) fn bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
         if !self.factors.iter().any(|factor| matches!(factor, Value::IntegerProduct(_))) {
-            return multiply(super::pure::integer_bounds(path, &self.factors[0])?,
-                super::pure::integer_bounds(path, &self.factors[1])?);
+            let lhs = super::pure::integer_bounds(path, &self.factors[0])?;
+            return if self.square { squared(lhs) }
+                else { multiply(lhs, super::pure::integer_bounds(path, &self.factors[1])?) };
         }
         // Observe each shared subexpression once. Deep products do not
         // require a host-recursive walk or recursively repeat DAG work.
@@ -97,11 +95,13 @@ impl IntegerProduct {
                     Value::IntegerProduct(child) => observed.get(&Arc::as_ptr(child)).cloned(),
                     value => super::pure::integer_bounds(path, value),
                 };
-                let result = multiply(bounds(&product.factors[0])?, bounds(&product.factors[1])?)?;
+                let lhs = bounds(&product.factors[0])?;
+                let result = if product.square { squared(lhs) }
+                    else { multiply(lhs, bounds(&product.factors[1])?) }?;
                 observed.insert(key, result);
             } else {
                 work.push((product, true));
-                for value in &product.factors {
+                for value in &product.factors[..if product.square { 1 } else { 2 }] {
                     if let Value::IntegerProduct(child) = value {
                         work.push((child.as_ref(), false));
                     }
@@ -110,6 +110,23 @@ impl IntegerProduct {
         }
         observed.remove(&std::ptr::from_ref(self))
     }
+}
+
+fn same_factor(path: &PathCondition, left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::IntegerProduct(a), Value::IntegerProduct(b)) => Arc::ptr_eq(a, b),
+        (Value::IntegerProduct(_), _) | (_, Value::IntegerProduct(_)) => false,
+        (a, b) => super::pure::integer_comparison(path, a, b, Relation::Eq)
+            .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue),
+    }
+}
+
+fn squared(bound: IntegerBounds) -> Option<IntegerBounds> {
+    let (a, b) = (bound.low?, bound.high?);
+    let (a_squared, b_squared) = (&a * &a, &b * &b);
+    let low = if a <= BigInt::ZERO && b >= BigInt::ZERO { BigInt::ZERO }
+        else { a_squared.clone().min(b_squared.clone()) };
+    Some(IntegerBounds { low: Some(low), high: Some(a_squared.max(b_squared)) })
 }
 
 fn multiply(left: IntegerBounds, right: IntegerBounds) -> Option<IntegerBounds> {
