@@ -175,8 +175,9 @@ impl<'p> ProjectedDiscardFixture<'p> {
         let (body, analysis, caller_context, selected) = projected_call_fixture(
             prepared, producer, caller, output,
         )?;
-        let discard = analysis.projected_discard_emission_plan(&caller_context, selected, output, &body.abi)
-            .map_err(|why| format!("{why:?}"))?;
+        let ProjectedInvocationUse::Discard(discard) = analysis.projected_invocation_use(
+            &caller_context, selected, output, &body.abi,
+        ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a discarded owning group".into()); };
         Ok(Self { body, discard })
     }
 
@@ -186,8 +187,9 @@ impl<'p> ProjectedDiscardFixture<'p> {
         let source = &prepared.project().modules.get(module).ok_or("missing prepared startup module")?.source;
         let scope = super::SemanticExecutionAddress::ModuleInitialization(source.into());
         let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, producer, scope, output)?;
-        let discard = analysis.projected_discard_emission_plan(&caller, selected, output, &body.abi)
-            .map_err(|why| format!("{why:?}"))?;
+        let ProjectedInvocationUse::Discard(discard) = analysis.projected_invocation_use(
+            &caller, selected, output, &body.abi,
+        ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a discarded startup group".into()); };
         Ok(Self { body, discard })
     }
 
@@ -206,8 +208,9 @@ impl<'p> ProjectedRetainedFixture<'p> {
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
     ) -> Result<Self, String> {
         let (body, analysis, caller_context, selected) = projected_call_fixture(prepared, producer, caller, output)?;
-        let retained = analysis.projected_retained_emission_plan(&caller_context, selected, output, &body.abi)
-            .map_err(|why| format!("{why:?}"))?;
+        let ProjectedInvocationUse::Retain(retained) = analysis.projected_invocation_use(
+            &caller_context, selected, output, &body.abi,
+        ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a retained owning group".into()); };
         Ok(Self { body, retained })
     }
 
@@ -226,8 +229,9 @@ impl<'p> ProjectedRelayFixture<'p> {
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
     ) -> Result<Self, String> {
         let (body, analysis, caller_context, selected) = projected_call_fixture(prepared, producer, caller, output)?;
-        let relay = analysis.projected_direct_relay(&caller_context, selected, output, &body.abi)
-            .map_err(|why| format!("{why:?}"))?;
+        let ProjectedInvocationUse::Relay(relay) = analysis.projected_invocation_use(
+            &caller_context, selected, output, &body.abi,
+        ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a returned owning group".into()); };
         Ok(Self { body, relay })
     }
 
@@ -575,6 +579,12 @@ impl InvocationEmission<'_, ProjectedInvocationResult<ReturnedReferenceBoundary>
     pub(super) fn retained_receivers(&self) -> ProjectedRetainedReceivers<'_> {
         ProjectedRetainedReceivers { prepared: self.prepared, caller: &self.caller, use_site: &self.effects }
     }
+}
+
+pub(super) enum ProjectedInvocationUse<'p> {
+    Discard(InvocationEmission<'p, ProjectedInvocationResult<DiscardedReferenceBoundary>>),
+    Retain(InvocationEmission<'p, ProjectedInvocationResult<ReturnedReferenceBoundary>>),
+    Relay(InvocationEmission<'p, ProjectedRelay>),
 }
 
 /// Exact checked outputs forwarded as a unit from an already materialized
@@ -1055,6 +1065,52 @@ impl<'p> OwnershipDerivation<'p> {
             }));
         }
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects })
+    }
+
+    /// Classify the real checked-output consumers once for the entire
+    /// physical group. An open or mixed route is not a different kind of
+    /// successful transfer and is not tried against a legacy convention.
+    pub(super) fn projected_invocation_use(
+        &self, caller: &Context, selection: SemanticFlowPoint, output: usize, abi: &OwnerResultAbi<'_>,
+    ) -> Result<ProjectedInvocationUse<'p>, OpenArgumentHandoff> {
+        use super::ownership_transport::TransferTarget;
+        use OpenArgumentHandoff as Open;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
+            else { return Err(Open::OpaqueCall); };
+        let mut selected = observed.reachable_calls.iter().filter_map(|&index| {
+            let call = &local.calls[index].invocation;
+            (call.selection == selection).then_some((index, call))
+        });
+        let (index, call) = selected.next().ok_or(Open::OpaqueCall)?;
+        if selected.next().is_some() { return Err(Open::OpaqueCall); }
+        let callee = self.unique_observed_callee(caller, index)?;
+        let (owner, _) = abi.bind_projected_call(self.prepared, &callee, output).map_err(Open::Callee)?;
+        let body = abi.bind(self.prepared, &callee).map_err(Open::Callee)?;
+        let group = &body.get(&owner).ok_or(Open::OpaqueCall)?.returned_alias_outputs;
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution
+            else { return Err(Open::OpaqueCall); };
+        let mut retained = None;
+        let mut returned = 0;
+        for &lane in group {
+            let mut uses = local.transfers.iter().filter(|row| row.producer == producer && row.projection == lane);
+            let use_site = uses.next().ok_or(Open::OpaqueCall)?;
+            if uses.next().is_some() { return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition)); }
+            match use_site.target {
+                TransferTarget::DiscardedOutput { .. } => {}
+                TransferTarget::Binding(_) => { retained.get_or_insert(lane); }
+                TransferTarget::Published { .. } => returned += 1,
+                _ => return Err(Open::Caller(OpenReleaseSchedule::Route(PendingRoute::UnresolvedTransport))),
+            }
+        }
+        if returned == group.len() {
+            self.projected_direct_relay(caller, selection, owner, abi).map(ProjectedInvocationUse::Relay)
+        } else if returned != 0 {
+            Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition))
+        } else if let Some(retained) = retained {
+            self.projected_retained_emission_plan(caller, selection, retained, abi).map(ProjectedInvocationUse::Retain)
+        } else {
+            self.projected_discard_emission_plan(caller, selection, owner, abi).map(ProjectedInvocationUse::Discard)
+        }
     }
 
     pub(super) fn projected_discard_emission_plan(
