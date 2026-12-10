@@ -78,6 +78,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) incoming_loans: Vec<IncomingLoan>,
     pub(super) call_loans: Vec<CallLoan>,
+    pub(super) index_ports: Vec<(usize, Loan)>,
     pub(super) calls: Vec<DeferredInvocation>,
     pub(super) projected_call_outputs: Vec<super::ownership_subplaces::ProjectedOutput>,
     pub(super) projected_formal_inputs: Vec<super::ownership_subplaces::ProjectedInput>,
@@ -92,6 +93,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) qualified_fields: Vec<QualifiedFieldSite>,
     pub(super) value_sources: Vec<ValueTransport>,
     pub(super) value_joins: Vec<super::ownership_subplaces::ValueJoin>,
+    pub(super) dynamic_references: Vec<super::ownership_subplaces::DynamicDemand>,
     pub(super) descriptor_subplaces: super::ownership_subplaces::DescriptorSubplaces,
     pub(super) transfers: Vec<TransferUse>,
     pub(super) closures: Vec<ClosureConnection>,
@@ -476,6 +478,7 @@ pub(super) fn lower_origins_with_demand(
     }
     lower.unresolved.extend(subplaces.missing);
     let descriptor_subplaces = subplaces.descriptors;
+    let dynamic_references = subplaces.dynamic_references;
     let projected_call_outputs = subplaces.call_outputs;
     for port in &projected_call_outputs {
         let at = calls[port.invocation].invocation.execution;
@@ -486,11 +489,22 @@ pub(super) fn lower_origins_with_demand(
         call_loans.push(CallLoan { loan, output: port.output, invocation: port.invocation,
             projection: Some(port.suffix.clone()) });
     }
+    let mut index_ports = Vec::new();
+    for demand in &dynamic_references {
+        let key = OriginKey::Value { occurrence: demand.occurrence, output: 0 };
+        let origin = lower.origin(key.clone());
+        // This is an abstract unknown incoming value, not an empty
+        // reference or a successful local borrow at the selected path.
+        lower.assignment(demand.at, key, Vec::new())?;
+        let loan = Loan(sites.len() + call_loans.len() + index_ports.len());
+        lower.effects.entry(demand.at).or_default().issues.push(Issuance { origin, loan });
+        index_ports.push((demand.occurrence, loan));
+    }
     let projected_formal_inputs = subplaces.formal_inputs;
     let mut incoming_loans = BTreeMap::new();
     for port in &projected_formal_inputs {
         let origin = lower.origin(port.origin.clone());
-        let loan = Loan(sites.len() + call_loans.len() + incoming_loans.len());
+        let loan = Loan(sites.len() + call_loans.len() + index_ports.len() + incoming_loans.len());
         incoming_loans.insert(origin, IncomingLoan { loan, origin,
             source: IncomingSource::ProjectedParameter(port.clone()) });
     }
@@ -502,6 +516,7 @@ pub(super) fn lower_origins_with_demand(
             continue;
         }
         let destination = OriginKey::Value { occurrence: ordinal, output: 0 };
+        if dynamic_references.iter().any(|row| row.occurrence == ordinal) { continue; }
         if let Some(source) = subplaces.reads.get(&ordinal) {
             let source = lower.origin(source.clone());
             lower.uses.insert((point, source));
@@ -545,7 +560,7 @@ pub(super) fn lower_origins_with_demand(
                             _ => None,
                         };
                         if let Some(provenance) = external {
-                            let loan = Loan(sites.len() + call_loans.len() + incoming_loans.len());
+                            let loan = Loan(sites.len() + call_loans.len() + index_ports.len() + incoming_loans.len());
                             incoming_loans.insert(source, IncomingLoan { loan, origin: source, source: provenance });
                         }
                     }
@@ -634,7 +649,7 @@ pub(super) fn lower_origins_with_demand(
             _ => continue,
         };
         let origin = lower.origin(OriginKey::Slot(cell.storage.clone()));
-        let loan = Loan(sites.len() + call_loans.len() + incoming_loans.len());
+        let loan = Loan(sites.len() + call_loans.len() + index_ports.len() + incoming_loans.len());
         incoming_loans.entry(origin).or_insert(IncomingLoan { loan, origin, source });
     }
 
@@ -724,10 +739,10 @@ pub(super) fn lower_origins_with_demand(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     let points_at_terminal = points.get(&SemanticFlowPoint::Terminal).copied();
     Ok(LocalOriginFacts {
-        root: root.clone(), context, graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, calls,
+        root: root.clone(), context, graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, descriptor_subplaces, transfers: transports, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, dynamic_references, descriptor_subplaces, transfers: transports, closures,
     })
 }
 

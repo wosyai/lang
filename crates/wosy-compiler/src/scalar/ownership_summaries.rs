@@ -163,7 +163,7 @@ pub(super) fn summarize_calls(
     let mut base = BTreeMap::new();
     for (body, (facts, _)) in bodies {
         base.insert(body.clone(), size);
-        size += facts.sites.len() + facts.incoming_loans.len() + facts.call_loans.len();
+        size += facts.sites.len() + facts.incoming_loans.len() + facts.call_loans.len() + facts.index_ports.len();
     }
     let mut state = SummaryWorklist::new(size);
     let mut outputs = BTreeMap::<Output, Vec<Port>>::new();
@@ -173,6 +173,9 @@ pub(super) fn summarize_calls(
         let start = base[body];
         for site in &facts.sites {
             state.add(start + site.loan.0, SummarySource::LocalBorrow(site.loan));
+        }
+        for &(_, loan) in &facts.index_ports {
+            state.add(start + loan.0, SummarySource::PendingInvocation(loan));
         }
         for port in &facts.incoming_loans {
             let source = match port.source {

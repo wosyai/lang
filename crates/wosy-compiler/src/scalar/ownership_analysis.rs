@@ -46,6 +46,7 @@ pub(super) enum OriginPort {
     Formal { position: usize, path: Vec<super::ownership_subplaces::Segment> },
     Capture(SemanticCaptureFact),
     Module(SemanticStorageFact),
+    DynamicSubplace { read_at: SemanticFlowPoint, indices: Vec<SemanticNode> },
     InvocationOutput { selected: SemanticFlowPoint, executed: SemanticFlowPoint,
         position: usize, path: Vec<super::ownership_subplaces::Segment> },
 }
@@ -204,7 +205,9 @@ impl LocalOriginFacts {
                 position: port.output, path: port.projection.clone().unwrap_or_default(),
             })
         });
-        local.chain(input).chain(invoked).collect()
+        let dynamic = self.dynamic_references.iter().zip(&self.index_ports).map(|(demand, &(_, loan))|
+            (loan, OriginPort::DynamicSubplace { read_at: demand.at, indices: demand.indices.clone() }));
+        local.chain(input).chain(invoked).chain(dynamic).collect()
     }
 }
 

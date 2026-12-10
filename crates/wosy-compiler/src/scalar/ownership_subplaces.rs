@@ -143,6 +143,17 @@ pub(super) struct DescriptorSubplaces {
     pub(super) unresolved: Vec<OriginKey>,
 }
 
+/// Typed demand that cannot be reduced to a constant index. Keep its
+/// original evaluator and prepared path available for the point-sensitive
+/// refinement instead of confusing it with an absent reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DynamicDemand {
+    pub(super) at: SemanticFlowPoint,
+    pub(super) occurrence: usize,
+    pub(super) place: PreparedPlace,
+    pub(super) indices: Vec<SemanticNode>,
+}
+
 pub(super) struct SubplacePlan {
     pub(super) reads: BTreeMap<usize, OriginKey>,
     pub(super) transfers: Vec<(Timing, OriginKey, OriginKey)>,
@@ -150,6 +161,7 @@ pub(super) struct SubplacePlan {
     pub(super) call_outputs: Vec<ProjectedOutput>,
     pub(super) formal_inputs: Vec<ProjectedInput>,
     pub(super) descriptors: DescriptorSubplaces,
+    pub(super) dynamic_references: Vec<DynamicDemand>,
 }
 
 /// A neutral prepared edge forwards one returned value into an enclosing
@@ -221,14 +233,30 @@ pub(super) fn plan(
     coordinates: &HashMap<SemanticFlowPoint, Point>,
     external_demand: impl IntoIterator<Item = Path>,
 ) -> Result<SubplacePlan, LoweringError> {
-    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new(), descriptors: DescriptorSubplaces::default() };
+    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new(), descriptors: DescriptorSubplaces::default(), dynamic_references: Vec::new() };
     let mut demand = external_demand.into_iter().collect::<VecDeque<_>>();
     let mut descriptor_demand = VecDeque::new();
     let mut rules = Rules::new();
     for value in &accesses.value_sources {
-        let Some(source) = source_path(&value.source) else { continue; };
         let mut ty = value.ty.clone();
         context.instantiate(&mut ty)?;
+        let Some(source) = source_path(&value.source) else {
+            if let ValueSource::Place(place) = &value.source {
+                if matches!(ty, SemanticType::CheckedReference { .. }) {
+                    let indices = place.steps.iter().filter_map(|step| match step {
+                        PlaceStep::Index { operand, constant: None, .. } => Some(*operand),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    if !indices.is_empty() {
+                        plan.dynamic_references.push(DynamicDemand {
+                            at: value.point, occurrence: value.occurrence,
+                            place: place.clone(), indices,
+                        });
+                    }
+                }
+            }
+            continue;
+        };
         if !source.segments.is_empty() && matches!(ty, SemanticType::CheckedReference { .. }) {
             plan.reads.insert(value.occurrence, source.origin());
             demand.push_back(source.clone());

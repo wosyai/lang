@@ -133,7 +133,7 @@ fn loan_mutability(facts: &LocalOriginFacts, loan: Loan) -> Option<ScalarReferen
         }
         facts.calls[result.invocation].invocation.call.signature.outputs.get(result.output)?
     } else {
-        let input = facts.incoming_loans.get(offset - facts.call_loans.len())?;
+        let input = facts.incoming_loans.get(offset.checked_sub(facts.call_loans.len() + facts.index_ports.len())?)?;
         match &input.source {
             IncomingSource::Parameter { ty, .. } | IncomingSource::Module { ty, .. } => ty,
             IncomingSource::Capture(capture) => &capture.ty,
