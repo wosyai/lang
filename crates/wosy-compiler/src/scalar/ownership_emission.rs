@@ -25,20 +25,38 @@ pub(super) struct LocalStoragePlan {
 /// between independent resources is not re-derived by this projection.
 pub(super) struct LocalEmissionPlan<'p> {
     prepared: &'p PreparedScalarProject,
-    pub(super) context: Context,
-    pub(super) storage: Vec<LocalStoragePlan>,
+    context: Context,
+    storage: Vec<LocalStoragePlan>,
     releases: HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<AnchoredRelease>>,
 }
 
-impl LocalEmissionPlan<'_> {
+pub(super) struct BoundLocalEmission<'a, 'p> {
+    plan: &'a LocalEmissionPlan<'p>,
+}
+
+impl<'p> LocalEmissionPlan<'p> {
     /// Never consume a structurally similar point from a different
     /// Prepare snapshot. Cross-revision reuse needs real re-anchoring.
-    pub(super) fn belongs_to(&self, prepared: &PreparedScalarProject, context: &Context) -> bool {
-        std::ptr::eq(self.prepared, prepared) && &self.context == context
+    pub(super) fn bind<'a>(
+        &'a self,
+        prepared: &'p PreparedScalarProject,
+        context: &Context,
+    ) -> Result<BoundLocalEmission<'a, 'p>, OpenReleaseSchedule> {
+        if std::ptr::eq(self.prepared, prepared) && &self.context == context {
+            Ok(BoundLocalEmission { plan: self })
+        } else {
+            Err(OpenReleaseSchedule::MissingAnchor)
+        }
+    }
+}
+
+impl BoundLocalEmission<'_, '_> {
+    pub(super) fn storage(&self) -> &[LocalStoragePlan] {
+        &self.plan.storage
     }
 
     pub(super) fn releases_on(&self, edge: SemanticFlowEdge) -> impl Iterator<Item = &AnchoredRelease> {
-        self.releases.get(&(edge.from, edge.to)).into_iter().flatten()
+        self.plan.releases.get(&(edge.from, edge.to)).into_iter().flatten()
             .filter(move |row| row.edge == edge)
     }
 }

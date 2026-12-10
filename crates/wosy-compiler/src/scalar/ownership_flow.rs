@@ -1351,7 +1351,8 @@ mod tests {
         let result = result.local_emission_plan(&context, &[LocalStoragePlan {
             receiver: receiver.clone(), placement: LocalPlacement::Value,
         }]).expect("plain scalar is proved value-only");
-        let [stored] = result.storage.as_slice() else { panic!("expected exactly one placement"); };
+        let result = result.bind(&prepared, &context).expect("bound to exact Prepare snapshot");
+        let [stored] = result.storage() else { panic!("expected exactly one placement"); };
         assert_eq!(&stored.receiver, receiver);
         assert!(matches!(stored.receiver, ResourcePort::Binding { .. }));
         for (index, edge) in local.graph.edges.iter().enumerate() {
