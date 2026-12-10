@@ -731,6 +731,64 @@ mod tests {
 
     #[cfg(feature = "compiler-kernel")]
     #[test]
+    fn one_current_watch_report_admits_two_specializations_but_not_wrong_policy() {
+        use crate::{prepare::PreparationRequest, project_route::CommandPlan};
+        use wosy_project::compilation_selection::Selection;
+        use wosy_protocol::{CommandTarget, Projection, WorkspaceRevision,
+            comptime_key::{WatchIdentities, WatchReport}};
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let temp = Temp(std::env::temp_dir().join(format!("wosy-comptime-round-{}", std::process::id())));
+        std::fs::create_dir_all(temp.0.join("tests")).unwrap();
+        std::fs::write(temp.0.join("tests/smoke.w"), b"%%start\n%%end").unwrap();
+        std::fs::write(temp.0.join("table.bin"), b"known bytes").unwrap();
+        let manifest = format!("{}\ncomptime_builder = 'llvm_wasm'\ncomptime_runner = 'wasmtime'\nbuild_permissions = []\nbuild_mounts = []\n[limits]\nmax_lowered_statements_per_file = 10000\n[comptime.table]\nwatch = ['table.bin']\n",
+            include_str!("../../../stdlib/wosy.toml"));
+        std::fs::write(temp.0.join("wosy.toml"), manifest).unwrap();
+        let selection = Selection::load(&temp.0, None, None, &BTreeMap::new()).unwrap();
+        let package = Identity(selection.local_package);
+        let fill = Identity([6; 32]);
+        let plan = CommandPlan::load(&temp.0, &PreparationRequest {
+            projection: Projection::Build, base: None, deltas: vec![],
+            revision: WorkspaceRevision {
+                event: fill, previous_observation: None, executable_inputs: fill, git: None,
+                project_config: Identity(selection.project_configuration),
+                dependencies: Identity(selection.dependency_inputs), grammar: fill, lowering: fill,
+                profile: Identity(selection.profile_inputs),
+                target: Some(CommandTarget { target: selection.target.clone(), profile: selection.profile.clone(),
+                    dependency_check: None }),
+                parameter_overrides: BTreeMap::new(),
+            },
+        }).unwrap();
+        let authored = AuthoredFragment { package, identifier: "table".into(),
+            source: wosy_syntax::SourceIdentity::new("project".into(), selection.project.package.clone(),
+                "tests/smoke.w".into(), "r1".into()),
+            birth: crate::graph::RevisionEvent::from_producer_event([1; 32]),
+            selector: vec![1], span: wosy_syntax::ByteSpan::new(3, 6),
+        };
+        let anchor = FragmentAnchor { node: Node::new(NodeKind::ComptimeSource,
+            serde_json::to_vec(&authored).unwrap(), vec![]).unwrap(), authored };
+        let selected = selection.comptime_watches(None, "table").unwrap();
+        let declaration = wosy_protocol::ComptimeDeclaration { package, identifier: "table".into(), dependency_binding: None };
+        let observed = selected.observe().unwrap();
+        let report = WatchReport {
+            observed_rules: WatchIdentities::rule_identity(&declaration, package,
+                &selected.rules().owner, &selected.rules().consumer).unwrap(),
+            declaration: declaration.clone(), owner_files: observed.owner, consumer_files: observed.consumer,
+        };
+        let evidence = plan.admit_comptime_watch_round([&anchor, &anchor], vec![report.clone()]).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert!(evidence[&declaration].files.contains_key("owner/table.bin"));
+        assert!(plan.admit_comptime_watch_round([&anchor], vec![]).is_err());
+        assert!(plan.admit_comptime_watch_round([&anchor], vec![report.clone(), report.clone()]).is_err());
+        let incorrect = WatchReport { observed_rules: fill, ..report };
+        assert!(matches!(plan.admit_comptime_watch_round([&anchor], vec![incorrect]), Err(Error::ObservationChanged)));
+    }
+
+    #[cfg(feature = "compiler-kernel")]
+    #[test]
     fn emitted_ir_wire_bytes_belong_to_the_exact_schema_and_source_binding() {
         let source = wosy_syntax::SourceIdentity::new("repo".into(), "sample".into(), "fixture.w".into(), "r1".into());
         let parsed = wosy_syntax::parse(source.clone(),
