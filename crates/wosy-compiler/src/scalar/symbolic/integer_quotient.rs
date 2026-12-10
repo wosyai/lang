@@ -3,11 +3,11 @@
 //! coordinate, not sampled quotient values or a new free variable.
 
 use num_bigint::BigInt;
-use super::{Condition, ConditionFact, Difference, IntegerBounds, PathCondition, Relation, Value};
+use super::{Condition, ConditionFact, Difference, IntegerBounds, PathCondition, Relation, ScaledInteger, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct IntegerQuotient {
-    numerator: Difference,
+    numerator: ScaledInteger,
     divisor: BigInt,
     step: BigInt,
     offset: BigInt,
@@ -19,16 +19,39 @@ enum QuotientRounding { Trunc, Floor, Ceil }
 
 impl IntegerQuotient {
     pub(super) fn new(numerator: Difference, divisor: BigInt) -> Option<Self> {
-        let (numerator, divisor) = if divisor < BigInt::ZERO { (numerator.negate(), -divisor) }
-            else { (numerator, divisor) };
-        (divisor > BigInt::from(1_u8)).then_some(Self { numerator, divisor, step: BigInt::from(1), offset: BigInt::ZERO, rounding: QuotientRounding::Trunc })
+        Self::from_affine(&Self::unscaled(numerator), divisor)
+    }
+
+    pub(super) fn from_affine(numerator: &ScaledInteger, divisor: BigInt) -> Option<Self> {
+        let (numerator, divisor) = if divisor < BigInt::ZERO { (numerator.negated(), -divisor) }
+            else { (numerator.clone(), divisor) };
+        Self::from_positive_divisor(numerator, divisor, QuotientRounding::Trunc)
+    }
+
+    fn unscaled(term: Difference) -> ScaledInteger {
+        ScaledInteger { term, scale: BigInt::from(1), bias: BigInt::ZERO }
+    }
+
+    fn from_positive_divisor(
+        mut numerator: ScaledInteger, divisor: BigInt, rounding: QuotientRounding,
+    ) -> Option<Self> {
+        if numerator.scale < BigInt::ZERO {
+            numerator.scale = -numerator.scale;
+            numerator.term = numerator.term.negate();
+        }
+        // A dense base coordinate advances the quotient by at most one.
+        // Images of steeper affine ratios need a separate representation
+        // before they can participate in an exact interval witness.
+        if divisor <= BigInt::from(1) || numerator.scale <= BigInt::ZERO || numerator.scale > divisor {
+            return None;
+        }
+        Some(Self { numerator, divisor, step: BigInt::from(1), offset: BigInt::ZERO, rounding })
     }
 
     /// Arithmetic right shift corresponds to mathematical floor, not
     /// signed truncation. On unsigned inputs the same formula is exact.
     pub(super) fn floor(numerator: Difference, divisor: BigInt) -> Option<Self> {
-        if divisor <= BigInt::from(1_u8) { return None; }
-        Some(Self { numerator, divisor, step: BigInt::from(1), offset: BigInt::ZERO, rounding: QuotientRounding::Floor })
+        Self::from_positive_divisor(Self::unscaled(numerator), divisor, QuotientRounding::Floor)
     }
 
     pub(super) fn floor_again(&self, path: &PathCondition, divisor: BigInt)
@@ -47,15 +70,15 @@ impl IntegerQuotient {
         // numerator decides which identity applies.
         let denominator = &self.divisor * divisor;
         let offset = &self.offset * &self.divisor;
-        let shifted = |adjustment: BigInt| Self::floor(
-            self.numerator.translate(&offset + adjustment), denominator.clone());
+        let shifted = |adjustment: BigInt| Self::from_positive_divisor(
+            self.numerator.translated(&offset + adjustment), denominator.clone(), QuotientRounding::Floor);
         let plain = || shifted(BigInt::ZERO);
         let ceiling = || shifted(&self.divisor - 1_u8);
         match self.rounding {
             QuotientRounding::Floor => Some(vec![(path.clone(), plain()?)]),
             QuotientRounding::Ceil => Some(vec![(path.clone(), ceiling()?)]),
             QuotientRounding::Trunc => {
-                let condition = Condition::Compare(self.numerator.clone(), Relation::Ge);
+                let condition = self.numerator.compare_to(&BigInt::ZERO, Relation::Ge);
                 let plain = plain()?;
                 let ceiling = ceiling()?;
                 Some(path.refine(&condition, true).into_iter().map(|path| (path, plain.clone()))
@@ -75,7 +98,10 @@ impl IntegerQuotient {
             QuotientRounding::Floor => QuotientRounding::Ceil,
             QuotientRounding::Ceil => QuotientRounding::Floor,
         };
-        Self { numerator: self.numerator.negate(), offset: -&self.offset, rounding, ..self.clone() }
+        let numerator = ScaledInteger {
+            term: self.numerator.term.negate(), scale: self.numerator.scale.clone(), bias: -&self.numerator.bias,
+        };
+        Self { numerator, offset: -&self.offset, rounding, ..self.clone() }
     }
 
     pub(super) fn scaled(&self, factor: &BigInt) -> Option<Self> {
@@ -119,16 +145,18 @@ impl IntegerQuotient {
         }
         if self.step != BigInt::from(1) || self.offset != BigInt::ZERO
             || self.rounding != QuotientRounding::Trunc { return None; }
-        Self::new(self.numerator.clone(), &self.divisor * divisor)
+        let value = if divisor < BigInt::ZERO { self.negated() } else { self.clone() };
+        let divisor = &self.divisor * BigInt::from(divisor.magnitude().clone());
+        Some(Self { divisor, ..value })
     }
 
     pub(super) fn uses_preexisting_inputs(&self, boundary: &super::InputBoundary) -> bool {
-        self.numerator.left.uses_preexisting_inputs(boundary) &&
-            self.numerator.right.uses_preexisting_inputs(boundary)
+        self.numerator.term.left.uses_preexisting_inputs(boundary) &&
+            self.numerator.term.right.uses_preexisting_inputs(boundary)
     }
 
     pub(super) fn bounds(&self, path: &PathCondition) -> IntegerBounds {
-        let bounds = path.integers().difference_bounds(&self.numerator);
+        let bounds = path.integers().difference_bounds(&self.numerator.term);
         IntegerBounds {
             low: bounds.low.as_ref().map(|value| self.value_at(value)),
             high: bounds.high.as_ref().map(|value| self.value_at(value)),
@@ -136,10 +164,11 @@ impl IntegerQuotient {
     }
 
     fn value_at(&self, value: &BigInt) -> BigInt {
-        let truncated = value / &self.divisor;
+        let numerator = value * &self.numerator.scale + &self.numerator.bias;
+        let truncated = &numerator / &self.divisor;
         let correction = match self.rounding {
-            QuotientRounding::Floor if value < &BigInt::ZERO && value % &self.divisor != BigInt::ZERO => -1_i8,
-            QuotientRounding::Ceil if value > &BigInt::ZERO && value % &self.divisor != BigInt::ZERO => 1_i8,
+            QuotientRounding::Floor if numerator < BigInt::ZERO && &numerator % &self.divisor != BigInt::ZERO => -1_i8,
+            QuotientRounding::Ceil if numerator > BigInt::ZERO && &numerator % &self.divisor != BigInt::ZERO => 1_i8,
             _ => 0,
         };
         (truncated + correction) * &self.step + &self.offset
@@ -153,7 +182,7 @@ impl IntegerQuotient {
         if self.rounding == QuotientRounding::Ceil ||
             (self.rounding == QuotientRounding::Trunc && quotient <= BigInt::ZERO)
         { cut -= &self.divisor - 1_u8; }
-        Condition::Compare(self.numerator.translate(-cut), Relation::Ge)
+        self.numerator.compare_to(&cut, Relation::Ge)
     }
 
     pub(super) fn against_constant(&self, point: &BigInt, relation: Relation) -> Condition {
@@ -177,11 +206,46 @@ impl IntegerQuotient {
         }
     }
 
+    pub(super) fn subtract_from_origin(
+        &self, path: &PathCondition, origin: &Value,
+    ) -> Option<Vec<(PathCondition, Self)>> {
+        if self.step != BigInt::from(1) || self.numerator.scale >= self.divisor ||
+            !matches!(origin, Value::Integer(_) | Value::IntegerDifference(_))
+        { return None; }
+        let base = Value::IntegerDifference(self.numerator.term.clone());
+        let shift = super::pure::integer_separation(path, origin, &base)?;
+        let adjustment = shift.low? - &self.offset;
+        if shift.high? - &self.offset != adjustment { return None; }
+        // n - floor(z/d) = ceil((n*d-z)/d), and conversely
+        // for ceil. When z is truncated, its original sign selects the
+        // corresponding formula; no new observation is introduced.
+        let complement = ScaledInteger {
+            term: self.numerator.term.clone(), scale: &self.divisor - &self.numerator.scale,
+            bias: -&self.numerator.bias,
+        };
+        let apply = |rounding| {
+            let answer = Self::from_positive_divisor(complement.clone(), self.divisor.clone(), rounding)?;
+            Some(answer.translated(adjustment.clone()))
+        };
+        match self.rounding {
+            QuotientRounding::Floor => Some(vec![(path.clone(), apply(QuotientRounding::Ceil)?)]),
+            QuotientRounding::Ceil => Some(vec![(path.clone(), apply(QuotientRounding::Floor)?)]),
+            QuotientRounding::Trunc => {
+                let nonnegative = self.numerator.compare_to(&BigInt::ZERO, Relation::Ge);
+                let above = apply(QuotientRounding::Ceil)?;
+                let below = apply(QuotientRounding::Floor)?;
+                Some(path.refine(&nonnegative, true).into_iter().map(|row| (row, above.clone()))
+                    .chain(path.refine(&nonnegative, false).into_iter().map(|row| (row, below.clone())))
+                    .collect())
+            }
+        }
+    }
+
     fn against_input_coordinate(&self, path: &PathCondition, other: &Value, relation: Relation)
         -> Option<Condition>
     {
         use super::scalar_order::{compare_monotone_cuts, first_monotone_cut, reverse_relation};
-        let source = Value::IntegerDifference(self.numerator.clone());
+        let source = Value::IntegerDifference(self.numerator.term.clone());
         let (input, step, bias) = match other {
             Value::Integer(_) | Value::IntegerDifference(_) => (other.clone(), BigInt::from(1), BigInt::ZERO),
             Value::ScaledInteger(value) =>
@@ -201,7 +265,7 @@ impl IntegerQuotient {
                 let delta = original * &step + &bias - self.value_at(original);
                 Some(if strict { delta > BigInt::ZERO } else { delta >= BigInt::ZERO })
             })?;
-            Some(Condition::Compare(self.numerator.translate(-cut), sense))
+            Some(Condition::Compare(self.numerator.term.translate(-cut), sense))
         })
     }
 
@@ -223,8 +287,8 @@ impl IntegerQuotient {
             }
             if a.divisor == b.divisor && a.rounding == b.rounding && a.step == b.step {
                 let fact = |check| super::pure::integer_comparison(path,
-                    &Value::IntegerDifference(a.numerator.clone()),
-                    &Value::IntegerDifference(b.numerator.clone()), check)
+                    &Value::ScaledInteger(a.numerator.clone()),
+                    &Value::ScaledInteger(b.numerator.clone()), check)
                     .map(|test| path.fact(&test));
                 if fact(Eq) == Some(ConditionFact::AlwaysTrue) {
                     let difference = &a.offset - &b.offset;
@@ -235,8 +299,8 @@ impl IntegerQuotient {
                     // For floor/ceil all quotient fibres have width d.
                     // Truncation has the wider zero fibre [-d+1, d-1];
                     // outside a sign crossing, the ordinary width suffices.
-                    let left = path.integers().difference_bounds(&a.numerator);
-                    let right = path.integers().difference_bounds(&b.numerator);
+                    let left = a.numerator.bounds(path);
+                    let right = b.numerator.bounds(path);
                     let same_half = left.low.as_ref().zip(right.low.as_ref())
                         .is_some_and(|(x, y)| x >= &BigInt::ZERO && y >= &BigInt::ZERO)
                         || left.high.as_ref().zip(right.high.as_ref())
@@ -245,8 +309,8 @@ impl IntegerQuotient {
                         &a.divisor * 2_u8 - 1_u8
                     } else { a.divisor.clone() };
                     let separated = |left: &Self, right: &Self| super::pure::integer_comparison(path,
-                        &Value::IntegerDifference(left.numerator.translate(-&gap)),
-                        &Value::IntegerDifference(right.numerator.clone()), Ge)
+                        &Value::ScaledInteger(left.numerator.translated(-&gap)),
+                        &Value::ScaledInteger(right.numerator.clone()), Ge)
                         .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue);
                     let ordered = if separated(a, b) { Some(Gt) }
                         else if separated(b, a) { Some(Lt) } else { None };

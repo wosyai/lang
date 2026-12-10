@@ -228,6 +228,20 @@ impl PureOp {
                     }
                 }
 
+                if subtract {
+                    if let Value::IntegerQuotient(right) = right {
+                        if let Some(rows) = right.subtract_from_origin(path, left) {
+                            let mut output = PurePartition::default();
+                            for (path, quotient) in rows {
+                                let row = if wraps { wrap_quotient(ty, &path, quotient)? }
+                                    else { checked_quotient(ty, &path, quotient) };
+                                output.values.extend(row.values);
+                                output.arithmetic_violation.extend(row.arithmetic_violation);
+                            }
+                            return Some(output);
+                        }
+                    }
+                }
                 let quotient = match (left, right) {
                     (Value::IntegerQuotient(quotient), other) => exact_integer_value(path, other)
                         .map(|value| quotient.translated(if subtract { -value } else { value })),
@@ -348,6 +362,7 @@ impl PureOp {
                 if !remainder {
                     let observed = match left {
                         Value::IntegerQuotient(inner) => inner.divided(right.clone()),
+                        Value::ScaledInteger(value) => super::IntegerQuotient::from_affine(value, right.clone()),
                         value => as_difference(value)
                             .and_then(|numerator| super::IntegerQuotient::new(numerator, right.clone())),
                     };

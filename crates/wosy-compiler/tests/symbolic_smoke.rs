@@ -5341,3 +5341,41 @@ fn a_divided_index_is_proved_below_its_original_sparse_extent() {
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn a_complementary_rounded_affine_index_keeps_the_original_signed_coordinate() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "complementary-affine-index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) signed = fn(input) {
+            if (input >= -1000000000 && input <= 1000000000) {
+                i64 numerator = core.add_wrapping<i64>(core.mul_wrapping<i64>(input, 2), 1);
+                i64 part = core.div_trunc<i64>(numerator, 3);
+                i64 remaining = core.sub_wrapping<i64>(input, part);
+                ((remaining >= 1) == (input >= 2)) &&
+                    ((remaining <= -1) == (input <= -1))
+            } else { true }
+        };
+        bool(u64) unsigned = fn(input) {
+            u64 half = core.div_trunc<u64>(input, 2);
+            u64 remaining = core.sub_wrapping<u64>(input, half);
+            ((remaining > 0) == (input > 0)) &&
+                ((remaining == 1) == (input == 1 || input == 2))
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    for name in ["signed", "unsigned"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed original extent"); };
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("prepared exact complementary index"); };
+        assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+}
