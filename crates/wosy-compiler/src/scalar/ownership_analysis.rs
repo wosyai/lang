@@ -31,7 +31,6 @@ pub(super) enum BodyDerivation {
         ownership_transfers: Vec<OwnerTransfer>,
         environments: Vec<LexicalOwnerPlan>,
         proof_requests: Vec<ProofRequest>,
-        direct_assignment_issues: Vec<(SemanticFlowPoint, StructuralOwnershipProblem)>,
         satisfied_access_authority: Vec<SatisfiedAccessAuthority>,
     },
     Open {
@@ -256,56 +255,20 @@ impl OwnershipDerivation<'_> {
             let related = related.filter(|span| Some(span) != primary.as_ref());
             Some((context, StructuralOwnershipFinding { kind, issue, primary, related }))
         }).chain(self.bodies.iter().filter_map(move |(context, body)| {
-            let BodyDerivation::Observed { direct_assignment_issues, .. } = body else { return None; };
-            Some(direct_assignment_issues.iter().map(move |&(issue, kind)|
+            let BodyDerivation::Observed { observed, .. } = body else { return None; };
+            Some(observed.assignment_concerns.iter().map(move |&(issue, relation)| {
+                let kind = match relation {
+                    PlaceRelation::Equal | PlaceRelation::AncestorOverlap =>
+                        StructuralOwnershipProblem::AssignmentDestinationsOverlap,
+                    PlaceRelation::Unknown => StructuralOwnershipProblem::UnresolvedAssignmentDisjointness,
+                    PlaceRelation::Disjoint => unreachable!("disjoint assignments are not concerns"),
+                };
                 (context, StructuralOwnershipFinding {
                     kind, issue, primary: self.structural_source_span(context, issue), related: None,
-                })))
+                })
+            }))
         }).flatten())
     }
-}
-
-/// Compare selectors at the actual D-0028 previous-value point before
-/// the first write, using values captured at each selector's completion.
-/// This decides direct subplaces of the same storage root only. Indirect
-/// destinations still need exact grant/transport substitution; this pass
-/// does not turn their absence of a direct proof into permission.
-fn direct_assignment_issues(
-    local: &LocalOriginFacts,
-    mut compare: impl FnMut(IndexComparison<SemanticFlowPoint>) -> IndexRelation,
-) -> Vec<(SemanticFlowPoint, StructuralOwnershipProblem)> {
-    use super::ownership_prepare::{relate_direct_places, PlaceRelation};
-    use StructuralOwnershipProblem as Problem;
-    let reachable = local.topology().reachable_points();
-    let captured = |node| {
-        let completed = SemanticFlowPoint::Leave(node);
-        (matches!(node, SemanticNode::Expression(_)) && local.points.contains_key(&completed))
-            .then_some((completed, node))
-    };
-    local.assignment_destinations.iter().filter_map(|(at, places)| {
-        let point = local.points.get(at)?;
-        if !reachable[point.0] { return None; }
-        for (right_index, right) in places.iter().enumerate() {
-            for left in &places[..right_index] {
-                if !matches!(&left.root, PlaceRoot::Storage(_))
-                    || left.owner != right.owner || left.root != right.root
-                { continue; }
-                let relation = relate_direct_places(left, right, |left, right| {
-                    let (Some(left), Some(right)) = (captured(left), captured(right)) else {
-                        return IndexRelation::Unknown;
-                    };
-                    compare(IndexComparison { at: *at, left, right })
-                });
-                match relation {
-                    PlaceRelation::Disjoint => {}
-                    PlaceRelation::Equal | PlaceRelation::AncestorOverlap =>
-                        return Some((*at, Problem::AssignmentDestinationsOverlap)),
-                    PlaceRelation::Unknown => return Some((*at, Problem::UnresolvedAssignmentDisjointness)),
-                }
-            }
-        }
-        None
-    }).collect()
 }
 
 /// A source-facing address, independent of the dense loan/point table
@@ -2467,10 +2430,8 @@ pub(super) fn derive_with_runtime_facts(
                 let environments = ownership_environment::ownership_environments(&local, &observed);
                 let borrowed_region_returns = borrowed_region_returns(&local, &observed, &regions, &ownership_transfers);
                 let (proof_requests, satisfied_access_authority) = proof_requests(&local, &observed, &regions);
-                let direct_assignment_issues = direct_assignment_issues(&local,
-                    |request| runtime.compare_indexes(&context, request));
                 BodyDerivation::Observed { reads, local, observed, regions, borrowed_region_returns, ownership_transfers,
-                    environments, proof_requests, direct_assignment_issues, satisfied_access_authority }
+                    environments, proof_requests, satisfied_access_authority }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };

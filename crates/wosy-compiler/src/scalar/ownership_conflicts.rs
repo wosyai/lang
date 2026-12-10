@@ -5,7 +5,8 @@
 use super::ownership_flow::{reaching_grants, IncomingSource, LocalOriginFacts, OriginKey};
 use super::ownership_origins::{Candidate, Loan, Origin, OriginVerdict, Origins, Point};
 use super::ownership_prepare::{self, IndexComparison, IndexRelation, PlaceRelation, PlaceRoot, PreparedPlace};
-use super::{ScalarReferenceMutability, SemanticNode, SemanticType};
+use super::{ScalarReferenceMutability, SemanticFlowPoint, SemanticNode, SemanticType};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Possible checked operand origins accompanying an existing loan on
@@ -142,6 +143,62 @@ pub(super) fn resolved_loan_place(
         }
     }
     None
+}
+
+/// Compare the actual D-0028 frozen destinations before the first
+/// write. Reuse the body's existing origin solver; a checked destination
+/// can be reduced only by its available, exact non-reissued local grant.
+/// This resolves a place identity, not the backing's lifetime verdict.
+pub(super) fn frozen_assignment_concerns(
+    facts: &LocalOriginFacts, solver: &mut Origins<'_>,
+    mut compare: impl FnMut(IndexComparison<Point>) -> IndexRelation,
+) -> Vec<(SemanticFlowPoint, PlaceRelation)> {
+    let captured = |node| {
+        if !matches!(node, SemanticNode::Expression(_)) { return None; }
+        facts.points.get(&SemanticFlowPoint::Leave(node)).map(|&point| (point, node))
+    };
+    facts.assignment_destinations.iter().filter_map(|&(anchor, ref places)| {
+        let &at = facts.points.get(&anchor)?;
+        if !solver.is_reachable(at) { return None; }
+        let places = places.iter().map(|place| match &place.root {
+            PlaceRoot::Storage(_) => Some(Cow::Borrowed(place)),
+            PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } => {
+                let &origin = facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
+                let grants = reaching_grants(solver, at, origin);
+                let [grant] = grants.as_slice() else { return None; };
+                let site = facts.sites.get(grant.0)?;
+                if solver.can_reissue(site.creation) { return None; }
+                let mut normalized = resolved_loan_place(facts, solver, *grant)?;
+                normalized.steps.extend(place.steps.iter().cloned());
+                normalized.ty = place.ty.clone();
+                Some(Cow::Owned(normalized))
+            }
+            _ => None,
+        }).collect::<Vec<_>>();
+        for (right_index, right) in places.iter().enumerate() {
+            let Some(right) = right else { continue; };
+            for left in places[..right_index].iter().flatten() {
+                // Other captured/indirect pairs still require closed
+                // paired provenance. Not seeing a same-root pair here
+                // does not establish a complete ownership validation.
+                if left.owner != right.owner || left.root != right.root { continue; }
+                let relation = ownership_prepare::relate_direct_places(left, right, |l, r| {
+                    // A projection carried by a normalized borrow can
+                    // have been frozen in an older activation. Without an
+                    // exact paired receipt, only its static indices count.
+                    if matches!(left, Cow::Owned(_)) || matches!(right, Cow::Owned(_)) {
+                        return IndexRelation::Unknown;
+                    }
+                    let (Some(left), Some(right)) = (captured(l), captured(r)) else {
+                        return IndexRelation::Unknown;
+                    };
+                    compare(IndexComparison { at, left, right })
+                });
+                if relation != PlaceRelation::Disjoint { return Some((anchor, relation)); }
+            }
+        }
+        None
+    }).collect()
 }
 
 /// Mutability is already part of Prepare's type. Inbound loans with no

@@ -1315,6 +1315,7 @@ pub(super) struct BodyObservations {
     pub(super) reborrow_grants: BTreeMap<Loan, Vec<Loan>>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
     pub(super) access_candidates: Vec<PotentialAccessConflict>,
+    pub(super) assignment_concerns: Vec<(SemanticFlowPoint, ownership_prepare::PlaceRelation)>,
     pub(super) scalar_placements: Vec<super::ownership_resources::ScalarPlacement>,
     pub(super) frame_slots: std::sync::OnceLock<Vec<bool>>,
     pub(super) stats: PrecisionStats,
@@ -1426,8 +1427,10 @@ pub(super) fn observe_body_with_descriptors(
     let reachable_dynamic_writes = facts.dynamic_writes.iter().map(|row| row.at)
         .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
+    let assignment_concerns = super::ownership_conflicts::frozen_assignment_concerns(
+        facts, &mut solver, &mut compare_indexes);
     let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver, &reborrow_grants);
-    BodyObservations { call_ports, grant_ports, resources, borrow_candidates, access_candidates, descriptors,
+    BodyObservations { call_ports, grant_ports, resources, borrow_candidates, access_candidates, assignment_concerns, descriptors,
         captured_call_values, captured_publications, confined_passes: HashMap::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, frame_slots: std::sync::OnceLock::new(), stats: solver.stats() }
 }
 
