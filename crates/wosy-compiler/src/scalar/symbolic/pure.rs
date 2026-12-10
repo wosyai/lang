@@ -727,6 +727,10 @@ fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
             path.refine(&valid, true)
         }
     };
+    // With no legal arrival there is no mechanical result at all.
+    // The caller keeps this entire state unresolved without an authored
+    // std verdict, as it did before mixed legal lanes became observable.
+    if allowed.is_empty() { return None; }
     for arrival in allowed {
         let bounds = integer_bounds(&arrival, right)?;
         let low = usize::try_from(bounds.low.unwrap_or_default().max(BigInt::ZERO)).ok()?;
