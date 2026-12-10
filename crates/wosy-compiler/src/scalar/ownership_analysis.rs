@@ -10,7 +10,7 @@ use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginF
 use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
 use super::ownership_origins::{Candidate, Loan, Origins, WitnessBirth};
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
-use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement, Violation};
+use super::ownership_resources::{self, AllocatorVersion, ArgumentDeparture, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement, Violation};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
@@ -312,6 +312,74 @@ impl OwnershipDerivation {
         }
         Some(OwnerCallBoundary { caller: caller.clone(), callee, executed: site.invocation.execution,
             formal, possible_handoffs })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredArgumentHandoff {
+    pub(super) edge: SemanticFlowEdge,
+    pub(super) order: usize,
+    pub(super) predecessor_partition: Option<Vec<SemanticFlowEdge>>,
+    pub(super) allocation: ResourcePort,
+    pub(super) formal: ResourcePort,
+}
+
+pub(super) struct PlannedArgumentHandoff {
+    pub(super) boundary: OwnerCallBoundary,
+    pub(super) caller_releases: Vec<AnchoredRelease>,
+    pub(super) transferred: Vec<AnchoredArgumentHandoff>,
+    pub(super) callee: PlannedOwnerHandoff,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum OpenArgumentHandoff {
+    OpaqueCall,
+    Caller(OpenReleaseSchedule),
+    Callee(OpenReleaseSchedule),
+}
+
+impl OwnershipDerivation {
+    /// Complementary standard-owner plans. The caller releases only its
+    /// remaining paths; the callee acquires the existing backing strictly
+    /// through this value formal. A returned owner remains an obligation.
+    pub(super) fn standard_call_handoff(
+        &self,
+        caller: &Context,
+        selected: SemanticFlowPoint,
+        position: usize,
+        placement: Placement,
+        returned: Option<usize>,
+    ) -> Result<PlannedArgumentHandoff, OpenArgumentHandoff> {
+        let boundary = self.direct_owner_call(caller, selected, position)
+            .ok_or(OpenArgumentHandoff::OpaqueCall)?;
+        let BodyDerivation::Observed { local, observed, .. } = &self.bodies[caller] else {
+            return Err(OpenArgumentHandoff::OpaqueCall);
+        };
+        let BodyDerivation::Observed { local: receiving, observed: receives, .. } =
+            &self.bodies[&boundary.callee] else { return Err(OpenArgumentHandoff::OpaqueCall); };
+        let ports = local.resource_ports();
+        let allocation = ports.bindings.get(placement.receiver)
+            .ok_or(OpenArgumentHandoff::Caller(OpenReleaseSchedule::MissingAnchor))?;
+        let mut input = ReleaseInputs::new(local, observed);
+        let route = ownership_resources::standard_argument_handoff(&mut input, placement, ArgumentDeparture {
+            selection: local.points[&selected], execution: local.points[&boundary.executed], position,
+        }).map_err(|reason| OpenArgumentHandoff::Caller(OpenReleaseSchedule::Route(reason)))?;
+        if route.argument.is_none() {
+            return Err(OpenArgumentHandoff::OpaqueCall);
+        }
+        let transferred = route.obligations.handoffs.iter().map(|row| {
+            let predecessor_partition = if route.obligations.conditional_handoffs.contains(row) {
+                let partition = route.obligations.handoff_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
+                Some(partition.iter().map(|&index| edge_anchor(local, index)).collect::<Result<Vec<_>, _>>()?)
+            } else { None };
+            Ok(AnchoredArgumentHandoff { edge: edge_anchor(local, row.edge)?, order: row.action,
+                predecessor_partition, allocation: allocation.clone(), formal: boundary.formal.clone() })
+        }).collect::<Result<Vec<_>, _>>().map_err(OpenArgumentHandoff::Caller)?;
+        let caller_releases = anchor_release_schedule(local, &ports, allocation, route)
+            .map_err(OpenArgumentHandoff::Caller)?;
+        let callee = formal_owner_schedule(receiving, receives, position, returned)
+            .map_err(OpenArgumentHandoff::Callee)?;
+        Ok(PlannedArgumentHandoff { boundary, caller_releases, transferred, callee })
     }
 }
 
