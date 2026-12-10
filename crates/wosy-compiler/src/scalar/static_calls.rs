@@ -351,7 +351,7 @@ impl PreparedScalarProject {
     /// Recover the nominal template of one already-selected prepared CFG
     /// row. This adapter does not choose an overload or type arguments.
     #[cfg(test)]
-    pub(super) fn bind_emission_template(
+    pub(crate) fn bind_emission_template(
         &self, module: usize, item: usize, arm: Option<usize>,
     ) -> Option<super::SemanticTemplateId> {
         let source = self.project.modules.get(module)?;

@@ -507,6 +507,54 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
     }
 }
 
+/// Experimental route for one already-selected authored body. The same
+/// lane row declares and binds the result parameters. None of these rows
+/// come from source text, names or the legacy return scanner.
+#[cfg(test)]
+pub(super) struct ProjectedProducerDefinition<'p> {
+    pub(super) prepared: &'p crate::PreparedScalarProject,
+    pub(super) definition: (usize, usize),
+    pub(super) scope: &'p crate::SemanticExecutionAddress,
+    pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
+    pub(super) sites: Vec<crate::scalar::ProjectedOwnerSite<'p>>,
+}
+
+#[cfg(test)]
+impl<'p> ProjectedProducerDefinition<'p> {
+    pub(super) fn validate(&self, project: &ScalarProject) -> Result<(), String> {
+        use crate::scalar::OwnerResultSlot as Shape;
+        let (module, item) = self.definition;
+        let template = self.prepared.bind_emission_template(module, item, None)
+            .map(crate::SemanticExecutionAddress::Callable);
+        if !std::ptr::eq(self.prepared.project(), project) || template.as_ref() != Some(self.scope) {
+            return Err("projected producer does not belong to this exact Prepare definition".into());
+        }
+        let lanes: BTreeSet<_> = self.lanes.iter().filter_map(|&(lane, shape)|
+            (shape == Shape::Projected).then_some(lane)).collect();
+        if lanes.is_empty() || self.sites.len() != lanes.len()
+            || self.sites.iter().map(|site| site.output).collect::<BTreeSet<_>>() != lanes
+        {
+            return Err("each projected parameter must have one backing producer".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind_body<'ctx>(
+        &self, nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
+    ) -> Result<ProjectedProducer<'ctx, 'p>, String> {
+        let root = nodes.block_ordinal(body).ok_or("missing original projected body anchor")?;
+        for site in &self.sites {
+            let Some((crate::SemanticFlowPoint::Install { block, .. }, 0)) =
+                site.producer_install(self.prepared, self.scope, None)
+                else { return Err("this projected producer needs an exact named materialization".into()); };
+            if block != root {
+                return Err("nested original storage requires an edge-specific scope handoff".into());
+            }
+        }
+        ProjectedProducer::new(self.prepared, self.scope, None, self.sites.iter().copied())
+    }
+}
+
 /// Producer bindings are sparse: there is one entry per transported
 /// original backing, not per checked reference or projection.
 #[cfg(test)]

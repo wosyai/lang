@@ -1372,6 +1372,30 @@ fn emit_project_llvm<'a>(
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
+    emit_project_llvm_inner(project, initialization_region, generic_input, close_aggregates, reference_cfg,
+        project_build, metadata, exports, #[cfg(test)] None)
+}
+
+fn emit_project_llvm_inner<'a>(
+    project: &'a ScalarProject,
+    initialization_region: &dyn Fn(usize) -> Option<&'a ModuleInitializationRegion>,
+    generic_input: GenericInitializerInput<'a>,
+    close_aggregates: &dyn Fn(&crate::scalar::AggregateReservations) -> Result<crate::scalar::ClosedAggregates, String>,
+    reference_cfg: &dyn Fn(
+        usize,
+        usize,
+        Option<usize>,
+        &'a ScalarFunction,
+    ) -> Option<&'a ScalarReferenceCfg>,
+    project_build: Option<&'a ScalarBuildValidation<'a>>,
+    metadata: PartitionMetadata<'_>,
+    exports: &[WasmRootExport<'_>],
+    #[cfg(test)] projected_definition: Option<&'a owner_receipt::ProjectedProducerDefinition<'a>>,
+) -> Result<LlvmPartition, String> {
+    #[cfg(test)]
+    if let Some(selected) = projected_definition {
+        selected.validate(project)?;
+    }
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
     for (ordinal, module) in project.modules.iter().enumerate() {
         module_ordinals.entry(&module.source).or_insert(ordinal);
@@ -1605,23 +1629,20 @@ fn emit_project_llvm<'a>(
         match declaration {
             Declaration::Ordinary(index) => {
                 let (module_ordinal, _, function, cfg, ref name, item_ordinal, _) = definitions[index];
-                let value = module.add_function(
-                    &name,
-                    aggregate_transfer::definition_type(
-                        &context,
-                        function,
-                        cfg,
-                        target_layout,
-                        &inline_results,
-                        &layouts,
-                        aggregates.body(module_ordinal, item_ordinal, None),
-                    )?,
-                    aggregate_transfer::linkage(aggregates.body(
-                        module_ordinal,
-                        item_ordinal,
-                        None,
-                    )),
+                let ordinary = || aggregate_transfer::definition_type(
+                    &context, function, cfg, target_layout, &inline_results, &layouts,
+                    aggregates.body(module_ordinal, item_ordinal, None),
                 );
+                #[cfg(not(test))]
+                let ty = ordinary()?;
+                #[cfg(test)]
+                let ty = match projected_definition.filter(|selected| selected.definition == (module_ordinal, item_ordinal)) {
+                    Some(selected) => authored_function_type_with_owner_slots(&context, &function.signature,
+                        target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?,
+                    None => ordinary()?,
+                };
+                let value = module.add_function(&name, ty,
+                    aggregate_transfer::linkage(aggregates.body(module_ordinal, item_ordinal, None)));
                 for (index, parameter) in function.parameters.iter().enumerate() {
                     if let Some(argument) = value.get_nth_param(index as u32) {
                         argument.set_name(parameter);
@@ -1832,6 +1853,8 @@ fn emit_project_llvm<'a>(
             prepared_render,
             aggregates.body(ordinal, item, arm),
             None,
+            #[cfg(test)]
+            projected_definition.filter(|selected| original && arm.is_none() && selected.definition == (ordinal, item)),
             &context,
             &builder,
             &functions,
@@ -1865,6 +1888,7 @@ fn emit_project_llvm<'a>(
             let forwarding = plan.forward.map(|(call, key)| (call, value_entries[&key]));
             emit_project_function(
                 prepared_render, None, Some((entry, forwarding)),
+                #[cfg(test)] None,
                 &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, function.into(),
                 substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
@@ -1880,6 +1904,7 @@ fn emit_project_llvm<'a>(
                     prepared_render,
                     None,
                     None,
+                    #[cfg(test)] None,
                     &context,
                     &builder,
                     &functions,
@@ -1932,7 +1957,7 @@ fn emit_project_llvm<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, &context, &builder, &functions, &call_targets,
+                prepared_render, None, None, #[cfg(test)] None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
@@ -3944,6 +3969,7 @@ fn emit_project_function<'ctx, 'module>(
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
     value_entry: Option<(FunctionValue<'ctx>, Option<(usize, FunctionValue<'ctx>)>)>,
+    #[cfg(test)] projected_definition: Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -4040,7 +4066,9 @@ fn emit_project_function<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         #[cfg(test)]
-        projected_producer: None,
+        projected_producer: projected_definition.map(|definition| definition.bind_body(
+            body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
+        )).transpose()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -4083,6 +4111,17 @@ fn emit_project_function<'ctx, 'module>(
         let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
         if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
             owner_outputs.insert(0);
+        }
+        #[cfg(test)]
+        if let Some(definition) = projected_definition {
+            if value_entry.is_some() || lexical_frame.is_some() {
+                return Err("this projected producer needs the corresponding private entry ABI".into());
+            }
+            owner_receipt::bind_owner_outputs(value, parameters.len(), definition.lanes.iter().copied(),
+                &mut state.return_owner_slots)?;
+            state.fresh_return_outputs = definition.lanes.iter().filter_map(|&(lane, shape)|
+                (shape == crate::scalar::OwnerResultSlot::Projected).then_some(lane)).collect();
+            owner_outputs.clear();
         }
         owner_receipt::bind_whole_owner_outputs(
             value, parameters.len(), owner_outputs.into_iter().filter(|_| value_entry.is_none()),
