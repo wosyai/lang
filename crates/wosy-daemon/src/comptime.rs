@@ -518,7 +518,9 @@ pub fn accept_results(
         let id = match verified.entry(key.0) {
             std::collections::btree_map::Entry::Occupied(entry) => {
                 let (id, _, inputs, prior_value) = entry.get();
-                if inputs != &request.inputs || &**prior_value != &*value {
+                if inputs != &request.inputs
+                    || (!std::sync::Arc::ptr_eq(prior_value, &value) && **prior_value != *value)
+                {
                     return Err(Error::Invalid("one comptime evaluator context returned different values"));
                 }
                 *id
