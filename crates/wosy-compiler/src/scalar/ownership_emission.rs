@@ -4,6 +4,7 @@
 use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
     OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
 use super::ownership_flow::LocalOriginFacts;
+use super::ownership_prepare::AllocatorSelection;
 use super::ownership_resources::{FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget, SemanticProjection};
@@ -19,6 +20,24 @@ impl LocalOriginFacts {
         if matches.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
         Ok(index)
     }
+    fn capture_allocator(
+        &self, selection: &AllocatorSelection, acquired: SemanticFlowEdge, materialization: usize,
+    ) -> Result<AllocatorReceipt, OpenReleaseSchedule> {
+        use OpenReleaseSchedule::MissingAnchor;
+        let sampled_at = SemanticFlowPoint::Leave(selection.operand);
+        let &sample = self.points.get(&sampled_at).ok_or(MissingAnchor)?;
+        let birth = self.graph.edges[materialization].from;
+        let topology = self.topology();
+        if !topology.reachable_points()[sample.0]
+            || topology.reachable_avoiding(self.graph.entry, birth, &[sample])
+        {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        }
+        let callback = selection.protocol.free.clone().ok_or(
+            OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease))?;
+        Ok(AllocatorReceipt { sampled_at, acquired, callback })
+    }
+
 }
 
 /// An authoritative physical placement proposed for a typed receiver.
@@ -85,20 +104,20 @@ impl PreviousEmissionPlan<'_> {
 pub(super) struct QualifiedFieldEmissionPlan<'p> {
     prepared: &'p PreparedScalarProject,
     context: Context,
-    allocator: FieldAllocatorReceipt,
+    allocator: AllocatorReceipt,
     rows: Vec<AnchoredFieldRelease>,
 }
 
 /// The storage placement captures this actual selected callback. The
 /// release can never fetch a replacement allocator from the same slot.
-pub(super) struct FieldAllocatorReceipt {
+pub(super) struct AllocatorReceipt {
     pub(super) sampled_at: SemanticFlowPoint,
     pub(super) acquired: SemanticFlowEdge,
     pub(super) callback: SemanticProjection,
 }
 
 pub(super) struct BoundQualifiedFieldEmission<'a> {
-    pub(super) allocator: &'a FieldAllocatorReceipt,
+    pub(super) allocator: &'a AllocatorReceipt,
     pub(super) releases: &'a [AnchoredFieldRelease],
 }
 
@@ -120,6 +139,7 @@ pub(super) struct LocalEmissionPlan<'p> {
     prepared: &'p PreparedScalarProject,
     context: Context,
     storage: Vec<LocalStoragePlan>,
+    allocators: Vec<(ResourcePort, AllocatorReceipt)>,
     releases: HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<AnchoredRelease>>,
 }
 
@@ -146,6 +166,10 @@ impl<'p> LocalEmissionPlan<'p> {
 impl BoundLocalEmission<'_, '_> {
     pub(super) fn storage(&self) -> &[LocalStoragePlan] {
         &self.plan.storage
+    }
+
+    pub(super) fn captured_allocators(&self) -> &[(ResourcePort, AllocatorReceipt)] {
+        &self.plan.allocators
     }
 
     pub(super) fn releases_on(&self, edge: SemanticFlowEdge) -> impl Iterator<Item = &AnchoredRelease> {
@@ -232,24 +256,15 @@ impl<'p> OwnershipDerivation<'p> {
         if fields.next().is_some() { return Err(MissingAnchor); }
         let materialization = local.find_emission_edge(edge)?;
         let field = local.qualified_fields.get(qualification).ok_or(MissingAnchor)?;
-        let sampled_at = SemanticFlowPoint::Leave(field.allocator.operand);
-        let &sample = local.points.get(&sampled_at).ok_or(MissingAnchor)?;
-        let birth = local.graph.edges[materialization].from;
-        if !local.topology().reachable_points()[sample.0]
-            || local.topology().reachable_avoiding(local.graph.entry, birth, &[sample])
-        {
-            return Err(OpenReleaseSchedule::NoBranchPartition);
-        }
-        let callback = field.allocator.protocol.free.clone().ok_or(MissingAnchor)?;
-        let allocator = FieldAllocatorReceipt { sampled_at, acquired: edge, callback };
+        let allocator = local.capture_allocator(&field.allocator, edge, materialization)?;
         let rows = ownership_analysis::local_qualified_field_schedule(local, observed,
             &[FieldPlacement { qualification, materialization }]).pop().ok_or(MissingAnchor)??;
         Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), allocator, rows })
     }
 
-    /// Plan only the local automatic route. Formal/result transfers,
-    /// promoted cells, custom fields and regional releases have their
-    /// own typed route and are not implicitly accepted or discarded.
+    /// Plan the local individually releasable route, including a custom
+    /// callback sampled at materialization. Transfers, promoted cells,
+    /// qualified fields and free_all-only regions have distinct routes.
     pub(super) fn local_emission_plan(
         &self,
         context: &Context,
@@ -269,6 +284,7 @@ impl<'p> OwnershipDerivation<'p> {
         let mut seen = BTreeSet::new();
         let mut selected = BTreeSet::new();
         let mut storage = Vec::with_capacity(input.len());
+        let mut allocators = Vec::new();
         for request in input {
             let ResourcePort::Binding { installed, receiver, .. } = &request.receiver else { return Err(open()); };
             let &receiver = by_install.get(&(*installed, *receiver)).ok_or_else(open)?;
@@ -279,8 +295,10 @@ impl<'p> OwnershipDerivation<'p> {
                 LocalPlacement::Value if observed.scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},
                 LocalPlacement::Value => return Err(open()),
                 LocalPlacement::Owned(edge) => {
-                    if site.allocator.is_some() { return Err(open()); }
                     let materialization = local.find_emission_edge(edge)?;
+                    if let Some(allocator) = &site.allocator {
+                        allocators.push((request.receiver.clone(), local.capture_allocator(allocator, edge, materialization)?));
+                    }
                     selected.insert(Placement { receiver, materialization });
                 }
             }
@@ -292,6 +310,6 @@ impl<'p> OwnershipDerivation<'p> {
                 releases.entry((row.edge.from, row.edge.to)).or_default().push(row);
             }
         }
-        Ok(LocalEmissionPlan { prepared: self.prepared, context: context.clone(), storage, releases })
+        Ok(LocalEmissionPlan { prepared: self.prepared, context: context.clone(), storage, allocators, releases })
     }
 }
