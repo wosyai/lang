@@ -15,7 +15,7 @@ enum Symbol {
     Generated(GeneratedSymbol),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Term {
     variable: Option<Symbol>,
     offset: BigInt,

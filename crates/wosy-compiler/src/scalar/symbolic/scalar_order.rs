@@ -2,7 +2,7 @@
 //! Every representable value has an ordered rank; there is no enumeration,
 //! and the two IEEE zeros keep distinct bits but compare equal.
 
-use super::{Condition, Difference, EvaluationIds, PathCondition, Relation, Term, Value};
+use super::{Condition, Difference, GeneratedSymbol, PathCondition, Relation, Term, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FiniteOrder { Char, F32, F64 }
@@ -16,8 +16,8 @@ impl FiniteOrder {
         }
     }
 
-    pub(super) fn fresh(self, path: &PathCondition, ids: &mut EvaluationIds) -> Option<(PathCondition, Value)> {
-        let term = Term::generated(ids.next());
+    pub(super) fn bind(self, path: &PathCondition, symbol: GeneratedSymbol) -> Option<(PathCondition, Value)> {
+        let term = Term::generated(symbol);
         let (low, high) = self.domain();
         Some((path.constrain_integer(&term, low, high)?, Value::OrderedScalar { order: self, rank: term }))
     }
@@ -87,12 +87,13 @@ impl FiniteOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbolic::EvaluationIds;
     use crate::symbolic::ConditionFact;
 
     #[test]
     fn comparison_refines_but_does_not_destroy_signed_zero_bits() {
         let mut ids = EvaluationIds::default();
-        let (base, value) = FiniteOrder::F64.fresh(&PathCondition::default(), &mut ids).unwrap();
+        let (base, value) = FiniteOrder::F64.bind(&PathCondition::default(), ids.next()).unwrap();
         let negative_zero = Value::Float64((-0.0f64).to_bits());
         let positive_zero = Value::Float64(0.0f64.to_bits());
         assert_eq!(base.fact(&FiniteOrder::compare(&negative_zero, &positive_zero, Relation::Eq).unwrap()),
@@ -117,7 +118,7 @@ mod tests {
     fn ordered_scalar_witness_can_be_projected_without_leaving_a_rank_input() {
         let mut ids = EvaluationIds::default();
         let before = ids.input_boundary();
-        let (path, witness) = FiniteOrder::F32.fresh(&PathCondition::default(), &mut ids).unwrap();
+        let (path, witness) = FiniteOrder::F32.bind(&PathCondition::default(), ids.next()).unwrap();
         let bounds = FiniteOrder::compare(&witness, &Value::Float32(2.0f32.to_bits()), Relation::Gt).unwrap();
         let paths = path.refine(&bounds, true);
         assert!(!paths.is_empty());

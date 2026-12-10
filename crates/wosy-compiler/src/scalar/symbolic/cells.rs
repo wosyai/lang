@@ -125,7 +125,7 @@ impl WriteHistory {
 /// Allocation-time data is observed lazily, then remembered in its analysis
 /// path. These observations are not language writes or effects.
 #[derive(Clone, Debug)]
-pub struct InitialCells { memo: ArrayCells }
+pub struct InitialCells { memo: ArrayCells, entries: usize }
 
 /// An observed initial cell at a pre-existing array/index. The value may
 /// have received a fresh symbol on the first read; this receipt is not
@@ -145,7 +145,7 @@ pub struct InitialCellOutcome {
 
 impl InitialCells {
     pub fn empty(instance: ArrayInstance, element: SemanticType) -> Self {
-        Self { memo: ArrayCells::unwritten(instance, element) }
+        Self { memo: ArrayCells::unwritten(instance, element), entries: 0 }
     }
 
     pub(super) fn reads(&self) -> impl Iterator<Item = InitialRead<'_>> {
@@ -167,48 +167,47 @@ impl InitialCells {
     pub(super) fn independent_additions<'a>(
         &'a self, earlier: Option<&Self>, boundary: &super::InputBoundary,
     ) -> Option<Vec<InitialRead<'a>>> {
-        if !self.extends_independently(earlier, boundary) { return None; }
-        if earlier.is_some_and(|earlier| earlier.memo.history.descended_from(&self.memo.history)) {
-            return Some(vec![]);
+        if earlier.is_some_and(|earlier| earlier.observationally_extends(self)) { return Some(vec![]); }
+        if let Some(earlier) = earlier {
+            if !self.observationally_extends(earlier) { return None; }
         }
-        let boundary = earlier.and_then(|memo| memo.memo.history.0.as_deref());
-        let mut write = self.memo.history.0.as_deref();
-        let mut additions = vec![];
-        while let Some(row) = write {
-            if boundary.is_some_and(|before| std::ptr::eq(row, before)) { break; }
-            additions.push(InitialRead { instance: &self.memo.instance, element: &self.memo.element,
-                index: &row.index, value: &row.value });
-            write = row.before.as_deref();
+        let count = self.entries - earlier.map_or(0, |memo| memo.entries);
+        if count > 0 && earlier.is_none() && !boundary.predates(&self.memo.instance.0) {
+            return None;
         }
+        let mut additions = self.reads().take(count).collect::<Vec<_>>();
+        if additions.iter().any(|read| !read.index.uses_preexisting_inputs(boundary)) { return None; }
         additions.reverse();
         Some(additions)
     }
 
     pub(super) fn extends_independently(&self, earlier: Option<&Self>, boundary: &super::InputBoundary) -> bool {
-        if let Some(earlier) = earlier {
-            if self.memo.instance != earlier.memo.instance || self.memo.element != earlier.memo.element {
-                return false;
-            }
-            if earlier.memo.history.descended_from(&self.memo.history) { return true; }
-        }
-        let base = earlier.and_then(|memo| memo.memo.history.0.as_deref());
-        let mut write = self.memo.history.0.as_deref();
-        loop {
-            match (write, base) {
-                (None, None) => return true,
-                (None, Some(_)) => return false,
-                (Some(found), Some(saved)) if std::ptr::eq(found, saved) => return true,
-                (Some(found), _) if (earlier.is_some() || boundary.predates(&self.memo.instance.0))
-                    && found.index.uses_preexisting_inputs(boundary) => write = found.before.as_deref(),
-                _ => return false,
-            }
-        }
+        self.independent_additions(earlier, boundary).is_some()
+    }
+
+    /// An initial-cell memo is not a runtime write history. Two sibling
+    /// reads may independently append the exact same canonical cell name.
+    /// Compare only exact lane identities at structurally identical keys,
+    /// never a path-specific equality or a cast of another typed cell.
+    fn observationally_extends(&self, earlier: &Self) -> bool {
+        if self.memo.instance != earlier.memo.instance || self.memo.element != earlier.memo.element
+            || self.entries < earlier.entries { return false; }
+        if self.memo.history.descended_from(&earlier.memo.history) { return true; }
+        self.reads().skip(self.entries - earlier.entries).zip(earlier.reads()).all(|(left, right)| {
+            left.index == right.index && (std::ptr::eq(left.value, right.value) || match (left.value, right.value) {
+                (Value::Integer(left), Value::Integer(right)) => left == right,
+                (Value::Bool(left), Value::Bool(right)) => left == right,
+                (Value::OrderedScalar { order: left, rank: a }, Value::OrderedScalar { order: right, rank: b }) =>
+                    left == right && a == b,
+                (Value::Unit, Value::Unit) => true,
+                _ => false,
+            })
+        })
     }
 
     pub(super) fn merge_ancestral(&self, other: &Self) -> Option<Self> {
-        if self.memo.instance != other.memo.instance || self.memo.element != other.memo.element { return None; }
-        if self.memo.history.descended_from(&other.memo.history) { Some(self.clone()) }
-        else if other.memo.history.descended_from(&self.memo.history) { Some(other.clone()) }
+        if self.observationally_extends(other) { Some(self.clone()) }
+        else if other.observationally_extends(self) { Some(other.clone()) }
         else { None }
     }
 
@@ -226,12 +225,32 @@ impl InitialCells {
         mut complete: impl FnMut(&SemanticType, &PathCondition, &mut EvaluationIds) -> Option<Vec<(PathCondition, Value)>>,
     ) -> Option<Vec<InitialCellOutcome>> {
         let mut outcomes = Vec::new();
-        for (path, read) in self.memo.read(path, index) {
+        // A constrained symbolic spelling can be the exact same known
+        // address as a literal from another path. Use the proven singleton,
+        // never a preferred representative of a non-singleton domain.
+        let fixed;
+        let key = if index.exact_constant().is_some() { index } else {
+            let bounds = path.integers().bounds(index);
+            match (bounds.low, bounds.high) {
+                (Some(low), Some(high)) if low == high => {
+                    fixed = Term::constant(low);
+                    &fixed
+                }
+                _ => index,
+            }
+        };
+        for (path, read) in self.memo.read(path, key) {
             match read {
                 CellContent::Known(value) => outcomes.push(InitialCellOutcome { state: self.clone(), path, value }),
-                CellContent::Unwritten { element, index, .. } => {
-                    for (path, value) in complete(&element, &path, ids)? {
-                        let state = Self { memo: self.memo.written(index.clone(), value.clone()) };
+                CellContent::Unwritten { instance, element, index } => {
+                    let values = match &element {
+                        SemanticType::Primitive(primitive) => vec![super::evaluate::bind_scalar(
+                            *primitive, &path, || ids.initial_scalar_symbol(&instance, &index, *primitive),
+                        )?],
+                        _ => complete(&element, &path, ids)?,
+                    };
+                    for (path, value) in values {
+                        let state = Self { memo: self.memo.written(index.clone(), value.clone()), entries: self.entries + 1 };
                         outcomes.push(InitialCellOutcome { state, path, value });
                     }
                 }
@@ -245,6 +264,26 @@ impl InitialCells {
 mod tests {
     use super::*;
     use crate::{SemanticPrimitive, symbolic::Variable};
+
+    #[test]
+    fn sibling_reads_rejoin_the_same_initial_scalar_cell() {
+        let mut ids = EvaluationIds::default();
+        let array = ids.array_instance();
+        let empty = InitialCells::empty(array, SemanticType::Primitive(SemanticPrimitive::U8));
+        let path = PathCondition::default();
+        let key = Term::constant(5);
+        let left = empty.observe(&mut ids, &path, &key).unwrap().pop().unwrap();
+        let right = empty.observe(&mut ids.share_source(), &path, &key).unwrap().pop().unwrap();
+        assert!(left.state.merge_ancestral(&right.state).is_some());
+        assert!(path.same_observed_value(&left.value, &right.value));
+        let index = Term::variable(Variable(123));
+        let singleton = path.constrain_integer(&index, 5, 5).unwrap();
+        let equal = empty.observe(&mut ids, &singleton, &index).unwrap().pop().unwrap();
+        assert!(left.state.merge_ancestral(&equal.state).is_some());
+        assert!(singleton.same_observed_value(&left.value, &equal.value));
+        let other = empty.observe(&mut ids, &path, &Term::constant(6)).unwrap().pop().unwrap();
+        assert!(left.state.merge_ancestral(&other.state).is_none());
+    }
 
     #[test]
     fn ordinary_unwritten_cells_get_full_u8_domain_and_reuse_the_same_input() {

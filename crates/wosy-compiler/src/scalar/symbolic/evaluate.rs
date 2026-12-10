@@ -1,7 +1,7 @@
 //! Transfer of typed values over the prepared CFG. Unhandled transfer is
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
-use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
@@ -2722,18 +2722,21 @@ pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut Eva
     -> Option<(PathCondition, Value)>
 {
     let SemanticType::Primitive(primitive) = ty else { return None; };
+    bind_scalar(*primitive, path, || ids.next())
+}
+
+pub(super) fn bind_scalar(
+    primitive: SemanticPrimitive, path: &PathCondition, symbol: impl FnOnce() -> GeneratedSymbol,
+) -> Option<(PathCondition, Value)> {
     match primitive {
-        SemanticPrimitive::Char => return FiniteOrder::Char.fresh(path, ids),
-        SemanticPrimitive::F32 => return FiniteOrder::F32.fresh(path, ids),
-        SemanticPrimitive::F64 => return FiniteOrder::F64.fresh(path, ids),
-        _ => {},
-    }
-    match primitive {
-        SemanticPrimitive::Bool => Some((path.clone(), Value::Bool(Condition::Generated(ids.next())))),
+        SemanticPrimitive::Char => FiniteOrder::Char.bind(path, symbol()),
+        SemanticPrimitive::F32 => FiniteOrder::F32.bind(path, symbol()),
+        SemanticPrimitive::F64 => FiniteOrder::F64.bind(path, symbol()),
+        SemanticPrimitive::Bool => Some((path.clone(), Value::Bool(Condition::Generated(symbol())))),
         SemanticPrimitive::Unit => Some((path.clone(), Value::Unit)),
         _ => {
-            let ty = IntegerType::from_primitive(*primitive)?;
-            let value = Term::generated(ids.next());
+            let ty = IntegerType::from_primitive(primitive)?;
+            let value = Term::generated(symbol());
             let path = path.constrain_integer(&value, ty.low().clone(), ty.high().clone())?;
             Some((path, Value::Integer(value)))
         }
@@ -2952,7 +2955,7 @@ pub struct PlaceObservations {
 
 /// All returned partitions are interpreted against the same ambient space.
 /// Additional lazy reads introduce a declared domain only when they are
-/// observed at a pre-existing stable location and use their exact fresh ID.
+/// observed at a pre-existing stable location and use their exact typed ID.
 fn observation_coverage_domain<'a>(
     path: &PathCondition, initial: &PlaceObservations, boundary: &super::InputBoundary,
     donors: impl IntoIterator<Item = &'a PlaceObservations>,
@@ -2960,13 +2963,9 @@ fn observation_coverage_domain<'a>(
     let mut universe = path.clone();
     for donor in donors {
         for receipt in initial.independent_initial_read_additions(donor, boundary)? {
-            let fresh = match receipt.value {
-                Value::Bool(Condition::Generated(symbol)) => boundary.includes(symbol),
-                Value::Integer(term) | Value::OrderedScalar { rank: term, .. } =>
-                    term.is_binder_since(boundary),
-                _ => false,
-            };
-            if fresh {
+            if matches!(receipt.element, SemanticType::Primitive(_)) {
+                // A sibling may already have allocated the same canonical
+                // cell ID even though this state did not observe it yet.
                 universe = universe.with_typed_observed_domain(receipt.element, receipt.value)?;
             }
         }

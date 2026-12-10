@@ -1,11 +1,11 @@
 //! Persistent cell store and activation snapshots for one symbolic execution.
 //! A new execution owns a new identity space; these IDs are not cache keys.
 
-use std::sync::{Arc, Mutex};
+use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 use num_bigint::BigUint;
 
-use super::super::{SemanticExecutionAddress, SemanticExternLink, SemanticInstanceId, SemanticSymbolId, SemanticType};
-use super::{ArrayInstance, PathCondition};
+use super::super::{SemanticExecutionAddress, SemanticExternLink, SemanticInstanceId, SemanticSymbolId, SemanticType, SemanticPrimitive};
+use super::{ArrayInstance, PathCondition, Term};
 
 // Not serialized: the live execution authority is never a cross-process key.
 #[derive(Clone, Debug)]
@@ -72,6 +72,7 @@ pub struct OperandObservationId(GeneratedSymbol);
 pub struct EvaluationIds {
     scope: EvaluationScope,
     sequence: EvaluationSequence,
+    initial_symbols: Arc<Mutex<BTreeMap<(ArrayInstance, Term, SemanticPrimitive), GeneratedSymbol>>>,
 }
 
 #[derive(Debug)]
@@ -81,7 +82,7 @@ enum EvaluationSequence {
 }
 
 impl Default for EvaluationIds {
-    fn default() -> Self { Self { scope: EvaluationScope(Arc::new(())), sequence: EvaluationSequence::Local(BigUint::ZERO) } }
+    fn default() -> Self { Self { scope: EvaluationScope(Arc::new(())), sequence: EvaluationSequence::Local(BigUint::ZERO), initial_symbols: Default::default() } }
 }
 
 impl EvaluationIds {
@@ -108,7 +109,8 @@ impl EvaluationIds {
             EvaluationSequence::Shared(shared) => Arc::clone(shared),
         };
         self.sequence = EvaluationSequence::Shared(Arc::clone(&shared));
-        Self { scope: self.scope.clone(), sequence: EvaluationSequence::Shared(shared) }
+        Self { scope: self.scope.clone(), sequence: EvaluationSequence::Shared(shared),
+            initial_symbols: Arc::clone(&self.initial_symbols) }
     }
 
     pub(super) fn operand_observation(&mut self) -> OperandObservationId { OperandObservationId(self.next()) }
@@ -129,6 +131,20 @@ impl EvaluationIds {
         &mut self, ty: &super::super::SemanticType, path: &PathCondition,
     ) -> Option<(PathCondition, super::Value)> {
         super::evaluate::fresh_typed(ty, path, self)
+    }
+
+    /// Structurally identical reads of the initial cell use the same
+    /// identity across forks. This is not a distinctness test: each caller
+    /// must still partition against possibly equal indices in its memo.
+    pub(super) fn initial_scalar_symbol(&mut self, array: &ArrayInstance, index: &Term,
+        primitive: SemanticPrimitive) -> GeneratedSymbol
+    {
+        let key = (array.clone(), index.clone(), primitive);
+        if let Some(symbol) = self.initial_symbols.lock().expect("live identity source").get(&key) {
+            return symbol.clone();
+        }
+        let minted = self.next();
+        self.initial_symbols.lock().expect("live identity source").entry(key).or_insert(minted).clone()
     }
 
     pub fn array_instance(&mut self) -> ArrayInstance { ArrayInstance(self.next()) }
