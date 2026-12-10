@@ -374,6 +374,11 @@ impl PureOp {
                 if compare(left, right, Relation::Eq) == Some(super::ConditionFact::AlwaysTrue) {
                     return one(if remainder { zero } else { Value::Integer(Term::constant(1)) });
                 }
+                if right_fixed.is_none() {
+                    if let Some((quotient, residue)) = correlated_divisor(ty, path, left, right) {
+                        return one(Value::Integer(Term::constant(if remainder { residue } else { quotient })));
+                    }
+                }
                 // A varying divisor needs no enumeration when every
                 // arrival has a quotient of zero or opposite-unit quotient.
                 // Compare correlated magnitudes first, then use separated
@@ -639,11 +644,15 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
             if let Some(point) = exact_integer_value(path, right) {
                 return quotient.compare_constant(path, &point, relation);
             }
+            if let Some(test) = quotient.compare_matching_factor(path, right, super::scalar_order::reverse_relation(relation)) {
+                return Some(test);
+            }
         }
         if let Value::ReciprocalQuotient(quotient) = right {
             if let Some(point) = exact_integer_value(path, left) {
                 return quotient.compare_constant(path, &point, super::scalar_order::reverse_relation(relation));
             }
+            if let Some(test) = quotient.compare_matching_factor(path, left, relation) { return Some(test); }
         }
         let (a, b) = (integer_bounds(path, left)?, integer_bounds(path, right)?);
         return super::IntegerBounds {
@@ -1024,13 +1033,53 @@ pub(super) fn difference_value(path: &PathCondition, difference: &Difference) ->
     Value::IntegerDifference(difference.clone())
 }
 
-fn combine_scaled(path: &PathCondition, left: &Value, right: &Value, subtract: bool) -> Option<ScaledInteger> {
-    fn affine(value: &Value) -> Option<ScaledInteger> {
-        match value {
-            Value::ScaledInteger(value) => Some(value.clone()),
-            _ => Some(ScaledInteger { term: as_difference(value)?, scale: 1.into(), bias: 0.into() }),
-        }
+fn affine(value: &Value) -> Option<ScaledInteger> {
+    match value {
+        Value::ScaledInteger(value) => Some(value.clone()),
+        _ => Some(ScaledInteger { term: as_difference(value)?, scale: 1.into(), bias: 0.into() }),
     }
+}
+
+/// Difference between two affine coordinates, only when their two
+/// corresponding endpoints have proved singleton displacements.
+fn affine_displacement(path: &PathCondition, from: &Difference, to: &Difference) -> Option<BigInt> {
+    let delta = |a: &Term, b: &Term| {
+        exact_integer_value(path, &Value::IntegerDifference(Difference::new(a.clone(), b.clone())))
+    };
+    Some(delta(&from.left, &to.left)? - delta(&from.right, &to.right)?)
+}
+
+fn correlated_divisor(ty: &IntegerType, path: &PathCondition, left: &Value, right: &Value)
+    -> Option<(BigInt, BigInt)>
+{
+    let (lhs, rhs) = (affine(left)?, affine(right)?);
+    let (scale, displacement) = if let Some(offset) = affine_displacement(path, &rhs.term, &lhs.term) {
+        (rhs.scale.clone(), offset)
+    } else {
+        (-&rhs.scale, affine_displacement(path, &rhs.term, &lhs.term.negate())?)
+    };
+    if scale == BigInt::ZERO || &lhs.scale % &scale != BigInt::ZERO { return None; }
+    let quotient = &lhs.scale / scale;
+    let offset = rhs.bias + rhs.scale * displacement;
+    let residue = lhs.bias - &quotient * offset;
+    if [&quotient, &residue].into_iter().any(|value| value < ty.low() || value > ty.high()) { return None; }
+    if residue != BigInt::ZERO {
+        // A mathematical identity alone is insufficient for truncation:
+        // the residual must have the correct sign and a smaller magnitude.
+        let sign = if residue > BigInt::ZERO { Relation::Gt } else { Relation::Lt };
+        let zero = Value::Integer(Term::constant(0));
+        let accepts = |left: &Value, right: &Value, relation|
+            integer_comparison(path, left, right, relation)
+                .is_some_and(|condition| path.fact(&condition) == super::ConditionFact::AlwaysTrue);
+        if !accepts(left, &zero, sign) { return None; }
+        let magnitude = known_magnitude(path, right)?;
+        let residual_magnitude = Value::Integer(Term::constant(BigInt::from(residue.magnitude().clone())));
+        if !accepts(&magnitude, &residual_magnitude, Relation::Gt) { return None; }
+    }
+    Some((quotient, residue))
+}
+
+fn combine_scaled(path: &PathCondition, left: &Value, right: &Value, subtract: bool) -> Option<ScaledInteger> {
     let left_exact = exact_integer_value(path, left);
     let right_exact = exact_integer_value(path, right);
     let lhs = affine(left)?;
@@ -1044,12 +1093,7 @@ fn combine_scaled(path: &PathCondition, left: &Value, right: &Value, subtract: b
     // Express the second coordinate in terms of the first only when each
     // DBM difference is a singleton. Equal ranges alone do not correlate
     // two inputs; e.g. independent u8 variables cannot be treated as 2*x.
-    let exact_delta = |a: &Term, b: &Term| {
-        exact_integer_value(path, &Value::IntegerDifference(Difference::new(a.clone(), b.clone())))
-    };
-    let shift = |base: &Difference| -> Option<BigInt> {
-        Some(exact_delta(&rhs.term.left, &base.left)? - exact_delta(&rhs.term.right, &base.right)?)
-    };
+    let shift = |base: &Difference| affine_displacement(path, &rhs.term, base);
     let (scale, bias) = if let Some(delta) = shift(&lhs.term) {
         (&lhs.scale + &rhs.scale, &lhs.bias + &rhs.bias + &rhs.scale * delta)
     } else {

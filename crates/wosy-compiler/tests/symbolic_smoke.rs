@@ -1982,6 +1982,19 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
                     && ((quotient == -3) == (divisor > 250 && divisor <= 333))
             } else { true }
         };
+        bool(u8) unsigned_square = fn(divisor) {
+            if (divisor != 0) {
+                u8 limit = core.div_trunc<u8>(255, divisor);
+                ((divisor <= limit) == (divisor <= 15))
+                    && ((divisor >= limit) == (divisor >= 16))
+            } else { true }
+        };
+        bool(i8) signed_square = fn(divisor) {
+            if (divisor < 0) {
+                i8 limit = core.div_trunc<i8>(127, divisor);
+                (divisor >= limit) == (divisor >= -11)
+            } else { true }
+        };
         bool(i16, i16) monotone = fn(first, second) {
             if (first >= 2 && first <= second) {
                 i16 a = core.div_trunc<i16>(-1000, first);
@@ -2004,7 +2017,7 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    for name in ["unsigned", "signed", "selects", "monotone"] {
+    for name in ["unsigned", "signed", "selects", "monotone", "unsigned_square", "signed_square"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed {name}"); };
@@ -2030,6 +2043,18 @@ fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
                 else { quotient == 0 && remainder == left }
             } else { true }
         };
+        bool(u64) affine = fn(divisor) {
+            if (divisor >= 3 && divisor <= 1000000000000) {
+                u64 numerator = core.add_wrapping<u64>(core.mul_wrapping<u64>(divisor, 5), 2);
+                core.div_trunc<u64>(numerator, divisor) == 5 && core.rem<u64>(numerator, divisor) == 2
+            } else { true }
+        };
+        bool(i64) affine_negative = fn(divisor) {
+            if (divisor >= 3 && divisor <= 1000000000000) {
+                i64 numerator = core.sub_wrapping<i64>(core.mul_wrapping<i64>(divisor, -4), 2);
+                core.div_trunc<i64>(numerator, divisor) == -4 && core.rem<i64>(numerator, divisor) == -2
+            } else { true }
+        };
         bool(i128) negative_three = fn(right) {
             i128 left = -24;
             if (right >= 7 && right <= 8) {
@@ -2053,7 +2078,7 @@ fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    for name in ["unsigned", "signed", "negative_three"] {
+    for name in ["unsigned", "signed", "negative_three", "affine", "affine_negative"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed {name}"); };
