@@ -1860,7 +1860,15 @@ fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
             if (left >= -4 && left <= -2 && right >= 2 && right <= 5) {
                 i16 product = core.mul_wrapping<i16>(left, right);
                 i16 nested = core.mul_wrapping<i16>(product, 2);
-                product == product && product >= -20 && product <= -4 && nested >= -40 && nested <= -8
+                i16 reverse = core.mul_wrapping<i16>(right, left);
+                product == reverse && product >= -20 && product <= -4 && nested >= -40 && nested <= -8
+                    && (if (left == -3) { (product == -9) == (right == 3) } else { true })
+            } else { true }
+        };
+        bool(i16, i16) zero_guard = fn(left, right) {
+            if (left >= -4 && left <= 4 && right >= 0 && right <= 5) {
+                i16 product = core.mul_wrapping<i16>(left, right);
+                (product == 0) == (left == 0 || right == 0)
             } else { true }
         };
         i16(i16, i16) retained = fn(left, right) {
@@ -1874,16 +1882,18 @@ fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
-        module: (&source).into(), name: "observed".into(),
-    }).result else { panic!("typed observed product"); };
     let mut execution = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
-        else { panic!("actual product paths"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
-    assert!(!run.returns.is_empty());
-    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
-        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    for name in ["observed", "zero_guard"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed observed product"); };
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual product paths"); };
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!run.returns.is_empty());
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
         module: (&source).into(), name: "retained".into(),
     }).result else { panic!("typed retained product"); };
@@ -6318,6 +6328,38 @@ fn a_periodic_array_index_preserves_the_place_and_evaluated_write_version() {
     assert!(!run.returns.is_empty());
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn an_authored_uniform_literal_does_not_need_to_name_an_individual_periodic_lane() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "uniform-periodic.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) uniform = fn(input) {
+            u16[2] values = [17, 17];
+            values[input & 1] == 17
+        };
+        bool(u64) mixed = fn(input) {
+            u16[2] values = [17, 9];
+            values[input & 1] == 17
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for (name, uniform) in [("uniform", true), ("mixed", false)] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed array {name}"); };
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual typed {name}"); };
+        let proves_seventeen = run.pending.is_empty() && !run.returns.is_empty()
+            && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+                if row.path.fact(value) == ConditionFact::AlwaysTrue));
+        assert_eq!(proves_seventeen, uniform, "{name}");
+    }
 }
 
 #[test]

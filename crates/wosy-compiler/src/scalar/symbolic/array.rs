@@ -82,6 +82,18 @@ impl InitializedArray {
                     result.values.push((path, only.clone()));
                     continue;
                 }
+                if matches!(index, ArrayIndex::Modular(_)) {
+                    // A periodic selector may not supply an ordinary
+                    // path predicate for each lane. A uniform *observed
+                    // value* needs no lane predicate at all, after newer
+                    // writes have been accounted for by the history.
+                    if let Some((first, rest)) = candidates.split_first() {
+                        if rest.iter().all(|value| path.same_observed_value(first, value)) {
+                            result.values.push((path, first.clone()));
+                            continue;
+                        }
+                    }
+                }
                 let mut open = false;
                 for (position, value) in (first..limit).zip(candidates) {
                     let Some(equals) = index.against_constant(&path, &position.into(), Relation::Eq) else {
