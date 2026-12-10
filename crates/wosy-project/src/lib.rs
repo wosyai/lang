@@ -1985,6 +1985,7 @@ mod tests {
 pub mod incremental_state;
 
 pub mod compilation_selection;
+pub mod compile_parameters;
 pub mod dependency_checks;
 pub mod comptime_config;
 pub mod comptime_watch;

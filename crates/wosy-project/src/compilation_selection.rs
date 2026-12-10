@@ -1,6 +1,6 @@
 //! Common client and daemon interpretation of a resolved target. The host
 //! must still authenticate the workspace before comparing a wire request.
-use crate::{comptime_config, CompilationMetadata, ProjectConfiguration, ProjectContext, ResolvedPackage, TargetLayout};
+use crate::{compile_parameters, comptime_config, CompilationMetadata, ProjectConfiguration, ProjectContext, ResolvedPackage, TargetLayout};
 use std::{collections::BTreeMap, path::Path};
 
 pub const CHECKED_ACCESS_POLICY: &str = "checked_access.w";
@@ -16,6 +16,7 @@ pub struct Selection {
     pub runtime_mounts: Vec<comptime_config::ComptimeMount>,
     pub statement_limit: i64,
     pub parameter_overrides: BTreeMap<String, String>,
+    pub compile_parameters: compile_parameters::Parameters,
     pub project_configuration: [u8; 32],
     pub dependency_inputs: [u8; 32],
     pub profile_inputs: [u8; 32],
@@ -46,6 +47,10 @@ impl Selection {
             &root, manifest.as_table(), &target, &target_profile.main_artifact, &profile)?;
         let profile_inputs = fingerprint("Wosy selected compilation profile v1",
             &(&target, &profile, target_profile, artifact_profile, overrides))?;
+        let compile_parameters = compile_parameters::Parameters::load(
+            manifest.as_table(), selected, compile_parameters::profile_table(selected, &profile)?,
+            overrides, configuration.resolved_packages.keys().cloned(),
+        )?;
         let statement_limit = comptime_config::lowered_statement_limit(manifest.as_table())?;
         let project = ProjectContext::from_manifest(&root, &target, manifest.as_table())?;
         let root_name = root.to_str().ok_or_else(|| "workspace identity is not UTF-8".to_owned())?;
@@ -64,7 +69,7 @@ impl Selection {
         let dependency_inputs = fingerprint("Wosy selected dependency closure v1", &(&metadata.lock, dependencies))?;
         package_sources.insert((root_name.to_owned(), project.package.clone()), local_package);
         Ok(Self { project, configuration, target, profile, target_layout, runtime_permissions, runtime_mounts, statement_limit,
-            parameter_overrides: overrides.clone(), project_configuration, dependency_inputs,
+            parameter_overrides: overrides.clone(), compile_parameters, project_configuration, dependency_inputs,
             profile_inputs, local_package, package_sources })
     }
 }
