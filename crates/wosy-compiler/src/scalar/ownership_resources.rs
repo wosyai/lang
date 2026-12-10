@@ -346,6 +346,7 @@ pub(super) fn validate_anchored(
 #[derive(Clone, Copy)]
 pub(super) enum RegionTransition {
     Acquire(Holder),
+    ObserveMember(Holder),
     Move { from: Holder, to: Holder },
     EndOwner(Holder),
     Discharge(Holder),
@@ -362,6 +363,7 @@ pub(super) fn region_obligations(
     let actions = anchored.iter().map(|(&edge, transitions)| {
         let effects = transitions.iter().map(|transition| match *transition {
             RegionTransition::Acquire(holder) => Effect::Materialize(holder),
+            RegionTransition::ObserveMember(holder) => Effect::ReadOwned(holder),
             RegionTransition::Move { from, to } => Effect::Move { from, to },
             RegionTransition::EndOwner(holder) => Effect::EndScope(holder),
             RegionTransition::Discharge(holder) => Effect::ReleaseRegion(holder),
@@ -717,13 +719,25 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
 
 /// Candidate local region proof. Acquisition is supplied by the checked
 /// placement decision, not inferred from constructing an allocator value.
+pub(super) struct LocalRegionPlacements<'a> {
+    pub(super) acquisitions: &'a [usize],
+    pub(super) members: &'a [Placement],
+    pub(super) value_only: &'a [ScalarPlacement],
+}
+
+pub(super) struct LocalRegionRoute {
+    pub(super) obligations: Obligations,
+    pub(super) discharges: BTreeSet<usize>,
+}
+
 pub(super) fn local_region_lifetime(
     facts: &LocalOriginFacts,
     observed: &BodyObservations,
     instance: AllocatorVersion,
     inventory: &RegionInventory,
-    acquisitions: &[usize],
-) -> Result<Obligations, PendingRoute> {
+    placements: LocalRegionPlacements<'_>,
+) -> Result<LocalRegionRoute, PendingRoute> {
+    let LocalRegionPlacements { acquisitions, members, value_only } = placements;
     let region = inventory.demands.get(&instance).ok_or(PendingRoute::UnknownHolder)?;
     let site = facts.bindings.get(instance.binding).ok_or(PendingRoute::UnknownHolder)?;
     if acquisitions.is_empty() || site.install != instance.installed_at
@@ -741,9 +755,80 @@ pub(super) fn local_region_lifetime(
     }
     let topology = Topology::prepared(&facts.graph);
     let reachable = topology.reachable_points();
+    if !inventory.unknown_members.is_empty() {
+        return Err(PendingRoute::UnresolvedRelease);
+    }
+    let mut concrete = HashMap::new();
+    let seen = members.iter().map(|placement| (placement.receiver, *placement)).collect::<BTreeMap<_, _>>();
+    if seen.len() != members.len() { return Err(PendingRoute::UnknownPlacement); }
+    for &subject in &region.members {
+        let RegionSubject::Binding(index) = subject else { return Err(PendingRoute::UnresolvedTransport); };
+        let binding = facts.bindings.get(index).ok_or(PendingRoute::UnknownHolder)?;
+        let Some(placement) = seen.get(&index) else {
+            if value_only.get(index) == Some(&ScalarPlacement::ValueOnly) { continue; }
+            return Err(PendingRoute::UnknownPlacement);
+        };
+        let edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
+        if binding.success_edge.map_or(edge.from != binding.install, |success| success != placement.materialization) {
+            return Err(PendingRoute::UnknownPlacement);
+        }
+        if !matches!(binding.storage, SemanticStorageFact::Local(_))
+            || concrete.insert(&binding.storage, index).is_some()
+        {
+            return Err(PendingRoute::UnknownHolder);
+        }
+        overlay.entry(placement.materialization).or_default().push(RegionTransition::ObserveMember(holder));
+    }
+    if seen.len() != concrete.len() { return Err(PendingRoute::UnknownPlacement); }
+    let is_member_place = |root: &PlaceRoot| {
+        matches!(root, PlaceRoot::Storage(storage) if concrete.contains_key(storage))
+    };
+    let member_loan = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0)
+        .is_some_and(|site| is_member_place(&site.place.root));
+    let mut solver = Origins::new(&facts.graph);
+    solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+    solver.demand(observed.captured_publications.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+    if observed.moved_storage.iter().any(|row| is_member_place(&row.place.root))
+        || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).copied().any(member_loan)
+        || observed.call_ports.projected_arguments.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
+        || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
+        || observed.captured_publications.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
+        || observed.returns.values().flatten().copied().any(member_loan)
+        || observed.call_ports.projected_outputs.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
+        || observed.environment_cells.iter().any(|cell| cell.cell.owner == facts.root
+            && concrete.contains_key(&cell.cell.storage))
+        || facts.places.iter().any(|row| row.intent == AccessIntent::ExposeRawAddress
+            && is_member_place(&row.place.root) && reachable[facts.points[&row.point].0])
+    {
+        return Err(PendingRoute::Escape);
+    }
+    let selected_reads: BTreeSet<_> = facts.places.iter().filter(|row| is_member_place(&row.place.root))
+        .map(|row| facts.points[&row.point])
+        .chain(facts.value_sources.iter().filter(|row| match &row.source {
+            ValueSource::Named(root) => is_member_place(root),
+            ValueSource::Place(place) => is_member_place(&place.root),
+            _ => false,
+        }).map(|row| facts.points[&row.point]))
+        .chain(observed.referent_uses.iter().filter(|row|
+            reaching_loans(&mut solver, row.at, row.origin).into_iter().any(member_loan))
+            .map(|row| row.at))
+        .filter(|point| reachable[point.0]).collect();
+    for at in selected_reads {
+        for &edge in topology.outgoing(at) {
+            overlay.entry(edge).or_default().push(RegionTransition::ObserveMember(holder));
+        }
+    }
     let mut discharges = BTreeSet::new();
     for (index, event) in facts.resource_observations.iter().enumerate() {
-        if !reachable[event.point.0] || !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) {
+        if !reachable[event.point.0] { continue; }
+        if !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) {
+            // An explicit member epoch change needs its own schedule;
+            // running the region owner proof is not a waiver for it.
+            if observed.resources.get(index).and_then(|(_, trace)| trace.as_ref())
+                .is_some_and(|trace| trace.roots.iter().copied().any(member_loan))
+            {
+                return Err(PendingRoute::UnresolvedRelease);
+            }
             continue;
         }
         // An unresolved selector may be this same region. In this local
@@ -756,16 +841,20 @@ pub(super) fn local_region_lifetime(
         let mut traversed = false;
         for row in observed.resource_continuations.iter().filter(|row| row.operation == index) {
             traversed = true;
-            if !row.candidates_for_changed_owner.is_empty() || !row.unknown_live_origins.is_empty() {
-                return Err(PendingRoute::DependentLoan);
-            }
+            let all_local_nonmembers = row.live_after.iter().copied().all(|loan| {
+                if member_loan(loan) { return false; }
+                super::ownership_conflicts::resolved_loan_place(facts, &mut solver, loan)
+                    .is_some_and(|place| matches!(place.root,
+                        PlaceRoot::Storage(SemanticStorageFact::Local(_))) && !is_member_place(&place.root))
+            });
+            if !all_local_nonmembers { return Err(PendingRoute::DependentLoan); }
             discharges.insert(row.edge);
         }
         if !traversed {
             return Err(PendingRoute::UnresolvedRelease);
         }
     }
-    for edge in discharges {
+    for &edge in &discharges {
         overlay.entry(edge).or_default().push(RegionTransition::Discharge(holder));
     }
     for (edge, row) in facts.graph.edges.iter().enumerate() {
@@ -774,7 +863,8 @@ pub(super) fn local_region_lifetime(
         }
     }
     let endpoints = std::iter::once(facts.completion).chain(facts.terminal).collect::<Vec<_>>();
-    Ok(region_obligations(&topology, false, State::Unmaterialized, &endpoints, &overlay))
+    let obligations = region_obligations(&topology, false, State::Unmaterialized, &endpoints, &overlay);
+    Ok(LocalRegionRoute { obligations, discharges })
 }
 
 /// A candidate backend projection for a fully local route, still separate
@@ -1214,6 +1304,25 @@ mod tests {
 
     fn edge(from: usize, to: usize, effects: Vec<Effect>) -> Edge {
         Edge { from: Point(from), to: Point(to), effects }
+    }
+
+    #[test]
+    fn region_keeps_one_obligation_through_optional_member_observation() {
+        let topology = Topology::from_edges(5, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(2)), (Point(1), Point(3)),
+            (Point(2), Point(3)), (Point(3), Point(4)),
+        ].into_iter());
+        let owner = Holder(0);
+        let overlay = BTreeMap::from([
+            (0, vec![RegionTransition::Acquire(owner)]),
+            (1, vec![RegionTransition::ObserveMember(owner)]),
+            (3, vec![RegionTransition::ObserveMember(owner)]),
+            (4, vec![RegionTransition::Discharge(owner)]),
+        ]);
+        let analyzed = region_obligations(&topology, false, State::Unmaterialized, &[Point(4)], &overlay);
+        assert!(analyzed.edge_issues.is_empty() && analyzed.exit_issues.is_empty());
+        assert!(analyzed.release.is_empty(), "author's region discharge isn't a generated member free");
+        assert_eq!(analyzed.at[&Point(4)], BTreeSet::from([State::Discharged]));
     }
 
     #[test]

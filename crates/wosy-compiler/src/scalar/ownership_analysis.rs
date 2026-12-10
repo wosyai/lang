@@ -599,6 +599,56 @@ fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdg
         guard: *local.edge_guards.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)? })
 }
 
+/// Local region evidence is distinct from an emitter release instruction:
+/// each discharge here is an authored call, associated with the exact
+/// owner acquisition and only the backed members that were supplied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredRegionProof {
+    pub(super) owner: ResourcePort,
+    pub(super) acquired: Vec<SemanticFlowEdge>,
+    pub(super) members: Vec<(ResourcePort, SemanticFlowEdge)>,
+    pub(super) authored_discharges: Vec<SemanticFlowEdge>,
+}
+
+pub(super) fn local_region_proof(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    instance: AllocatorVersion,
+    inventory: &RegionInventory,
+    acquisitions: &[usize],
+    members: &[Placement],
+    scalar_placements: &[ScalarPlacement],
+) -> Result<AnchoredRegionProof, OpenReleaseSchedule> {
+    let route = ownership_resources::local_region_lifetime(
+        local, observed, instance, inventory, ownership_resources::LocalRegionPlacements {
+            acquisitions, members, value_only: scalar_placements,
+        }).map_err(OpenReleaseSchedule::Route)?;
+    require_no_violations(local, &route.obligations)?;
+    let ports = local.resource_ports();
+    let owner = ports.bindings.get(instance.binding).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+    let acquired = acquisitions.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<_, _>>()?;
+    let members = members.iter().map(|row| {
+        let member = ports.bindings.get(row.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        Ok((member.clone(), edge_anchor(local, row.materialization)?))
+    }).collect::<Result<_, _>>()?;
+    let authored_discharges = route.discharges.into_iter().map(|edge| edge_anchor(local, edge)).collect::<Result<_, _>>()?;
+    Ok(AnchoredRegionProof { owner, acquired, members, authored_discharges })
+}
+
+fn require_no_violations(
+    local: &LocalOriginFacts,
+    rows: &ownership_resources::Obligations,
+) -> Result<(), OpenReleaseSchedule> {
+    let mut violations = rows.edge_issues.iter().map(|row| {
+        Ok(AnchoredViolation::AtEdge { edge: edge_anchor(local, row.edge)?,
+            order: row.action, cause: row.problem })
+    }).collect::<Result<Vec<_>, _>>()?;
+    violations.extend(rows.exit_issues.iter().map(|&(point, cause)| AnchoredViolation::AtExit {
+        point: local.point_anchors[point.0], cause,
+    }));
+    if violations.is_empty() { Ok(()) } else { Err(OpenReleaseSchedule::InvalidObligations(violations)) }
+}
+
 fn anchor_release_schedule(
     local: &LocalOriginFacts,
     ports: &ResourcePorts,
@@ -606,16 +656,7 @@ fn anchor_release_schedule(
     route: LocalReleaseRoute,
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     let rows = &route.obligations;
-    if !rows.edge_issues.is_empty() || !rows.exit_issues.is_empty() {
-        let mut violations = rows.edge_issues.iter().map(|row| {
-            Ok(AnchoredViolation::AtEdge { edge: edge_anchor(local, row.edge)?,
-                order: row.action, cause: row.problem })
-        }).collect::<Result<Vec<_>, _>>()?;
-        violations.extend(rows.exit_issues.iter().map(|&(point, cause)| AnchoredViolation::AtExit {
-            point: local.point_anchors[point.0], cause,
-        }));
-        return Err(OpenReleaseSchedule::InvalidObligations(violations));
-    }
+    require_no_violations(local, rows)?;
     if route.terminal_states.iter().any(|state|
         matches!(state, ownership_resources::State::Owned(_) | ownership_resources::State::Rebound { .. }))
     {
