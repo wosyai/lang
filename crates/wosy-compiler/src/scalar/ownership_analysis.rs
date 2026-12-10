@@ -155,18 +155,7 @@ impl OwnershipDerivation<'_> {
         let BodyDerivation::Observed { local, observed, .. } = self.bodies.get(context)?
             else { return None; };
         let subject = conflict_subject(local, observed, request)?;
-        let query = self.prepared.semantic_queries();
-        let span = |point| {
-            let node = match point {
-                SemanticFlowPoint::Enter(node) | SemanticFlowPoint::Execute(node)
-                | SemanticFlowPoint::Leave(node) => node,
-                _ => return None,
-            };
-            match query.current_source_span(&context.scope, node) {
-                super::SemanticLookup::Found(span) => Some(span),
-                _ => None,
-            }
-        };
+        let span = |point| self.structural_source_span(context, point);
         let primary = span(subject.at)?;
         let related = match subject.active {
             OriginPort::Borrow { issued } => span(issued).filter(|location| location != &primary),
@@ -208,12 +197,7 @@ pub(super) struct StructuralOwnershipFinding {
 
 impl OwnershipDerivation<'_> {
     fn structural_source_span(&self, context: &Context, point: SemanticFlowPoint) -> Option<super::SourceSpan> {
-        let node = match point {
-            SemanticFlowPoint::Enter(node) | SemanticFlowPoint::Execute(node)
-            | SemanticFlowPoint::Leave(node) => node,
-            _ => return None,
-        };
-        match self.prepared.semantic_queries().current_source_span(&context.scope, node) {
+        match self.prepared.semantic_queries().current_flow_source_span(&context.scope, point) {
             super::SemanticLookup::Found(span) => Some(span),
             _ => None,
         }

@@ -200,6 +200,36 @@ impl<'a> SemanticQuerySession<'a> {
         })
     }
 
+    /// Source labels are rendered from this live Prepare, not stored in
+    /// a portable fact. An assignment's statement range is not the block
+    /// range or an arbitrarily selected RHS occurrence.
+    pub(in crate::scalar) fn current_flow_source_span(
+        &self, root: &SemanticExecutionAddress, point: SemanticFlowPoint,
+    ) -> SemanticLookup<SourceSpan> {
+        use SemanticAssignmentSite as Site;
+        use SemanticFlowPoint as Point;
+        match point {
+            Point::Enter(node) | Point::Execute(node) | Point::Leave(node) =>
+                self.current_source_span(root, node),
+            Point::PreviousValues(Site::Expression { occurrence })
+            | Point::SelectInvocation { occurrence }
+            | Point::MaterializeGenerator { occurrence }
+            | Point::Iterate { generator: occurrence } =>
+                self.current_source_span(root, SemanticNode::Expression(occurrence)),
+            Point::PreviousValues(Site::Block { block, item }) | Point::Item { block, item } => {
+                self.current_source_span(root, SemanticNode::Block(block)).bind(|container| {
+                    execution(self.prepared, root).bind(|scope| {
+                        scope.assignment_group_row(block, item).map_or(SemanticLookup::Absent,
+                            |assignment| SemanticLookup::Found(SourceSpan::new(container.source, assignment.span)))
+                    })
+                })
+            }
+            // A multi-receiver installation has no unique receiver span
+            // unless the obligation carries that receiver independently.
+            _ => SemanticLookup::Absent,
+        }
+    }
+
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
         // This session owns one immutable Prepare snapshot. Never lower the
         // same graph/operation twice merely because independent local clients
@@ -425,14 +455,18 @@ impl<'a> Execution<'a> {
         })
     }
 
-    fn assignment_group(&self, block: usize, item: usize) -> SemanticLookup<SemanticAssignment> {
+    fn assignment_group_row(&self, block: usize, item: usize) -> Option<&control::AssignmentGroup> {
         let key = (reference::BlockOrdinal(block), item);
-        let group = match self {
+        match self {
             Self::Body(body) => body.prepared.assignments.get(&key),
             Self::Initialization(init) => init.topology.assignments.get(&key),
             Self::Closure(closure) => closure.body.assignments.get(&key),
-        };
-        group.map(SemanticAssignment::from_group).map_or(SemanticLookup::Absent, SemanticLookup::Found)
+        }
+    }
+
+    fn assignment_group(&self, block: usize, item: usize) -> SemanticLookup<SemanticAssignment> {
+        self.assignment_group_row(block, item)
+            .map(SemanticAssignment::from_group).map_or(SemanticLookup::Absent, SemanticLookup::Found)
     }
 
     fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
