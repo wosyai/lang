@@ -1518,6 +1518,32 @@ u8() inspect = fn { identity(pair()) };
         }));
     }
 
+    #[test]
+    fn descriptor_pass_only_proves_a_local_environment_for_an_unused_formal() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        use super::super::ownership_closures::CellPlacement;
+        for (body, expected) in [("7", CellPlacement::Local), ("input()", CellPlacement::NeedsEscapeProof)] {
+            let declarations = format!(r#"
+u8(u8()) receive = fn(input) {{ {body} }};
+u8() inspect = fn {{
+    u8 value = 5;
+    u8() descriptor = fn {{ value }};
+    receive(descriptor)
+}};
+"#);
+            let (prepared, root) = prepare(&declarations);
+            let caller = Context::validated(&root, None).unwrap();
+            let result = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown,
+                |_, _| IndexRelation::Unknown).expect("closed typed descriptors");
+            let Some(BodyDerivation::Observed { environments, .. }) = result.analysis.bodies.get(&caller)
+                else { panic!("expected caller body"); };
+            let [environment] = environments.as_slice() else { panic!("one captured local cell"); };
+            let plan = result.analysis.refined_environment_placement(&caller, &environment.cell).unwrap();
+            assert_eq!(plan.placement, expected);
+            assert_eq!(plan.confined_passes.len(), usize::from(expected == CellPlacement::Local));
+        }
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();

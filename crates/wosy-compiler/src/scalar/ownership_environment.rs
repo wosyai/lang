@@ -265,3 +265,42 @@ impl super::ownership_analysis::OwnershipDerivation<'_> {
             callee, formal: position, cells })
     }
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct EnvironmentPlacementProof {
+    pub(super) cell: SemanticCaptureFact,
+    pub(super) placement: CellPlacement,
+    pub(super) confined_passes: Vec<ConfinedDescriptorPass>,
+}
+
+impl super::ownership_analysis::OwnershipDerivation<'_> {
+    /// An otherwise local cell stays in the activation if every
+    /// pending transport is an exact proved-unused argument. The proof
+    /// leaves every other possibility open and never downgrades an
+    /// actually published or inherited cell.
+    pub(super) fn refined_environment_placement(
+        &self,
+        caller: &super::ownership_specialization::Context,
+        selected: &SemanticCaptureFact,
+    ) -> Option<EnvironmentPlacementProof> {
+        use super::ownership_analysis::BodyDerivation;
+        let BodyDerivation::Observed { environments, .. } = self.bodies.get(caller)?
+            else { return None; };
+        let cell = environments.iter().find(|cell| &cell.cell == selected)?;
+        let mut proof = EnvironmentPlacementProof { cell: cell.cell.clone(),
+            placement: cell.placement, confined_passes: Vec::new() };
+        if cell.placement != CellPlacement::NeedsEscapeProof || cell.boundaries.is_empty() {
+            return Some(proof);
+        }
+        let candidates = cell.boundaries.iter().map(|boundary| {
+            let EnvironmentChannel::Argument { selected, position } = boundary.channel else { return None; };
+            let argument = self.confined_unused_descriptor_argument(caller, selected, position)?;
+            argument.cells.contains(&cell.cell).then_some(argument)
+        }).collect::<Option<Vec<_>>>();
+        if let Some(candidates) = candidates {
+            proof.placement = CellPlacement::Local;
+            proof.confined_passes = candidates;
+        }
+        Some(proof)
+    }
+}
