@@ -5019,3 +5019,32 @@ fn arithmetic_between_quotient_views_cancels_only_the_same_live_basis() {
     assert!(!equal.is_some_and(|rows| matches!(&rows.values[..],
         [(_, Value::Bool(condition))] if path.fact(condition) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn a_signed_quotient_keeps_identity_across_bitcast_and_modular_full_word_reflection() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "quotient-bitcast.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) observe = fn(input) {
+            i64 quotient = core.div_trunc<i64>(input, 2);
+            u64 bits = core.bitcast<u64>(quotient);
+            i64 restored = core.bitcast<i64>(bits);
+            u64 reflected = core.mul_wrapping<u64>(bits, 18446744073709551615);
+            u64 canceled = core.add_wrapping<u64>(bits, reflected);
+            (restored == quotient) && ((restored ^ quotient) == 0) && canceled == 0
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed integer representation roundtrip"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared quotient bitcast observation"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

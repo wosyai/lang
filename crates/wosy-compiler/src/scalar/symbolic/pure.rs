@@ -69,8 +69,8 @@ impl PureOp {
                 let all = ty.high() + ty.low();
                 let a = exact_integer_value(path, left);
                 let b = exact_integer_value(path, right);
-                let same = || difference(path, left, right).is_some_and(|difference|
-                    path.fact(&Condition::Compare(difference, Relation::Eq)) == super::ConditionFact::AlwaysTrue);
+                let same = || integer_comparison(path, left, right, Relation::Eq)
+                    .is_some_and(|test| path.fact(&test) == super::ConditionFact::AlwaysTrue);
                 if matches!(operator, BitAnd | BitOr | BitXor) {
                     if (operator == &BitAnd && (a.as_ref() == Some(&zero) || b.as_ref() == Some(&zero)))
                         || (operator == &BitXor && same()) { return one(Value::Integer(Term::constant(0))); }
@@ -352,6 +352,7 @@ impl PureOp {
                     let delta = -(first * right);
                     one(match left {
                         Value::ScaledInteger(value) => scaled_value(path, &value.translated(delta)),
+                        Value::IntegerQuotient(value) => Value::IntegerQuotient(value.translated(delta)),
                         _ => difference_value(path, &as_difference(left)?.translate(delta)),
                     })
                 } else {
@@ -370,6 +371,7 @@ impl PureOp {
                 }
                 match input {
                     Value::ScaledInteger(value) => wrap_scaled(ty, path, value.clone()),
+                    Value::IntegerQuotient(value) => wrap_quotient(ty, path, value.clone()),
                     _ => wrap_difference(ty, path, as_difference(input)?),
                 }
             }
@@ -416,9 +418,22 @@ fn bitwise_same_prefix(
     let transformed = wrap_constant(ty, transformed);
     let exact = transformed.exact_constant()?;
     if constant { return Some(Value::Integer(transformed)); }
-    let input = as_difference(source)?;
-    let output = if keep { input.translate(exact - &low) } else { input.negate().translate(exact + &low) };
-    Some(difference_value(path, &output))
+    let translation = if keep { exact - &low } else { exact + &low };
+    Some(match source {
+        Value::ScaledInteger(value) => {
+            let value = if keep { value.clone() } else { value.negated() };
+            scaled_value(path, &value.translated(translation))
+        }
+        Value::IntegerQuotient(value) => {
+            let value = if keep { value.clone() } else { value.negated() };
+            Value::IntegerQuotient(value.translated(translation))
+        }
+        _ => {
+            let input = as_difference(source)?;
+            let output = if keep { input } else { input.negate() };
+            difference_value(path, &output.translate(translation))
+        }
+    })
 }
 
 pub(super) fn as_difference(value: &Value) -> Option<Difference> {
@@ -749,12 +764,8 @@ fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger
     // A coefficient or offset shift by the machine period preserves the
     // value for every integral input. Normalize before counting bands:
     // e.g. (2^128 - 1) * x is exactly -x mod 2^128, not 2^128 bands.
-    let centered = |value: &BigInt| {
-        let residue = ((value % &cardinality) + &cardinality) % &cardinality;
-        if &residue * 2_u8 > cardinality { residue - &cardinality } else { residue }
-    };
-    scaled.scale = centered(&scaled.scale);
-    scaled.bias = centered(&scaled.bias);
+    scaled.scale = centered_modulo(&scaled.scale, &cardinality);
+    scaled.bias = centered_modulo(&scaled.bias, &cardinality);
     wrap_monotone_integer(ty, path, scaled, ScaledInteger::bounds,
         ScaledInteger::translated, ScaledInteger::compare_to, scaled_value)
 }
@@ -770,8 +781,24 @@ fn checked_quotient(ty: &IntegerType, path: &PathCondition, quotient: super::Int
     }
 }
 
+fn centered_modulo(value: &BigInt, cardinality: &BigInt) -> BigInt {
+    let residue = ((value % cardinality) + cardinality) % cardinality;
+    if &residue * 2_u8 > *cardinality { residue - cardinality } else { residue }
+}
+
 fn wrap_quotient(ty: &IntegerType, path: &PathCondition, quotient: super::IntegerQuotient) -> Option<PurePartition> {
     use super::IntegerQuotient;
+    let cardinality = ty.high() - ty.low() + 1_u8;
+    let (basis, step, offset) = quotient.affine_parts();
+    let step = centered_modulo(step, &cardinality);
+    let offset = centered_modulo(offset, &cardinality);
+    let Some(quotient) = basis.scaled(&step) else {
+        return Some(PurePartition {
+            values: vec![(path.clone(), Value::Integer(wrap_constant(ty, offset)))],
+            arithmetic_violation: Vec::new(),
+        });
+    };
+    let quotient = quotient.translated(offset);
     wrap_monotone_integer(ty, path, quotient, IntegerQuotient::bounds,
         IntegerQuotient::translated, IntegerQuotient::against_constant, |_, value| Value::IntegerQuotient(value.clone()))
 }
