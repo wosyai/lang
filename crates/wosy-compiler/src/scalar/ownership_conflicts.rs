@@ -107,8 +107,11 @@ pub(super) fn resolved_loan_place(
     solver: &mut Origins<'_>,
     mut loan: Loan,
 ) -> Option<PreparedPlace> {
-    let mut visited = BTreeSet::new();
     let requested = &facts.sites.get(loan.0)?.place;
+    if matches!(&requested.root, PlaceRoot::Storage(_)) {
+        return Some(requested.clone());
+    }
+    let mut visited = BTreeSet::new();
     let mut suffixes = Vec::<&PreparedPlace>::new();
     let mut suffix_len = 0;
     while visited.insert(loan) {
