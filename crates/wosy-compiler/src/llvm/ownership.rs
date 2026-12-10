@@ -1402,11 +1402,22 @@ impl<'ctx> NamedObjectStorage<'ctx> {
             .map_err(builder_error)?.into_int_value();
         state.builder.build_conditional_branch(active, release, resume).map_err(builder_error)?;
         state.builder.position_at_end(release);
+        self.retire_live(context, state, flag, ty)?;
+        state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+        state.builder.position_at_end(resume);
+        Ok(())
+    }
+
+    /// Emit the physical action after ownership was already selected.
+    /// The release callback belongs to the stored allocation, not its
+    /// latest lexical receiver. Do not add a second presence test here.
+    pub(super) fn retire_live(
+        self, context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+        flag: PointerValue<'ctx>, ty: &ScalarType,
+    ) -> Result<(), String> {
         runtime_array::drop_inline_owners(context, state, self.pointer, ty)?;
         runtime_array::call_captured_release(context, state, self.pointer, self.release)?;
         state.builder.build_store(flag, context.bool_type().const_zero()).map_err(builder_error)?;
-        state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
-        state.builder.position_at_end(resume);
         Ok(())
     }
 }
