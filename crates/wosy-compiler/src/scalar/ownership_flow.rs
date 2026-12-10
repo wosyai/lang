@@ -1556,6 +1556,48 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn discarded_projected_backing_is_authorized_at_one_prepared_edge() {
+        use super::super::ownership_analysis::{derive_from_roots, edge_anchor, BodyDerivation};
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnerResultPlacement, OwnerResultPresence};
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 first; u32 payload; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .payload = 7; };
+    1, &packet.payload
+};
+u8() inspect = fn {
+    u8 result = make();
+    result
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("closed ordinary producer");
+        let plan = &closed.analysis;
+        let BodyDerivation::Observed { local: consumer, .. } = &plan.bodies[&caller]
+            else { panic!("observed consumer"); };
+        let selected = &consumer.calls[0].invocation;
+        let callee = plan.unique_observed_callee(&caller, 0).unwrap();
+        let BodyDerivation::Observed { local: producer, .. } = &plan.bodies[&callee]
+            else { panic!("observed producer"); };
+        let [birth] = producer.topology().outgoing(producer.bindings[0].install) else { panic!("exact installation"); };
+        let abi = plan.owner_result_abi(&callee, &[OwnerResultPlacement {
+            output: 1,
+            allocation: LocalStoragePlan { receiver: producer.resource_ports().bindings[0].clone(),
+                placement: LocalPlacement::Owned(edge_anchor(producer, *birth).unwrap()) },
+        }]).expect("one real receipt for the unused checked projection");
+        let discard = plan.projected_discard_emission_plan(&caller, selected.selection, 1, &abi).unwrap();
+        let bound = discard.bind(&prepared, &caller).unwrap();
+        let [release] = bound.effects.caller_releases.as_slice() else { panic!("one release of the unused backing"); };
+        let authorization = discard.single_release_edge().unwrap();
+        assert_eq!(authorization.bind(&prepared, &root, None, selected.execution, release.edge),
+            Some((1, OwnerResultPresence::OnEveryNormalReturn)));
+        assert!(authorization.bind(&prepared, &root, None, selected.selection, release.edge).is_none());
+        let other = prepare("u8() inspect = fn { 1 };").0;
+        assert!(authorization.bind(&other, &root, None, selected.execution, release.edge).is_none());
+    }
+
+    #[test]
     fn returning_a_field_keeps_the_outer_backing_distinct_from_the_result_address() {
         use super::super::ownership_analysis::{derive, local_reference_owner_handoff, BodyDerivation, ReleaseGuard};
         use super::super::ownership_resources::Placement;
