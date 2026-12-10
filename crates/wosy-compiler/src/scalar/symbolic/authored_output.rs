@@ -223,7 +223,7 @@ fn type_json(ty: &SemanticType) -> Option<Json> {
             SemanticPrimitive::U64 => "u64", SemanticPrimitive::U128 => "u128",
             SemanticPrimitive::F32 => "f32", SemanticPrimitive::F64 => "f64",
             SemanticPrimitive::Char => "char", SemanticPrimitive::ArtifactId => "artifact_id",
-            _ => return None,
+            SemanticPrimitive::StorageRegion => "storage_region",
         } }),
         SemanticType::Struct { name, .. } => json!({ "kind": "struct", "name": name }),
         SemanticType::Enum { name, .. } => json!({ "kind": "enum", "name": name }),
@@ -273,6 +273,7 @@ fn symbolic_integer_json(bounds: &IntegerInterval) -> Option<Json> {
 fn encode_value(value: &SelectedValue) -> Option<Json> {
     Some(match value {
         SelectedValue::Unit => Json::Null,
+        SelectedValue::GlobalRegion => json!({ "kind": "global" }),
         SelectedValue::Boolean(ConditionFact::AlwaysTrue) => Json::Bool(true),
         SelectedValue::Boolean(ConditionFact::AlwaysFalse) => Json::Bool(false),
         SelectedValue::Boolean(ConditionFact::BothPossible) => json!({ "kind": "alternatives", "values": [false, true] }),

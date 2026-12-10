@@ -52,6 +52,7 @@ pub enum SelectedValue {
     },
     Text(Vec<String>),
     ArtifactId(Vec<String>),
+    GlobalRegion,
     Enumeration(Vec<SelectedVariant>),
     /// Ordered, non-overlapping intervals. A singleton is exact and
     /// separated intervals preserve alternatives across disjunctive paths.
@@ -164,6 +165,10 @@ impl PreparedExecution<'_> {
             SemanticType::Primitive(SemanticPrimitive::Unit) => {
                 if values.iter().any(|(_, value, _)| !matches!(value, Value::Unit)) { return None; }
                 SelectedValue::Unit
+            }
+            SemanticType::Primitive(SemanticPrimitive::StorageRegion) => {
+                if values.iter().any(|(_, value, _)| !matches!(value, Value::GlobalRegion)) { return None; }
+                SelectedValue::GlobalRegion
             }
             SemanticType::Primitive(SemanticPrimitive::ArtifactId) =>
                 SelectedValue::ArtifactId(unique(values, |value| match value {
@@ -668,7 +673,7 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
             if span.low != span.high { return None; }
             Literal::Scalar(Scalar::Integer(span.low))
         }
-        SelectedValue::ArtifactId(_) | SelectedValue::IntegerProgressions { .. }
+        SelectedValue::ArtifactId(_) | SelectedValue::GlobalRegion | SelectedValue::IntegerProgressions { .. }
         | SelectedValue::IntegerObservations { .. } | SelectedValue::IntegerWithSquares { .. } => return None,
         SelectedValue::Text(values) => Literal::Scalar(Scalar::Utf8(only(values)?.into_bytes())),
         SelectedValue::Char(values) => Literal::Scalar(Scalar::Char(only(values)?)),

@@ -185,8 +185,12 @@ fn authored_state_exports_a_typed_null_without_a_runtime_address() {
     let parsed = parse_source(source.clone(), r#"%%start
         *?u8 pointer = null;
         *u8 checked = null;
-        core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
-            .files = [{.path = "selected.json"; .state = {.selected = pointer; .checked = checked;};}];});
+        unsafe {
+            region = core.global_region();
+            core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
+                .files = [{.path = "selected.json";
+                           .state = {.selected = pointer; .checked = checked; .region = region;};}];});
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -205,6 +209,10 @@ fn authored_state_exports_a_typed_null_without_a_runtime_address() {
     assert_eq!(state["value"]["checked"]["type"]["kind"], "checked_reference");
     assert!(state["value"]["checked"]["value"].is_null());
     assert!(state["value"]["selected"].get("value").unwrap().is_null());
+    let region = &state["value"]["region"];
+    assert_eq!(region["type"]["kind"], "storage_region");
+    assert_eq!(region["value"]["kind"], "global");
+    assert_eq!(region["value"].as_object().unwrap().len(), 1);
 }
 
 #[test]
