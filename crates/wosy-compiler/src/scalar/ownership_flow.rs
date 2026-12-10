@@ -1125,6 +1125,62 @@ fn captured_call_values(
     captures
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ResourceContinuation {
+    pub(super) operation: usize,
+    pub(super) edge: usize,
+    /// Possible affected binding identities; a region selector's storage
+    /// still needs version/lifetime proof before it identifies an instance.
+    pub(super) bindings: BTreeSet<usize>,
+    /// Loans actually live past this transition. The operand's final use
+    /// at the resource operation itself does not create a continuation.
+    pub(super) live_after: BTreeSet<Loan>,
+}
+
+fn resource_continuations(
+    facts: &LocalOriginFacts,
+    resources: &[(ResourceObservation, Option<ResourceProvenance>)],
+    solver: &mut Origins<'_>,
+) -> Vec<ResourceContinuation> {
+    let mut endpoints = HashMap::<_, Vec<_>>::new();
+    for (index, edge) in facts.graph.edges.iter().enumerate() {
+        endpoints.entry(edge.from).or_default().push((index, edge.to));
+    }
+    let mut result = Vec::new();
+    for (operation, (event, trace)) in resources.iter().enumerate() {
+        let mut bindings = BTreeSet::new();
+        match event.intent {
+            ResourceIntent::AllocateRaw { .. } => continue,
+            ResourceIntent::ReleaseAll { .. } => {
+                let selected = event.region_selection.map(|index| &facts.region_releases[index]);
+                let possible_roots = trace.iter().flat_map(|row| row.roots.iter()).filter_map(|loan|
+                    facts.sites.get(loan.0).filter(|site| site.place.steps.is_empty()).map(|site| &site.place.root))
+                    .collect::<Vec<_>>();
+                for (index, binding) in facts.bindings.iter().enumerate() {
+                    let Some(allocator) = &binding.allocator else { continue; };
+                    let Some(storage) = &allocator.storage else { continue; };
+                    if selected.and_then(|operand| operand.storage.as_ref()) == Some(storage)
+                        || possible_roots.contains(&storage)
+                    {
+                        bindings.insert(index);
+                    }
+                }
+            }
+            ResourceIntent::ReleaseRaw { .. } => {}
+            ResourceIntent::ReleaseChecked { .. } | ResourceIntent::Invalidate { .. } | ResourceIntent::Rebind { .. } => {
+                bindings.extend(trace.iter().flat_map(|row| row.exact_binding_roots.values().copied()));
+            }
+        }
+        for &(edge, successor) in endpoints.get(&event.point).into_iter().flatten() {
+            let reachable = solver.candidates_at(successor).collect::<Vec<_>>();
+            let live_after = reachable.into_iter().filter_map(|(loan, origin)|
+                solver.reaches_via(edge, origin, loan).then_some(loan)).collect();
+            result.push(ResourceContinuation { operation, edge, bindings: bindings.clone(), live_after });
+        }
+    }
+    result
+}
+
 pub(super) struct BodyObservations {
     pub(super) call_ports: CallPorts,
     pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
@@ -1135,6 +1191,7 @@ pub(super) struct BodyObservations {
     pub(super) moved_uses: Vec<PossibleMovedUse>,
     pub(super) returns: BTreeMap<usize, Vec<Loan>>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
+    pub(super) resource_continuations: Vec<ResourceContinuation>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
     pub(super) access_candidates: Vec<PotentialAccessConflict>,
     pub(super) stats: PrecisionStats,
@@ -1178,11 +1235,12 @@ pub(super) fn observe_body(
     }
     let returns = returned_loan_candidates(facts, &mut solver);
     let resources = resource_provenance(facts, &mut solver);
+    let resource_continuations = resource_continuations(facts, &resources, &mut solver);
     let call_ports = coarse_call_ports(facts, &solver);
     let (moved_storage, unresolved_transfers) = move_candidates(facts);
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, environment_cells, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
+        captured_call_values, environment_cells, resource_continuations, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]

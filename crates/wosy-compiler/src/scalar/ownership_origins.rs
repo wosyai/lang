@@ -288,6 +288,21 @@ impl<'a> Origins<'a> {
         false
     }
 
+    /// Resolve the next value through the specified transition only.
+    /// Facts from a different incoming edge at the successor do not
+    /// establish this occurrence's lifetime obligations.
+    pub(super) fn reaches_via(&mut self, index: usize, origin: Origin, loan: Loan) -> bool {
+        let graph = self.graph;
+        let edge = &graph.edges[index];
+        if !self.reachable[edge.from.0] || !self.live[edge.to.0].contains(&origin) {
+            return false;
+        }
+        predecessor_origins(edge, Some(origin), loan).any(|prior| match prior {
+            None => true,
+            Some(origin) => self.resolve(Candidate { point: edge.from, origin, loan }) == OriginVerdict::ReachesPoint,
+        })
+    }
+
     /// Reachability from an executed change to a later use. Changes
     /// occur on transitions leaving the anchored point, not before the
     /// observation made at the same point.
@@ -354,6 +369,22 @@ mod tests {
         assert_eq!(analysis.resolve_live(observe(3, 1, 1)), OriginVerdict::ReachesPoint);
         assert!(!analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(1), Loan(1))));
         assert!(analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(0), Loan(0))));
+    }
+
+    #[test]
+    fn a_join_does_not_attribute_the_other_edges_value_to_this_edge() {
+        let graph = Graph {
+            points: 4, origins: 1, entry: Point(0), incoming_loans: vec![],
+            edges: vec![
+                edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
+                edge(0, 2, vec![], vec![]),
+                edge(1, 3, vec![], vec![]), edge(2, 3, vec![], vec![]),
+            ],
+            uses: vec![(Point(3), Origin(0))],
+        };
+        let mut analysis = Origins::new(&graph);
+        assert!(analysis.reaches_via(2, Origin(0), Loan(0)));
+        assert!(!analysis.reaches_via(3, Origin(0), Loan(0)));
     }
 
     #[test]
