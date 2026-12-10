@@ -1421,7 +1421,11 @@ fn emit_core_invalidation<'ctx, 'module>(
                 state.builder.position_at_end(retire);
                 let release = state.checked_release_receipts.get(name).copied()
                     .unwrap_or_else(|| owner_receipt::OwnerReceipt::standard(context, condition).release);
-                owner_receipt::retire_returned_storage(context, state, address, &aggregate, release)?;
+                // The current ABI supplies only whole-object owner receipts.
+                // A projected owner must instead supply its original base and
+                // type from the allocation site before reaching this routine.
+                let backing = owner_receipt::ReturnedBacking::from_allocation(address, &aggregate, release);
+                owner_receipt::retire_returned_storage(context, state, backing)?;
                 state.builder.build_store(slot, address.get_type().const_null()).map_err(builder_error)?;
                 state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
                 state.builder.position_at_end(resume);

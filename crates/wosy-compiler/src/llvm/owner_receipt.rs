@@ -87,19 +87,37 @@ impl<'ctx> OwnerReceipt<'ctx> {
 }
 
 
+/// Physical allocation selected by the owner receipt. The WOSY result may
+/// be an address inside it, in which case neither that address nor the
+/// result's referent type describes what is actually retired.
+pub(super) struct ReturnedBacking<'ctx, 'ty> {
+    base: PointerValue<'ctx>,
+    allocation_type: &'ty ScalarType,
+    release: runtime_array::AllocatorRelease<'ctx>,
+}
+
+impl<'ctx, 'ty> ReturnedBacking<'ctx, 'ty> {
+    pub(super) fn from_allocation(
+        base: PointerValue<'ctx>,
+        allocation_type: &'ty ScalarType,
+        release: runtime_array::AllocatorRelease<'ctx>,
+    ) -> Self {
+        Self { base, allocation_type, release }
+    }
+}
+
 pub(super) fn retire_returned_storage<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    address: PointerValue<'ctx>,
-    ty: &ScalarType,
-    release: runtime_array::AllocatorRelease<'ctx>,
+    backing: ReturnedBacking<'ctx, '_>,
 ) -> Result<(), String> {
+    let ReturnedBacking { base, allocation_type, release } = backing;
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or("returned allocation release outside a function")?;
     let standard_release = |state: &EmitState<'ctx, 'module>| -> Result<(), String> {
         declare_core_runtime(context, state.module);
         let routine = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing standard owner retirement")?;
-        state.builder.build_call(routine, &[address.into()], "return_result_release").map_err(builder_error)?;
+        state.builder.build_call(routine, &[base.into()], "return_result_release").map_err(builder_error)?;
         Ok(())
     };
     // A statically standard receipt needs no allocator dispatch. This
@@ -114,8 +132,8 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
         .map_err(builder_error)?;
     state.builder.build_conditional_branch(custom, selected, standard).map_err(builder_error)?;
     state.builder.position_at_end(selected);
-    runtime_array::drop_inline_owners(context, state, address, ty)?;
-    runtime_array::call_captured_release(context, state, address, release)?;
+    runtime_array::drop_inline_owners(context, state, base, allocation_type)?;
+    runtime_array::call_captured_release(context, state, base, release)?;
     state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
     state.builder.position_at_end(standard);
     standard_release(state)?;

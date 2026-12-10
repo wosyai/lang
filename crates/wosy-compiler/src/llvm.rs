@@ -3202,7 +3202,8 @@ fn release_automatic_return_result_owners<'ctx, 'module>(
             let ScalarType::CheckedReference { inner, .. } = &ty else {
                 return Err("returned receipt has no owning checked shape".into());
             };
-            owner_receipt::retire_returned_storage(context, state, pointer, inner, release)?;
+            let backing = owner_receipt::ReturnedBacking::from_allocation(pointer, inner, release);
+            owner_receipt::retire_returned_storage(context, state, backing)?;
         } else {
             let release = state
                 .module
