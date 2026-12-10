@@ -773,8 +773,10 @@ mod tests {
         assert_eq!(accepted.get(invocations[0], specialization, &input), Some(&value));
         assert_eq!(accepted.get(invocations[1], specialization, &input), Some(&value));
         assert!(accepted.get(Identity([6; 32]), specialization, &input).is_none());
+        assert_eq!(accepted.reusable_value(&input).unwrap(), Some(&value));
         let changed = ComptimeInputs { identifier: "another_table".into(), ..input };
         assert!(accepted.get(invocations[0], specialization, &changed).is_none());
+        assert!(accepted.reusable_value(&changed).unwrap().is_none());
         drop(read);
         graph.close().await.unwrap();
     }

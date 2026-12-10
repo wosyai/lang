@@ -360,6 +360,17 @@ impl AcceptedComptime {
         Ok(Self { bindings, values })
     }
 
+    /// Rank an already authenticated value by the current, independently
+    /// closed producer inputs, without claiming that any previous invocation
+    /// identifies the current source occurrence. The next draft binds this
+    /// immutable value to its own invocation through `accept_results`.
+    pub fn reusable_value(&self, expected: &ComptimeInputs) -> Result<Option<&ComptimeValue>, Error> {
+        let Some((_, recorded, output)) = self.values.get(&expected.key()?) else {
+            return Ok(None);
+        };
+        Ok((recorded == expected).then_some(output))
+    }
+
     pub fn get(
         &self, fragment: wosy_protocol::Identity, specialize: wosy_protocol::Identity, expected: &ComptimeInputs,
     ) -> Option<&ComptimeValue> {
