@@ -1145,7 +1145,7 @@ fn emit_single_module_llvm<'a>(
                 context: &context, llvm: &module, source, generic_input: &generic_input,
                 module: 0, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
-                #[cfg(test)] projected_child: None,
+                #[cfg(test)] projected_children: None,
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_function(
@@ -1214,7 +1214,7 @@ fn emit_single_module_llvm<'a>(
             module: 0, owner: closure_cells::LexicalReservationOwner::Initializer,
             structs: &structs, layouts: &layouts, target: target_layout,
             substitutions: None,
-            #[cfg(test)] projected_child: None,
+            #[cfg(test)] projected_children: None,
         }.reserve("main", nodes.lexical_constructions()))
         .transpose()?;
     if let Some(prepared) = &startup {
@@ -1377,7 +1377,7 @@ fn emit_project_llvm<'a>(
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     emit_project_llvm_inner(project, initialization_region, generic_input, close_aggregates, reference_cfg,
-        project_build, metadata, exports, #[cfg(test)] None)
+        project_build, metadata, exports, #[cfg(test)] &[])
 }
 
 fn emit_project_llvm_inner<'a>(
@@ -1394,12 +1394,10 @@ fn emit_project_llvm_inner<'a>(
     project_build: Option<&'a ScalarBuildValidation<'a>>,
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
-    #[cfg(test)] projected_definition: Option<&'a owner_receipt::ProjectedProducerDefinition<'a>>,
+    #[cfg(test)] projected_definitions: &[&'a owner_receipt::ProjectedProducerDefinition<'a>],
 ) -> Result<LlvmPartition, String> {
     #[cfg(test)]
-    if let Some(selected) = projected_definition {
-        selected.validate(project)?;
-    }
+    let projected = owner_receipt::ProjectedPartition::new(project, projected_definitions)?;
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
     for (ordinal, module) in project.modules.iter().enumerate() {
         module_ordinals.entry(&module.source).or_insert(ordinal);
@@ -1640,12 +1638,11 @@ fn emit_project_llvm_inner<'a>(
                 #[cfg(not(test))]
                 let ty = ordinary()?;
                 #[cfg(test)]
-                let ty = if let Some(selected) = projected_definition.filter(|selected| selected.is_named() && selected.definition == (module_ordinal, item_ordinal)) {
+                let ty = if let Some(selected) = projected.named((module_ordinal, item_ordinal)) {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
-                } else if let Some(lanes) = projected_definition
-                    .and_then(|selected| selected.callable_cases(module_ordinal, item_ordinal)
-                        .find_map(owner_receipt::ProjectedCallerCase::relay_lanes))
+                } else if let Some(lanes) = projected.callers((module_ordinal, item_ordinal)).iter().copied()
+                    .find_map(owner_receipt::ProjectedCallerCase::relay_lanes)
                 {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, lanes.into_iter().map(|lane| lane.1))?
@@ -1852,17 +1849,16 @@ fn emit_project_llvm_inner<'a>(
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
         #[cfg(test)]
-        let projected_child = match (nodes.as_ref(), projected_definition) {
-            (Some(nodes), Some(plan)) if original && arm.is_none() && plan.definition == (ordinal, item) =>
-                plan.lexical_child(nodes)?.map(|body| (body, plan.lanes.as_slice())),
-            _ => None,
+        let projected_children = match nodes.as_ref() {
+            Some(nodes) if original && arm.is_none() => projected.lexical((ordinal, item), nodes)?,
+            _ => HashMap::new(),
         };
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
-                #[cfg(test)] projected_child,
+                #[cfg(test)] projected_children: Some(&projected_children),
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_project_function(
@@ -1871,9 +1867,8 @@ fn emit_project_llvm_inner<'a>(
             None,
             #[cfg(test)]
             (
-                projected_definition.filter(|selected| original && arm.is_none() && selected.is_named() && selected.definition == (ordinal, item)),
-                projected_definition.filter(|_| original && arm.is_none()).into_iter()
-                    .flat_map(|definition| definition.callable_cases(ordinal, item)).collect(),
+                (original && arm.is_none()).then(|| projected.named((ordinal, item))).flatten(),
+                if original && arm.is_none() { projected.callers((ordinal, item)).to_vec() } else { Vec::new() },
             ),
             &context,
             &builder,
@@ -1925,7 +1920,7 @@ fn emit_project_llvm_inner<'a>(
                     None,
                     None,
                     #[cfg(test)] (
-                        projected_definition.filter(|_| projected_child.is_some_and(|(body, _)| std::ptr::eq(body, child.occurrence.body()))),
+                        projected_children.get(&std::ptr::from_ref(child.occurrence.body())).copied(),
                         Vec::new(),
                     ),
                     &context,
@@ -1969,7 +1964,7 @@ fn emit_project_llvm_inner<'a>(
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
                 structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: None,
-                #[cfg(test)] projected_child: None,
+                #[cfg(test)] projected_children: None,
             }.reserve(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions())?;
             startup_promotions.merge(&prepared.promotions)?;
             startup[position] = Some(prepared);
@@ -1996,7 +1991,7 @@ fn emit_project_llvm_inner<'a>(
         prepared_render,
         !exports.is_empty(),
         #[cfg(test)]
-        projected_definition.map(owner_receipt::ProjectedProducerDefinition::startup_cases).unwrap_or_default(),
+        projected.startup,
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
         &startup_scalar_values,

@@ -52,7 +52,7 @@ fn render_prepared_projected_case(
         super::GenericInitializerInput::PreparedRows(prepared, &build),
         &|reservations| build.aggregate(reservations),
         &|module, item, arm, _| build.reference_cfg(module, item, arm),
-        Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(plan),
+        Some(&build), super::PartitionMetadata::ExternsOnly, &[], &[plan],
     )?;
     Ok(partition.into_text())
 }

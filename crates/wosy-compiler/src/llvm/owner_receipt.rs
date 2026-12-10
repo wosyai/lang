@@ -763,14 +763,6 @@ impl<'p> ProjectedProducerDefinition<'p> {
         Ok(Some(child.body()))
     }
 
-    pub(super) fn callable_cases(
-        &'p self, module: usize, item: usize,
-    ) -> impl Iterator<Item = ProjectedCallerCase<'p>> + 'p {
-        self.ordinary_callers.iter().filter_map(move |(address, use_site)|
-            (*address == ProjectedCallerDefinition::Callable(module, item))
-                .then_some(ProjectedCallerCase { definition: self, use_site }))
-    }
-
     pub(super) fn startup_cases(&'p self) -> HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>> {
         let mut result = HashMap::<_, Vec<_>>::new();
         for &(address, ref use_site) in &self.ordinary_callers {
@@ -837,6 +829,74 @@ fn bind_projected_producer_body<'ctx, 'p>(
         }
     }
     ProjectedProducer::new(prepared, scope, instance, sites.iter().copied())
+}
+
+/// Exact prepared origins in one emitted partition. Independent
+/// producers are not given one common ABI or ordered by emitted name.
+#[cfg(test)]
+pub(super) struct ProjectedPartition<'p> {
+    named: HashMap<(usize, usize), &'p ProjectedProducerDefinition<'p>>,
+    lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
+    callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
+    pub(super) startup: HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>>,
+}
+
+#[cfg(test)]
+impl<'p> ProjectedPartition<'p> {
+    pub(super) fn new(
+        project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
+    ) -> Result<Self, String> {
+        let mut rows = Self { named: HashMap::new(), lexical: HashMap::new(),
+            callers: HashMap::new(), startup: HashMap::new() };
+        let mut scopes = HashSet::new();
+        for &definition in definitions {
+            definition.validate(project)?;
+            if !scopes.insert(definition.scope) {
+                return Err("multiple projected producers target the same prepared execution scope".into());
+            }
+            if definition.is_named() {
+                rows.named.insert(definition.definition, definition);
+            } else {
+                rows.lexical.entry(definition.definition).or_default().push(definition);
+            }
+            for &(caller, ref use_site) in &definition.ordinary_callers {
+                if let ProjectedCallerDefinition::Callable(module, item) = caller {
+                    rows.callers.entry((module, item)).or_default().push(ProjectedCallerCase { definition, use_site });
+                }
+            }
+            for (source, cases) in definition.startup_cases() {
+                rows.startup.entry(source).or_default().extend(cases);
+            }
+        }
+        for (&body, cases) in &rows.callers {
+            let mut relays = cases.iter().copied().filter_map(ProjectedCallerCase::relay_lanes);
+            if relays.next().is_some() && (rows.named.contains_key(&body) || relays.next().is_some()) {
+                return Err("multiple returned ownership groups require a composed destination ABI".into());
+            }
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn named(&self, site: (usize, usize)) -> Option<&'p ProjectedProducerDefinition<'p>> {
+        self.named.get(&site).copied()
+    }
+
+    pub(super) fn callers(&self, site: (usize, usize)) -> &[ProjectedCallerCase<'p>] {
+        self.callers.get(&site).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub(super) fn lexical(
+        &self, parent: (usize, usize), nodes: &CallableBodyCallNodes<'_>,
+    ) -> Result<HashMap<*const ScalarBlock, &'p ProjectedProducerDefinition<'p>>, String> {
+        let mut result = HashMap::new();
+        for &plan in self.lexical.get(&parent).into_iter().flatten() {
+            let body = plan.lexical_child(nodes)?.ok_or("missing authored lexical producer body")?;
+            if result.insert(std::ptr::from_ref(body), plan).is_some() {
+                return Err("duplicate projected lexical producer body".into());
+            }
+        }
+        Ok(result)
+    }
 }
 
 #[cfg(test)]

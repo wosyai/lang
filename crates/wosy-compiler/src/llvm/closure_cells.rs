@@ -624,7 +624,7 @@ pub(super) struct LexicalReservation<'ctx, 'body, 'outer> {
     pub(super) target: ScalarTargetLayout,
     pub(super) substitutions: Option<&'outer BTreeMap<String, ScalarType>>,
     #[cfg(test)]
-    pub(super) projected_child: Option<(&'body ScalarBlock, &'outer [(usize, crate::scalar::OwnerResultSlot)])>,
+    pub(super) projected_children: Option<&'outer HashMap<*const ScalarBlock, &'body owner_receipt::ProjectedProducerDefinition<'body>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -687,7 +687,8 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
                 self.context, self.llvm, self.source, occurrence, cfg, cells, &signature, view_confined,
                 self.structs, self.layouts, self.target,
                 #[cfg(test)]
-                self.projected_child.filter(|(body, _)| path.len() == 1 && std::ptr::eq(*body, occurrence.body())).map(|row| row.1),
+                self.projected_children.and_then(|plans| plans.get(&std::ptr::from_ref(occurrence.body())))
+                    .map(|plan| plan.lanes.as_slice()),
             )?;
             let child_name = input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             let children = self.reserve_inner(child_name, bound.nodes.lexical_constructions(), path, bodies, promotions)?;
