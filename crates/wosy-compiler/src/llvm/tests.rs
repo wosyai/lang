@@ -122,9 +122,9 @@ if (inspect() != 7) { core.system_panic(); };
         let policies = super::test_stdlib_policies();
         let policies = super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) };
         let other = prepare_initializer_test(source, target);
-        assert!(super::emit_prepared_owner_transport(&analyze_scalar_build(&other), &transport, policies).is_err(),
+        assert!(super::emit_prepared_owner_transport(&analyze_scalar_build(&other), &transport, policies, None).is_err(),
             "even equal text does not authorize a receipt from another live snapshot");
-        let ir = super::emit_prepared_owner_transport(&validation, &transport, policies)
+        let ir = super::emit_prepared_owner_transport(&validation, &transport, policies, None)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         run_linked_ownership_fixture("inventory-driven-transport", target, &ir);
@@ -331,6 +331,37 @@ if (inspect() != 7) { core.system_panic(); };
         assert!(!ir.contains("forwarded_original_backing"), "{target:?}: {ir}");
         run_linked_ownership_fixture("replacement-empty-original", target, &ir);
     }
+}
+
+#[test]
+fn prepared_projected_named_wasm_export_uses_the_same_owner_transport_partition() {
+    let source = r#"%%start
+struct Packet { u32 pad; u32 value; }
+*u32() make = fn {
+    Packet packet = { .pad = 2; .value = 7; };
+    &packet.value
+};
+u32() inspect = fn {
+    *u32 value = make();
+    if (value != null) { *value } else { 0 }
+};
+%%end
+"#;
+    let prepared = prepare_initializer_test(source, ScalarTargetLayout::WASM32);
+    let source = &prepared.project().modules[0].source;
+    let requested = BTreeMap::from([("inspect_camera".into(), "inspect".into())]);
+    let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared).unwrap();
+    let build = analyze_scalar_build(&prepared);
+    let policies = super::test_stdlib_policies();
+    let artifact = super::emit_prepared_owner_transport(&build, &transport,
+        super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) },
+        Some((source, &requested))).unwrap();
+    let ir = artifact.into_text();
+    let wrapper = ir.split("\ndefine ").find(|part| part.lines().next()
+        .is_some_and(|header| header.contains("@inspect_camera("))).expect("owned plan export has a wrapper");
+    let body = wrapper.split("\n}").next().unwrap();
+    assert!(body.contains(&format!("@{}(", super::project_function_name(source, "inspect"))), "{body}");
+    assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{ir}");
 }
 
 #[test]

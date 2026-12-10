@@ -677,8 +677,25 @@ fn emit_scalar_build_wasm_root_exports_with_metadata(
     requested: &BTreeMap<String, String>,
     metadata: PartitionMetadata<'_>,
 ) -> Result<LlvmPartition, String> {
-    let modules = &validation.prepared().project().modules;
-    let singleton = modules.len() == 1;
+    let prepared = validation.prepared();
+    let singleton = prepared.project().modules.len() == 1;
+    let exports = prepare_wasm_root_export_rows(prepared, root, requested, singleton)?;
+    if singleton {
+        emit_scalar_build_single_module_with_metadata(validation, metadata, &exports)
+    } else {
+        emit_scalar_build_project_with_policy(
+            validation, EmissionPolicy::Prepared, metadata, &exports,
+        )
+    }
+}
+
+fn prepare_wasm_root_export_rows<'a>(
+    prepared: &'a crate::PreparedScalarProject,
+    root: &wosy_syntax::SourceIdentity,
+    requested: &'a BTreeMap<String, String>,
+    unqualified_symbols: bool,
+) -> Result<Vec<WasmRootExport<'a>>, String> {
+    let modules = &prepared.project().modules;
     let root_module = modules.iter().find(|module| &module.source == root)
         .ok_or_else(|| format!("missing selected Wasm export root {}", root.path))?;
     if root_module.target_layout != ScalarTargetLayout::WASM32 {
@@ -732,17 +749,11 @@ fn emit_scalar_build_wasm_root_exports_with_metadata(
         }
         exports.push(WasmRootExport {
             label,
-            symbol: if singleton { authored.clone() } else { project_function_name(root, authored) },
+            symbol: if unqualified_symbols { authored.clone() } else { project_function_name(root, authored) },
             signature: &function.signature,
         });
     }
-    if singleton {
-        emit_scalar_build_single_module_with_metadata(validation, metadata, &exports)
-    } else {
-        emit_scalar_build_project_with_policy(
-            validation, EmissionPolicy::Prepared, metadata, &exports,
-        )
-    }
+    Ok(exports)
 }
 
 fn emit_wasm_root_export_wrappers<'ctx>(
@@ -1365,6 +1376,7 @@ pub(crate) fn emit_prepared_owner_transport(
     validation: &ScalarBuildValidation<'_>,
     transport: &crate::scalar::PreparedProjectedTransport<'_>,
     stdlib: ResolvedStdlibPolicies<'_>,
+    root_exports: Option<(&wosy_syntax::SourceIdentity, &BTreeMap<String, String>)>,
 ) -> Result<LlvmPartition, String> {
     let prepared = validation.prepared();
     if !std::ptr::eq(prepared, transport.prepared()) {
@@ -1373,6 +1385,10 @@ pub(crate) fn emit_prepared_owner_transport(
     if !validation.diagnostics().is_empty() {
         return Err("cannot emit LLVM for an invalid prepared project".into());
     }
+    // The project emitter names even a singleton's checked definitions
+    // by their project identity. The export wrapper must use that map.
+    let exports = root_exports.map(|(root, requested)|
+        prepare_wasm_root_export_rows(prepared, root, requested, false)).transpose()?.unwrap_or_default();
     let definitions = transport.rows()?.into_iter().map(|row|
         owner_receipt::ProjectedProducerDefinition::from_prepared_row(prepared, row)).collect::<Vec<_>>();
     let definitions = definitions.iter().collect::<Vec<_>>();
@@ -1381,7 +1397,7 @@ pub(crate) fn emit_prepared_owner_transport(
         GenericInitializerInput::PreparedRows(prepared, validation),
         &|reservations| validation.aggregate(reservations),
         &|module, item, arm, _| validation.reference_cfg(module, item, arm),
-        Some(validation), PartitionMetadata::CliExternsOnly(stdlib), &[], &definitions,
+        Some(validation), PartitionMetadata::CliExternsOnly(stdlib), &exports, &definitions,
     )
 }
 
