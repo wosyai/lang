@@ -398,6 +398,45 @@ if (inspect<u8>(0) != 7 || inspect<i8>(0) != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_lexical_descriptor_stays_in_the_authored_overload_arm() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+inspect = overload {
+    u8(u8) => fn(tag) {
+        *u8() make = fn {
+            Packet packet = { .pad = 2; .value = 7; };
+            &packet.value
+        };
+        *u8 item = make();
+        if (item != null) { *item } else { tag }
+    };
+    u8(i8) => fn(other) { 2 };
+};
+u8() main_unsigned = fn { u8 key = 1; inspect(key) };
+u8() main_signed = fn { i8 key = 1; inspect(key) };
+if (main_unsigned() != 7 || main_signed() != 2) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let [row] = rows.as_slice() else { panic!("{target:?}: one exact lexical producer"); };
+        assert!(matches!(row.scope, crate::SemanticExecutionAddress::Closure { .. }));
+        assert!(matches!(row.calls.as_slice(), [(crate::scalar::PreparedTransportCaller::Overload(_, _, 0), _)]));
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row))
+            .collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("overload-lexical-provider", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_authored_null_has_no_producer_or_backing_slot() {
     let source = r#"%%start
 *u8(bool) missing = fn(flag) {
