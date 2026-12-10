@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS incremental_build_candidate_v1 (
     event INTEGER NOT NULL,
     root BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS incremental_target_manifest_v1 (
+    worktree TEXT PRIMARY KEY,
+    lineage TEXT NOT NULL,
+    event INTEGER NOT NULL,
+    root BLOB NOT NULL,
+    manifest BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS incremental_build_member_v1 (
     worktree TEXT NOT NULL,
     variant BLOB NOT NULL,
@@ -198,6 +205,11 @@ pub enum RetainedRoot {
     Branch { branch: String, root: Identity },
     Dirty { worktree: String, root: Identity },
     Explicit { name: String, root: Identity },
+}
+
+pub struct ManifestSelection {
+    pub root: Identity,
+    pub bytes: Identity,
 }
 
 pub struct ClientState {
@@ -335,6 +347,7 @@ impl ClientState {
         if !matches!(build, BuildAcknowledgement::Preserve) {
             tx.execute("DELETE FROM incremental_build_member_v1 WHERE worktree=?1", params![worktree])?;
             tx.execute("DELETE FROM incremental_build_candidate_v1 WHERE worktree=?1", params![worktree])?;
+            tx.execute("DELETE FROM incremental_target_manifest_v1 WHERE worktree=?1", params![worktree])?;
             if let BuildAcknowledgement::Accepted(artifacts) = build {
                 if artifacts.is_empty() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "successful Build has no selected artifacts").into());
@@ -509,10 +522,24 @@ impl ClientState {
         Ok(selected)
     }
 
+    /// A target manifest is discoverable through its exact accepted Build
+    /// event, not by reading whichever file a concurrent builder wrote last.
+    pub fn runnable_manifest(&self, worktree: &str, observed: &Revision) -> Result<Option<ManifestSelection>, Error> {
+        Ok(self.db.query_row(
+            "SELECT m.root, m.manifest FROM incremental_target_manifest_v1 m
+             JOIN incremental_build_candidate_v1 c ON c.worktree=m.worktree AND c.lineage=m.lineage
+                AND c.event=m.event AND c.root=m.root
+             JOIN incremental_worktree_v1 w ON w.name=c.worktree AND w.lineage=c.lineage AND w.event=c.event
+             WHERE m.worktree=?1 AND m.lineage=?2 AND m.event=?3 AND w.input=?4",
+            params![worktree, &observed.lineage, observed.event, &observed.roots.input], |row| Ok(ManifestSelection { root: row.get(0)?, bytes: row.get(1)? }),
+        ).optional()?)
+    }
+
     /// Expose all selected binaries in one SQLite transaction. A Check
     /// publication for the same event does not supersede a Build candidate.
-    pub fn remember_artifacts(
+    pub fn remember_artifacts_and_manifest(
         &mut self, worktree: &str, revision: &Revision, root: Identity, selected: &[ArtifactSelection],
+        manifest: Identity,
     ) -> Result<bool, Error> {
         if selected.is_empty() { return Ok(false); }
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -542,6 +569,10 @@ impl ClientState {
             )?;
             if changed != 1 { return Ok(false); }
         }
+        tx.execute("INSERT INTO incremental_target_manifest_v1 (worktree,lineage,event,root,manifest)
+            VALUES(?1,?2,?3,?4,?5) ON CONFLICT(worktree) DO UPDATE SET lineage=excluded.lineage,
+            event=excluded.event,root=excluded.root,manifest=excluded.manifest",
+            params![worktree, &revision.lineage, revision.event, &root, &manifest])?;
         tx.commit()?;
         Ok(true)
     }
@@ -709,15 +740,17 @@ mod tests {
         let prior = state.current("working").unwrap().unwrap();
         assert!(state.acknowledge_files("working", &prior, [5; 32], &[], &[], [7; 32],
             BuildAcknowledgement::Preserve).unwrap());
-        assert!(!state.remember_artifacts("working", &observed, [4; 32], &built[..1]).unwrap());
+        assert!(!state.remember_artifacts_and_manifest("working", &observed, [4; 32], &built[..1], Some([14; 32])).unwrap());
+        assert!(state.runnable_manifest("working", &observed).unwrap().is_none());
         assert!(state.runnable_artifact("working", &observed, built[0].variant).unwrap().is_none());
-        assert!(state.remember_artifacts("working", &observed, [4; 32], &built).unwrap());
+        assert!(state.remember_artifacts_and_manifest("working", &observed, [4; 32], &built, [16; 32]).unwrap());
         assert_eq!(state.runnable_artifact("working", &observed, built[0].variant).unwrap(), Some(built[0].clone()));
         let mut edited = input;
         edited.input = [8; 32];
         let current = state.observe("working", edited).unwrap();
         assert!(state.runnable_artifact("working", &current, built[0].variant).unwrap().is_none());
-        assert!(!state.remember_artifacts("working", &observed, [4; 32], &built).unwrap());
+        assert!(state.runnable_manifest("working", &current).unwrap().is_none());
+        assert!(!state.remember_artifacts_and_manifest("working", &observed, [4; 32], &built, [16; 32]).unwrap());
     }
 
     struct Cleanup(std::path::PathBuf);

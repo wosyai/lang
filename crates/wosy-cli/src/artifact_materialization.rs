@@ -180,33 +180,31 @@ fn artifact_path(store: &Path, name: &OsStr, digest: Identity) -> PathBuf {
     store.join(blake3::Hash::from_bytes(digest.0).to_hex().as_str()).join(name)
 }
 
-/// Locate the exact binary already selected for the current observation.
-/// This is a Run precondition only: no compiler, Check, or builder is run.
-pub fn selected_executable(
-    project: &Path,
-    worktree: &str,
-    observed: &wosy_project::incremental_state::Revision,
-    variant: Identity,
-    name: &OsStr,
-) -> io::Result<PathBuf> {
-    validate_name(name)?;
-    let state = ClientState::open(project).map_err(io::Error::other)?;
-    let selected = state.runnable_artifact(worktree, observed, variant.0).map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no binary selected for the current target revision"))?;
-    let expected = Identity(selected.binary);
-    let path = artifact_path(&project.join(".wosy/artifacts/content"), name, expected);
-    if digest_file(&path)? != expected {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "selected executable disagrees with its retained digest"));
-    }
-    Ok(path)
-}
-
 pub struct RunReady {
     pub project: PathBuf,
     pub executable: PathBuf,
+    pub manifest: PathBuf,
     pub runner: wosy_project::RunnerConfig,
     pub runtime_permissions: Vec<String>,
     pub runtime_mounts: Vec<wosy_project::comptime_config::ComptimeMount>,
+}
+
+impl RunReady {
+    /// Construct the configured Unix runner invocation, without running it
+    /// or starting a compiler. The caller owns the actual command lifecycle.
+    pub fn runner_command(
+        &self, arguments: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> io::Result<std::process::Command> {
+        if self.runner.argv_transport.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "runner transport does not apply to Unix"));
+        }
+        let command = self.runner.command.first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "selected runner command is empty"))?;
+        let mut process = std::process::Command::new(command);
+        process.current_dir(&self.project).args(self.runner.command.iter().skip(1)).args(&self.runner.args)
+            .env("WOSY_ARTIFACT_EXECUTABLE", &self.executable).arg(&self.manifest).arg("--").args(arguments);
+        Ok(process)
+    }
 }
 
 /// Observe the actual files and configured profile before selecting Run.
@@ -226,6 +224,13 @@ pub fn select_current_run(
     let runner = selected.configuration.runners.get(&profile.run_runner).cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Run profile references an unknown runner"))?;
     let variant = artifact_variant(&target.package, &command.target, &artifact.artifact, &command.profile)?;
+    let command = command.clone();
+    let backend = profile.backend.clone();
+    let output = profile.output.clone();
+    let builder = selected.configuration.builders.get(&profile.builder).ok_or_else(||
+        io::Error::new(io::ErrorKind::InvalidInput, "Run profile references an unknown builder"))?;
+    let builder_identity = blake3::Hash::from_bytes(wosy_project::compilation_selection::builder_identity(builder)
+        .map_err(io::Error::other)?).to_hex().to_string();
     let project = selected.project.root.clone();
     let runtime_permissions = selected.runtime_permissions.clone();
     let runtime_mounts = selected.runtime_mounts.clone();
@@ -233,9 +238,33 @@ pub fn select_current_run(
     let cst = crate::cst_store::CstStore::open(&project)?;
     let (inputs, files) = crate::project_sources::observe_target(&cst, &mut sqlite, &worktree, selected, Projection::Build)?;
     let observed = observe_canonical_sources(&mut sqlite, &cst, &worktree, inputs, Projection::Build, files)?;
-    let executable = selected_executable(&project, &worktree, &observed.request.local, variant, executable_name)
-        .map_err(ObservationError::Io)?;
-    Ok(RunReady { project, executable, runner, runtime_permissions, runtime_mounts })
+    let revision = &observed.request.local;
+    let registered = sqlite.runnable_manifest(&worktree, revision)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no manifest selected for the current Build"))?;
+    let (manifest, contents) = target_manifest::load(&project, Identity(registered.bytes))?;
+    if contents.target != command || contents.build_root.0 != registered.root
+        || contents.event.0 != revision.event_id() || contents.input.0 != revision.roots.input
+        || contents.executable_source.0 != revision.roots.executable
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "target manifest is not the selected Build event").into());
+    }
+    let binary = contents.variants.iter().find(|entry| entry.variant == variant)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target manifest is missing its selected executable"))?;
+    let selected_artifact = sqlite.runnable_artifact(&worktree, revision, variant.0)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no binary selected for the current target revision"))?;
+    let expected = Identity(selected_artifact.binary);
+    let executable = artifact_path(&project.join(".wosy/artifacts/content"), executable_name, expected);
+    validate_name(executable_name)?;
+    if binary.digest != expected || binary.recipe.0 != selected_artifact.graph_key
+        || binary.codegen.0 != selected_artifact.codegen || binary.partition.0 != selected_artifact.partition
+        || executable.strip_prefix(&project).ok() != Some(binary.executable.as_path())
+        || binary.plan.backend != backend || binary.plan.output != output || binary.plan.builder_identity != builder_identity
+        || binary.plan.runner != runner || binary.plan.permissions != runtime_permissions || binary.plan.mounts != runtime_mounts
+        || digest_file(&executable)? != expected
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "execution plan or executable disagrees with the selected Build").into());
+    }
+    Ok(RunReady { project, executable, manifest, runner, runtime_permissions, runtime_mounts })
 }
 
 fn digest_file(path: &Path) -> io::Result<Identity> {

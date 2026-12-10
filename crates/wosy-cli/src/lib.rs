@@ -30,3 +30,5 @@ pub mod artifact_materialization;
 pub mod project_sources;
 
 pub mod git_observation;
+#[cfg(unix)]
+pub mod target_manifest;

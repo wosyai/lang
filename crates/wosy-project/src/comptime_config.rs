@@ -1,15 +1,15 @@
 //! The command and capabilities are selected from the consuming target's
 //! pinned profile. Dependency evaluator fragments cannot override them.
 use crate::{BuilderConfig, ProjectConfiguration, RunnerConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use toml_edit::{Item, Table, Value};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MountAccess { Read, ReadWrite }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComptimeMount {
     pub host_path: PathBuf,
     pub guest_path: String,
