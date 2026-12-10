@@ -9296,6 +9296,8 @@ impl StructuralWalker<'_, '_> {
         for (producer, expression) in evaluations.iter_mut().zip(&assignment.values) {
             let exact = match expression {
                 ScalarExpression::Assignment(previous) => Some(previous.targets.len()),
+                ScalarExpression::Block(block) => Some(block.final_output_values.len()),
+                ScalarExpression::UnitIf { .. } => Some(0),
                 ScalarExpression::Match { .. } | ScalarExpression::If { .. } =>
                     self.structure.conditional_output_projections.get(&producer.expression).map(|row| row.types.len())
                         .or_else(|| self.structure.checked_types.expressions.get(&producer.expression)

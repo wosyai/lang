@@ -1368,6 +1368,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn caller_selected_lanes_and_excess_results_have_separate_prepared_roles() {
+        let (prepared, root) = prepare(r#"
+(u8, u8)() pair = fn { 3, 4 };
+u8() inspect = fn {
+    u8 value = 0;
+    value = pair();
+    u8 previous = (value = pair());
+    previous
+};
+"#);
+        let mut queries = prepared.semantic_queries();
+        let access = ownership_prepare::place_accesses(&mut queries, &root).expect("closed assignment facts");
+        let [ordinary] = access.block_assignments.as_slice() else { panic!("one statement assignment"); };
+        let [expression] = access.expression_assignments.as_slice() else { panic!("one nested assignment"); };
+        let [(first, 0)] = ordinary.evaluations.outputs.as_slice() else { panic!("first selected lane"); };
+        let [(second, 0)] = expression.replacements.as_slice() else { panic!("second selected lane"); };
+        assert_ne!(first, second);
+        assert_eq!(ordinary.evaluations.discarded_outputs, [(*first, 1)]);
+        assert_eq!(expression.discarded, [(*second, 1)]);
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();
