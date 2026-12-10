@@ -602,6 +602,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collection_can_advance_with_a_budget_below_the_size_of_live_graph() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        let (mut keep, mut nodes) = seed(1);
+        let shared = keep.roots[&RootKind::ExecutableSource];
+        let mut head = shared;
+        for slot in 0u8..40 {
+            let node = Node::new(NodeKind::SourceTree, vec![slot], vec![
+                Edge { kind: EdgeKind::Contains, slot: 0, to: head },
+            ]).unwrap();
+            head = node.id().unwrap();
+            nodes.push(node);
+        }
+        keep.roots.insert(RootKind::ExecutableSource, head);
+        let keep_id = graph.publish(&keep, nodes).await.unwrap();
+        let (discard, _) = seed(2);
+        let discard_id = graph.publish(&discard, []).await.unwrap();
+        let owner = Retainer::from_authenticated([6; 32]);
+        let cas = CasStore::open(&dir.0.join("cas")).unwrap();
+        graph.confirm_pin(owner, "live40", keep_id, &cas).await.unwrap();
+        assert!(matches!(graph.collect_graph(500, 4).await.unwrap(),
+            Collection::Swept { roots_evicted: 1, nodes_reclaimed: 1 }));
+        graph.close().await.unwrap();
+        drop(graph);
+
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        assert!(matches!(graph.collect_graph(500, 4).await.unwrap(),
+            Collection::Swept { roots_evicted: 0, .. }));
+        assert!(graph.snapshot(discard_id).unwrap().is_none());
+        let read = graph.read_authorized(keep_id.wire(), owner, 500).await.unwrap().unwrap().1;
+        let path = std::iter::once((EdgeKind::Contains, 1)).chain(
+            std::iter::repeat_n((EdgeKind::Contains, 0), 40)).collect::<Vec<_>>();
+        assert_eq!(read.follow(&path).unwrap().unwrap().id().unwrap(), shared);
+        drop(read);
+        graph.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn typed_comment_delta_retains_executable_forest_after_reopen() {
         use wosy_protocol::{source::FileStructure, Identity};
         use wosy_syntax::{CanonicalCstSnapshotElement as Element, CanonicalCstSnapshotNode, SyntaxKind};
