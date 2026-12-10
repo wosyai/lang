@@ -437,6 +437,93 @@ if (main_unsigned() != 7 || main_signed() != 2) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_proven_live_named_owner_retires_without_repeating_its_guard() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8 value; }
+u8 retired = 0;
+u8() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) {
+            retired = core.add_wrapping<u8>(retired, 1);
+            unsafe { core.free(address, core.global_region()); };
+        };
+    };
+    $heap Packet packet = { .value = 7; };
+    packet.value
+};
+if (inspect() != 7 || retired != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let retirements = transport.named_scope_retirements().filter(|(scope, _, _)|
+            matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect"))
+            .map(|(_, _, row)| row).collect::<Vec<_>>();
+        let [row] = retirements.as_slice() else { panic!("{target:?}: {retirements:?}"); };
+        assert_eq!(row.guard, crate::scalar::NamedRetirementGuard::ProvenLive);
+        let validation = analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&validation, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert!(!ir.contains("object_still_owned"), "{target:?}: {ir}");
+        run_linked_ownership_fixture("proven-named-scope-retirement", target, &ir);
+    }
+}
+
+#[test]
+fn prepared_projected_named_scope_does_not_resample_a_replaced_allocator() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8 value; }
+u8 retired = 0;
+u8() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) {
+            retired = core.add_wrapping<u8>(retired, 1);
+            unsafe { core.free(address, core.global_region()); };
+        };
+    };
+    $heap Packet packet = { .value = 7; };
+    Heap later = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) {
+            retired = core.add_wrapping<u8>(retired, 2);
+            unsafe { core.free(address, core.global_region()); };
+        };
+    };
+    heap = later;
+    packet.value
+};
+if (inspect() != 7 || retired != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let row = transport.named_scope_retirements().find(|(scope, _, _)|
+            matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect"))
+            .map(|(_, _, row)| row).expect("proven named retirement for the original allocator");
+        assert_eq!(row.guard, crate::scalar::NamedRetirementGuard::ProvenLive);
+        let validation = analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&validation, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert!(!ir.contains("object_still_owned"), "{target:?}: {ir}");
+        run_linked_ownership_fixture("named-retirement-keeps-original-allocator", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_authored_null_has_no_producer_or_backing_slot() {
     let source = r#"%%start
 *u8(bool) missing = fn(flag) {
