@@ -19,6 +19,7 @@ pub(super) enum DescriptorDemand {
     Publication { transport: usize },
     ScopedYield { transport: usize },
     Embed { transport: usize },
+    Store { transport: usize, external: bool },
 }
 
 /// A callable is returned by this actual invocation. Its lexical
@@ -87,8 +88,9 @@ pub(super) fn environment_cells(
     }
     for (observation, use_site) in observed.iter().enumerate() {
         let published = match use_site.demand {
-            DescriptorDemand::Publication { .. } => true,
-            DescriptorDemand::Pass { .. } | DescriptorDemand::Embed { .. } => false,
+            DescriptorDemand::Publication { .. } | DescriptorDemand::Store { external: true, .. } => true,
+            DescriptorDemand::Pass { .. } | DescriptorDemand::Embed { .. }
+                | DescriptorDemand::Store { external: false, .. } => false,
             DescriptorDemand::Invocation { .. } | DescriptorDemand::ScopedYield { .. } => continue,
         };
         for &descriptor in &use_site.constructions {
@@ -266,12 +268,23 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
     for (index, row) in facts.transfers.iter().enumerate() {
         let known = known_values.contains(&(row.producer, row.projection));
         let (destination, demand) = match &row.target {
-            TransferTarget::Binding(storage) if callable_bindings.contains(storage) =>
-                (Some(table.storage(storage)), None),
+            TransferTarget::Binding(storage) if callable_bindings.contains(storage) => {
+                let escape = matches!(storage, SemanticStorageFact::Module(_))
+                    .then_some(DescriptorDemand::Store { transport: index, external: true });
+                (Some(table.storage(storage)), escape)
+            }
             TransferTarget::Assignment { destination, .. }
                 if matches!(destination.ty, SemanticType::Callable { .. }) =>
-                (direct_callable_slot(&destination.root).filter(|_| destination.steps.is_empty())
-                    .map(|storage| table.storage(storage)), None),
+            {
+                let storage = direct_callable_slot(&destination.root);
+                let slot = storage.filter(|_| destination.steps.is_empty()).map(|storage| table.storage(storage));
+                let escape = match storage {
+                    Some(SemanticStorageFact::Local(_)) => None,
+                    Some(SemanticStorageFact::Module(_)) => Some(true),
+                    _ => Some(false),
+                }.map(|external| DescriptorDemand::Store { transport: index, external });
+                (slot, escape)
+            }
             TransferTarget::Argument { position, .. } if calls.get(&row.commit)
                 .and_then(|call| call.invocation.call.signature.inputs.get(*position))
                 .is_some_and(|ty| matches!(ty, SemanticType::Callable { .. })) =>

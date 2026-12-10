@@ -17,6 +17,7 @@ pub(super) enum EnvironmentChannel {
     Return { position: usize },
     Argument { selected: SemanticFlowPoint, position: usize },
     Aggregate { occurrence: usize },
+    ExternalStore(TransferTarget),
     Unresolved,
 }
 
@@ -63,7 +64,7 @@ fn boundary(
     let row = observed.descriptors.get(index)?;
     let index = match row.demand {
         DescriptorDemand::Pass { transport } | DescriptorDemand::Publication { transport }
-            | DescriptorDemand::Embed { transport } => transport,
+            | DescriptorDemand::Embed { transport } | DescriptorDemand::Store { transport, .. } => transport,
         _ => return None,
     };
     let transfer = local.transfers.get(index)?;
@@ -74,6 +75,8 @@ fn boundary(
             selected: *local.point_anchors.get(selection.0)?, position: *position,
         },
         TransferTarget::Aggregate { occurrence, .. } => EnvironmentChannel::Aggregate { occurrence: *occurrence },
+        storage if matches!(row.demand, DescriptorDemand::Store { external: true, .. }) =>
+            EnvironmentChannel::ExternalStore(storage.clone()),
         _ => EnvironmentChannel::Unresolved,
     };
     let descriptor_at = row.constructions.iter().filter(|id| cell.descriptors.contains(id)).filter_map(|&id| {

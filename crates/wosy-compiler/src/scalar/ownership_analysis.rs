@@ -227,7 +227,8 @@ fn proof_requests(
     rows.extend(observed.descriptors.iter().enumerate().filter(|(_, use_site)| {
         use super::ownership_closures::DescriptorDemand;
         use_site.includes_unresolved || matches!(use_site.demand,
-            DescriptorDemand::Publication { .. } | DescriptorDemand::Pass { .. } | DescriptorDemand::Embed { .. })
+            DescriptorDemand::Publication { .. } | DescriptorDemand::Pass { .. } | DescriptorDemand::Embed { .. }
+                | DescriptorDemand::Store { .. })
     }).map(|(descriptor_use, row)| ProofRequest::CapturedEnvironment {
         at: local.point_anchors[row.point.0], descriptor_use,
     }));

@@ -1056,7 +1056,8 @@ fn captured_publications(
     let mut uses = Vec::new();
     let mut local_paths = None;
     for observed in descriptors {
-        if !matches!(observed.demand, DescriptorDemand::Publication { .. }) { continue; }
+        if !matches!(observed.demand, DescriptorDemand::Publication { .. }
+            | DescriptorDemand::Store { external: true, .. }) { continue; }
         for &descriptor in &observed.constructions {
             for cell in &facts.closures[descriptor].construction.cells {
                 if !has_open_leaves(&cell.ty) { continue; }
