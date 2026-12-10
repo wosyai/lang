@@ -765,6 +765,19 @@ impl<'a> Execution<'a> {
                 _ => SemanticLookup::Unavailable,
             };
         }
+        if let Some(value) = super::qualified_array_allocators(structure).get(&ordinal) {
+            let Some(value) = *value else { return SemanticLookup::Unavailable; };
+            if !occurrences.get(value).is_some_and(|row| row.operation == Op::GenerateArray) {
+                return SemanticLookup::Unavailable;
+            }
+            return self.qualified_array_field(prepared, value, arguments).bind(|field| match field.allocator_type {
+                SemanticType::CheckedReference { .. } => SemanticLookup::Found(Access::AllocatorNonNull {
+                    pointer: field.allocator, acquisition: SemanticFlowPoint::MaterializeQualifiedArray { value },
+                }),
+                SemanticType::Struct { .. } => SemanticLookup::Absent,
+                _ => SemanticLookup::Unavailable,
+            });
+        }
         if let Some(entry) = super::binding_allocator_sites(structure).get(&ordinal) {
             let Some((block, item, position)) = *entry else { return SemanticLookup::Unavailable; };
             let pointer = SemanticNode::Expression(ordinal);

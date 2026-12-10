@@ -295,6 +295,7 @@ pub struct SemanticOperand {
 #[derive(Debug, Default)]
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
+    qualified_array_allocators: std::sync::OnceLock<BTreeMap<usize, Option<usize>>>,
     qualified_array_fields: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     authored_indexed_places: std::sync::OnceLock<BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>>>,
     binding_allocator_sites: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
@@ -355,6 +356,18 @@ fn qualified_array_fields(structure: &reference::OccurrenceStructure) -> &BTreeM
                     index.entry(value.0).and_modify(|entry| *entry = None)
                         .or_insert(Some((literal.0, *position, allocator.0)));
                 }
+            }
+        }
+        index
+    })
+}
+
+fn qualified_array_allocators(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<usize>> {
+    structure.semantic_operands.qualified_array_allocators.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for (value, field) in qualified_array_fields(structure) {
+            if let Some((_, _, allocator)) = field {
+                index.entry(*allocator).and_modify(|entry| *entry = None).or_insert(Some(*value));
             }
         }
         index

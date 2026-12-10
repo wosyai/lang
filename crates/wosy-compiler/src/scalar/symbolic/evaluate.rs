@@ -1080,11 +1080,17 @@ enum Selected {
     Core { operation: CoreOperationId, ty: SemanticType, inputs: Vec<SemanticType>, type_arguments: Vec<SemanticType> },
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum AllocatorSlot {
+    Binding { block: usize, item: usize },
+    Field { value: usize, literal: usize, position: usize, operand: usize },
+}
+
 #[derive(Clone)]
 enum Resume {
     Call { occurrence: usize, activation: ActivationId },
     Compound { site: SemanticAssignmentSite, lane: usize, activation: ActivationId },
-    Allocation { block: usize, item: usize, resume: Point, activation: ActivationId },
+    Allocation { slot: AllocatorSlot, resume: Point, activation: ActivationId },
     CheckedAccess { occurrence: usize, resume: Point, activation: ActivationId },
     Initialization { resume: Point },
 }
@@ -1231,10 +1237,12 @@ struct Frame {
     checked_access_after: Option<Point>,
     access_requirement_satisfied: bool,
     materialized: BTreeMap<(usize, usize), bool>,
-    allocator_returns: BTreeMap<(usize, usize), Value>,
+    allocator_returns: BTreeMap<AllocatorSlot, Value>,
     raw_array_initializers: BTreeMap<(usize, usize), RawArrayInitialization>,
     raw_object_initializers: BTreeMap<(usize, usize), BackedStorage>,
-    allocator_release: BTreeMap<(usize, usize), SelectedCallee>,
+    allocator_release: BTreeMap<AllocatorSlot, SelectedCallee>,
+    qualified_array_backings: BTreeMap<usize, RawArrayInitialization>,
+    qualified_array_commits: std::collections::BTreeSet<usize>,
     release_on_return: BTreeMap<usize, ReleasedDescriptor>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
@@ -1249,7 +1257,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, checked_access_after: None, access_requirement_satisfied: false, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, checked_access_after: None, access_requirement_satisfied: false, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), qualified_array_backings: BTreeMap::new(), qualified_array_commits: Default::default(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -1265,7 +1273,7 @@ impl Frame {
             && frame.expression_install.is_none() && frame.checked_access_after.is_none()
             && frame.materialized.is_empty() && frame.allocator_returns.is_empty()
             && frame.raw_array_initializers.is_empty() && frame.raw_object_initializers.is_empty()
-            && frame.allocator_release.is_empty() && frame.release_on_return.is_empty()
+            && frame.allocator_release.is_empty() && frame.qualified_array_backings.is_empty() && frame.release_on_return.is_empty()
             && frame.match_views.is_empty() && frame.generations.is_empty() && frame.selected.is_empty();
         if !simple(self) || !simple(earlier) || !Arc::ptr_eq(&self.graph, &earlier.graph)
             || self.instance != earlier.instance || self.locals != earlier.locals
@@ -1431,6 +1439,7 @@ pub enum ObservedCallSite {
     Expression(usize),
     Compound { site: SemanticAssignmentSite, lane: usize, destination: usize },
     Allocation { block: usize, item: usize, allocator_operand: usize },
+    FieldAllocation { value: usize, literal: usize, position: usize, allocator_operand: usize },
     CheckedAccess { occurrence: usize },
 }
 
@@ -1441,7 +1450,7 @@ impl ObservedCallSite {
         match self {
             Self::Expression(occurrence) | Self::CheckedAccess { occurrence } => occurrence,
             Self::Compound { destination, .. } => destination,
-            Self::Allocation { allocator_operand, .. } => allocator_operand,
+            Self::Allocation { allocator_operand, .. } | Self::FieldAllocation { allocator_operand, .. } => allocator_operand,
         }
     }
 }
@@ -1656,8 +1665,14 @@ impl ExecutionPartition {
             ObservedCallSite::Allocation { block, item, .. } => (
                 TraceStep::AllocationCall { caller: root.clone(), block, item, target: target.root(),
                     type_arguments: target.type_arguments().into() },
-                Resume::Allocation { block, item,
+                Resume::Allocation { slot: AllocatorSlot::Binding { block, item },
                     resume: selected.resume_at.unwrap_or(Point::MaterializeBinding { block, item }), activation: id.clone() },
+            ),
+            ObservedCallSite::FieldAllocation { value, literal, position, allocator_operand } => (
+                TraceStep::FieldAllocationCall { caller: root.clone(), literal, position, operand: allocator_operand,
+                    target: target.root(), type_arguments: target.type_arguments().into() },
+                Resume::Allocation { slot: AllocatorSlot::Field { value, literal, position, operand: allocator_operand },
+                    resume: Point::MaterializeQualifiedArray { value }, activation: id.clone() },
             ),
             ObservedCallSite::CheckedAccess { occurrence } => (
                 TraceStep::CheckedAccessCall { caller: root.clone(), occurrence,
@@ -2826,7 +2841,12 @@ impl PreparedExecution<'_> {
                     }
                 }
                 if let Point::Enter(Node::Expression(value)) = point {
-                    if self.is_qualified_array_field_value(root, value) != Some(false) {
+                    let is_qualified = self.is_qualified_array_field_value(root, value);
+                    if is_qualified == Some(true) && matches!(self.operation(root, value),
+                        SemanticLookup::Found(operation) if operation.operation == Op::GenerateArray)
+                    {
+                        frame.qualified_array_commits.remove(&value);
+                    } else if is_qualified != Some(false) {
                         // Without a classified acquisition, the ordinary
                         // initializer may not run at all. In particular a
                         // literal's elements are evaluated after allocation.
@@ -2888,6 +2908,16 @@ impl PreparedExecution<'_> {
                     }
                 }
                 if let Point::Leave(node @ Node::Expression(occurrence)) = point {
+                    if let Some(backing) = frame.qualified_array_backings.remove(&occurrence) {
+                        let installed = one(&frame.values, node).and_then(|value|
+                            initialize_raw_array(backing, value, &state.path, &mut state.memory, ids));
+                        let Some(installed) = installed else {
+                            result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                            break 'step;
+                        };
+                        frame.qualified_array_commits.insert(occurrence);
+                        frame.values.insert(node, vec![installed]);
+                    }
                     if resolver.wants_operand_observation(root, occurrence) {
                         if let (Some(outputs), SemanticLookup::Found(rows)) =
                             (frame.values.get(&node), self.operands(root, node))
@@ -3000,8 +3030,8 @@ impl PreparedExecution<'_> {
                         break 'step;
                     };
                     if let Some(operand) = allocator_operand {
-                        if let Some(returned) = frame.allocator_returns.remove(&(block, item)) {
-                            let release = frame.allocator_release.remove(&(block, item));
+                        if let Some(returned) = frame.allocator_returns.remove(&AllocatorSlot::Binding { block, item }) {
+                            let release = frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                             match returned {
                                 Value::Null => (), // follow the exact failure edge below
                                 Value::Place(SymbolicPlace::Raw { allocation, offset }) => {
@@ -3043,7 +3073,7 @@ impl PreparedExecution<'_> {
                                 next.path = path;
                                 next.trace.push(TraceStep::Branch { root: root.clone(), edge: failure });
                                 let frame = next.frames.last_mut().expect("overflowed materialization frame");
-                                frame.allocator_release.remove(&(block, item));
+                                frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                                 frame.values.insert(Node::Expression(occurrence), vec![Value::NoAllocation]);
                                 work.schedule((failure.to, next), current_activation.as_ref());
                             }
@@ -3079,7 +3109,7 @@ impl PreparedExecution<'_> {
                                 let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
                                 let callee = self.allocator_callback(&ty, value, AllocatorField::Allocate)?;
                                 if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
-                                    frame.allocator_release.insert((block, item), release);
+                                    frame.allocator_release.insert(AllocatorSlot::Binding { block, item }, release);
                                 }
                                 let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
                                 Some((callee, graph))
@@ -3129,6 +3159,126 @@ impl PreparedExecution<'_> {
                     state.frames.last_mut().expect("materialization failure frame")
                         .values.insert(Node::Expression(occurrence), vec![Value::NoAllocation]);
                     work.schedule((failure.to, state), current_activation.as_ref());
+                    break 'step;
+                }
+                if let Point::MaterializeQualifiedArray { value } = point {
+                    if purpose.observes_snapshot() {
+                        result.observation_effects.push(ObservationEffect {
+                            root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
+                            kind: ObservationEffectKind::Explicit(CoreOperationId::Alloc),
+                        });
+                        result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                        break 'step;
+                    }
+                    let selected = (|| {
+                        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                        let SemanticLookup::Found(field) = self.qualified_array_field(root, value, arguments) else { return None; };
+                        let Node::Expression(operand) = field.allocator else { return None; };
+                        let input = self.generation_inputs(root, value, frame, &state.path)?;
+                        if input.element != field.element { return None; }
+                        let SemanticLookup::Found(layout) = self.type_layout(root, &input.element) else { return None; };
+                        let edges = graph.successors(point);
+                        if edges.len() != 2 { return None; }
+                        let success = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: true })?;
+                        let failure = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: false })?;
+                        if success.to != (Point::Iterate { generator: value }) || failure.to != Point::Terminal { return None; }
+                        let slot = AllocatorSlot::Field { value, literal: field.literal, position: field.position, operand };
+                        Some((slot, field, operand, input, layout, success, failure))
+                    })();
+                    let Some((slot, field, operand, input, layout, success, failure)) = selected else {
+                        result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                        break 'step;
+                    };
+                    if let Some(returned) = frame.allocator_returns.remove(&slot) {
+                        let release = frame.allocator_release.remove(&slot);
+                        let edge = match returned {
+                            Value::Null => failure,
+                            Value::Place(SymbolicPlace::Raw { allocation, offset })
+                                if matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
+                                    if data.backing_range_for_value(&state.path, &offset, &input.extent.value(), &layout)
+                                        .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue)) =>
+                            {
+                                frame.qualified_array_backings.insert(value, RawArrayInitialization {
+                                    view: ReboundArray { generation: ids.array_instance(), extent: input.extent,
+                                        element: input.element, layout, allocation, address: offset, release },
+                                    payload: RawArrayPayload::Generated,
+                                });
+                                success
+                            }
+                            _ => {
+                                result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                                break 'step;
+                            }
+                        };
+                        state.trace.push(TraceStep::Branch { root: root.clone(), edge });
+                        work.schedule((edge.to, state), current_activation.as_ref());
+                        break 'step;
+                    }
+                    let maximum = u64::MAX.checked_div(layout.size).unwrap_or(u64::MAX);
+                    let Some(valid) = input.extent.bounded_by(&state.path, &maximum.into()) else {
+                        result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                        break 'step;
+                    };
+                    let valid_paths = state.path.refine(&valid, true);
+                    for path in state.path.refine(&valid, false) {
+                        let mut next = state.clone();
+                        next.path = path;
+                        next.trace.push(TraceStep::Branch { root: root.clone(), edge: failure });
+                        work.schedule((failure.to, next), current_activation.as_ref());
+                    }
+                    if valid_paths.is_empty() { break 'step; }
+                    let frame = state.frames.last_mut().expect("qualified array acquisition frame");
+                    if selected_access {
+                        if frame.checked_access_after == Some(point) {
+                            frame.checked_access_after = None;
+                        } else {
+                            match self.prepare_allocator_access(root, operand, point, &state) {
+                                SemanticLookup::Found(call) => {
+                                    for path in valid_paths {
+                                        let mut next = state.clone();
+                                        next.path = path;
+                                        result.start_implicit(work, next, current_activation.as_ref(), ids, call.clone());
+                                    }
+                                    break 'step;
+                                }
+                                SemanticLookup::Absent => (),
+                                _ => {
+                                    result.pending.extend(valid_paths.into_iter().map(|path| PendingExecution {
+                                        root: root.clone(), point, trace: state.trace.clone(), path,
+                                    }));
+                                    break 'step;
+                                }
+                            }
+                        }
+                    }
+                    let frame = state.frames.last_mut().expect("qualified array acquisition frame");
+                    let selection = (|| {
+                        let (ty, instance) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
+                        let callee = self.allocator_callback(&ty, instance, AllocatorField::Allocate)?;
+                        let release = self.allocator_callback(&ty, instance, AllocatorField::Free);
+                        let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
+                        let bytes = input.extent.byte_extent(layout.size)?;
+                        let alignment = Value::Integer(Term::constant(layout.alignment));
+                        Some((callee, release, graph, bytes, alignment))
+                    })();
+                    let Some((callee, release, graph, bytes, alignment)) = selection else {
+                        result.pending.extend(valid_paths.into_iter().map(|path| PendingExecution {
+                            root: root.clone(), point, trace: state.trace.clone(), path,
+                        }));
+                        break 'step;
+                    };
+                    if let Some(release) = release { frame.allocator_release.insert(slot, release); }
+                    let call = ImplicitCall {
+                        site: ObservedCallSite::FieldAllocation { value, literal: field.literal, position: field.position,
+                            allocator_operand: operand },
+                        graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
+                        arguments: vec![bytes, alignment], resume_at: Some(point),
+                    };
+                    for path in valid_paths {
+                        let mut next = state.clone();
+                        next.path = path;
+                        result.start_implicit(work, next, current_activation.as_ref(), ids, call.clone());
+                    }
                     break 'step;
                 }
                 if let Point::Iterate { generator } = point {
@@ -3316,10 +3466,10 @@ impl PreparedExecution<'_> {
                         break 'step;
                     };
                     if let Some(operand) = allocator_operand {
-                        match frame.allocator_returns.remove(&(block, item)) {
-                            Some(Value::Null) => { frame.allocator_release.remove(&(block, item)); }
+                        match frame.allocator_returns.remove(&AllocatorSlot::Binding { block, item }) {
+                            Some(Value::Null) => { frame.allocator_release.remove(&AllocatorSlot::Binding { block, item }); }
                             Some(Value::Place(SymbolicPlace::Raw { allocation, offset })) if widens => {
-                                let release = frame.allocator_release.remove(&(block, item));
+                                let release = frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                                 let backing = (|| {
                                     let SemanticType::Array { element, length } = &payload else { return None; };
                                     let extent = Term::constant(*length);
@@ -3347,7 +3497,7 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             }
                             Some(Value::Place(SymbolicPlace::Raw { allocation, offset })) => {
-                                let release = frame.allocator_release.remove(&(block, item));
+                                let release = frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                                 let contained = match initialized_cell(&allocation, &state.memory) {
                                     Some(Value::RawAllocation(data)) => data.span(&state.path, &offset, &layout)
                                         .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue),
@@ -3368,7 +3518,7 @@ impl PreparedExecution<'_> {
                             // A successful callback needs a typed view of
                             // its actual raw backing, never a fresh cell.
                             Some(_) => {
-                                frame.allocator_release.remove(&(block, item));
+                                frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                 break 'step;
                             }
@@ -3401,7 +3551,7 @@ impl PreparedExecution<'_> {
                                     break 'step;
                                 };
                                 if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
-                                    frame.allocator_release.insert((block, item), release);
+                                    frame.allocator_release.insert(AllocatorSlot::Binding { block, item }, release);
                                 }
                                 let target = callee.target();
                                 let SemanticLookup::Found(callee_graph) = self.graph(&target.root()) else {
@@ -4595,15 +4745,20 @@ impl PreparedExecution<'_> {
                             });
                             work.returned(&activation, row, (destination, state));
                         }
-                        Some(Resume::Allocation { block, item, resume: destination, activation }) => {
+                        Some(Resume::Allocation { slot, resume: destination, activation }) => {
                             let parent = state.frames.last_mut().expect("fallible allocation caller");
                             let [value] = outputs.as_slice() else {
                                 result.pending.push(PendingExecution { root: parent.graph.root().clone(), point: destination,
                                     trace: state.trace, path: state.path });
                                 break 'step;
                             };
-                            parent.allocator_returns.insert((block, item), value.clone());
-                            state.trace.push(TraceStep::AllocationReturn { caller: parent.graph.root().clone(), block, item });
+                            parent.allocator_returns.insert(slot, value.clone());
+                            let caller = parent.graph.root().clone();
+                            state.trace.push(match slot {
+                                AllocatorSlot::Binding { block, item } => TraceStep::AllocationReturn { caller, block, item },
+                                AllocatorSlot::Field { literal, position, operand, .. } =>
+                                    TraceStep::FieldAllocationReturn { caller, literal, position, operand },
+                            });
                             let row = result.call_returns.len();
                             result.call_returns.push(ReturningState {
                                 activation: activation.clone(), outputs,
@@ -6233,8 +6388,13 @@ impl PreparedExecution<'_> {
                 let Node::Expression(_) = node else { return None; };
                 let SemanticType::Struct { module, name } = &op.ty else { return None; };
                 let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
-                if operands.iter().any(|operand| matches!(operand.role, Role::AggregateFieldAllocator(_))) {
-                    return None; // Allocation-aware aggregate installation follows its own typed effect.
+                for operand in operands.iter().filter(|operand| matches!(operand.role, Role::AggregateFieldAllocator(_))) {
+                    let Role::AggregateFieldAllocator(position) = operand.role else { unreachable!(); };
+                    let value = child(Role::AggregateField(position))?;
+                    let Node::Expression(field) = value else { return None; };
+                    if !state.qualified_array_commits.contains(&field) || !matches!(one(&state.values, value), Some(Value::ReboundArray(_))) {
+                        return None;
+                    }
                 }
                 let mut fields = BTreeMap::new();
                 let mut projected_bits = false;
