@@ -125,6 +125,31 @@ fn predecessor_for(
         .chain(sources.map(|&origin| Some(origin)))
 }
 
+/// A single materialization's typestate, independent of the public pointer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum BirthState { Before, Absent, Live }
+
+pub(super) struct BirthPartition<'a> {
+    pub(super) success: usize,
+    pub(super) failure: usize,
+    pub(super) address_guards: &'a HashMap<usize, bool>,
+}
+
+impl BirthPartition<'_> {
+    fn transfer(&self, index: usize, before: BirthState) -> Result<Option<BirthState>, ()> {
+        use BirthState::*;
+        if index == self.success || index == self.failure {
+            if before != Before { return Err(()); } // same backing selected twice
+            return Ok(Some(if index == self.success { Live } else { Absent }));
+        }
+        if let Some(&non_null) = self.address_guards.get(&index) {
+            if before == Before { return Err(()); } // no materialization authority at sample
+            if non_null != (before == Live) { return Ok(None); }
+        }
+        Ok(Some(before))
+    }
+}
+
 pub(super) struct Origins<'a> {
     graph: &'a Graph,
     incoming: Vec<Vec<usize>>,
@@ -171,6 +196,64 @@ impl<'a> Origins<'a> {
                     work.extend(row.sources.iter().map(|&source| (edge.from, source)));
                 } else {
                     work.push((edge.from, origin));
+                }
+            }
+        }
+        true
+    }
+
+    /// Require the output to contain only the selected loans on a live
+    /// path and an explicitly authored null on an absent path. A join
+    /// cannot justify either half by combining independent witnesses.
+    pub(super) fn matches_birth_partition(
+        &self, point: Point, origin: Origin, allowed: &HashSet<Loan>,
+        explicit_null: &HashSet<(Point, Origin)>, partition: &BirthPartition<'_>,
+    ) -> bool {
+        use BirthState::*;
+        let mut lanes = vec![[false; 3]; self.graph.points];
+        lanes[self.graph.entry.0][Before as usize] = true;
+        let mut pending = vec![(self.graph.entry, Before)];
+        while let Some((point, before)) = pending.pop() {
+            for &index in &self.outgoing[point.0] {
+                let Ok(next) = partition.transfer(index, before) else { return false; };
+                let Some(after) = next else { continue; };
+                let target = self.graph.edges[index].to;
+                if !std::mem::replace(&mut lanes[target.0][after as usize], true) {
+                    pending.push((target, after));
+                }
+            }
+        }
+
+        let [before, absent, live] = lanes[point.0];
+        if before || !absent || !live || allowed.is_empty() { return false; }
+        let mut pending = vec![(point, origin, Absent, Absent), (point, origin, Live, Live)];
+        let mut seen = HashSet::new();
+        while let Some((point, origin, phase, required)) = pending.pop() {
+            if !seen.insert((point, origin, phase, required)) { continue; }
+            // An unset/caller-sourced value is not the exact output of
+            // this particular local materialization.
+            if point == self.graph.entry { return false; }
+            for &index in &self.incoming[point.0] {
+                let edge = &self.graph.edges[index];
+                for before in [Before, Absent, Live] {
+                    if !lanes[edge.from.0][before as usize]
+                        || partition.transfer(index, before) != Ok(Some(phase)) { continue; }
+                    let mut issues = edge.issues.iter().filter(|issue| issue.origin == origin).peekable();
+                    if issues.peek().is_some() {
+                        if required != Live || before != Live || issues.any(|issue| !allowed.contains(&issue.loan)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    match edge.assignments.iter().find(|row| row.destination == origin) {
+                        Some(row) if row.sources.is_empty() => {
+                            if required != Absent || before != Absent || !explicit_null.contains(&(edge.from, origin)) {
+                                return false;
+                            }
+                        }
+                        Some(row) => pending.extend(row.sources.iter().map(|&source| (edge.from, source, before, required))),
+                        None => pending.push((edge.from, origin, before, required)),
+                    }
                 }
             }
         }
@@ -614,6 +697,27 @@ mod tests {
 
     fn observe(point: usize, origin: usize, loan: usize) -> Candidate {
         Candidate { point: Point(point), origin: Origin(origin), loan: Loan(loan) }
+    }
+
+    #[test]
+    fn authored_null_and_owner_match_only_their_own_birth_paths() {
+        let result = Origin(0);
+        let allowed = HashSet::from([Loan(0)]);
+        let edge = |from, to| Edge { from: Point(from), to: Point(to), assignments: vec![], issues: vec![] };
+        let mut edges = vec![edge(0, 1), edge(0, 1), edge(1, 2), edge(1, 3), edge(2, 4), edge(3, 4)];
+        edges[4].issues.push(Issuance { origin: result, loan: Loan(0) });
+        edges[5].assignments.push(Assignment { destination: result, sources: vec![] });
+        let graph = Graph { points: 5, origins: 1, entry: Point(0), incoming_loans: vec![], edges,
+            impossible: std::sync::Arc::default(), uses: vec![(Point(4), result)] };
+        let solver = Origins::new(&graph);
+        let guards = HashMap::from([(2, true), (3, false)]);
+        let partition = BirthPartition { success: 0, failure: 1, address_guards: &guards };
+        let null = HashSet::from([(Point(3), result)]);
+        assert!(solver.matches_birth_partition(Point(4), result, &allowed, &null, &partition));
+        assert!(!solver.matches_birth_partition(Point(4), result, &allowed, &HashSet::new(), &partition));
+        let unknown = HashMap::new();
+        let unguarded = BirthPartition { address_guards: &unknown, ..partition };
+        assert!(!solver.matches_birth_partition(Point(4), result, &allowed, &null, &unguarded));
     }
 
     #[test]
