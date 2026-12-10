@@ -21,6 +21,9 @@ enum FloatMapping {
     PowerOfTwoScaleDown { factor: u64 },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Directed { Lower, Nearest, Identity, Upper }
+
 impl FloatProjection {
     pub(super) fn new(path: &PathCondition, input: &Value, operation: CoreOperationId,
                       result: FiniteOrder) -> Option<Self> {
@@ -197,8 +200,50 @@ impl FloatProjection {
         })
     }
 
+    fn directed_coordinate(value: &Value) -> Option<(FiniteOrder, Value, Directed)> {
+        if let Value::FloatProjection(image) = value {
+            let direction = match image.mapping {
+                FloatMapping::Direct(CoreOperationId::FloatFloor) => Directed::Lower,
+                FloatMapping::Direct(CoreOperationId::FloatRoundNearest) => Directed::Nearest,
+                FloatMapping::Direct(CoreOperationId::FloatCeil) => Directed::Upper,
+                _ => return None,
+            };
+            return Some((image.order(), image.coordinate().clone(), direction));
+        }
+        let (order, coordinate) = FiniteOrder::rank_expression(value)?;
+        matches!(order, FiniteOrder::F32 | FiniteOrder::F64)
+            .then_some((order, coordinate, Directed::Identity))
+    }
+
+    /// Results of these operations bracket the same finite observation;
+    /// the nearest result and the original number are not ordered in
+    /// the middle. This is numeric ordering, never bit identity.
+    fn compare_directed(path: &PathCondition, left: &Value, right: &Value, relation: Relation) -> Option<bool> {
+        let (a_order, a_rank, a) = Self::directed_coordinate(left)?;
+        let (b_order, b_rank, b) = Self::directed_coordinate(right)?;
+        if a_order != b_order { return None; }
+        let same = super::pure::integer_comparison(path, &a_rank, &b_rank, Relation::Eq)?;
+        if path.fact(&same) != super::ConditionFact::AlwaysTrue { return None; }
+        let less_equal = a == b || a == Directed::Lower || b == Directed::Upper;
+        let greater_equal = a == b || a == Directed::Upper || b == Directed::Lower;
+        match relation {
+            Relation::Eq if less_equal && greater_equal => Some(true),
+            Relation::Ne if less_equal && greater_equal => Some(false),
+            Relation::Le if less_equal => Some(true),
+            Relation::Ge if greater_equal => Some(true),
+            Relation::Lt if greater_equal => Some(false),
+            Relation::Gt if less_equal => Some(false),
+            _ => None,
+        }
+    }
+
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value,
                          relation: Relation, representation: bool) -> Option<Condition> {
+        if !representation {
+            if let Some(known) = Self::compare_directed(path, left, right, relation) {
+                return Some(Condition::Constant(known));
+            }
+        }
         let (image, other, relation) = match (left, right) {
             (Value::FloatProjection(a), Value::FloatProjection(b))
                 if a.same_mapping(b) => {

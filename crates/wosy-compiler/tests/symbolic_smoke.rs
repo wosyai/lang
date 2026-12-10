@@ -3587,6 +3587,13 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
         f64(f64) negative_only = fn(input) {
             if (input >= -2.0 && input < 0.0) { core.float_round_nearest(input) } else { -0.0 }
         };
+        bool(f64) verify_brackets = fn(input) {
+            f64 floor = core.float_floor(input);
+            f64 near = core.float_round_nearest(input);
+            f64 ceil = core.float_ceil(input);
+            (floor <= input) && (input <= ceil)
+                && (floor <= near) && (near <= ceil) && !(ceil < floor)
+        };
         bool(f64) verify_gates = fn(input) {
             bool floor_ok = (core.float_floor(input) <= 0.0) == (input < 1.0);
             bool nearest_ok = (core.float_floor(core.float_round_nearest(input)) > 1.0) == (input >= 1.5);
@@ -3610,12 +3617,14 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
         body.template_id().unwrap().clone()
     };
     let mut eval = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root("verify_gates"))
-        else { panic!("track the authored rounding conditions"); };
-    assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
-    assert!(!verified.returns.is_empty());
-    assert!(verified.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
-        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    for name in ["verify_gates", "verify_brackets"] {
+        let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root(name))
+            else { panic!("track the authored rounding conditions"); };
+        assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!verified.returns.is_empty());
+        assert!(verified.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
 
     let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("nearest"))
         else { panic!("project actual values"); };
