@@ -2994,3 +2994,40 @@ fn package_check_reads_unused_parametric_templates_without_guessing_concrete_typ
     assert!(!generic("needs_layout").pending.is_empty());
     assert!(!roots.is_closed());
 }
+
+#[test]
+fn an_exactly_repeated_parametric_frame_has_no_return_for_only_its_own_branch() {
+    use wosy_compiler::SemanticTemplateId;
+    struct NoAttachedProofsInFixture;
+    impl RegionInputs for NoAttachedProofsInFixture {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_proven_nonreturn(&self, group: &[SemanticTemplateId]) -> bool {
+            matches!(group, [template] if template.function.name == "sometimes" && template.generic_arity == 1)
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-nonreturn.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        u8(T, bool) sometimes = fn(value, keeps_going) {
+            if (keeps_going) { sometimes<T>(value, keeps_going) } else { 7 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "sometimes".into(),
+    }).result else { panic!("typed generic root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable_with_inputs(
+        body.template_id().unwrap(), &mut NoAttachedProofsInFixture,
+    ) else { panic!("actual generic flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.terminal_paths.len(), 1);
+    assert!(run.terminal_paths[0].1.steps().iter().any(|step| matches!(step, TraceStep::ParametricNonReturn { .. })));
+    assert!(matches!(run.returns.as_slice(), [row]
+        if matches!(&row.outputs[..], [Value::Integer(result)] if result == &Term::constant(7))));
+}

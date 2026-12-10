@@ -436,6 +436,14 @@ impl ActivationTarget {
         }
     }
 
+    pub(super) fn parametric_application(&self) -> Option<(&super::super::SemanticTemplateId, &[SemanticType])> {
+        match self {
+            Self::ParametricRoot { template, type_arguments } | Self::ParametricCall { template, type_arguments } =>
+                Some((template, type_arguments)),
+            _ => None,
+        }
+    }
+
     pub fn type_arguments(&self) -> &[SemanticType] {
         match self {
             Self::Nominal(instance) => &instance.type_arguments,

@@ -1967,6 +1967,8 @@ impl PreparedExecution<'_> {
         };
         let mut checked_cycle_purity = HashMap::<SemanticTemplateId, bool>::new();
         let mut repeated_cycle_groups = HashMap::<SemanticTemplateId, Option<Vec<SemanticTemplateId>>>::new();
+        let mut repeated_parametric_groups =
+            HashMap::<(SemanticTemplateId, Vec<SemanticType>), Option<Vec<SemanticTemplateId>>>::new();
         let mut exact_cycles = HashMap::<SemanticTemplateId, Option<ExactCycleCertificate>>::new();
         let mut narrowed_through = HashSet::<ContractScope>::new();
         let mut narrowed_away = Vec::<(ContractScope, Point, Arrival)>::new();
@@ -3233,26 +3235,35 @@ impl PreparedExecution<'_> {
                         };
                         let selected_target = callee.target();
                         let target = selected_target.root();
-                        // A dependent type can change shape along a recursive
-                        // edge. Meeting the same prepared family still needs
-                        // an exact parametric cycle proof, not an infinite
-                        // sequence of invented concrete specializations.
-                        if let ActivationTarget::ParametricCall { template, .. } = &selected_target {
-                            if state.frames.iter().any(|ancestor| match &ancestor.instance {
-                                Some(ActivationTarget::ParametricRoot { template: active, .. }
-                                    | ActivationTarget::ParametricCall { template: active, .. }) => active == template,
-                                _ => false,
-                            }) {
-                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
-                                break 'step;
+                        // A recursive call may change its types without changing
+                        // the underlying template. Track the exact application;
+                        // an open growing-type recurrence is not an execution of
+                        // arbitrarily many guessed concrete specializations.
+                        let parameterized = selected_target.parametric_application();
+                        let mut prior = None;
+                        let mut changed_binders = false;
+                        for ancestor in state.frames.iter().rev() {
+                            if ancestor.instance.as_ref() == Some(&selected_target) {
+                                prior = Some(ancestor);
+                                break;
+                            }
+                            if let (Some((template, arguments)), Some((active, args))) =
+                                (parameterized, ancestor.instance.as_ref().and_then(ActivationTarget::parametric_application))
+                            {
+                                if template == active {
+                                    if arguments == args { prior = Some(ancestor); }
+                                    else { changed_binders = true; }
+                                    break;
+                                }
                             }
                         }
-                        // A cyclic invocation is an exact challenge for an
-                        // induction/return summary. It does not return, fail,
-                        // or prove anything merely because it repeats a body.
-                        if let Some(prior) = state.frames.iter().rev().find(|ancestor|
-                            ancestor.instance.as_ref() == Some(&selected_target))
-                        {
+                        if changed_binders {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
+                        }
+                        // Reaching the same application alone is not a return,
+                        // failure, or a certified repeated state.
+                        if let Some(prior) = prior {
                             let previous = match &prior.returns_to {
                                 Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. }) => Some(activation.clone()),
                                 _ => result.root_call.as_ref().map(|call| call.activation.id().clone()),
@@ -3274,37 +3285,49 @@ impl PreparedExecution<'_> {
                                     state.path.clone(), &state.memory),
                                 observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
                             };
-                            if let Some(callee) = selected_target.nominal().filter(|callee|
-                                unchanged_entry
-                                    && matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation)
-                                    && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == *callee))
-                            {
-                                let proven = repeated_cycle_groups.entry(callee.template.clone()).or_insert_with(||
-                                    self.readonly_template_group(&callee.template));
-                                if proven.as_ref().is_some_and(|group| purpose == EvalPurpose::RuntimeObservation
-                                    || resolver.permits_proven_nonreturn(group))
+                            let nonreturn = unchanged_entry.then(|| match &selected_target {
+                                ActivationTarget::Nominal(callee)
+                                    if matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation)
+                                        && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == callee) =>
                                 {
-                                    // Exact deterministic reentry is a non-return,
-                                    // never evidence of a hypothetical result.
-                                    state.trace.push(TraceStep::ProvenNonReturn {
-                                        caller: root.clone(), occurrence: ordinal, target: callee.clone(),
-                                    });
-                                    let activation = cycle.activation;
-                                    let id = activation.id().clone();
-                                    let observation = result.calls.len();
-                                    result.register_call(ObservedCall {
-                                        caller: root.clone(), site: ObservedCallSite::Expression(ordinal), selector: cycle.selector, activation,
-                                        parent_activation: cycle.caller_activation,
-                                        observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
-                                    });
-                                    let slot = result.register_completion(CallCompletion { activation: id, observation,
-                                        returning: 0, return_rows: vec![], terminating: 1, open: false });
-                                    if purpose == EvalPurpose::Check {
-                                        resolver.call_completed(self, &result, &result.call_completions[slot], ids);
-                                    }
-                                    result.terminal_paths.push((state.path, state.trace));
-                                    break 'step;
+                                    let group = repeated_cycle_groups.entry(callee.template.clone()).or_insert_with(||
+                                        self.readonly_template_group(&callee.template)).as_ref()?;
+                                    (purpose == EvalPurpose::RuntimeObservation || resolver.permits_proven_nonreturn(group))
+                                        .then(|| TraceStep::ProvenNonReturn { caller: root.clone(), occurrence: ordinal, target: callee.clone() })
                                 }
+                                ActivationTarget::ParametricCall { template, type_arguments }
+                                    if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot)
+                                        && matches!(&cycle.selector, SemanticInvocationTarget::Template { target, .. } if target == template) =>
+                                {
+                                    let key = (template.clone(), type_arguments.to_vec());
+                                    let group = repeated_parametric_groups.entry(key.clone()).or_insert_with(||
+                                        self.readonly_template_applications(key, false, true)).as_ref()?;
+                                    resolver.permits_proven_nonreturn(group).then(|| TraceStep::ParametricNonReturn {
+                                        caller: root.clone(), occurrence: ordinal, template: template.clone(),
+                                        type_arguments: Arc::clone(type_arguments),
+                                    })
+                                }
+                                _ => None,
+                            }).flatten();
+                            if let Some(trace) = nonreturn {
+                                // The exact repeated deterministic path has no
+                                // result, and never supplies a proof conclusion.
+                                state.trace.push(trace);
+                                let activation = cycle.activation;
+                                let id = activation.id().clone();
+                                let observation = result.calls.len();
+                                result.register_call(ObservedCall {
+                                    caller: root.clone(), site: ObservedCallSite::Expression(ordinal), selector: cycle.selector, activation,
+                                    parent_activation: cycle.caller_activation,
+                                    observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                                });
+                                let slot = result.register_completion(CallCompletion { activation: id, observation,
+                                    returning: 0, return_rows: vec![], terminating: 1, open: false });
+                                if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot) {
+                                    resolver.call_completed(self, &result, &result.call_completions[slot], ids);
+                                }
+                                result.terminal_paths.push((state.path, state.trace));
+                                break 'step;
                             }
                             if let Some(callee) = selected_target.nominal().filter(|callee|
                                 purpose == EvalPurpose::Check && matches!(&cycle.selector,
@@ -3782,20 +3805,24 @@ impl PreparedExecution<'_> {
     fn readonly_instances(
         &mut self, initial: SemanticInstanceId, observation: bool,
     ) -> Option<Vec<SemanticTemplateId>> {
-        enum Visit { Enter(SemanticInstanceId), Leave(SemanticTemplateId) }
-        let mut work = vec![Visit::Enter(initial)];
+        self.readonly_template_applications((initial.template, initial.type_arguments), observation, false)
+    }
+
+    fn readonly_template_applications(
+        &mut self, initial: (SemanticTemplateId, Vec<SemanticType>), observation: bool, parametric: bool,
+    ) -> Option<Vec<SemanticTemplateId>> {
+        enum Visit { Enter(SemanticTemplateId, Vec<SemanticType>), Leave(SemanticTemplateId) }
+        let mut work = vec![Visit::Enter(initial.0, initial.1)];
         let mut seen = BTreeMap::<SemanticTemplateId, BTreeSet<Vec<SemanticType>>>::new();
-        // Reject a type-changing recursion cycle rather than silently
-        // trusting one specialization for an unbounded family of others.
-        // Independent uses of multiple concrete specializations are fine.
+        // Never silently use one instantiation as evidence for another
+        // type-changing recursion. Independent contexts remain separate.
         let mut active = BTreeMap::<SemanticTemplateId, Vec<SemanticType>>::new();
         while let Some(task) = work.pop() {
-            let instance = match task {
-                Visit::Enter(instance) => instance,
+            let (template, arguments) = match task {
+                Visit::Enter(template, arguments) => (template, arguments),
                 Visit::Leave(template) => { active.remove(&template); continue; }
             };
-            let template = instance.template.clone();
-            let arguments = instance.type_arguments.as_slice();
+            let arguments = arguments.as_slice();
             if let Some(other) = active.get(&template) {
                 if other != arguments { return None; }
                 continue;
@@ -3811,7 +3838,7 @@ impl PreparedExecution<'_> {
                 | SemanticPrimitive::U16 | SemanticPrimitive::U32 | SemanticPrimitive::U64 | SemanticPrimitive::U128
             )) || (observation && matches!(ty, SemanticType::Primitive(
                 SemanticPrimitive::Char | SemanticPrimitive::F32 | SemanticPrimitive::F64
-            ))))) { return None; }
+            ))) || (parametric && matches!(ty, SemanticType::TypeParameter(_))))) { return None; }
             let SemanticLookup::Found(flow) = self.flow(&root) else { return None; };
             let mut visited = HashSet::new();
             for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter(|point| visited.insert(*point)) {
@@ -3820,11 +3847,14 @@ impl PreparedExecution<'_> {
                         let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { return None; };
                         match call.target {
                             SemanticInvocationTarget::Instance(instance) =>
-                                work.push(Visit::Enter(instance)),
-                            SemanticInvocationTarget::Template { target, arguments: selected } if observation => {
+                                work.push(Visit::Enter(instance.template, instance.type_arguments)),
+                            SemanticInvocationTarget::Template { target, arguments: selected } if observation || parametric => {
                                 let selected = selected.iter().map(|ty| ty.substitute_arguments(arguments))
                                     .collect::<Option<Vec<_>>>()?;
-                                work.push(Visit::Enter(target.instance(selected)?));
+                                if selected.len() != target.generic_arity
+                                    || (!parametric && selected.iter().any(SemanticType::has_type_parameters))
+                                { return None; }
+                                work.push(Visit::Enter(target, selected));
                             }
                             SemanticInvocationTarget::Core(operation) if operation.integer_arithmetic().is_some()
                                 || matches!(operation, CoreOperationId::ArrayLen | CoreOperationId::IntTrunc
@@ -3841,6 +3871,14 @@ impl PreparedExecution<'_> {
                     }
                     Point::Execute(Node::Expression(ordinal)) => {
                         let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
+                        if matches!(operation.operation, Op::Binary(Bin::IntegerMode(..))) {
+                            // Authored integer modes execute the selected std
+                            // helper, not an assumed pure primitive. It can
+                            // participate only under its exact Prepare receipt.
+                            let SemanticLookup::Found(helper) = self.selected_integer_mode(&root, ordinal, arguments)
+                                else { return None; };
+                            work.push(Visit::Enter(helper.template, helper.type_arguments));
+                        }
                         if matches!(operation.operation, Op::Assign(_) | Op::ConstructCallable | Op::GenerateArray)
                             || (!observation && matches!(operation.operation, Op::RawAddress | Op::CheckedAddress(_)))
                         {

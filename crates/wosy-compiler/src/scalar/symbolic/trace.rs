@@ -8,6 +8,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TraceStep {
     ProvenNonReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
+    ParametricNonReturn { caller: SemanticExecutionAddress, occurrence: usize, template: SemanticTemplateId,
+        type_arguments: Arc<[SemanticType]> },
     /// Compact receipt for the same deterministic call/return corridor
     /// repeated at each index. Extent is not a concrete structural choice
     /// until the report selects and constrains one exact call count.
