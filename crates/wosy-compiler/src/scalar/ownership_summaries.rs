@@ -251,7 +251,7 @@ pub(super) fn summarize_calls(
             let ports = loans.iter().map(|loan| start + loan.0).collect();
             outputs.insert((body.clone(), position, Vec::new()), ports);
         }
-        for (output, loans) in &summary.projected_outputs {
+        for (output, loans) in summary.projected_outputs(facts) {
             let ports = loans.iter().map(|loan| start + loan.0).collect();
             outputs.insert((body.clone(), output.output, output.suffix.clone()), ports);
         }
@@ -259,7 +259,7 @@ pub(super) fn summarize_calls(
     for (body, (facts, observed)) in bodies {
         let start = base[body];
         let Some(call_targets) = targets.get(body) else { continue; };
-        let projected_arguments = lens.ports(observed).projected_arguments.iter().map(|(input, loans)| {
+        let projected_arguments = lens.ports(observed).projected_arguments(facts).map(|(input, loans)| {
             let ports = loans.iter().map(|loan| start + loan.0).collect::<Vec<_>>();
             ((input.invocation, input.position, &input.suffix), ports)
         }).collect::<BTreeMap<_, _>>();

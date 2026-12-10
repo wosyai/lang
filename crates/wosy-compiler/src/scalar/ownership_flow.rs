@@ -924,8 +924,24 @@ fn checked_provenance(
 pub(super) struct CallPorts {
     pub(super) arguments: Vec<BTreeMap<usize, Vec<Loan>>>,
     pub(super) outputs: BTreeMap<usize, Vec<Loan>>,
-    pub(super) projected_arguments: Vec<(ProjectedArgumentDemand, Vec<Loan>)>,
-    pub(super) projected_outputs: Vec<(ProjectedReturnDemand, Vec<Loan>)>,
+    projected_arguments: Vec<Vec<Loan>>,
+    projected_outputs: Vec<Vec<Loan>>,
+}
+
+impl CallPorts {
+    pub(super) fn projected_arguments<'a>(&'a self, local: &'a LocalOriginFacts)
+        -> impl Iterator<Item = (&'a ProjectedArgumentDemand, &'a [Loan])> {
+        debug_assert_eq!(self.projected_arguments.len(), local.projected_arguments.len());
+        local.projected_arguments.iter().zip(&self.projected_arguments)
+            .map(|((demand, _, _), loans)| (demand, loans.as_slice()))
+    }
+
+    pub(super) fn projected_outputs<'a>(&'a self, local: &'a LocalOriginFacts)
+        -> impl Iterator<Item = (&'a ProjectedReturnDemand, &'a [Loan])> {
+        debug_assert_eq!(self.projected_outputs.len(), local.projected_returns.len());
+        local.projected_returns.iter().zip(&self.projected_outputs)
+            .map(|((demand, _, _), loans)| (demand, loans.as_slice()))
+    }
 }
 
 fn call_ports(
@@ -937,11 +953,11 @@ fn call_ports(
     let arguments = facts.calls.iter().map(|row| row.arguments.iter().map(|(&position, &origin)|
         (position, reached(solver, row.point, origin))).collect()
     ).collect();
-    let projected_arguments = facts.projected_arguments.iter().map(|(input, point, origin)|
-        (input.clone(), reached(solver, *point, *origin))
+    let projected_arguments = facts.projected_arguments.iter().map(|(_, point, origin)|
+        reached(solver, *point, *origin)
     ).collect();
-    let projected_outputs = facts.projected_returns.iter().map(|(output, point, origin)|
-        (output.clone(), reached(solver, *point, *origin))
+    let projected_outputs = facts.projected_returns.iter().map(|(_, point, origin)|
+        reached(solver, *point, *origin)
     ).collect();
     CallPorts { arguments, outputs, projected_arguments, projected_outputs }
 }

@@ -68,9 +68,9 @@ pub(in crate::scalar) fn discarded_previous(
     let family = input.loan_family(facts.sites.iter()
         .filter(|borrow| matches_storage(&borrow.place.root)).map(|site| site.loan));
     if observed.call_ports.outputs.values().flatten().any(|loan| family.contains(loan))
-        || observed.call_ports.projected_outputs.iter().flat_map(|(_, loans)| loans).any(|loan| family.contains(loan))
+        || observed.call_ports.projected_outputs(facts).flat_map(|(_, loans)| loans).any(|loan| family.contains(loan))
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).any(|loan| family.contains(loan))
-        || observed.call_ports.projected_arguments.iter().flat_map(|(_, loans)| loans).any(|loan| family.contains(loan))
+        || observed.call_ports.projected_arguments(facts).flat_map(|(_, loans)| loans).any(|loan| family.contains(loan))
         || observed.escaping_captures().flat_map(|capture| &capture.possible_loans).any(|loan| family.contains(loan))
     {
         return Err(PendingRoute::Escape);

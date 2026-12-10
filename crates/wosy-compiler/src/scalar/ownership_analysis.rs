@@ -1200,7 +1200,7 @@ pub(super) fn select_local_region_publication(
         let selected = loans.iter().copied().filter(|loan| family.contains(loan)).collect::<BTreeSet<_>>();
         if !selected.is_empty() { returned_checked.insert((output, Vec::new()), selected); }
     }
-    for (path, loans) in &observed.call_ports.projected_outputs {
+    for (path, loans) in observed.call_ports.projected_outputs(local) {
         let selected = loans.iter().copied().filter(|loan| family.contains(loan)).collect::<BTreeSet<_>>();
         if !selected.is_empty() {
             returned_checked.entry((path.output, path.suffix.clone())).or_default().extend(selected);

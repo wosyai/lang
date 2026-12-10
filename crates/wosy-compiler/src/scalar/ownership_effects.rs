@@ -168,7 +168,7 @@ pub(super) fn summarize(
                         .into_iter().flatten().copied().collect::<Vec<_>>(),
                 ),
                 EffectSource::Formal { position, suffix } => Some(
-                    observed.grant_ports.projected_arguments.iter().filter(|(input, _)|
+                    observed.grant_ports.projected_arguments(facts).filter(|(input, _)|
                         input.invocation == *invocation && input.position == *position && input.suffix == *suffix)
                         .flat_map(|(_, loans)| loans.iter().copied()).collect(),
                 ),
