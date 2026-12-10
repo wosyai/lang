@@ -155,12 +155,18 @@ impl OwnershipDerivation<'_> {
         let BodyDerivation::Observed { local, observed, .. } = self.bodies.get(context)?
             else { return None; };
         let subject = conflict_subject(local, observed, request)?;
+        self.conflict_subject_provenance(context, &subject)
+    }
+
+    fn conflict_subject_provenance(
+        &self, context: &Context, subject: &PreparedConflictSubject,
+    ) -> Option<ConflictProvenance> {
         let span = |point| self.structural_source_span(context, point);
         let primary = span(subject.at)?;
-        let related = match subject.active {
-            OriginPort::Borrow { issued } => span(issued).filter(|location| location != &primary),
-            OriginPort::DynamicSubplace { read_at, .. } => span(read_at).filter(|location| location != &primary),
-            OriginPort::InvocationOutput { executed, .. } => span(executed).filter(|location| location != &primary),
+        let related = match &subject.active {
+            OriginPort::Borrow { issued } => span(*issued).filter(|location| location != &primary),
+            OriginPort::DynamicSubplace { read_at, .. } => span(*read_at).filter(|location| location != &primary),
+            OriginPort::InvocationOutput { executed, .. } => span(*executed).filter(|location| location != &primary),
             OriginPort::Formal { .. } | OriginPort::Capture(_) | OriginPort::Module(_) => None,
         };
         Some(ConflictProvenance { primary, related })
@@ -221,7 +227,8 @@ impl OwnershipDerivation<'_> {
                         Some(PlaceRelation::Unknown) | None =>
                             StructuralOwnershipProblem::UnresolvedDisjointness,
                     };
-                    let location = self.conflict_provenance(context, request);
+                    let location = subject.as_ref().and_then(|subject|
+                        self.conflict_subject_provenance(context, subject));
                     let primary = location.as_ref().map(|span| span.primary.clone())
                         .or_else(|| self.structural_source_span(context, at));
                     (kind, at, primary, location.and_then(|span| span.related))
