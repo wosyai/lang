@@ -4995,8 +4995,8 @@ fn emit_project_block_at<'ctx, 'module>(
                     emit_project_expression(context, state, expression, module, modules)?;
                 }
             }
-            ScalarBlockItem::Assignment(assignment) => {
-                emit_project_assignment(context, state, assignment, module, modules, 0)?;
+            ScalarBlockItem::Assignment(_) => {
+                emit_project_block_item(context, state, item, module, modules)?;
             }
         }
     }
