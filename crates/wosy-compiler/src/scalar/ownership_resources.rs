@@ -2094,34 +2094,42 @@ fn route_owner(
             }).map(|row| facts.points[&row.point]));
         }
     }
+    // Overlay only the edges that move, publish, or retire this
+    // backing. Do not rescan the whole body to rediscover each event.
+    // Phases preserve the original order on any edge they share.
+    let topology = input.topology;
     let mut actions = BTreeMap::<_, Vec<_>>::new();
-    for (index, edge) in facts.graph.edges.iter().enumerate() {
-        if Some(index) == birth_edge {
-            actions.entry(index).or_default().push(Effect::Materialize(Holder(receiver)));
+    if let Some(birth) = birth_edge {
+        actions.entry(birth).or_default().push(Effect::Materialize(Holder(receiver)));
+    }
+    for point in required_reads {
+        for &edge in topology.outgoing(point) {
+            actions.entry(edge).or_default().push(Effect::ReadOwned(Holder(receiver)));
         }
-        if required_reads.contains(&edge.from) {
-            actions.entry(index).or_default().push(Effect::ReadOwned(Holder(receiver)));
-        }
-        if let Some(row) = start_actions.get(&edge.from) {
-            actions.entry(index).or_default().extend(row.iter().copied());
-        }
-        if let Some(call) = call_handoffs.get(&edge.from) {
-            actions.entry(index).or_default().extend(call.iter().copied());
-        }
-        if edge.to == facts.completion {
-            if !handoffs.is_empty() {
-                actions.entry(index).or_default().extend(handoffs.iter().copied());
+    }
+    for by_point in [start_actions, call_handoffs] {
+        for (point, effects) in by_point {
+            for &edge in topology.outgoing(point) {
+                actions.entry(edge).or_default().extend(effects.iter().copied());
             }
         }
-        if let Some(holders) = endpoints.get(&edge.to) {
-            let loans = solver.candidates_at(edge.to).filter(|(loan, origin)| refers_to_route(*loan)
-                && !(edge.to == facts.completion && returned_reference.as_ref().is_some_and(|returned|
-                    returned.loan == *loan && returned.origin == *origin)))
-                .collect::<Vec<_>>();
-            if loans.into_iter().any(|(loan, origin)| solver.reaches_via(index, origin, loan)) {
+    }
+    let incoming = topology.incoming();
+    if !handoffs.is_empty() {
+        for &(edge, _) in incoming.at(facts.completion) {
+            actions.entry(edge).or_default().extend(handoffs.iter().copied());
+        }
+    }
+    for (endpoint, holders) in endpoints {
+        let loans = solver.candidates_at(endpoint).filter(|(loan, origin)| refers_to_route(*loan)
+            && !(endpoint == facts.completion && returned_reference.as_ref().is_some_and(|returned|
+                returned.loan == *loan && returned.origin == *origin)))
+            .collect::<Vec<_>>();
+        for &(edge, _) in incoming.at(endpoint) {
+            if loans.iter().any(|&(loan, origin)| solver.reaches_via(edge, origin, loan)) {
                 return Err(PendingRoute::DependentLoan);
             }
-            actions.entry(index).or_default().extend(holders.iter().copied().map(Effect::EndScope));
+            actions.entry(edge).or_default().extend(holders.iter().copied().map(Effect::EndScope));
         }
     }
     let obligations = validate_anchored(input.topology, initial, policy, &[facts.completion], &actions);
