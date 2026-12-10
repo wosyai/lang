@@ -1576,10 +1576,37 @@ struct Packet { u8 prefix; u32 payload; }
         assert_eq!(base.resource, result.returned_owner[0].allocation);
         assert_eq!(base.ty, local.bindings[0].ty);
         assert_ne!(base.acquired, result.returned_owner[0].edge);
-        let address = result.returned_address.as_ref().unwrap();
+        let [address] = result.returned_addresses.as_slice() else { panic!("one projected address"); };
         assert_eq!(address.storage_root(), Some(&local.bindings[0].storage));
         assert!(matches!(address.suffix(), [Segment::Field { name, .. }] if name == "payload"));
         assert_eq!(result.returned_owner[0].guard, ReleaseGuard::ProvenLive);
+    }
+
+    #[test]
+    fn conditional_projected_return_transfers_one_backing_for_either_field() {
+        use super::super::ownership_analysis::{derive, local_reference_owner_handoff, BodyDerivation};
+        use super::super::ownership_resources::Placement;
+        let (prepared, root) = prepare(r#"
+struct Packet { u32 first; u32 second; }
+*u32(bool) inspect = fn(choose) {
+    Packet packet = { .first = 7; .second = 11; };
+    if (choose) { &packet.first } else { &packet.second }
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context]
+            else { panic!("typed owner"); };
+        let [materialization] = local.topology().outgoing(local.bindings[0].install)
+            else { panic!("one materialization edge"); };
+        let result = local_reference_owner_handoff(local, observed,
+            Placement { receiver: 0, materialization: *materialization }, 0)
+            .expect("every reachable result retains the same backing");
+        assert!(result.owns_on_all_normal_returns);
+        assert_eq!(result.returned_addresses.len(), 2);
+        assert!(result.requires_original_base());
+        let original = result.original_backing.as_ref().unwrap();
+        assert!(result.returned_owner.iter().all(|row| row.allocation == original.resource));
     }
 
     #[test]

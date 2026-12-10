@@ -10,7 +10,7 @@ use super::ownership_origins::{Graph, Loan, Origin, Origins, Point};
 use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent, ValueSource};
 use super::ownership_subplaces::{place_path, FieldDestination, Path};
 use super::{ScalarReferenceMutability, SemanticExecutionAddress, SemanticFlowPoint, SemanticLocalSlot, SemanticNode, SemanticStorageFact, SemanticType};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct Holder(pub(super) usize);
@@ -1352,7 +1352,7 @@ pub(super) struct LocalReleaseRoute {
     pub(super) holders: BTreeSet<usize>,
     pub(super) published: Option<usize>,
     /// Authored checked address, which is not necessarily the allocation base.
-    pub(super) returned_address: Option<Path>,
+    pub(super) returned_addresses: Vec<Path>,
     pub(super) returned_allocator_version: Option<AllocatorVersion>,
     pub(super) argument: Option<ArgumentDeparture>,
     pub(super) obligations: Obligations,
@@ -1692,7 +1692,7 @@ pub(super) fn local_imported_reference_release(
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_address: None, returned_allocator_version: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_addresses: Vec::new(), returned_allocator_version: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1747,7 +1747,7 @@ pub(super) fn local_discarded_reference_release(
         &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, returned_address: None, returned_allocator_version: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, returned_addresses: Vec::new(), returned_allocator_version: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1830,11 +1830,11 @@ pub(super) fn standard_argument_handoff(
 }
 
 struct PublishedReference {
-    loan: Loan,
+    loans: HashSet<Loan>,
     origin: Origin,
     holder: usize,
     optional: bool,
-    address: Path,
+    addresses: Vec<Path>,
 }
 
 fn route_owner(
@@ -1937,16 +1937,26 @@ fn route_owner(
         }) else { return Err(PendingRoute::Escape); };
         let creation = facts.points.get(&SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)))
             .ok_or(PendingRoute::Escape)?;
-        let loans = reaching_loans(&mut input.solver, at, origin);
-        let [loan] = loans.as_slice() else { return Err(PendingRoute::Escape); };
-        let site = facts.sites.get(loan.0).filter(|site| site.creation == *creation)
-            .ok_or(PendingRoute::Escape)?;
-        let address = place_path(&site.place).ok_or(PendingRoute::Escape)?;
-        let source = address.storage_root().ok_or(PendingRoute::Escape)?;
+        let reaching = reaching_loans(&mut input.solver, at, origin);
+        let loans = reaching.iter().copied().collect::<HashSet<_>>();
+        let mut addresses = reaching.iter().map(|&loan| {
+            let site = facts.sites.get(loan.0).ok_or(PendingRoute::Escape)?;
+            if input.solver.can_reissue(site.creation) { return Err(PendingRoute::Escape); }
+            let address = place_path(&site.place).ok_or(PendingRoute::Escape)?;
+            Ok((site.creation, address))
+        });
+        let (first_birth, address) = addresses.next().ok_or(PendingRoute::Escape)??;
+        let mut paths = vec![address];
+        let source = paths[0].storage_root().ok_or(PendingRoute::Escape)?;
         let holder = binding(source).filter(|holder| reached_holders.contains(holder)).ok_or(PendingRoute::Escape)?;
-        if input.solver.can_reissue(*creation)
-            || input.topology.reachable_avoiding(facts.graph.entry, at, &[*creation])
-        {
+        for alternative in addresses {
+            let (_, other) = alternative?;
+            if other.storage_root() != paths[0].storage_root() { return Err(PendingRoute::Escape); }
+            if !paths.contains(&other) { paths.push(other); }
+        }
+        let direct = loans.len() == 1 && first_birth == *creation
+            && !input.topology.reachable_avoiding(facts.graph.entry, at, &[*creation]);
+        if !direct && !input.solver.always_carried_by(at, origin, &loans) {
             return Err(PendingRoute::Escape);
         }
         // Returning the direct address of a fallible binding can
@@ -1957,15 +1967,16 @@ fn route_owner(
         if let Some(success) = facts.bindings.get(receiver).and_then(|site| site.success_edge) {
             let materialized = input.topology.destinations[success];
             optional = input.topology.only_reachable_incoming(materialized) != Some(success)
-                || input.topology.reachable_avoiding(facts.graph.entry, *creation, &[materialized]);
-            if optional && (!address.suffix().is_empty() || holder != receiver || !forwarded.is_empty()
+                || loans.iter().any(|loan| input.topology.reachable_avoiding(facts.graph.entry,
+                    facts.sites[loan.0].creation, &[materialized]));
+            if optional && (!direct || !paths[0].suffix().is_empty() || holder != receiver || !forwarded.is_empty()
                 || observed.resources.iter().any(|(operation, _)| input.solver.is_reachable(operation.point)
                     && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })))
             {
                 return Err(PendingRoute::Escape);
             }
         }
-        Some(PublishedReference { loan: *loan, origin, holder, optional, address })
+        Some(PublishedReference { loans, origin, holder, optional, addresses: paths })
     } else { None };
 
     if departure.is_some() && publications.is_empty() && returned_reference.is_none() {
@@ -1994,7 +2005,7 @@ fn route_owner(
         || observed.call_ports.outputs.iter().any(|(&position, loans)| loans.iter().copied().any(|loan|
             refers_to_route(loan) && !matches!((departure, returned_reference.as_ref()),
                 (Some(OwnerDeparture::ThroughReference(output)), Some(returned))
-                    if output == position && returned.loan == loan)))
+                    if output == position && returned.loans.contains(&loan))))
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
         || facts.places.iter().any(|row| {
             if row.intent != AccessIntent::ExposeRawAddress
@@ -2160,7 +2171,7 @@ fn route_owner(
         let loans = examined_endpoints.entry(endpoint).or_insert_with(|| {
             solver.candidates_at(endpoint).filter(|(loan, origin)| refers_to_route(*loan)
                 && !(endpoint == facts.completion && returned_reference.as_ref().is_some_and(|returned|
-                    returned.loan == *loan && returned.origin == *origin)))
+                    returned.loans.contains(loan) && returned.origin == *origin)))
                 .collect::<Vec<_>>()
         });
         if loans.iter().any(|&(loan, origin)| solver.reaches_via(action.edge, origin, loan)) {
@@ -2179,7 +2190,7 @@ fn route_owner(
     };
     let argument = match departure { Some(OwnerDeparture::Argument(site)) => Some(site), _ => None };
     Ok(LocalReleaseRoute { holders: reached_holders, published,
-        returned_address: returned_reference.map(|row| row.address), returned_allocator_version, argument, obligations, terminal_states })
+        returned_addresses: returned_reference.map_or_else(Vec::new, |row| row.addresses), returned_allocator_version, argument, obligations, terminal_states })
 }
 
 #[cfg(test)]

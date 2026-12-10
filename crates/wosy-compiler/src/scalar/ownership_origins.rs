@@ -138,6 +138,45 @@ pub(super) struct Origins<'a> {
 }
 
 impl<'a> Origins<'a> {
+    /// Demand a definite origin, not a union of may-reach loans. Each
+    /// reachable predecessor must carry an allowed issuance or an origin
+    /// that satisfies the same demand. A kill/empty assignment, an initial
+    /// unset origin, or an unresolved alternative rejects the proof.
+    ///
+    /// Visiting each state once is enough: any finite path through a
+    /// cycle also has a finite prefix, which is checked at its entry.
+    pub(super) fn always_carried_by(
+        &self, point: Point, origin: Origin, allowed: &HashSet<Loan>,
+    ) -> bool {
+        if !self.reachable[point.0] || allowed.is_empty() { return false; }
+        let mut visited = HashSet::new();
+        let mut work = vec![(point, origin)];
+        while let Some((point, origin)) = work.pop() {
+            if !visited.insert((point, origin)) { continue; }
+            if point == self.graph.entry {
+                let mut incoming = self.graph.incoming_loans.iter()
+                    .filter(|issue| issue.origin == origin).map(|issue| issue.loan).peekable();
+                if incoming.peek().is_none() || incoming.any(|loan| !allowed.contains(&loan)) { return false; }
+            }
+            for &index in &self.incoming[point.0] {
+                let edge = &self.graph.edges[index];
+                if !self.reachable[edge.from.0] { continue; }
+                let mut issue = edge.issues.iter().filter(|row| row.origin == origin).peekable();
+                if issue.peek().is_some() {
+                    if issue.any(|row| !allowed.contains(&row.loan)) { return false; }
+                    continue;
+                }
+                if let Some(row) = edge.assignments.iter().find(|row| row.destination == origin) {
+                    if row.sources.is_empty() { return false; }
+                    work.extend(row.sources.iter().map(|&source| (edge.from, source)));
+                } else {
+                    work.push((edge.from, origin));
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn new(graph: &'a Graph) -> Self {
         assert!(graph.entry.0 < graph.points);
         let mut incoming = vec![Vec::new(); graph.points];
@@ -575,6 +614,27 @@ mod tests {
 
     fn observe(point: usize, origin: usize, loan: usize) -> Candidate {
         Candidate { point: Point(point), origin: Origin(origin), loan: Loan(loan) }
+    }
+
+    #[test]
+    fn definite_origin_requires_a_value_on_both_incoming_paths() {
+        let slot = Origin(0);
+        let left = Loan(0);
+        let right = Loan(1);
+        let graph = |kill| Graph {
+            points: 4, origins: 1, entry: Point(0), impossible: Default::default(),
+            incoming_loans: vec![], uses: vec![(Point(3), slot)],
+            edges: vec![
+                edge(0, 1, vec![], vec![Issuance { origin: slot, loan: left }]),
+                edge(0, 2, vec![], vec![Issuance { origin: slot, loan: right }]),
+                edge(1, 3, vec![], vec![]),
+                edge(2, 3, if kill { vec![Assignment { destination: slot, sources: vec![] }] } else { vec![] }, vec![]),
+            ],
+        };
+        let both = HashSet::from([left, right]);
+        assert!(Origins::new(&graph(false)).always_carried_by(Point(3), slot, &both));
+        assert!(!Origins::new(&graph(false)).always_carried_by(Point(3), slot, &HashSet::from([left])));
+        assert!(!Origins::new(&graph(true)).always_carried_by(Point(3), slot, &both));
     }
 
     #[test]

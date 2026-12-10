@@ -1072,7 +1072,7 @@ pub(super) struct PlannedOwnerHandoff {
     pub(super) returned_owner: Vec<AnchoredHandoff>,
     /// The callee's actual checked address; when interior, the stored
     /// receipt must supply the original allocation base separately.
-    pub(super) returned_address: Option<super::ownership_subplaces::Path>,
+    pub(super) returned_addresses: Vec<super::ownership_subplaces::Path>,
     pub(super) original_backing: Option<OriginalBacking>,
     /// An individual custom backing retains this exact callback and its
     /// environment; it never silently becomes a standard allocation.
@@ -1081,7 +1081,7 @@ pub(super) struct PlannedOwnerHandoff {
 
 impl PlannedOwnerHandoff {
     pub(super) fn requires_original_base(&self) -> bool {
-        self.returned_address.as_ref().is_some_and(|path| !path.suffix().is_empty())
+        self.returned_addresses.iter().any(|path| !path.suffix().is_empty())
     }
 
     fn exact_optional_result(&self) -> Result<bool, OpenReleaseSchedule> {
@@ -1174,7 +1174,7 @@ fn anchor_owner_handoff(
     mut route: LocalReleaseRoute,
     materialized_at: Option<usize>,
 ) -> Result<PlannedOwnerHandoff, OpenReleaseSchedule> {
-    let returned_address = route.returned_address.take();
+    let returned_addresses = std::mem::take(&mut route.returned_addresses);
     let output = route.published;
     let rows = &route.obligations;
     let returned_owner = rows.handoffs.iter().map(|row| {
@@ -1194,7 +1194,7 @@ fn anchor_owner_handoff(
         Some(&BTreeSet::from([ownership_resources::State::Transferred]));
     let local_releases = anchor_release_schedule(local, ports, allocation, route)?;
     Ok(PlannedOwnerHandoff { owns_on_all_normal_returns, local_releases, returned_owner,
-        returned_address, original_backing: None, returned_allocator: None })
+        returned_addresses, original_backing: None, returned_allocator: None })
 }
 
 pub(super) fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdge, OpenReleaseSchedule> {
