@@ -3989,3 +3989,51 @@ fn reflected_rounded_unsigned_float_keeps_wide_source_and_negative_zero() {
         && intervals.iter().any(|range| range.high == negative_zero)
         && strides.iter().all(|range| range.high < num_bigint::BigInt::ZERO)));
 }
+
+#[test]
+fn power_of_two_float_scale_down_preserves_rank_cuts_and_subnormal_zero_sign() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-scale-down.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f64(f64) half = fn(input) { input / 2.0 };
+        bool(f32) quarter_cut = fn(input) { (0.25 * input <= 1.0) == (input <= 4.0) };
+        bool(f64) half_cut = fn(input) {
+            f64 result = half(input);
+            u64 min_bits = 9223372036854775809;
+            f64 smallest_negative = core.bitcast<f64>(min_bits);
+            bool tiny_sign = if (input >= smallest_negative && input < 0.0) {
+                core.bitcast<u64>(result) == 9223372036854775808
+            } else { true };
+            ((result < 1.0) == (input < 2.0)) && tiny_sign
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("author's root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    for name in ["quarter_cut", "half_cut"] {
+        let SemanticLookup::Found(checked) = eval.partition_symbolic_callable(&root(name))
+            else { panic!("actual typed scale-down"); };
+        assert!(checked.pending.is_empty(), "{name}: {:?}", checked.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!checked.returns.is_empty() && checked.returns.iter().all(|row| matches!(&row.outputs[..],
+            [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+    let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("half"))
+        else { panic!("real finite image"); };
+    assert!(projected.pending.is_empty());
+    let [row] = projected.returns.as_slice() else { panic!("one decreasing exponent map over the original rank"); };
+    let state = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::F64),
+        &[(row.path.clone(), row.outputs[0].clone())]).unwrap();
+    let low = num_bigint::BigInt::from(!(f64::MIN / 2.0).to_bits());
+    let high = num_bigint::BigInt::from((f64::MAX / 2.0).to_bits() ^ (1_u64 << 63));
+    assert!(matches!(state.value, wosy_compiler::symbolic::SelectedValue::FiniteScalar {
+        order: wosy_compiler::symbolic::FiniteOrder::F64, intervals,
+    } if matches!(&intervals[..], [range] if range.low == low && range.high == high)));
+}

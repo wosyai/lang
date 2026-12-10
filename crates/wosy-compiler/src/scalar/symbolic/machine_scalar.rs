@@ -463,6 +463,20 @@ pub(super) fn finite_float_binary(path: &PathCondition, operation: BinaryOperato
         Multiply | Divide if is_bits(&exact_r, 1.0) => return Some(left.clone()),
         _ => (),
     }
+    if matches!(operation, Multiply | Divide) {
+        if let Some(factor) = exact_r.as_ref() {
+            if let Some(image) = super::FloatProjection::scale_down(path, left, factor, operation) {
+                return Some(Value::FloatProjection(image));
+            }
+        }
+        if operation == Multiply {
+            if let Some(factor) = exact_l.as_ref() {
+                if let Some(image) = super::FloatProjection::scale_down(path, right, factor, operation) {
+                    return Some(Value::FloatProjection(image));
+                }
+            }
+        }
+    }
     if let Some(exact) = super::integer_float::exact_image_arithmetic(path, operation, order,
         left, right, exact_l.as_ref(), exact_r.as_ref()) { return Some(exact); }
     if !matches!(operation, Subtract | Divide | Remainder) { return None; }

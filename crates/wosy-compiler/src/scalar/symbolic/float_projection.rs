@@ -2,7 +2,7 @@
 //! The projection never creates a second input or approximates either zero.
 
 use super::{Condition, FiniteOrder, PathCondition, Relation, Term, Value};
-use super::super::CoreOperationId;
+use super::super::{BinaryOperator, CoreOperationId};
 use num_bigint::BigInt;
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ pub struct FloatProjection {
 enum FloatMapping {
     Direct(CoreOperationId),
     NarrowThenWiden,
+    PowerOfTwoScaleDown { factor: u64 },
 }
 
 impl FloatProjection {
@@ -34,6 +35,41 @@ impl FloatProjection {
         };
         if !valid { return None; }
         let image = Self { source_rank: Arc::new(source_rank), source, result, mapping: FloatMapping::Direct(operation) };
+        image.rank_bounds(path)?;
+        Some(image)
+    }
+
+    /// A positive dyadic scale <= 1 never overflows. Its finite
+    /// result ranks remain contiguous: normal values shift exponent,
+    /// while subnormal spacing can only collapse consecutive inputs.
+    pub(super) fn scale_down(path: &PathCondition, input: &Value, factor: &Value,
+                            operation: BinaryOperator) -> Option<Self> {
+        let (source, source_rank) = FiniteOrder::rank_expression(input)?;
+        let value = match (source, factor) {
+            (FiniteOrder::F32, Value::Float32(bits)) => f64::from(f32::from_bits(*bits)),
+            (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(*bits),
+            _ => return None,
+        };
+        if !value.is_finite() || value <= 0.0 { return None; }
+        // f64 represents every f32 factor exactly. A positive normal
+        // power has zero mantissa; a subnormal power has one set bit.
+        let bits = value.to_bits();
+        let exponent = (bits >> 52) & 0x7ff;
+        let fraction = bits & 0x000f_ffff_ffff_ffff;
+        let exact_power = if exponent == 0 { fraction.is_power_of_two() } else { fraction == 0 };
+        if !exact_power { return None; }
+        let reduced = match operation {
+            BinaryOperator::Multiply if value <= 1.0 => value,
+            BinaryOperator::Divide if value >= 1.0 => value.recip(),
+            _ => return None,
+        };
+        let factor = match source {
+            FiniteOrder::F32 => u64::from((reduced as f32).to_bits()),
+            FiniteOrder::F64 => reduced.to_bits(),
+            FiniteOrder::Char => return None,
+        };
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+            mapping: FloatMapping::PowerOfTwoScaleDown { factor } };
         image.rank_bounds(path)?;
         Some(image)
     }
@@ -112,6 +148,15 @@ impl FloatProjection {
         let point = super::machine_scalar::finite_float_operation;
         match self.mapping {
             FloatMapping::Direct(op) => point(op, self.result, &input),
+            FloatMapping::PowerOfTwoScaleDown { factor } => {
+                let factor = match self.source {
+                    FiniteOrder::F32 => Value::Float32(u32::try_from(factor).ok()?),
+                    FiniteOrder::F64 => Value::Float64(factor),
+                    FiniteOrder::Char => return None,
+                };
+                super::machine_scalar::finite_float_binary(&PathCondition::default(), BinaryOperator::Multiply,
+                    &input, &factor)
+            }
             FloatMapping::NarrowThenWiden => point(CoreOperationId::FloatExtend, FiniteOrder::F64,
                 &point(CoreOperationId::FloatTrunc, FiniteOrder::F32, &input)?),
         }
