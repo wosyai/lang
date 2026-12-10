@@ -142,6 +142,77 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
     Ok(())
 }
 
+/// An optional companion to the whole-object receipt. Only a result
+/// whose prepared ownership plan transports a projected backing needs
+/// this slot. Its two words are the materialized base and typed teardown.
+#[cfg(test)]
+pub(super) struct ProjectedBackingSlot<'ctx>(PointerValue<'ctx>);
+
+#[cfg(test)]
+impl<'ctx> ProjectedBackingSlot<'ctx> {
+    fn ty(context: &'ctx Context) -> StructType<'ctx> {
+        context.struct_type(&[context.ptr_type(AddressSpace::default()).into(); 2], false)
+    }
+
+    pub(super) fn allocate(
+        context: &'ctx Context, state: &EmitState<'ctx, '_>,
+    ) -> Result<Self, String> {
+        entry_alloca(state, Self::ty(context).into(), "returned_original_backing").map(Self)
+    }
+
+    /// The parameter was reserved from the same prepared output plan as
+    /// the caller's slot; it must never be an authored checked argument.
+    pub(super) fn from_output_parameter(pointer: PointerValue<'ctx>) -> Self { Self(pointer) }
+
+    pub(super) fn pointer(&self) -> PointerValue<'ctx> { self.0 }
+
+    /// Forward the materialized allocation and teardown without walking
+    /// the input's checked address a second time.
+    pub(super) fn forward_live(
+        &self, context: &'ctx Context, builder: &Builder<'ctx>, destination: &Self,
+    ) -> Result<(), String> {
+        if self.0 != destination.0 {
+            let raw = builder.build_load(Self::ty(context), self.0, "forwarded_original_backing")
+                .map_err(builder_error)?;
+            builder.build_store(destination.0, raw).map_err(builder_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_live_backing(
+        &self, context: &'ctx Context, builder: &Builder<'ctx>,
+        backing: PointerValue<'ctx>, routine: FunctionValue<'ctx>,
+    ) -> Result<(), String> {
+        let ty = Self::ty(context);
+        for (i, value) in [backing, routine.as_global_value().as_pointer_value()].into_iter().enumerate() {
+            let address = builder.build_struct_gep(ty, self.0, i as u32, "returned_backing_field")
+                .map_err(builder_error)?;
+            builder.build_store(address, value).map_err(builder_error)?;
+        }
+        Ok(())
+    }
+
+    /// Invoke only after the transported owner receipt is live; a branch
+    /// that returns no owner has no backing to read and writes nothing here.
+    pub(super) fn retire_live(
+        &self, context: &'ctx Context, builder: &Builder<'ctx>,
+        release: runtime_array::AllocatorRelease<'ctx>,
+    ) -> Result<(), String> {
+        let value = builder.build_load(Self::ty(context), self.0, "returned_original_allocation")
+            .map_err(builder_error)?.into_struct_value();
+        let base = builder.build_extract_value(value, 0, "returned_allocation_base")
+            .map_err(builder_error)?.into_pointer_value();
+        let routine = builder.build_extract_value(value, 1, "returned_backing_drop")
+            .map_err(builder_error)?.into_pointer_value();
+        let pointer = context.ptr_type(AddressSpace::default());
+        let signature = context.void_type().fn_type(&[pointer.into(); 4], false);
+        builder.build_indirect_call(signature, routine,
+            &[base.into(), release.code.into(), release.environment.into(), release.drop_view.into()], "")
+            .map_err(builder_error)?;
+        Ok(())
+    }
+}
+
 /// The original type is known inside the producing branch, not at the
 /// consumer of a checked reference. Encode its retirement as callable LLVM
 /// code without storing heap metadata, recomputing the base from the result,
