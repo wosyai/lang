@@ -706,19 +706,19 @@ impl<'p> ProjectedProducerDefinition<'p> {
         {
             return Err("each projected parameter must have one backing producer".into());
         }
-        let mut callers = HashMap::<_, Vec<(_, _, bool)>>::new();
+        let mut placements = HashSet::new();
+        let mut retirements = HashSet::new();
+        let mut callers = HashMap::<_, bool>::new();
         let mut starts = 0;
         for &(caller, ref authorization) in &self.ordinary_callers {
             use crate::SemanticExecutionAddress as Scope;
             let is_discard = matches!(authorization, ProjectedCallUse::Discard(_));
             let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope)
                 .ok_or("projected call lacks an exact execution and retirement edge")?;
-            let events = callers.entry(caller).or_default();
-            if events.iter().any(|&(use_at, retire_at, discard)|
-                use_at == executed || retire_at == retirement || !discard || !is_discard) {
+            if callers.insert(caller, is_discard).is_some_and(|previous_discard| !previous_discard || !is_discard)
+                || !placements.insert((caller, executed)) || !retirements.insert((caller, retirement)) {
                 return Err("projected calls need distinct endpoints or an explicit joint cleanup order".into());
             }
-            events.push((executed, retirement, is_discard));
             let scope = match caller {
                 ProjectedCallerDefinition::Callable(module, item) =>
                     self.prepared.bind_emission_template(module, item, None).map(Scope::Callable),

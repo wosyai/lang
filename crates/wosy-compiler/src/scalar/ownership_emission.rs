@@ -250,6 +250,26 @@ impl<'p> ProjectedRelayFixture<'p> {
     }
 }
 
+fn selected_inventory<'p, 'a>(
+    prepared: &'p PreparedScalarProject, producer: (usize, usize),
+    callers: impl IntoIterator<Item = &'a (usize, usize)>,
+) -> Result<(Context, Vec<Context>, ProjectedTransportInventory<'p>), String> {
+    let context = |(module, item)| {
+        let template = prepared.bind_emission_template(module, item, None).ok_or("missing prepared callable")?;
+        Context::validated(&super::SemanticExecutionAddress::Callable(template), None)
+            .map_err(|why| format!("{why:?}"))
+    };
+    let producer = context(producer)?;
+    let callers = callers.into_iter().copied().map(context).collect::<Result<Vec<_>, _>>()?;
+    let roots = ownership_analysis::derive_from_roots(prepared, callers.iter().cloned(),
+        |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
+    let inventory = roots.analysis.projected_transport_inventory();
+    if !inventory.opaque_providers.is_empty() || inventory.producers.len() != 1 || inventory.invocations.len() != 2 {
+        return Err("fixture expected two exact calls to one producer".into());
+    }
+    Ok((producer, callers, inventory))
+}
+
 pub(crate) struct ProjectedRepeatedDiscardFixture<'p> {
     prepared: &'p PreparedScalarProject,
     producer: Context,
@@ -261,19 +281,8 @@ impl<'p> ProjectedRepeatedDiscardFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
     ) -> Result<Self, String> {
-        let context = |(module, item)| {
-            let template = prepared.bind_emission_template(module, item, None).ok_or("missing prepared callable")?;
-            Context::validated(&super::SemanticExecutionAddress::Callable(template), None)
-                .map_err(|why| format!("{why:?}"))
-        };
-        let producer = context(producer)?;
-        let caller = context(caller)?;
-        let roots = ownership_analysis::derive_from_roots(prepared, [caller.clone()],
-            |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
-        let inventory = roots.analysis.projected_transport_inventory();
-        if !inventory.opaque_providers.is_empty() || inventory.producers.len() != 1 || inventory.invocations.len() != 2 {
-            return Err("fixture expected two exact calls to one producer from the same body".into());
-        }
+        let (producer, callers, inventory) = selected_inventory(prepared, producer, &[caller])?;
+        let [caller] = <[_; 1]>::try_from(callers).map_err(|_| "missing prepared caller roots")?;
         Ok(Self { prepared, producer, caller, inventory })
     }
 
@@ -307,20 +316,8 @@ impl<'p> ProjectedSharedProducerFixture<'p> {
         prepared: &'p PreparedScalarProject, producer: (usize, usize),
         discard: (usize, usize), retain: (usize, usize),
     ) -> Result<Self, String> {
-        let context = |(module, item)| {
-            let template = prepared.bind_emission_template(module, item, None).ok_or("missing prepared callable")?;
-            Context::validated(&super::SemanticExecutionAddress::Callable(template), None)
-                .map_err(|why| format!("{why:?}"))
-        };
-        let producer = context(producer)?;
-        let discard = context(discard)?;
-        let retain = context(retain)?;
-        let roots = ownership_analysis::derive_from_roots(prepared, [discard.clone(), retain.clone()],
-            |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
-        let inventory = roots.analysis.projected_transport_inventory();
-        if !inventory.opaque_providers.is_empty() || inventory.producers.len() != 1 || inventory.invocations.len() != 2 {
-            return Err("fixture does not have two exact callers of one producer".into());
-        }
+        let (producer, callers, inventory) = selected_inventory(prepared, producer, &[discard, retain])?;
+        let [discard, retain] = <[_; 2]>::try_from(callers).map_err(|_| "missing prepared caller roots")?;
         Ok(Self { prepared, producer, discard, retain, inventory })
     }
 
