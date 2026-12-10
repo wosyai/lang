@@ -127,6 +127,8 @@ if (inspect() != 7) { core.system_panic(); };
         let ir = super::emit_prepared_owner_transport(&validation, &transport, policies, None)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        assert!(!ir.contains("store i1 false, ptr %returned_owned_slot"),
+            "a mandatory, exclusively lexical receipt must not be initialized as absent: {target:?}: {ir}");
         run_linked_ownership_fixture("inventory-driven-transport", target, &ir);
     }
 }

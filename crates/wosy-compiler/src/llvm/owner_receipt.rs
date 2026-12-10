@@ -46,11 +46,14 @@ impl<'ctx> OwnerReceipt<'ctx> {
         Ok(slot)
     }
 
-    fn allocate_guarded_slot(
+    fn allocate_projected_slot(
         context: &'ctx Context, state: &EmitState<'ctx, '_>,
+        presence: crate::scalar::OwnerResultPresence,
     ) -> Result<PointerValue<'ctx>, String> {
         let slot = entry_alloca(state, receipt_type(context).into(), "projected_owner")?;
-        Self::write_owned(context, state.builder, slot, context.bool_type().const_zero())?;
+        if presence == crate::scalar::OwnerResultPresence::SelectedByReceipt {
+            Self::write_owned(context, state.builder, slot, context.bool_type().const_zero())?;
+        }
         Ok(slot)
     }
 
@@ -343,10 +346,19 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         shape: crate::scalar::OwnerResultSlot, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
         whole_name: &str,
     ) -> Result<Option<Self>, String> {
+        Self::stage_with_presence(context, state, shape, arguments, whole_name,
+            crate::scalar::OwnerResultPresence::SelectedByReceipt)
+    }
+
+    fn stage_with_presence(
+        context: &'ctx Context, state: &EmitState<'ctx, '_>,
+        shape: crate::scalar::OwnerResultSlot, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
+        whole_name: &str, presence: crate::scalar::OwnerResultPresence,
+    ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
         if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
         let owner = if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
-            OwnerReceipt::allocate_guarded_slot(context, state)?
+            OwnerReceipt::allocate_projected_slot(context, state, presence)?
         } else {
             OwnerReceipt::allocate_slot(context, state, whole_name)?
         };
@@ -832,6 +844,14 @@ impl ProjectedCallUse<'_> {
     fn owner_lane(&self) -> usize {
         match self { Self::Discard(row) => row.owner_lane(), Self::Retain(row) => row.owner_lane(),
             Self::Relay(row) => row.owner_lane() }
+    }
+
+    fn initial_presence(&self) -> crate::scalar::OwnerResultPresence {
+        match self {
+            Self::Discard(row) => row.initial_presence(),
+            Self::Retain(row) => row.initial_presence(),
+            Self::Relay(row) => row.initial_presence(),
+        }
     }
 
     fn caller_instance(&self) -> Option<&crate::SemanticInstanceId> {
@@ -1584,6 +1604,33 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         self.authorization = retain;
         self.discard_alongside_retained = Some(discard);
         Ok(())
+    }
+
+    pub(super) fn stage_slots(
+        &self, context: &'ctx Context, state: &EmitState<'ctx, '_>,
+        arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
+    ) -> Result<BTreeMap<usize, BoundOwnerResultSlot<'ctx>>, String> {
+        use crate::scalar::{OwnerResultPresence as Presence, OwnerResultSlot as Shape};
+        let mut slots = BTreeMap::new();
+        ordered_transport_slots(self.lanes.iter().copied(), &mut slots, |lane, shape| {
+            let presence = if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
+                if lane == self.authorization.owner_lane() {
+                    self.authorization.initial_presence()
+                } else if let Some(discard) = self.discard_alongside_retained.filter(|row| row.owner_lane() == lane) {
+                    discard.initial_presence()
+                } else {
+                    self.forwarded_groups.iter().find(|row| row.owner_lane() == lane)
+                        .ok_or("projected sidecar has no exact owner-presence fact")?.initial_presence()
+                }
+            } else { Presence::SelectedByReceipt };
+            let whole_name;
+            let name = if shape == Shape::Whole {
+                whole_name = format!("checked_return_owner_{lane}");
+                whole_name.as_str()
+            } else { "" };
+            BoundOwnerResultSlot::stage_with_presence(context, state, shape, arguments, name, presence)
+        })?;
+        Ok(slots)
     }
 
     pub(super) fn matches_named(&self, name: &str) -> bool {

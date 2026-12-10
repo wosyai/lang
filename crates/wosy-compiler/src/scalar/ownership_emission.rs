@@ -796,6 +796,8 @@ pub(crate) struct ProjectedDiscardEdge<'p> {
 }
 
 impl ProjectedDiscardEdge<'_> {
+    pub(crate) fn initial_presence(&self) -> OwnerResultPresence { self.presence }
+
     pub(crate) fn owner_lane(&self) -> usize { self.owner_lane }
 
     pub(crate) fn caller_instance(&self) -> Option<&super::SemanticInstanceId> { self.caller.instance.as_ref() }
@@ -862,6 +864,8 @@ pub(crate) struct ProjectedRetainedReceivers<'p> {
 }
 
 impl ProjectedRetainedReceivers<'_> {
+    pub(crate) fn initial_presence(&self) -> OwnerResultPresence { self.use_site.presence }
+
     fn lexical_only(&self) -> Option<&AnchoredRelease> {
         let read = &self.use_site.effects;
         let mut rows = read.receiving_releases.iter().filter(|row| !read.authored_edges.contains(&row.edge));
@@ -1258,6 +1262,8 @@ pub(crate) struct ProjectedRelaySite<'p> {
 }
 
 impl ProjectedRelaySite<'_> {
+    pub(crate) fn initial_presence(&self) -> OwnerResultPresence { self.relay.presence }
+
     pub(crate) fn owner_lane(&self) -> usize { self.relay.from_owner_lane }
 
     pub(crate) fn caller_instance(&self) -> Option<&super::SemanticInstanceId> { self.caller.instance.as_ref() }

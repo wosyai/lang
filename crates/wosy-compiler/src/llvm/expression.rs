@@ -3105,7 +3105,7 @@ fn emit_call_values_inner<'ctx, 'module>(
         if !projected.matches_named(name) || !projected.staged.is_empty() {
             return Err("prepared projected call does not match its producer or still has a pending receipt".into());
         }
-        let slots = stage_owner_result_slots(context, state, projected.lanes.iter().copied(), &mut arguments)?;
+        let slots = projected.stage_slots(context, state, &mut arguments)?;
         if arguments.len() != function.count_params() as usize {
             return Err("projected call does not match the declared result resource ABI".into());
         }

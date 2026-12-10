@@ -393,11 +393,10 @@ pub(super) fn invoke_projected_descriptor<'ctx, 'module>(
     let result = call_selected_descriptor(context, state, location, bare, parameters,
         |state, parameters| expression::emit_contextual_arguments(context, state, arguments, parameters, project),
         |state, values| {
-            if !state.projected_callers.call(site)
-                .is_some_and(|caller| caller.lanes == lanes && caller.staged.is_empty()) {
-                return Err("projected descriptor lost its call or has an unmatched owner".into());
-            }
-            expression::stage_owner_result_slots(context, state, lanes.iter().copied(), values)
+            let caller = state.projected_callers.call(site)
+                .filter(|caller| caller.lanes == lanes && caller.staged.is_empty())
+                .ok_or("projected descriptor lost its call or has an unmatched owner")?;
+            caller.stage_slots(context, state, values)
         },
         |state, slots| {
             state.call_owner_receipts.clear();
