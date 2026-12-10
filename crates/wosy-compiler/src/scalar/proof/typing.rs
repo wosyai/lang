@@ -132,15 +132,26 @@ pub struct ProofTypedNode {
 impl ProofTypedNode {
     /// An unadorned block with one final expression changes neither the
     /// proof goal nor its lexical inputs. Do not skip an instruction,
-    /// unsafe boundary, or a branch selection while exposing the goal.
+    /// unsafe boundary, or a non-literal branch while exposing the goal.
     pub(in crate::scalar) fn transparent_goal(&self) -> &Self {
         let mut goal = self;
         loop {
-            let ProofTypedForm::ExpressionBlock { unsafe_context: false, terminated, expressions } = &goal.form
-                else { return goal; };
-            let ([false], [expression]) = (terminated.as_slice(), expressions.as_slice())
-                else { return goal; };
-            goal = expression;
+            goal = match &goal.form {
+                ProofTypedForm::ExpressionBlock { unsafe_context: false, terminated, expressions } => {
+                    let ([false], [expression]) = (terminated.as_slice(), expressions.as_slice())
+                        else { return goal; };
+                    expression
+                }
+                ProofTypedForm::Apply { operation: SemanticOperation::SelectValue, operands } => {
+                    let [condition, when_true, when_false] = operands.as_slice() else { return goal; };
+                    match condition.form {
+                        ProofTypedForm::Constant(SemanticConstant::Boolean(true)) => when_true,
+                        ProofTypedForm::Constant(SemanticConstant::Boolean(false)) => when_false,
+                        _ => return goal,
+                    }
+                }
+                _ => return goal,
+            };
         }
     }
 }

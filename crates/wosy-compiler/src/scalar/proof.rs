@@ -556,7 +556,7 @@ proof mixed for local(a, b) -> (out) ensures (out || !out) {
 generic T;
 T(T) identity = fn(n) { n };
 proof captured for identity(input) -> (out)
-ensures ({ u16 saved = out; exists (u16 i where i == saved) { i == saved } }) {}
+ensures (if (true) { u16 saved = out; exists (u16 i where i == saved) { i == saved } } else { false }) {}
 %%end"#;
         let prepared = prepare_text(source).unwrap();
         let other = prepare_text(source).unwrap();
@@ -627,7 +627,7 @@ proof law for pick(input) -> (out) ensures (true) {}
         let prepared = prepare_text(r#"%%start
 u8() caller = fn { 7 };
 proof selected for caller() -> (out)
-ensures ({ exists (u8 candidate) { candidate == out } }) { core.witness(7); }
+ensures (if (true) { exists (u8 candidate) { candidate == out } } else { false }) { core.witness(7); }
 %%end"#).unwrap();
         let [binding] = prepared.proof_plans(0) else { panic!("expected the caller plan"); };
         let [step] = binding.plan.as_ref().unwrap().steps.as_slice() else { panic!("expected witness"); };
@@ -772,9 +772,9 @@ core.rewrite(out == input, _ == input);
         let prepared = prepare_text(r#"%%start
 u8(u8) echo = fn(v) { v };
 proof local_rewrite for echo(input) -> (out)
-ensures ({ u8 local = input; local = core.add_wrapping<u8>(local, 1); local == core.add_wrapping<u8>(out, 1) })
+ensures (if (true) { u8 local = input; local = core.add_wrapping<u8>(local, 1); local == core.add_wrapping<u8>(out, 1) } else { false })
 {
-    core.rewrite(input == out, { u8 local = _; local = core.add_wrapping<u8>(local, 1); local == core.add_wrapping<u8>(out, 1) });
+    core.rewrite(input == out, if (true) { u8 local = _; local = core.add_wrapping<u8>(local, 1); local == core.add_wrapping<u8>(out, 1) } else { false });
 }
 %%end"#).unwrap();
         let binding = &prepared.typed_proof_bindings()[0];
@@ -788,7 +788,7 @@ ensures ({ u8 local = input; local = core.add_wrapping<u8>(local, 1); local == c
             &binding.terms,
         ).unwrap();
         assert_eq!(side, RewriteOperand::Right);
-        let ProofTypedForm::ExpressionBlock { expressions, .. } = after.form else { panic!("missing block"); };
+        let ProofTypedForm::ExpressionBlock { expressions, .. } = &after.transparent_goal().form else { panic!("missing selected block"); };
         let [declaration, assignment, _] = expressions.as_slice() else { panic!("missing lexical sequence"); };
         let ProofTypedForm::BindShape { binder, operands, .. } = &declaration.form else { panic!("missing binding"); };
         let ProofTypedForm::AssignShape { targets, .. } = &assignment.form else { panic!("missing assignment"); };
@@ -869,7 +869,7 @@ proof uses_it for echo(input) -> (output) ensures (true) {
         let prepared = prepare_text(r#"%%start
 u8(u8) echo = fn(value) { value };
 proof captured for echo(input) -> (out)
-ensures ({ u8 saved = out; exists (u8 i where i == saved) { i == saved } }) {}
+ensures (if (true) { u8 saved = out; exists (u8 i where i == saved) { i == saved } } else { false }) {}
 %%end"#).unwrap();
         let binding = &prepared.typed_proof_bindings()[0];
         let authored = &prepared.proof_declarations()[0];
