@@ -1884,9 +1884,10 @@ impl<'p> OwnershipDerivation<'p> {
         if selected.next().is_some() { return Err(MissingAnchor); }
         let SemanticFact::ExecutionSignature(signature) =
             read(&mut session, SemanticQuery::ExecutionSignature(context.scope.clone()))? else { return Err(MissingAnchor); };
-        if !matches!(field.ty, SemanticType::RuntimeArray { .. }) || output != 0
-            || !matches!(signature.outputs.as_slice(), [SemanticType::CheckedReference { .. }])
-        {
+        let SemanticType::RuntimeArray { ref element } = field.ty else {
+            return Err(Route(PendingRoute::IndependentFieldPublication { output }));
+        };
+        if !matches!(signature.outputs.get(output), Some(SemanticType::CheckedReference { inner, .. }) if inner == element) {
             return Err(Route(PendingRoute::IndependentFieldPublication { output }));
         }
         let confined_reads = self.confined_readonly_cells(context);
