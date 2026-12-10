@@ -98,8 +98,7 @@ pub(super) fn derive(
                 let observed = ownership_flow::observe_body(&local, |point, left, right|
                     points.get(&point).map_or(IndexRelation::Unknown, |&anchor|
                         compare_indexes(&context, anchor, left, right)));
-                let scalar_placements = (0..local.bindings.len()).map(|receiver|
-                    ownership_resources::scalar_placement(&local, &observed, receiver)).collect();
+                let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
                 BodyDerivation::Observed { reads, local, observed, scalar_placements, matching_regions }
             }

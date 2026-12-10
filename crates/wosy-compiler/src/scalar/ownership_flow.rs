@@ -1479,7 +1479,7 @@ u8() inspect = fn {
 
     #[test]
     fn unused_scalar_address_is_distinct_from_an_observed_address() {
-        use super::super::ownership_resources::{scalar_placement, ScalarPlacement};
+        use super::super::ownership_resources::{scalar_placements, ScalarPlacement};
         let (prepared, root) = prepare(r#"
 u8() inspect = fn {
     u8 unused =? 4;
@@ -1495,8 +1495,9 @@ u8() inspect = fn {
         let [unused, live, _] = facts.bindings.as_slice() else { panic!("expected three bindings"); };
         assert!(unused.success_edge.is_some());
         assert!(live.success_edge.is_none());
-        assert_eq!(scalar_placement(&facts, &observed, 0), ScalarPlacement::ValueOnly);
-        assert_eq!(scalar_placement(&facts, &observed, 1), ScalarPlacement::NeedsStorageProof);
+        let placements = scalar_placements(&facts, &observed);
+        assert_eq!(placements[0], ScalarPlacement::ValueOnly);
+        assert_eq!(placements[1], ScalarPlacement::NeedsStorageProof);
     }
 
     #[test]

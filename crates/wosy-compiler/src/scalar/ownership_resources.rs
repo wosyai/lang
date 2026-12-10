@@ -310,44 +310,58 @@ pub(super) enum ScalarPlacement {
 /// A plain local scalar only needs value semantics if the prepared body
 /// contains no observable use of its address. An unused borrow expression
 /// does not make memory materialize; its initializer is still evaluated.
-pub(super) fn scalar_placement(
+pub(super) fn scalar_placements(
     facts: &LocalOriginFacts,
     observed: &BodyObservations,
-    receiver: usize,
-) -> ScalarPlacement {
-    let Some(binding) = facts.bindings.get(receiver) else {
-        return ScalarPlacement::NeedsStorageProof;
+) -> Vec<ScalarPlacement> {
+    let mut placements = facts.bindings.iter().map(|binding| {
+        if matches!(binding.ty, super::SemanticType::Primitive(_))
+            && matches!(binding.storage, SemanticStorageFact::Local(_))
+            && binding.initializes_value && binding.lexical_exit.is_some()
+        {
+            ScalarPlacement::ValueOnly
+        } else {
+            ScalarPlacement::NeedsStorageProof
+        }
+    }).collect::<Vec<_>>();
+    let bindings = facts.bindings.iter().enumerate().map(|(index, site)| (&site.storage, index))
+        .collect::<HashMap<_, _>>();
+    let binding = |place: &PlaceRoot| match place {
+        PlaceRoot::Storage(storage) => bindings.get(storage).copied(),
+        _ => None,
     };
-    if !matches!(binding.ty, super::SemanticType::Primitive(_))
-        || !matches!(binding.storage, SemanticStorageFact::Local(_))
-        || !binding.initializes_value
-        || binding.lexical_exit.is_none()
-    {
-        return ScalarPlacement::NeedsStorageProof;
+    for access in facts.places.iter().filter(|access| access.intent == AccessIntent::ExposeRawAddress) {
+        if let Some(index) = binding(&access.place.root) {
+            placements[index] = ScalarPlacement::NeedsStorageProof;
+        }
     }
-    let is_binding = |place: &PlaceRoot|
-        matches!(place, PlaceRoot::Storage(storage) if *storage == binding.storage);
-    if facts.places.iter().any(|access|
-        access.intent == AccessIntent::ExposeRawAddress && is_binding(&access.place.root))
-        || observed.environment_cells.iter().any(|cell|
-            cell.cell.owner == facts.root && cell.cell.storage == binding.storage)
-        || facts.closures.iter().any(|descriptor|
-            descriptor.construction.cells.iter().any(|capture|
-                capture.owner == facts.root && capture.storage == binding.storage))
+    for cell in observed.environment_cells.iter().map(|cell| &cell.cell)
+        .chain(facts.closures.iter().flat_map(|row| &row.construction.cells))
     {
-        return ScalarPlacement::NeedsStorageProof;
-    }
-    let physical = facts.sites.iter().filter(|site| is_binding(&site.place.root))
-        .map(|site| site.loan).collect::<BTreeSet<_>>();
-    if !physical.is_empty() {
-        let mut solver = Origins::new(&facts.graph);
-        for &(point, origin) in &facts.graph.uses {
-            if reaching_loans(&mut solver, point, origin).into_iter().any(|loan| physical.contains(&loan)) {
-                return ScalarPlacement::NeedsStorageProof;
+        if cell.owner == facts.root {
+            if let Some(&index) = bindings.get(&cell.storage) {
+                placements[index] = ScalarPlacement::NeedsStorageProof;
             }
         }
     }
-    ScalarPlacement::ValueOnly
+    let physical = facts.sites.iter().filter_map(|site| {
+        let index = binding(&site.place.root)?;
+        (placements[index] == ScalarPlacement::ValueOnly).then_some((site.loan, index))
+    }).collect::<HashMap<_, _>>();
+    if !physical.is_empty() {
+        let mut solver = Origins::new(&facts.graph);
+        for &(point, origin) in &facts.graph.uses {
+            let candidates = solver.candidate_loans(point, origin).filter_map(|loan|
+                physical.get(&loan).map(|&index| (loan, index))).collect::<Vec<_>>();
+            for (loan, index) in candidates {
+                use super::ownership_origins::{Candidate, OriginVerdict};
+                if solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint {
+                    placements[index] = ScalarPlacement::NeedsStorageProof;
+                }
+            }
+        }
+    }
+    placements
 }
 
 /// Nominal protocol equality cannot establish instance identity. This
