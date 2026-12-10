@@ -494,11 +494,9 @@ fn result_root(
             relations.push(Edge { kind: EdgeKind::AppliesTo, slot: 0, to });
         }
         let binding = Node::new(NodeKind::ComptimeInvocation, serde_json::to_vec(&(invocation, key))?, relations)?;
-        edges.push(Edge {
-            kind: EdgeKind::Contains,
-            slot: u32::try_from(slot).map_err(|_| Error::Invalid("comptime result index exceeds format"))?,
-            to: binding.id()?,
-        });
+        if by_invocation.insert(rank::invocation_key(invocation.0, invocation.1), binding.id()?).is_some() {
+            return Err(Error::Invalid("duplicate exact comptime invocation index key"));
+        }
         nodes.push(binding);
     }
     edges.extend(rank::build(by_invocation, rank::Index::Invocation, &mut nodes)?);
