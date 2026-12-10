@@ -647,6 +647,64 @@ pub(super) fn matching_region_owners(
     matches
 }
 
+/// Candidate local region proof. Acquisition is supplied by the checked
+/// placement decision, not inferred from constructing an allocator value.
+pub(super) fn local_region_lifetime(
+    facts: &LocalOriginFacts,
+    observed: &BodyObservations,
+    instance: AllocatorVersion,
+    region: &RegionDemand,
+    acquisitions: &[usize],
+) -> Result<Obligations, PendingRoute> {
+    let site = facts.bindings.get(instance.binding).ok_or(PendingRoute::UnknownHolder)?;
+    if acquisitions.is_empty() || site.install != instance.installed_at
+        || !region.without_individual_release
+        || acquisitions.iter().any(|&edge| facts.graph.edges.get(edge)
+            .is_none_or(|row| row.from != site.install))
+    {
+        return Err(PendingRoute::UnknownPlacement);
+    }
+    let scope_end = site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?;
+    let mut overlay = BTreeMap::<usize, Vec<RegionTransition>>::new();
+    let holder = Holder(instance.binding);
+    for &edge in acquisitions {
+        overlay.entry(edge).or_default().push(RegionTransition::Acquire(holder));
+    }
+    let mut discharges = BTreeSet::new();
+    for (index, event) in facts.resource_observations.iter().enumerate() {
+        if !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) {
+            continue;
+        }
+        // An unresolved selector may be this same region. In this local
+        // lane, only already matched operations can justify discharge.
+        if !region.members_by_discharge.contains_key(&index) {
+            return Err(PendingRoute::UnresolvedRelease);
+        }
+        let mut traversed = false;
+        for row in observed.resource_continuations.iter().filter(|row| row.operation == index) {
+            traversed = true;
+            if !row.candidates_for_changed_owner.is_empty() || !row.unknown_live_origins.is_empty() {
+                return Err(PendingRoute::DependentLoan);
+            }
+            discharges.insert(row.edge);
+        }
+        if !traversed {
+            return Err(PendingRoute::UnresolvedRelease);
+        }
+    }
+    for edge in discharges {
+        overlay.entry(edge).or_default().push(RegionTransition::Discharge(holder));
+    }
+    for (edge, row) in facts.graph.edges.iter().enumerate() {
+        if row.to == scope_end {
+            overlay.entry(edge).or_default().push(RegionTransition::EndOwner(holder));
+        }
+    }
+    let topology = Topology::prepared(&facts.graph);
+    let endpoints = std::iter::once(facts.completion).chain(facts.terminal).collect::<Vec<_>>();
+    Ok(region_obligations(&topology, false, State::Unmaterialized, &endpoints, &overlay))
+}
+
 /// A candidate backend projection for a fully local route, still separate
 /// from global ownership validation and from the necessity of allocation.
 pub(super) struct LocalReleaseRoute {
