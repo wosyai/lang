@@ -127,7 +127,7 @@ u8(u8, u8) wrap_add = fn(left, right) { left; right; 19 };
 }
 
 #[test]
-fn authored_regular_add_and_subtract_prove_contracts_without_runtime_guards() {
+fn authored_regular_integer_policies_prove_contracts_without_runtime_guards() {
     use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
         RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
 
@@ -142,9 +142,13 @@ fn authored_regular_add_and_subtract_prove_contracts_without_runtime_guards() {
         ("u8 above = checked_add_unsigned(253, 2);\n\
           u8 below = checked_sub_unsigned(2, 2);\n\
           i8 higher = checked_add_signed(-127, 5);\n\
-          i8 lower = checked_sub_signed(-120, 8);", None),
+          i8 lower = checked_sub_signed(-120, 8);\n\
+          i8 signed_div = checked_div_signed(-7, 3, -128);\n\
+          u8 unsigned_div = checked_div_unsigned(12, 4);", None),
         ("i8 outside = checked_sub_signed(-120, 9);", Some("integer subtraction overflows")),
         ("u8 outside = checked_add_unsigned(255, 1);", Some("integer addition overflows")),
+        ("u8 outside = checked_div_unsigned(9, 0);", Some("integer division by zero")),
+        ("i8 outside = checked_div_signed(-128, -1, -128);", Some("integer division overflows")),
     ] {
         let source = SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "regular".into());
         let parsed = parse_source(source.clone(), format!("{definitions}{statements}\n%%end"), &[]);
@@ -188,6 +192,7 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
         let parsed = parse_source(main.clone(), r#"%%start
             u16(u16, u16) computed = fn(left, right) { left + right };
             i32(i32, i32) subtracted = fn(left, right) { left - right };
+            i32(i32, i32) divided = fn(left, right) { left / right };
             u16(u16, u16) adjusted = fn(left, right) {
                 u16 accumulator = left;
                 accumulator += right;
@@ -197,7 +202,8 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
             u16 observed = computed(2, 3);
             i32 difference = subtracted(7, 2);
             u16 compound = adjusted(2, 3);
-            core.require(observed == 19 && difference == 5 && compound == 16, {.stdout = ""; .stderr = "selected regular std"; .code = 1; .files = [];});
+            i32 quotient = divided(-7, 3);
+            core.require(observed == 19 && difference == 5 && compound == 16 && quotient == -2, {.stdout = ""; .stderr = "selected regular std"; .code = 1; .files = [];});
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let source = include_str!("../../../stdlib/src/integer_modes.w")
@@ -227,7 +233,8 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
         assert!(!ir.contains("selected regular std"));
         for name in ["__wosy_std_integer_mode_checked_add_u16_policy",
                      "__wosy_std_integer_mode_checked_sub_i32_policy",
-                     "__wosy_std_integer_mode_checked_sub_u16_policy"] {
+                     "__wosy_std_integer_mode_checked_sub_u16_policy",
+                     "__wosy_std_integer_mode_checked_div_i32_policy"] {
             let suffix = format!("__{}(", encoded(name));
             let definition = ir.lines().find(|line| line.starts_with("define") && line.contains(&suffix))
                 .unwrap_or_else(|| panic!("missing selected implementation {name}"));

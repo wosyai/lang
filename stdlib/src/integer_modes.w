@@ -42,6 +42,32 @@ i8(i8, i8) checked_sub_signed = fn(left, right) {
     result
 };
 
+u8(u8, u8) checked_div_unsigned = fn(left, right) {
+    core.require(right != 0, {
+        .stdout = "";
+        .stderr = "integer division by zero";
+        .code = 1;
+        .files = [];
+    });
+    core.div_trunc<u8>(left, right)
+};
+
+i8(i8, i8, i8) checked_div_signed = fn(left, right, minimum) {
+    core.require(right != 0, {
+        .stdout = "";
+        .stderr = "integer division by zero";
+        .code = 1;
+        .files = [];
+    });
+    core.require(left != minimum || right != -1, {
+        .stdout = "";
+        .stderr = "integer division overflows";
+        .code = 1;
+        .files = [];
+    });
+    core.div_trunc<i8>(left, right)
+};
+
 u8(u8, u8) wrap_add = fn(left, right) {
     core.add_wrapping<u8>(left, right)
 };

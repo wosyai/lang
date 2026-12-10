@@ -3432,9 +3432,9 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
         }
         ScalarExpression::Binary { operator, left, right, .. }
             if integer && state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()).is_some()
-                && matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract) =>
+                && binary_policy(*operator).is_some() =>
         {
-            let mode = binary_policy(*operator).expect("typed regular add/sub");
+            let mode = binary_policy(*operator).expect("typed regular integer policy");
             emit_integer_mode(context, state, expected, mode, [left, right], path)
         }
         ScalarExpression::Binary { operator, left, right, .. }

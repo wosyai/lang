@@ -16,6 +16,7 @@ pub(crate) fn binary_policy(operation: BinaryOperator) -> Option<(IntegerArithme
         BinaryOperator::IntegerMode(kind, mode) => Some((kind, mode)),
         BinaryOperator::Add => Some((Kind::Add, Mode::Checked)),
         BinaryOperator::Subtract => Some((Kind::Subtract, Mode::Checked)),
+        BinaryOperator::Divide => Some((Kind::Divide, Mode::Checked)),
         _ => None,
     }
 }
@@ -50,7 +51,7 @@ impl ModeHelper {
         mode: IntegerArithmeticMode,
     ) -> Result<Self, String> {
         if mode == IntegerArithmeticMode::Checked
-            && !matches!(kind, IntegerArithmeticKind::Add | IntegerArithmeticKind::Subtract)
+            && !matches!(kind, IntegerArithmeticKind::Add | IntegerArithmeticKind::Subtract | IntegerArithmeticKind::Divide)
         {
             return Err("no checked arithmetic policy for this operator".into());
         }
@@ -107,6 +108,8 @@ impl ModeHelper {
             (Subtract, Checked, false) => ("checked_sub_unsigned", 0),
             (Add, Checked, true) => ("checked_add_signed", 0),
             (Subtract, Checked, true) => ("checked_sub_signed", 0),
+            (Divide, Checked, false) => ("checked_div_unsigned", 0),
+            (Divide, Checked, true) => ("checked_div_signed", 1),
             (_, Checked, _) => unreachable!("validated checked arithmetic policy"),
             (Add, Wrapping, _) => ("wrap_add", 0),
             (Subtract, Wrapping, _) => ("wrap_sub", 0),
