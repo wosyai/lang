@@ -1395,6 +1395,7 @@ fn active_activation(state: &Arrival) -> Option<&ActivationId> {
     })
 }
 
+#[derive(Clone)]
 struct ImplicitCall {
     site: ObservedCallSite,
     graph: Arc<ExecutionGraph>,
@@ -2849,19 +2850,7 @@ impl PreparedExecution<'_> {
                         let type_arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         match self.checked_access_site(root, occurrence, type_arguments) {
                             SemanticLookup::Found(site) if site.continuation(occurrence) == point => {
-                                let arguments = checked_access_arguments(site, occurrence, frame, &state.memory);
-                                let ready = (|| {
-                                    let arguments = arguments?;
-                                    let SemanticLookup::Found(binding) = self.effective_checked_access_policy()
-                                        else { return None; };
-                                    let callee = site.target(binding);
-                                    let target = ActivationTarget::Nominal(callee.clone());
-                                    if state.frames.iter().any(|frame| frame.instance.as_ref() == Some(&target)) { return None; }
-                                    let SemanticLookup::Found(graph) = self.graph(&target.root()) else { return None; };
-                                    Some(ImplicitCall { site: ObservedCallSite::CheckedAccess { occurrence },
-                                        graph, callee: SelectedCallee::Nominal(callee.clone()),
-                                        selector: SemanticInvocationTarget::Instance(callee), arguments, resume_at: Some(point) })
-                                })();
+                                let ready = self.prepare_checked_access_call(site, occurrence, point, &state);
                                 if let Some(call) = ready {
                                     result.start_implicit(work, state, current_activation.as_ref(), ids, call);
                                 } else {
@@ -3028,15 +3017,6 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             };
                             let valid_paths = state.path.refine(&valid, true);
-                            let callee = if valid_paths.is_empty() { None } else { (|| {
-                                let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
-                                let callee = self.allocator_callback(&ty, value, AllocatorField::Allocate)?;
-                                if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
-                                    frame.allocator_release.insert((block, item), release);
-                                }
-                                let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
-                                Some((callee, graph))
-                            })() };
                             for path in state.path.refine(&valid, false) {
                                 let mut next = state.clone();
                                 next.path = path;
@@ -3046,6 +3026,43 @@ impl PreparedExecution<'_> {
                                 frame.values.insert(Node::Expression(occurrence), vec![Value::NoAllocation]);
                                 work.schedule((failure.to, next), current_activation.as_ref());
                             }
+                            // The ordinary overflow/failure edge does not
+                            // perform a null check or fetch a callback.
+                            if selected_access && !valid_paths.is_empty() {
+                                let frame = state.frames.last_mut().expect("generator acquisition frame");
+                                if frame.checked_access_after == Some(point) {
+                                    frame.checked_access_after = None;
+                                } else {
+                                    match self.prepare_allocator_access(root, operand, point, &state) {
+                                        SemanticLookup::Found(call) => {
+                                            for path in valid_paths {
+                                                let mut next = state.clone();
+                                                next.path = path;
+                                                result.start_implicit(work, next, current_activation.as_ref(), ids, call.clone());
+                                            }
+                                            break 'step;
+                                        }
+                                        SemanticLookup::Absent => (),
+                                        _ => {
+                                            for path in valid_paths {
+                                                result.pending.push(PendingExecution { root: root.clone(),
+                                                    trace: state.trace.clone(), point, path });
+                                            }
+                                            break 'step;
+                                        }
+                                    }
+                                }
+                            }
+                            let frame = state.frames.last_mut().expect("generator acquisition frame");
+                            let callee = if valid_paths.is_empty() { None } else { (|| {
+                                let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
+                                let callee = self.allocator_callback(&ty, value, AllocatorField::Allocate)?;
+                                if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
+                                    frame.allocator_release.insert((block, item), release);
+                                }
+                                let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
+                                Some((callee, graph))
+                            })() };
                             let Some(bytes) = input.extent.byte_extent(layout.size) else {
                                 for path in valid_paths {
                                     result.pending.push(PendingExecution {
@@ -3335,6 +3352,25 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             }
                             None => {
+                                if selected_access {
+                                    if frame.checked_access_after == Some(point) {
+                                        frame.checked_access_after = None;
+                                    } else {
+                                        match self.prepare_allocator_access(root, operand, point, &state) {
+                                            SemanticLookup::Found(call) => {
+                                                result.start_implicit(work, state, current_activation.as_ref(), ids, call);
+                                                break 'step;
+                                            }
+                                            SemanticLookup::Absent => (),
+                                            _ => {
+                                                result.pending.push(PendingExecution { root: root.clone(),
+                                                    trace: state.trace, point, path: state.path });
+                                                break 'step;
+                                            }
+                                        }
+                                    }
+                                }
+                                let frame = state.frames.last_mut().expect("binding acquisition frame");
                                 let Some((ty, value)) = self.selected_allocator_value(root, operand, frame, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
@@ -5243,6 +5279,39 @@ impl PreparedExecution<'_> {
             template.generic_arity == 0 && &template.signature == signature);
         let instance = candidates.next()?.instance(vec![])?;
         candidates.next().is_none().then_some(instance)
+    }
+
+    fn prepare_checked_access_call(
+        &mut self, site: super::super::SemanticCheckedAccessSite, occurrence: usize, point: Point, state: &Arrival,
+    ) -> Option<ImplicitCall> {
+        let frame = state.frames.last()?;
+        let arguments = checked_access_arguments(site, occurrence, frame, &state.memory)?;
+        let SemanticLookup::Found(binding) = self.effective_checked_access_policy() else { return None; };
+        let callee = site.target(binding);
+        let target = ActivationTarget::Nominal(callee.clone());
+        // An implicit policy invocation is not permission to bypass an
+        // already-active policy body or manufacture a re-entrant result.
+        if state.frames.iter().any(|frame| frame.instance.as_ref() == Some(&target)) { return None; }
+        let SemanticLookup::Found(graph) = self.graph(&target.root()) else { return None; };
+        Some(ImplicitCall { site: ObservedCallSite::CheckedAccess { occurrence }, graph,
+            callee: SelectedCallee::Nominal(callee.clone()), selector: SemanticInvocationTarget::Instance(callee),
+            arguments, resume_at: Some(point) })
+    }
+
+    fn prepare_allocator_access(
+        &mut self, root: &Root, operand: usize, point: Point, state: &Arrival,
+    ) -> SemanticLookup<ImplicitCall> {
+        let Some(frame) = state.frames.last() else { return SemanticLookup::Unavailable; };
+        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+        match self.checked_access_site(root, operand, arguments) {
+            SemanticLookup::Found(site @ super::super::SemanticCheckedAccessSite::AllocatorNonNull { .. })
+                if site.continuation(operand) == point =>
+                self.prepare_checked_access_call(site, operand, point, state)
+                    .map_or(SemanticLookup::Unavailable, SemanticLookup::Found),
+            SemanticLookup::Absent => SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            _ => SemanticLookup::Unavailable,
+        }
     }
 
     fn selected_allocator_value<'a>(
