@@ -487,11 +487,18 @@ impl PreparedExecution<'_> {
     ) -> Option<SelectedState> {
         let coordinate_type = SemanticType::Primitive(SemanticPrimitive::U64);
         let mut selected = Vec::new();
+        let mut complete = Vec::new();
         for (path, value, observations) in values {
             let Value::ReboundArray(view) = value else { return None; };
             let (backing, base, layout, extent) = view.authored_backing((*observations)?, element, self.prepared)?;
             let inside = backing.backing_range_for_value(path, base, &extent.value(), layout)?;
             if path.fact(&inside) != ConditionFact::AlwaysTrue { return None; }
+            if let Some(value) = backing.report_complete_view(path, base, extent, element, layout) {
+                if let Some(projected) = self.select_observed_state(ty, &[(path.clone(), value, *observations)]) {
+                    if !complete.contains(&projected.value) { complete.push(projected.value); }
+                    continue;
+                }
+            }
             let length = Box::new(self.select_observed_state(&coordinate_type,
                 &[(path.clone(), extent.value(), *observations)])?);
             let mut cells = Vec::new();
@@ -519,7 +526,13 @@ impl PreparedExecution<'_> {
             let array = SelectedSparseObservations { length, basis: GeneratedArrayBasis::RawBacking, cells };
             if !selected.contains(&array) { selected.push(array); }
         }
-        Some(SelectedState { ty: ty.clone(), value: SelectedValue::PartiallyObservedSparseArray(selected) })
+        if !selected.is_empty() { complete.push(SelectedValue::PartiallyObservedSparseArray(selected)); }
+        let value = match complete.len() {
+            0 => return None,
+            1 => complete.pop()?,
+            _ => SelectedValue::ArrayChoices(complete),
+        };
+        Some(SelectedState { ty: ty.clone(), value })
     }
 
     fn project_sparse_cells(

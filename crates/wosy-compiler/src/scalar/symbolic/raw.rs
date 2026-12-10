@@ -126,6 +126,58 @@ impl RawAllocation {
         })
     }
 
+    /// A complete typed image can be retained without lane-by-lane
+    /// decoding. Only the latest overlapping entry is eligible, and it
+    /// must itself cover this view with its exact element ABI.
+    pub(super) fn report_complete_view(
+        &self, path: &PathCondition, base: &RawByteAddress, extent: &super::ArrayIndex,
+        element: &SemanticType, layout: &ScalarLayout,
+    ) -> Option<Value> {
+        use super::ConditionFact::AlwaysTrue;
+        let end = base.index(path, &extent.value(), layout.size)?;
+        let entails = |test: Option<Condition>| test.is_some_and(|test| path.fact(&test) == AlwaysTrue);
+        let mut node = self.history.0.as_deref();
+        while let Some(write) = node {
+            node = write.prior.as_deref();
+            let write_end = match &write.content {
+                RawWriteValue::Typed { width: 0, .. } => continue,
+                RawWriteValue::Typed { width, .. } => write.offset.translated(*width),
+                RawWriteValue::Generated { end, .. } => end.clone(),
+            };
+            if entails(write_end.compare(base, path, Relation::Le))
+                || entails(end.compare(&write.offset, path, Relation::Le))
+            { continue; }
+            if !entails(write.offset.compare(base, path, Relation::Eq))
+                || !entails(end.compare(&write_end, path, Relation::Le))
+            { return None; }
+            return match &write.content {
+                RawWriteValue::Generated { array, layout: written, .. }
+                    if &array.cells.element == element && written.size == layout.size
+                        && written.alignment == layout.alignment =>
+                {
+                    Some(Value::SparseArray(super::SparseArray {
+                        extent: extent.clone(), cells: array.cells.clone(),
+                    }))
+                }
+                RawWriteValue::Typed { ty: SemanticType::Array { element: item, length }, width, value }
+                    if item.as_ref() == element && *width == layout.size.checked_mul(*length)?
+                        && extent.singleton(path)? == (*length).into() =>
+                {
+                    match value {
+                        Value::Array(array) if u64::try_from(array.authored_length()).ok()? == *length =>
+                            Some(value.clone()),
+                        Value::SparseArray(array) if &array.cells.element == element
+                            && array.extent.singleton(path)? == (*length).into() =>
+                            Some(value.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
     /// Coordinates derivable from observed bytes, relative to one
     /// selected typed view. A coordinate is a candidate, not a write
     /// receipt or an assertion about the value currently inhabiting it.

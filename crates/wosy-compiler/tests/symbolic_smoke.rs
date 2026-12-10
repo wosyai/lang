@@ -1841,6 +1841,44 @@ fn a_selected_sparse_value_keeps_its_variable_length_instead_of_choosing_one() {
 }
 
 #[test]
+fn an_unchanged_whole_typed_backing_is_reported_as_the_selected_array() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "whole-rebound-report.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit(u64) report = fn(count) {
+            u8[count] bytes;
+            unsafe {
+                *?u8 raw = core.alloc(4, 1, core.global_region());
+                if (raw != null) {
+                    u8[4] stored = [4, 5, 6, 7];
+                    *?u8[4] target = core.pointer_cast<*?u8[4]>(raw);
+                    core.store<u8[4]>(target, stored);
+                    core.rebind(&bytes, raw, 4);
+                    core.require(false, {.stdout = ""; .stderr = "selected entire typed view"; .code = 1;
+                        .files = [{.path = "selected.json"; .state = {.selected = bytes;};}];});
+                    core.free(raw, core.global_region());
+                    core.invalidate(&bytes);
+                };
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("actual report root"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the whole typed backing is a reportable matrix"); };
+    let [file] = output.files.as_slice() else { panic!("one authored file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed selected rebound array"); };
+    let selected = &state["value"]["selected"]["value"];
+    let lanes: Vec<_> = selected.as_array().unwrap().iter().map(|lane| lane["value"].as_u64().unwrap()).collect();
+    assert_eq!(lanes, [4, 5, 6, 7]);
+}
+
+#[test]
 fn an_authored_rebound_view_reports_only_its_own_frozen_final_bytes() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "rebound-report.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
