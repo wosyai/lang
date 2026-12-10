@@ -13,7 +13,7 @@ use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, Resour
 use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
-use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) enum BodyDerivation {
@@ -305,6 +305,42 @@ pub(super) fn derive_from_roots(
     Ok(OwnershipFromRoots { selection_reads: selection.reads, opaque_calls: selection.opaque_calls, startup: selection.startup, analysis })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EdgeEvidence {
+    Impossible,
+    Unresolved,
+}
+
+/// Independent Build-local observations over the same typed program.
+/// No method accepts, runs, or consumes a wosy check verdict.
+pub(super) trait RuntimeFacts {
+    fn compare_indexes(&mut self, context: &Context, row: IndexComparison<SemanticFlowPoint>) -> IndexRelation;
+    fn compare_literal(&mut self, context: &Context, row: LiteralIndexComparison<'_>) -> IndexRelation;
+
+    fn edge(&mut self, _context: &Context, _edge: SemanticFlowEdge) -> EdgeEvidence {
+        EdgeEvidence::Unresolved
+    }
+}
+
+struct IndexFacts<I, L> {
+    indexes: I,
+    literal: L,
+}
+
+impl<I, L> RuntimeFacts for IndexFacts<I, L>
+where
+    I: FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
+    L: FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+{
+    fn compare_indexes(&mut self, context: &Context, row: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
+        (self.indexes)(context, row)
+    }
+
+    fn compare_literal(&mut self, context: &Context, row: LiteralIndexComparison<'_>) -> IndexRelation {
+        (self.literal)(context, row)
+    }
+}
+
 /// Derive ownership only for the authoritative selected contexts. An
 /// unresolved imported target does not make this query manufacture a
 /// specialization or scan arbitrary function bodies of the same shape.
@@ -319,8 +355,16 @@ pub(super) fn derive(
 pub(super) fn derive_with_index_literals(
     prepared: &PreparedScalarProject,
     selected: impl IntoIterator<Item = Context>,
-    mut compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
-    mut compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+    compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
+    compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+) -> OwnershipDerivation {
+    derive_with_runtime_facts(prepared, selected, IndexFacts { indexes: compare_indexes, literal: compare_literal })
+}
+
+pub(super) fn derive_with_runtime_facts(
+    prepared: &PreparedScalarProject,
+    selected: impl IntoIterator<Item = Context>,
+    mut runtime: impl RuntimeFacts,
 ) -> OwnershipDerivation {
     let mut selected = selected.into_iter().collect::<BTreeSet<_>>();
     let mut pending = selected.clone();
@@ -330,6 +374,7 @@ pub(super) fn derive_with_index_literals(
     let mut links = BTreeMap::<Context, BTreeSet<(Context, usize)>>::new();
     let mut sessions = BTreeMap::new();
     let mut resolutions = BTreeMap::<Context, IndexResolutions>::new();
+    let mut impossible = BTreeMap::<Context, BTreeSet<usize>>::new();
     let mut lowered = BTreeMap::new();
     while let Some(context) = pending.pop_first() {
         // Expanding the contextual leaf frontier can revisit this same
@@ -337,14 +382,28 @@ pub(super) fn derive_with_index_literals(
         // context's actual receipt set separate.
         let session = sessions.entry(context.clone()).or_insert_with(|| prepared.semantic_queries());
         let indexes = resolutions.entry(context.clone()).or_default();
-        let local = ownership_flow::lower_origins_with_demand(
+        let mut local = ownership_flow::lower_origins_with_demand(
             session, &context.scope, context.instance.as_ref(),
             projected.get(&context).map(Vec::as_slice).unwrap_or_default(),
             arguments.get(&context).map(Vec::as_slice).unwrap_or_default(),
             indexes,
         );
-        if let Ok(local) = &local {
-            if indexes.refine(local, |query| compare_literal(&context, query)) {
+        if let Ok(local) = &mut local {
+            let excluded = impossible.entry(context.clone()).or_insert_with(|| {
+                local.graph.edges.iter().enumerate().filter_map(|(index, row)| {
+                    let guard = local.edge_guards[index];
+                    if guard == SemanticFlowGuard::Next || local.graph.impossible.contains(&index) {
+                        return None;
+                    }
+                    let edge = SemanticFlowEdge { from: local.point_anchors[row.from.0],
+                        to: local.point_anchors[row.to.0], guard };
+                    (runtime.edge(&context, edge) == EdgeEvidence::Impossible).then_some(index)
+                }).collect()
+            });
+            if !excluded.is_empty() {
+                std::sync::Arc::make_mut(&mut local.graph.impossible).extend(excluded.iter().copied());
+            }
+            if indexes.refine(local, |query| runtime.compare_literal(&context, query)) {
                 pending.insert(context.clone());
             }
             // A lexical construction is part of an already-selected
@@ -412,7 +471,7 @@ pub(super) fn derive_with_index_literals(
                     // Runtime Symbolic must compare the value observed
                     // when each expression completed, not the current
                     // storage denoted by the original index expression.
-                    compare_indexes(&context, IndexComparison { at, left, right })
+                    runtime.compare_indexes(&context, IndexComparison { at, left, right })
                 });
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
