@@ -1,9 +1,9 @@
 //! Typed projection of validated local allocation obligations for the
 //! emitter. No AST inspection, source-span lookup, analyzer fallback,
 //! or authored release replay belongs here.
-use super::ownership_analysis::{self, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
+use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
     OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
-use super::ownership_resources::{PendingRoute, Placement, ScalarPlacement};
+use super::ownership_resources::{FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget};
 use std::collections::{BTreeSet, HashMap};
@@ -57,6 +57,27 @@ pub(super) struct PreviousEmissionPlan<'p> {
 impl PreviousEmissionPlan<'_> {
     pub(super) fn bind(&self, prepared: &PreparedScalarProject, context: &Context)
         -> Result<&[AnchoredRelease], OpenReleaseSchedule>
+    {
+        if std::ptr::eq(self.prepared, prepared) && &self.context == context {
+            Ok(&self.rows)
+        } else {
+            Err(OpenReleaseSchedule::MissingAnchor)
+        }
+    }
+}
+
+/// An allocator-qualified field carries its own resource receipt. A
+/// saved previous field and the installed successor never use the same
+/// receiver even if both were written to the same typed path.
+pub(super) struct QualifiedFieldEmissionPlan<'p> {
+    prepared: &'p PreparedScalarProject,
+    context: Context,
+    rows: Vec<AnchoredFieldRelease>,
+}
+
+impl QualifiedFieldEmissionPlan<'_> {
+    pub(super) fn bind(&self, prepared: &PreparedScalarProject, context: &Context)
+        -> Result<&[AnchoredFieldRelease], OpenReleaseSchedule>
     {
         if std::ptr::eq(self.prepared, prepared) && &self.context == context {
             Ok(&self.rows)
@@ -174,6 +195,31 @@ impl<'p> OwnershipDerivation<'p> {
         let rows = ownership_analysis::discarded_previous_owner_schedule(local, observed,
             Placement { receiver, materialization }, discard)?;
         Ok(PreviousEmissionPlan { prepared: self.prepared, context: context.clone(), rows })
+    }
+
+    pub(super) fn qualified_field_emission_plan(
+        &self,
+        context: &Context,
+        allocation: &LocalStoragePlan,
+    ) -> Result<QualifiedFieldEmissionPlan<'p>, OpenReleaseSchedule> {
+        use OpenReleaseSchedule::MissingAnchor;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context)
+            else { return Err(MissingAnchor); };
+        let (LocalPlacement::Owned(edge), ResourcePort::Field { constructed, .. }) =
+            (allocation.placement, &allocation.receiver) else { return Err(MissingAnchor); };
+        if &edge.from != constructed { return Err(MissingAnchor); }
+        let mut fields = local.resource_ports().fields.iter().enumerate().filter_map(|(index, port)|
+            (port == &allocation.receiver).then_some(index));
+        let qualification = fields.next().ok_or(MissingAnchor)?;
+        if fields.next().is_some() { return Err(MissingAnchor); }
+        let mut edges = local.graph.edges.iter().enumerate().filter_map(|(index, row)|
+            (!local.graph.impossible.contains(&index) && local.point_anchors[row.from.0] == edge.from
+             && local.point_anchors[row.to.0] == edge.to && local.edge_guards[index] == edge.guard).then_some(index));
+        let materialization = edges.next().ok_or(MissingAnchor)?;
+        if edges.next().is_some() { return Err(MissingAnchor); }
+        let rows = ownership_analysis::local_qualified_field_schedule(local, observed,
+            &[FieldPlacement { qualification, materialization }]).pop().ok_or(MissingAnchor)??;
+        Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), rows })
     }
 
     /// Plan only the local automatic route. Formal/result transfers,
