@@ -647,6 +647,16 @@ fn lexical_allocator_version(
             else { return None; };
         storage
     };
+    lexical_allocator_storage_at(facts, selections, topology, storage, at)
+}
+
+fn lexical_allocator_storage_at(
+    facts: &LocalOriginFacts,
+    selections: &AllocatorSelections<'_>,
+    topology: &Topology,
+    storage: &SemanticStorageFact,
+    at: Point,
+) -> Option<AllocatorVersion> {
     let binding = selections.installs.get(storage).copied().flatten()?;
     let site = &facts.bindings[binding];
     if site.success_edge.is_some() || !site.initializes_value {
@@ -707,6 +717,48 @@ fn exact_borrowed_allocator_formal(
         .filter(|row| matches!(&row.source,
             ValueSource::Named(PlaceRoot::Storage(candidate)) if candidate == storage))
         .map(|_| *position)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ActualRegionAllocator {
+    Local(AllocatorVersion),
+    BorrowedFormal(usize),
+    Unresolved,
+}
+
+/// Reuse the caller's prepared selection index and CFG. Actual sampled
+/// arguments, not equal allocator types across functions, identify the
+/// instance that retains a borrowed return's obligation.
+pub(super) struct ActualRegionArguments<'a> {
+    facts: &'a LocalOriginFacts,
+    selections: AllocatorSelections<'a>,
+    topology: Topology,
+    sources: HashMap<usize, &'a ValueSource>,
+}
+
+impl<'a> ActualRegionArguments<'a> {
+    pub(super) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
+        let sources = facts.value_sources.iter().map(|row| (row.occurrence, &row.source)).collect();
+        Self { facts, selections: AllocatorSelections::new(facts, observed),
+            topology: Topology::prepared(&facts.graph), sources }
+    }
+
+    pub(super) fn resolve(&self, operand: SemanticNode) -> ActualRegionAllocator {
+        let SemanticNode::Expression(occurrence) = operand else { return ActualRegionAllocator::Unresolved; };
+        let Some(&at) = self.facts.points.get(&SemanticFlowPoint::Execute(operand))
+            else { return ActualRegionAllocator::Unresolved; };
+        if let Some(storage) = self.selections.exact_checked.get(&at).copied().flatten() {
+            return lexical_allocator_storage_at(self.facts, &self.selections, &self.topology, storage, at)
+                .map_or(ActualRegionAllocator::Unresolved, ActualRegionAllocator::Local);
+        }
+        match self.sources.get(&occurrence) {
+            Some(ValueSource::Named(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(
+                SemanticLocalSlot::Parameter { position }))))
+                if !self.selections.unstable.contains(storage) =>
+                    ActualRegionAllocator::BorrowedFormal(*position),
+            _ => ActualRegionAllocator::Unresolved,
+        }
+    }
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]

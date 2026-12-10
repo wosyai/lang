@@ -44,6 +44,7 @@ pub(super) struct OwnershipDerivation {
     pub(super) reached_descriptors: BTreeMap<DescriptorPort, BTreeSet<Provider>>,
     pub(super) returned_grants: SummaryReturns,
     pub(super) referent_effects: EffectSummaries,
+    pub(super) borrowed_region_calls: BTreeMap<Context, Vec<BoundBorrowedRegionReturn>>,
     pub(super) runtime_evidence: BTreeMap<Context, Vec<RuntimeEvidence>>,
     pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
 }
@@ -424,6 +425,74 @@ fn borrowed_region_returns(
         }
     }
     results
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ReceivingAllocator {
+    Local(ResourcePort),
+    BorrowedFormal(ResourcePort),
+    Unresolved,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BoundBorrowedRegionReturn {
+    pub(super) callee: Context,
+    pub(super) selected: SemanticFlowPoint,
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) receiver: Option<ResourcePort>,
+    pub(super) allocator: ReceivingAllocator,
+    pub(super) member: BorrowedRegionReturn,
+}
+
+fn bind_borrowed_region_calls(
+    bodies: &BTreeMap<Context, BodyDerivation>,
+) -> BTreeMap<Context, Vec<BoundBorrowedRegionReturn>> {
+    use ownership_resources::{ActualRegionAllocator, ActualRegionArguments};
+    let mut result = BTreeMap::new();
+    for (caller, body) in bodies {
+        let BodyDerivation::Observed { local, observed, .. } = body else { continue; };
+        let mut arguments = None;
+        let mut bindings = None;
+        for &index in &observed.reachable_calls {
+            let call = &local.calls[index].invocation;
+            let SemanticInvocationTarget::Instance(id) = &call.call.target else { continue; };
+            let Ok(callee) = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+                (id.template.generic_arity != 0).then_some(id)) else { continue; };
+            let Some(BodyDerivation::Observed { borrowed_region_returns, .. }) = bodies.get(&callee)
+                else { continue; };
+            if borrowed_region_returns.is_empty() { continue; }
+            let resolver = arguments.get_or_insert_with(|| ActualRegionArguments::new(local, observed));
+            let transfers = bindings.get_or_insert_with(|| {
+                let mut map = HashMap::<_, Option<&super::ownership_flow::TransferUse>>::new();
+                for row in &local.transfers {
+                    map.entry((row.producer, row.projection)).and_modify(|old| *old = None).or_insert(Some(row));
+                }
+                map
+            });
+            let ports = local.resource_ports();
+            let allocation_ports = borrowed_region_returns.iter().filter_map(|member| {
+                let ResourcePort::Formal { position } = &member.allocator_formal else { return None; };
+                let &(_, actual) = call.arguments.iter().find(|(argument, _)| argument == position)?;
+                let allocator = match resolver.resolve(actual) {
+                    ActualRegionAllocator::Local(version) => ports.bindings.get(version.binding).cloned()
+                        .map_or(ReceivingAllocator::Unresolved, ReceivingAllocator::Local),
+                    ActualRegionAllocator::BorrowedFormal(position) => ports.formals.get(position).cloned()
+                        .map_or(ReceivingAllocator::Unresolved, ReceivingAllocator::BorrowedFormal),
+                    ActualRegionAllocator::Unresolved => ReceivingAllocator::Unresolved,
+                };
+                let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution else { return None; };
+                let receiver = transfers.get(&(producer, member.output)).copied().flatten().and_then(|row| {
+                    let TransferTarget::Binding(storage) = &row.target else { return None; };
+                    let index = local.bindings.iter().position(|site| site.install == row.commit && &site.storage == storage)?;
+                    ports.bindings.get(index).cloned()
+                });
+                Some(BoundBorrowedRegionReturn { callee: callee.clone(), selected: call.selection,
+                    executed: call.execution, receiver, allocator, member: member.clone() })
+            });
+            result.entry(caller.clone()).or_insert_with(Vec::new).extend(allocation_ports);
+        }
+    }
+    result
 }
 
 /// An actual, reached invocation boundary as represented by Prepare.
@@ -1222,9 +1291,10 @@ pub(super) fn derive_with_runtime_facts(
     let returned_grants = ownership_summaries::summarize_calls(&available, PortLens::Grant);
     let reached_descriptors = ownership_descriptor_summary::reached_providers(&available);
     let referent_effects = ownership_effects::summarize(&available, &returned_grants, &reached_descriptors);
+    let borrowed_region_calls = bind_borrowed_region_calls(&bodies);
     let runtime_evidence = runtime.bodies.into_iter().map(|(context, body)| (context, body.rows)).collect();
     OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected,
-        reached_descriptors, returned_grants, referent_effects, runtime_evidence }
+        reached_descriptors, returned_grants, referent_effects, borrowed_region_calls, runtime_evidence }
 }
 
 /// These demands identify the evaluated actual argument and the callee's
