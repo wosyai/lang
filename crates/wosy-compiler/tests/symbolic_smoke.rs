@@ -3946,3 +3946,46 @@ fn typed_integer_negation_preserves_the_range_proof_without_selecting_overflow_p
     assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn reflected_rounded_unsigned_float_keeps_wide_source_and_negative_zero() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "negated-wide-image.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f64(u128) reflect_wide = fn(input) { -core.uint_to_float<f64>(input) };
+        bool(u128) verify = fn(input) {
+            f64 opposite = reflect_wide(input);
+            bool cut = (opposite < 0.0) == (input != 0);
+            bool zero_bits = if (input == 0) {
+                core.bitcast<u64>(opposite) == 9223372036854775808
+            } else { true };
+            cut && zero_bits
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("canonical source {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(check) = eval.partition_symbolic_callable(&root("verify"))
+        else { panic!("whole U128 source domain"); };
+    assert!(check.pending.is_empty(), "{:?}", check.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!check.returns.is_empty() && check.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("reflect_wide"))
+        else { panic!("original unsigned relation is retained after sign reflection"); };
+    assert!(projected.pending.is_empty());
+    let values = projected.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &values).unwrap();
+    let negative_zero = num_bigint::BigInt::from(0x7fff_ffff_ffff_ffff_u64);
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions { intervals, strides, .. }
+        if intervals.iter().all(|range| range.high <= negative_zero)
+        && intervals.iter().any(|range| range.high == negative_zero)
+        && strides.iter().all(|range| range.high < num_bigint::BigInt::ZERO)));
+}

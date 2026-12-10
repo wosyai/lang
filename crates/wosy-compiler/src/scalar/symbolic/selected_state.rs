@@ -347,7 +347,22 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
         } else if let Value::RoundedIntegerFloat(image) = value {
             if image.order() != order { return None; }
             let (ranked, integral) = project_dense_rounded_image(image, path)?;
-            strides.extend(integral);
+            if let Some(mut integral) = integral {
+                if image.negative_zero() && integral.low <= BigInt::ZERO && integral.high >= BigInt::ZERO {
+                    let zero = BigInt::from(order.negative_zero_rank()?);
+                    intervals.push(IntegerInterval { low: zero.clone(), high: zero });
+                    if integral.low < BigInt::ZERO {
+                        strides.insert(IntegerProgression { low: integral.low.clone(), high: (-1).into(),
+                            step: integral.step.clone() });
+                    }
+                    if integral.high > BigInt::ZERO {
+                        integral.low = 1.into();
+                        strides.insert(integral);
+                    }
+                } else {
+                    strides.insert(integral);
+                }
+            }
             if image.lattice() == order {
                 intervals.extend(ranked);
             } else {

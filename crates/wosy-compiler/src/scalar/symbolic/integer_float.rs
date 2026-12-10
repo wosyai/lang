@@ -69,6 +69,7 @@ pub struct RoundedIntegerFloat {
     order: FiniteOrder,
     rounding: IntegerRounding,
     integer: Arc<Value>,
+    negative_zero: bool,
 }
 
 /// After any F32 rounding, widening to F64 and truncating back cannot
@@ -81,7 +82,7 @@ impl RoundedIntegerFloat {
     pub(super) fn new(order: FiniteOrder, path: &PathCondition, integer: &Value) -> Option<Self> {
         let rounding = match order { FiniteOrder::F32 => IntegerRounding::F32,
             FiniteOrder::F64 => IntegerRounding::F64, FiniteOrder::Char => return None };
-        let image = Self { order, rounding, integer: Arc::new(integer.clone()) };
+        let image = Self { order, rounding, integer: Arc::new(integer.clone()), negative_zero: false };
         image.finite_on(path).then_some(image)
     }
 
@@ -102,11 +103,27 @@ impl RoundedIntegerFloat {
         let rounding = if self.rounding == IntegerRounding::F64 && order == FiniteOrder::F32 {
             IntegerRounding::F64ThenF32
         } else { self.rounding };
-        let image = Self { order, rounding, integer: Arc::clone(&self.integer) };
+        let image = Self { order, rounding, integer: Arc::clone(&self.integer), negative_zero: self.negative_zero };
+        image.finite_on(path).then_some(image)
+    }
+
+    pub(super) fn negative_zero(&self) -> bool { self.negative_zero }
+
+    pub(super) fn reflected(&self, path: &PathCondition) -> Option<Self> {
+        let integer = super::pure::reflected_integer_relation(path, self.integer())?;
+        let image = Self { order: self.order, rounding: self.rounding, integer: Arc::new(integer),
+            negative_zero: !self.negative_zero };
         image.finite_on(path).then_some(image)
     }
 
     pub(super) fn at_lattice(&self, integer: &BigInt) -> Option<Value> {
+        if self.negative_zero && integer == &BigInt::ZERO {
+            return match self.lattice() {
+                FiniteOrder::F32 => Some(Value::Float32((-0.0_f32).to_bits())),
+                FiniteOrder::F64 => Some(Value::Float64((-0.0_f64).to_bits())),
+                FiniteOrder::Char => None,
+            };
+        }
         match self.rounding {
             IntegerRounding::F32 => float_from_integer(FiniteOrder::F32, integer),
             IntegerRounding::F64 => float_from_integer(FiniteOrder::F64, integer),
@@ -189,26 +206,21 @@ fn integer_rounding_error(magnitude: &num_bigint::BigUint, precision: u64) -> Bi
 }
 
 pub(super) fn float_from_integer(order: FiniteOrder, integer: &BigInt) -> Option<Value> {
-    // A positive signed input and the same unsigned magnitude have the
-    // same IEEE nearest-even conversion; negative input stays signed.
-    if integer < &BigInt::ZERO {
-        let n = i128::try_from(integer).ok()?;
-        return match order {
-            FiniteOrder::F32 => {
-                let converted = n as f32;
-                converted.is_finite().then(|| Value::Float32(converted.to_bits()))
-            },
-            FiniteOrder::F64 => Some(Value::Float64((n as f64).to_bits())),
-            FiniteOrder::Char => None,
-        };
-    }
-    let n = u128::try_from(integer).ok()?;
+    // This is a mathematical observation coordinate, not a new
+    // machine integer. Mirroring an unsigned source can exceed the
+    // signed range, but nearest-even conversion is odd in magnitude.
+    let negative = integer < &BigInt::ZERO;
+    let magnitude = u128::try_from(integer.magnitude()).ok()?;
     match order {
         FiniteOrder::F32 => {
-                let converted = n as f32;
-                converted.is_finite().then(|| Value::Float32(converted.to_bits()))
-            },
-        FiniteOrder::F64 => Some(Value::Float64((n as f64).to_bits())),
+            let value = magnitude as f32;
+            let converted = if negative { -value } else { value };
+            converted.is_finite().then(|| Value::Float32(converted.to_bits()))
+        }
+        FiniteOrder::F64 => {
+            let value = magnitude as f64;
+            Some(Value::Float64((if negative { -value } else { value }).to_bits()))
+        }
         FiniteOrder::Char => None,
     }
 }
@@ -319,6 +331,10 @@ pub(super) fn compare_rounded_integer(
             if super::pure::integer_comparison(path, &a.integer, &b.integer, Relation::Eq)
                 .is_some_and(|equal| path.fact(&equal) == super::ConditionFact::AlwaysTrue)
             {
+                if representation && a.negative_zero != b.negative_zero {
+                    return super::pure::integer_comparison(path, a.integer(),
+                        &Value::Integer(Term::constant(0)), Relation::Ne);
+                }
                 return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
             }
             // Errors bound the widest possible shared rounding cell.
@@ -363,7 +379,7 @@ pub(super) fn compare_rounded_integer(
         (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(bits),
         _ => return None,
     };
-    if representation && number == 0.0 && number.is_sign_negative() {
+    if representation && number == 0.0 && number.is_sign_negative() != image.negative_zero {
         return Some(Condition::Constant(false));
     }
     let cmp = |strict, relation| {

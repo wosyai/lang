@@ -530,6 +530,15 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
     }
 }
 
+/// Reflect a mathematical observation coordinate, not a Wosy machine
+/// integer. The consuming float conversion still checks its own domain.
+pub(super) fn reflected_integer_relation(path: &PathCondition, value: &Value) -> Option<Value> {
+    Some(match value {
+        Value::ScaledInteger(scaled) => scaled_value(path, &scaled.negated()),
+        _ => difference_value(path, &as_difference(value)?.negate()),
+    })
+}
+
 /// Bounds on lhs-rhs in mathematical integers, not a typed subtraction.
 pub(super) fn integer_separation(path: &PathCondition, left: &Value, right: &Value)
     -> Option<super::IntegerBounds>
