@@ -419,7 +419,7 @@ impl<P: CompilerProducers> Session<P> {
                             DraftProgress::Next { draft, reached } => {
                                 let mut next = BTreeSet::new();
                                 for row in &reached.invocations {
-                                    next.insert((row.authored.invocation_identity()?, row.inputs.specialize));
+                                    next.insert((row.authored.node().id()?.wire(), row.inputs.specialize));
                                 }
                                 if draft.snapshot != draft_id || draft.occurrence_context != occurrence
                                     || !settled.is_subset(&next) || settled.len() == next.len()
