@@ -444,6 +444,15 @@ fn absent_layout(structure: &ScalarStruct, target: ScalarTargetLayout) -> Scalar
     }
 }
 
+/// A base type's size is its array stride on the supported ABIs. The
+/// primitive and descriptor widths are aligned, aggregate/tagged layout
+/// explicitly pads its end, and an array multiplies an already aligned
+/// element stride. A caller-supplied, unvalidated target description is
+/// not authority for the generic version of this property.
+pub(super) fn typed_stride_is_alignment_multiple(target: ScalarTargetLayout) -> bool {
+    target == ScalarTargetLayout::NATIVE64 || target == ScalarTargetLayout::WASM32
+}
+
 fn compute_struct_layout(
     structure: &ScalarStruct,
     results: &BTreeMap<ScalarStructId, ScalarAggregateLayout>,

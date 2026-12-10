@@ -333,6 +333,15 @@ impl PureOp {
             }
             (DivTrunc(ty) | Remainder(ty), [left, right]) => {
                 let remainder = matches!(self, Remainder(_));
+                if remainder && ty.low() == &BigInt::ZERO && ty.high() == &BigInt::from(u64::MAX) {
+                    if matches!((left, right), (Value::DependentLayout(size), Value::DependentLayout(alignment))
+                        if size.is_stride_of(alignment))
+                    {
+                        // This is a typed layout fact, not a selected
+                        // numeric size or a proof about different types.
+                        return one(Value::Integer(Term::constant(0)));
+                    }
+                }
                 let compare = |left: &Value, right: &Value, relation| {
                     Some(path.fact(&integer_comparison(path, left, right, relation)?))
                 };

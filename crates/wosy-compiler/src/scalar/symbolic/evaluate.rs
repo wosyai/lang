@@ -658,9 +658,19 @@ pub struct DependentLayout {
 }
 
 impl DependentLayout {
+    fn same_type_and_target(&self, other: &Self) -> bool {
+        self.scope == other.scope && self.target == other.target && self.parameter == other.parameter
+    }
+
     pub(super) fn shares_observation(&self, other: &Self) -> bool {
-        self.scope == other.scope && self.target == other.target
-            && self.parameter == other.parameter && self.operation == other.operation
+        self.same_type_and_target(other) && self.operation == other.operation
+    }
+
+    pub(super) fn is_stride_of(&self, alignment: &Self) -> bool {
+        self.same_type_and_target(alignment)
+            && self.operation == CoreOperationId::SizeOf && alignment.operation == CoreOperationId::AlignOf
+            && self.wrapping_offset == 0 && alignment.wrapping_offset == 0
+            && super::super::layout::typed_stride_is_alignment_multiple(self.target)
     }
 
     pub(super) fn wrapping_add(&self, delta: u64, subtract: bool) -> Self {

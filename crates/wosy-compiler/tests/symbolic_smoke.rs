@@ -3312,6 +3312,39 @@ fn a_prepared_open_layout_leaf_does_not_fabricate_elsewhere_reachability() {
 }
 
 #[test]
+fn parametric_stride_is_aligned_only_for_its_own_type_and_target() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "layout-stride-facts.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        bool(T) related = fn(_) {
+            core.rem<u64>(core.size_of<T>(), core.align_of<T>()) == 0
+        };
+        generic T, U;
+        bool(T, U) unrelated = fn(_, _) {
+            core.rem<u64>(core.size_of<T>(), core.align_of<U>()) == 0
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        for (name, known) in [("related", true), ("unrelated", false)] {
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+                module: (&source).into(), name: name.into(),
+            }).result else { panic!("typed {name}"); };
+            let mut execution = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+                else { panic!("actual parametric region"); };
+            assert_eq!(run.pending.is_empty(), known, "{name}");
+            assert_eq!(matches!(run.returns.as_slice(), [row] if matches!(&row.outputs[..], [Value::Bool(test)]
+                    if row.path.fact(test) == ConditionFact::AlwaysTrue)), known, "{name}");
+        }
+    }
+}
+
+#[test]
 fn parametric_caller_and_callee_observe_the_same_layout_without_guessing_its_size() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-layout-origin.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
