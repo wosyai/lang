@@ -1638,11 +1638,17 @@ fn emit_project_llvm_inner<'a>(
                 #[cfg(not(test))]
                 let ty = ordinary()?;
                 #[cfg(test)]
-                let ty = match projected_definition.filter(|selected| selected.definition == (module_ordinal, item_ordinal)) {
-                    Some(selected) => authored_function_type_with_owner_slots(&context, &function.signature,
-                        target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?,
-                    None => ordinary()?,
-                };
+                let ty = if let Some(selected) = projected_definition.filter(|selected| selected.definition == (module_ordinal, item_ordinal)) {
+                    authored_function_type_with_owner_slots(&context, &function.signature,
+                        target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
+                } else if let Some(lanes) = projected_definition.filter(|selected|
+                    selected.ordinary_caller.as_ref().is_some_and(|(r, _)| *r ==
+                        owner_receipt::ProjectedCallerDefinition::Callable(module_ordinal, item_ordinal)))
+                    .and_then(owner_receipt::ProjectedProducerDefinition::relay_lanes)
+                {
+                    authored_function_type_with_owner_slots(&context, &function.signature,
+                        target_layout, &layouts, None, lanes.into_iter().map(|lane| lane.1))?
+                } else { ordinary()? };
                 let value = module.add_function(&name, ty,
                     aggregate_transfer::linkage(aggregates.body(module_ordinal, item_ordinal, None)));
                 for (index, parameter) in function.parameters.iter().enumerate() {
@@ -4022,6 +4028,8 @@ fn emit_project_function<'ctx, 'module>(
 ) -> Result<(), String> {
     #[cfg(test)]
     let (projected_definition, projected_caller_case) = projected;
+    #[cfg(test)]
+    let relay_lanes = projected_caller_case.and_then(owner_receipt::ProjectedProducerDefinition::relay_lanes);
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
     } else {
@@ -4042,6 +4050,8 @@ fn emit_project_function<'ctx, 'module>(
         let physical = definition.lanes.iter().filter_map(|&(lane, shape)|
             (shape == crate::scalar::OwnerResultSlot::Projected).then_some(lane)).collect();
         (physical, ownership::ReturnBranches::new())
+    } else if relay_lanes.is_some() {
+        (BTreeSet::new(), ownership::ReturnBranches::new())
     } else {
         ordinary_returns()?
     };
@@ -4158,11 +4168,11 @@ fn emit_project_function<'ctx, 'module>(
         #[cfg(not(test))]
         whole()?;
         #[cfg(test)]
-        if let Some(definition) = projected_definition {
+        if let Some(lanes) = projected_definition.map(|row| row.lanes.as_slice()).or(relay_lanes.as_deref()) {
             if value_entry.is_some() || lexical_frame.is_some() {
                 return Err("this projected producer needs the corresponding private entry ABI".into());
             }
-            owner_receipt::bind_owner_outputs(value, parameters.len(), definition.lanes.iter().copied(),
+            owner_receipt::bind_owner_outputs(value, parameters.len(), lanes.iter().copied(),
                 &mut state.return_owner_slots)?;
         } else {
             whole()?;
@@ -4220,7 +4230,11 @@ fn emit_project_function<'ctx, 'module>(
                 );
             }
     }
-    let single_output = if state.capture_lifetimes.is_none() && function.body.items.len() == 1 {
+    #[cfg(test)]
+    let relays = state.projected_caller.as_ref().is_some_and(owner_receipt::ProjectedCaller::relays);
+    #[cfg(not(test))]
+    let relays = false;
+    let single_output = if state.capture_lifetimes.is_none() && function.body.items.len() == 1 && !relays {
         function.body.final_expressions().next()
     } else {
         None
@@ -4962,9 +4976,10 @@ fn emit_project_block_at<'ctx, 'module>(
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
     #[cfg(test)]
-    if let Some(caller) = state.projected_caller.as_mut() {
+    if let Some(mut caller) = state.projected_caller.take() {
         let nodes = state.body_call_nodes.ok_or("projected caller lost its prepared scope nodes")?;
-        caller.finish_scope(context, state.builder, nodes, block)?;
+        caller.finish_scope(context, state, nodes, block)?;
+        state.projected_caller = Some(caller);
     }
     ownership::release_scope_named_objects(context, state, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {

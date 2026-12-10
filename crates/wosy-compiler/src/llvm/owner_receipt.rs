@@ -648,12 +648,13 @@ pub(super) enum ProjectedCallerDefinition {
 pub(super) enum ProjectedCallUse<'p> {
     Discard(crate::scalar::ProjectedDiscardEdge<'p>),
     Retain(crate::scalar::ProjectedRetainedReceivers<'p>),
+    Relay(crate::scalar::ProjectedRelaySite<'p>),
 }
 
 #[cfg(test)]
 impl ProjectedCallUse<'_> {
     fn caller(&self) -> &crate::SemanticExecutionAddress {
-        match self { Self::Discard(row) => row.caller(), Self::Retain(row) => row.caller() }
+        match self { Self::Discard(row) => row.caller(), Self::Retain(row) => row.caller(), Self::Relay(row) => row.caller() }
     }
 
     fn ordinary_event(
@@ -662,6 +663,7 @@ impl ProjectedCallUse<'_> {
         match self {
             Self::Discard(row) => row.ordinary_binding(prepared, producer).map(|(executed, edge)| (executed, edge.from)),
             Self::Retain(row) => row.ordinary_binding(prepared, producer).map(|(executed, install, _)| (executed, install)),
+            Self::Relay(row) => row.ordinary_return(prepared, producer),
         }
     }
 }
@@ -714,6 +716,11 @@ impl<'p> ProjectedProducerDefinition<'p> {
         Ok(())
     }
 
+    pub(super) fn relay_lanes(&self) -> Option<Vec<(usize, crate::scalar::OwnerResultSlot)>> {
+        let (_, ProjectedCallUse::Relay(relay)) = self.ordinary_caller.as_ref()? else { return None; };
+        Some(relay.output_layout())
+    }
+
     pub(super) fn bind_body<'ctx>(
         &self, nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
     ) -> Result<ProjectedProducer<'ctx, 'p>, String> {
@@ -762,6 +769,12 @@ impl<'p> ProjectedProducerDefinition<'p> {
 
 #[cfg(test)]
 impl<'ctx> ProjectedCaller<'ctx, '_> {
+    pub(super) fn relays_output(&self, output: usize) -> bool {
+        matches!(self.authorization, ProjectedCallUse::Relay(relay) if relay.publishes(output))
+    }
+
+    pub(super) fn relays(&self) -> bool { matches!(self.authorization, ProjectedCallUse::Relay(_)) }
+
     pub(super) fn startup_call_site(
         &self, nodes: &InitializerCallNodes<'_>, expression: &ScalarExpression,
     ) -> Option<crate::SemanticFlowPoint> {
@@ -814,6 +827,7 @@ impl<'ctx> ProjectedCaller<'ctx, '_> {
                 self.parked = Some(move_projected_call_into_binding(context, state, &mut self.staged,
                     self.prepared, authorization.caller(), None, self.executed, nodes, binding, authorization)?);
             }
+            ProjectedCallUse::Relay(_) => return Err("returned owner is not a local receiver".into()),
         }
         if !self.staged.is_empty() {
             return Err("projected caller has unmatched physical transport".into());
@@ -822,16 +836,30 @@ impl<'ctx> ProjectedCaller<'ctx, '_> {
     }
 
     pub(super) fn finish_scope(
-        &mut self, context: &'ctx Context, builder: &Builder<'ctx>,
+        &mut self, context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
         nodes: &CallableBodyCallNodes<'_>, block: &ScalarBlock,
     ) -> Result<(), String> {
-        let ProjectedCallUse::Retain(authorization) = self.authorization else { return Ok(()); };
-        let (_, _, leave) = authorization.ordinary_binding(self.prepared, self.producer)
-            .ok_or("missing exact cleanup edge")?;
-        if nodes.semantic_scope_exit(block) != Some(leave) { return Ok(()); }
-        let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
-        parked.retire_at_normal_scope_exit(context, builder, self.prepared, authorization.caller(),
-            None, self.executed, nodes, block, authorization)
+        let Some(leave) = nodes.semantic_scope_exit(block) else { return Ok(()); };
+        match self.authorization {
+            ProjectedCallUse::Discard(_) => Ok(()),
+            ProjectedCallUse::Retain(authorization) => {
+                let (_, _, expected) = authorization.ordinary_binding(self.prepared, self.producer)
+                    .ok_or("missing exact cleanup edge")?;
+                if leave != expected { return Ok(()); }
+                let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
+                parked.retire_at_normal_scope_exit(context, state.builder, self.prepared, authorization.caller(),
+                    None, self.executed, nodes, block, authorization)
+            }
+            ProjectedCallUse::Relay(relay) => {
+                if leave != self.install { return Ok(()); }
+                relay_projected_call_at_return(context, state, &mut self.staged, self.prepared,
+                    relay.caller(), None, self.executed, nodes, block, relay)?;
+                if !self.staged.is_empty() {
+                    return Err("forwarded projected call has unmatched ownership transport".into());
+                }
+                Ok(())
+            }
+        }
     }
 }
 

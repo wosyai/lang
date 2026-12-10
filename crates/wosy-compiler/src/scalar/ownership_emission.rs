@@ -576,6 +576,20 @@ pub(crate) struct ProjectedRelaySite<'p> {
 }
 
 impl ProjectedRelaySite<'_> {
+    pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
+
+    pub(crate) fn ordinary_return(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+    ) -> Option<(SemanticFlowPoint, SemanticFlowPoint)> {
+        (std::ptr::eq(self.prepared, prepared) && &self.relay.callee.scope == producer
+            && self.caller.instance.is_none() && self.relay.callee.instance.is_none())
+            .then_some((self.relay.executed, self.relay.exit))
+    }
+
+    pub(crate) fn publishes(&self, output: usize) -> bool {
+        self.relay.lanes.iter().any(|&(_, lane)| lane == output)
+    }
+
     pub(crate) fn bind(
         &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
         instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint, leave: SemanticFlowPoint,

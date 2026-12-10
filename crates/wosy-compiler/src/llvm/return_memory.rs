@@ -28,6 +28,10 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
     source_output: usize,
     destination: usize,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if state.projected_caller.as_ref().is_some_and(|caller| caller.relays_output(destination)) {
+        return Ok(());
+    }
     if !state.return_owner_slots.contains_key(&destination) {
         return Ok(());
     }
