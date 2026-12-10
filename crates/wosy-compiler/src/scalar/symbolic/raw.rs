@@ -574,12 +574,13 @@ pub(super) fn transfer(
     })
 }
 
-/// Both currently lowered default pointer address spaces also use this
-/// width for GEP indices. Do not guess a layout for a different backend.
+/// The supported default pointer geometries use one width for their
+/// address and GEP index. Byte order affects memory overlays, not this
+/// width; a prepared big-endian view may use the same pointer geometry.
 pub(super) fn standard_address_width(target: ScalarTargetLayout) -> Option<u32> {
-    match target {
-        ScalarTargetLayout::WASM32 => Some(32),
-        ScalarTargetLayout::NATIVE64 => Some(64),
+    match (target.pointer_size, target.pointer_alignment) {
+        (4, 4) => Some(32),
+        (8, 8) => Some(64),
         _ => None,
     }
 }
