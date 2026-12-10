@@ -1002,6 +1002,7 @@ impl InvocationEmission<'_, ProjectedInvocationResult<ReturnedReferenceBoundary>
 /// Snapshot-local result layout by actual producer, and separate use
 /// proofs per selected caller. The same layout never depends on whether
 /// some particular caller kept, discarded, or relayed a result lane.
+#[derive(Default)]
 pub(super) struct ProjectedTransportInventory<'p> {
     pub(super) producers: BTreeMap<Context, Result<OwnerResultAbi<'p>, OpenReleaseSchedule>>,
     pub(super) invocations: HashMap<(Context, SemanticFlowPoint, usize), Result<ProjectedInvocationUse<'p>, OpenArgumentHandoff>>,
@@ -1013,6 +1014,7 @@ pub(super) struct ProjectedTransportInventory<'p> {
 pub(crate) struct PreparedProjectedTransport<'p> {
     prepared: &'p PreparedScalarProject,
     inventory: ProjectedTransportInventory<'p>,
+    open_bodies: Vec<(Context, super::ownership_flow::LoweringError)>,
     inventory_reads: super::SemanticReads,
     selection_reads: super::SemanticReads,
     body_reads: BTreeMap<Context, super::SemanticReads>,
@@ -1048,16 +1050,20 @@ impl<'p> PreparedProjectedTransport<'p> {
     ) -> Result<Self, String> {
         let plan = ownership_analysis::derive_for_emission(prepared, roots, runtime)
             .map_err(|why| format!("ownership selection: {why:?}"))?;
-        if plan.from_roots.analysis.open_bodies().next().is_some() {
-            return Err("prepared ownership body remains open".into());
-        }
-        let inventory = plan.from_roots.analysis.projected_transport_inventory();
+        // Keep the reads authenticating a pending body as well as a
+        // closed one. Reuse may later notice that the precise unavailable
+        // fact changed; emitting a transport from this result is forbidden.
+        let open_bodies = plan.from_roots.analysis.open_bodies()
+            .map(|(context, cause, _)| (context.clone(), cause)).collect::<Vec<_>>();
+        let inventory = if open_bodies.is_empty() {
+            plan.from_roots.analysis.projected_transport_inventory()
+        } else { ProjectedTransportInventory::default() };
         let body_reads = plan.from_roots.analysis.bodies.into_iter().map(|(context, row)|
             (context, match row {
                 BodyDerivation::Observed { reads, .. } | BodyDerivation::Open { reads, .. } => reads,
             })).collect();
         Ok(Self {
-            prepared, inventory, inventory_reads: plan.inventory_reads,
+            prepared, inventory, open_bodies, inventory_reads: plan.inventory_reads,
             selection_reads: plan.from_roots.selection_reads, body_reads,
             observations: plan.from_roots.analysis.runtime_evidence,
         })
@@ -1082,6 +1088,9 @@ impl<'p> PreparedProjectedTransport<'p> {
 
     pub(crate) fn rows(&self) -> Result<Vec<PreparedTransportProducer<'_>>, String> {
         use super::{SemanticExecutionAddress as Scope, SemanticLexicalRoot};
+        if let Some((context, cause)) = self.open_bodies.first() {
+            return Err(format!("prepared ownership body remains open: {:?}: {cause:?}", context.scope));
+        }
         if !self.inventory.opaque_providers.is_empty() {
             return Err("an ownership-bearing invocation has no exact producer".into());
         }
@@ -1289,6 +1298,7 @@ pub(super) struct QualifiedElementEmissionPlan<'p> {
     pub(super) allocator: AllocatorReceipt,
     pub(super) publication: ownership_analysis::AnchoredFieldPublication,
     array_type: SemanticType,
+    needs_extent: bool,
     output: usize,
     pub(super) reads: super::SemanticReads,
 }
@@ -1677,6 +1687,113 @@ fn add_producer_family(
     Ok(())
 }
 
+fn element_has_inline_array_owner(
+    session: &mut super::SemanticQuerySession<'_>, ty: &SemanticType,
+    known: &mut HashMap<super::SemanticNominalId, Option<bool>>,
+) -> Result<bool, OpenReleaseSchedule> {
+    use super::{SemanticDefinition, SemanticFact, SemanticNominalId, SemanticNominalKind, SemanticQuery};
+    use OpenReleaseSchedule::{MissingAnchor, Route};
+    let (module, name, kind) = match ty {
+        SemanticType::RuntimeArray { .. } => return Ok(true),
+        SemanticType::Array { element, length } => {
+            return if *length == 0 { Ok(false) } else { element_has_inline_array_owner(session, element, known) };
+        }
+        SemanticType::Struct { module, name } => (module, name, SemanticNominalKind::Struct),
+        SemanticType::Enum { module, name } => (module, name, SemanticNominalKind::Enum),
+        SemanticType::TypeParameter(_) => return Err(Route(PendingRoute::UnresolvedTransport)),
+        // No walk behind references, raw pointers or callable descriptors.
+        _ => return Ok(false),
+    };
+    let id = SemanticNominalId { module: module.clone(), name: name.clone(), kind };
+    if let Some(answer) = known.get(&id) { return answer.ok_or(MissingAnchor); }
+    known.insert(id.clone(), None);
+    let SemanticFact::Definition(definition) = super::ownership_prepare::read(session, SemanticQuery::NominalDefinition(id.clone()))
+        .map_err(|_| MissingAnchor)? else { return Err(MissingAnchor); };
+    fn any_inline<'a>(
+        session: &mut super::SemanticQuerySession<'_>,
+        known: &mut HashMap<super::SemanticNominalId, Option<bool>>,
+        fields: impl IntoIterator<Item = &'a SemanticType>,
+    ) -> Result<bool, OpenReleaseSchedule> {
+        for field in fields {
+            if element_has_inline_array_owner(session, field, known)? { return Ok(true); }
+        }
+        Ok(false)
+    }
+    let owned = match &definition {
+        SemanticDefinition::Struct { fields, .. } => any_inline(session, known, fields.iter().map(|row| &row.ty))?,
+        SemanticDefinition::Enum { variants, .. } => any_inline(session, known, variants.iter().flat_map(|row| &row.payload))?,
+    };
+    known.insert(id, Some(owned));
+    Ok(owned)
+}
+
+fn append_qualified_publication<'p>(
+    field: QualifiedElementEmissionPlan<'p>, shape: OwnerResultSlot,
+    outputs: &mut BTreeMap<usize, std::sync::Arc<ownership_analysis::PlannedOwnerHandoff>>,
+    fields: &mut BTreeMap<usize, (QualifiedElementEmissionPlan<'p>, OwnerResultSlot)>,
+) -> Result<(), OpenReleaseSchedule> {
+    let output = field.output;
+    if outputs.contains_key(&output) || fields.contains_key(&output) {
+        return Err(OpenReleaseSchedule::NoBranchPartition);
+    }
+    let publication = &field.publication;
+    if fields.values().any(|(prior, _)| prior.publication.descriptor == publication.descriptor) {
+        // An alias of an already transported descriptor is not a
+        // second independent backing. It needs one shared group.
+        return Err(OpenReleaseSchedule::NoBranchPartition);
+    }
+    let plan = ownership_analysis::PlannedOwnerHandoff {
+        owns_on_all_normal_returns: true, local_releases: Vec::new(),
+        returned_owner: publication.handoffs.clone(),
+        returned_addresses: vec![publication.address.clone()],
+        returned_alias_outputs: vec![output],
+        original_backing: Some(ownership_analysis::OriginalBacking {
+            resource: publication.field.clone(), acquired: field.allocator.acquired, ty: field.array_type.clone(),
+        }),
+        returned_allocator: Some(ownership_analysis::TransportedAllocator {
+            owner: publication.allocator.clone(), captured_callback: field.allocator.clone(),
+        }),
+    };
+    outputs.insert(output, std::sync::Arc::new(plan));
+    fields.insert(output, (field, shape));
+    Ok(())
+}
+
+fn direct_qualified_element_placement(
+    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations,
+    output: usize,
+) -> Result<Option<LocalStoragePlan>, OpenReleaseSchedule> {
+    use super::ownership_subplaces::{place_path, FieldDestination, Segment};
+    if local.qualified_fields.is_empty() { return Ok(None); }
+    let Some(loans) = observed.call_ports.outputs.get(&output) else { return Ok(None); };
+    let mut selected = None;
+    for loan in loans {
+        let Some(path) = local.sites.get(loan.0).filter(|site| site.loan == *loan)
+            .and_then(|site| place_path(&site.place)) else { continue; };
+        let Some(root) = path.storage_root() else { continue; };
+        for qualifier in &local.qualified_field_routes {
+            for destination in &qualifier.destinations {
+                let FieldDestination::Installed(descriptor) = &destination.destination else { continue; };
+                if descriptor.storage_root() == Some(root)
+                    && matches!(path.suffix().strip_prefix(descriptor.suffix()), Some([Segment::Index(_)]))
+                {
+                    // A conditional or merged descriptor is not the
+                    // same as the unique backed field handled here.
+                    if loans.len() != 1 || qualifier.open || selected.replace(qualifier.qualification).is_some() {
+                        return Err(OpenReleaseSchedule::NoBranchPartition);
+                    }
+                }
+            }
+        }
+    }
+    let Some(index) = selected else { return Ok(None); };
+    let site = local.qualified_fields.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let receiver = local.resource_ports().fields.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+    let [edge] = local.topology().outgoing(site.at) else { return Err(OpenReleaseSchedule::NoBranchPartition); };
+    Ok(Some(LocalStoragePlan { receiver,
+        placement: LocalPlacement::Owned(ownership_analysis::edge_anchor(local, *edge)?) }))
+}
+
 impl<'p> OwnershipDerivation<'p> {
     /// Resolve a materialization from the actual local storage root of
     /// all reaching returned loans. This is a placement candidate, not
@@ -1701,26 +1818,7 @@ impl<'p> OwnershipDerivation<'p> {
                 || fields.contains_key(&output)
             { return Err(OpenReleaseSchedule::MissingAnchor); }
             let field = self.qualified_element_emission_plan(callee, placement, output)?;
-            let publication = &field.publication;
-            if fields.values().any(|(prior, _)| prior.publication.descriptor == publication.descriptor) {
-                // An alias of an already transported descriptor is not a
-                // second independent backing. It needs one shared group.
-                return Err(OpenReleaseSchedule::NoBranchPartition);
-            }
-            let plan = ownership_analysis::PlannedOwnerHandoff {
-                owns_on_all_normal_returns: true, local_releases: Vec::new(),
-                returned_owner: publication.handoffs.clone(),
-                returned_addresses: vec![publication.address.clone()],
-                returned_alias_outputs: vec![output],
-                original_backing: Some(ownership_analysis::OriginalBacking {
-                    resource: publication.field.clone(), acquired: field.allocator.acquired, ty: field.array_type.clone(),
-                }),
-                returned_allocator: Some(ownership_analysis::TransportedAllocator {
-                    owner: publication.allocator.clone(), captured_callback: field.allocator.clone(),
-                }),
-            };
-            outputs.insert(output, std::sync::Arc::new(plan));
-            fields.insert(output, (field, shape));
+            append_qualified_publication(field, shape, &mut outputs, &mut fields)?;
         }
         if fields.is_empty() { return Err(OpenReleaseSchedule::MissingAnchor); }
         Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, fields })
@@ -1742,6 +1840,7 @@ impl<'p> OwnershipDerivation<'p> {
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let requested = requested.into_iter().collect::<BTreeSet<_>>();
         let mut outputs = BTreeMap::new();
+        let mut fields = BTreeMap::new();
         let mut formal_solver = None;
         use super::ownership_flow::IncomingSource;
         let formals = local.incoming_loans.iter().filter_map(|input| {
@@ -1757,10 +1856,16 @@ impl<'p> OwnershipDerivation<'p> {
                 }
                 continue;
             }
+            if let Some(placement) = direct_qualified_element_placement(local, observed, output)? {
+                let field = self.qualified_element_emission_plan(callee, &placement, output)?;
+                let shape = if field.needs_extent { OwnerResultSlot::ProjectedArray } else { OwnerResultSlot::Projected };
+                append_qualified_publication(field, shape, &mut outputs, &mut fields)?;
+                continue;
+            }
             let placement = direct_local_return_placement(local, observed, output)?;
             add_producer_family(local, observed, placement, output, &mut outputs)?;
         }
-        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, fields: BTreeMap::new() })
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, fields })
     }
 
     pub(super) fn owner_result_abi(
@@ -2156,10 +2261,11 @@ impl<'p> OwnershipDerivation<'p> {
         if !matches!(signature.outputs.get(output), Some(SemanticType::CheckedReference { inner, .. }) if inner == element) {
             return Err(Route(PendingRoute::IndependentFieldPublication { output }));
         }
+        let needs_extent = element_has_inline_array_owner(&mut session, element, &mut HashMap::new())?;
         let confined_reads = self.confined_readonly_cells(context);
         let publication = ownership_analysis::qualified_element_schedule(local, observed, placement, output, &confined_reads)?;
         Ok(QualifiedElementEmissionPlan { prepared: self.prepared, context: context.clone(), allocator,
-            publication, array_type: field.ty.clone(), output, reads: session.finish() })
+            publication, array_type: field.ty.clone(), needs_extent, output, reads: session.finish() })
     }
 
     /// Bind the logical cell independently of the descriptor that

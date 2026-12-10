@@ -683,7 +683,18 @@ if (inspect() != 7) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let (ir, _) = render_prepared_qualified_element_case(text, target, crate::scalar::OwnerResultSlot::ProjectedArray);
+        let prepared = prepare_initializer_test(text, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        assert_eq!(rows[0].layout.lanes, vec![(0, crate::scalar::OwnerResultSlot::ProjectedArray)]);
+        assert_eq!(rows[0].layout.projected_fields.len(), 1);
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         assert!(ir.contains("returned_array_extent") && ir.contains("array.owner.has_element"),
             "a typed extent must drive nested cleanup from the original array backing: {target:?}: {ir}");
         run_linked_ownership_fixture("qualified-field-owned-elements", target, &ir);
