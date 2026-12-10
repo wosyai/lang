@@ -4960,6 +4960,17 @@ fn successful_custom_array_initialization_uses_returned_backing_bytes() {
         else { panic!("actual trial flow"); };
     assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
     assert_eq!(run.returns.len(), 2, "classify the actual raw allocator's null and non-null outcomes");
+    let allocation = run.calls.iter().find(|call| matches!(call.site,
+        wosy_compiler::symbolic::ObservedCallSite::Allocation { .. })).expect("actual allocation");
+    let slot = run.observed_allocator_slot(allocation.activation.id()).expect("owned allocator storage");
+    let cleanups = run.calls.iter().filter(|call| call.selector == wosy_compiler::SemanticInvocationTarget::Core(
+        wosy_compiler::CoreOperationId::FreeAll)).collect::<Vec<_>>();
+    assert!(!cleanups.is_empty());
+    for actual in cleanups {
+        let receiver = run.observed_allocator_slot(actual.activation.id()).expect("actual FreeAll source");
+        assert_eq!((&slot.cell, &slot.version), (&receiver.cell, &receiver.version));
+        assert_ne!(slot.operand, receiver.operand, "keep two separately evaluated occurrences");
+    }
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }

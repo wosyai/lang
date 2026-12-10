@@ -1427,6 +1427,16 @@ fn terminal_observation_is_open(state: &Arrival, purpose: EvalPurpose) -> bool {
             matches!(frame.returns_to, Some(Resume::CheckedAccess { .. })) && !frame.access_requirement_satisfied))
 }
 
+/// Identity/version of an allocator slot actually used to load a
+/// callback in this live execution. No ownership/cleanup conclusion
+/// follows from this receipt or from a missing receipt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedAllocatorSlot {
+    pub operand: Node,
+    pub cell: CellId,
+    pub version: super::CellVersion,
+}
+
 #[derive(Clone)]
 struct ImplicitCall {
     site: ObservedCallSite,
@@ -1435,6 +1445,7 @@ struct ImplicitCall {
     selector: SemanticInvocationTarget,
     arguments: Vec<Value>,
     resume_at: Option<Point>,
+    allocator: Option<ObservedAllocatorSlot>,
 }
 
 /// Selectors are installed only through the authentic prepared target
@@ -1556,6 +1567,7 @@ pub struct ExecutionPartition {
     pub calls: Vec<ObservedCall>,
     observed_children: HashMap<ActivationId, Vec<usize>>,
     observations_by_activation: HashMap<ActivationId, usize>,
+    allocator_slots: HashMap<ActivationId, ObservedAllocatorSlot>,
     represented_generators: BTreeSet<SemanticTemplateId>,
     pub call_returns: Vec<ReturningState<Value>>,
     pub call_completions: Vec<CallCompletion>,
@@ -1592,7 +1604,7 @@ impl ExecutionIsland {
         let result = ExecutionPartition {
             entry_root: first.frames.last().expect("island frame").graph.root().clone(),
             root_call,
-            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
+            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), allocator_slots: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
             resolved_parameter_defaults: BTreeMap::new(),
             declared_artifacts: BTreeMap::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
@@ -1723,6 +1735,9 @@ impl ExecutionPartition {
                 self.root_call.as_ref().map(|row| row.activation.id().clone())),
             observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
         });
+        if let Some(allocator) = selected.allocator {
+            self.allocator_slots.insert(id.clone(), allocator);
+        }
         let start = selected.graph.entry();
         let mut child = Frame::new(selected.graph, ready_inputs(&selected.arguments), Some(resume), authority);
         child.instance = Some(target);
@@ -1757,6 +1772,12 @@ impl ExecutionPartition {
         debug_assert!(previous.is_none());
         self.calls.push(call);
         self.completions_by_observation.push(None);
+    }
+
+    /// This exact callback's observed allocator slot, when the prepared
+    /// operand took a direct versioned storage route.
+    pub fn observed_allocator_slot(&self, activation: &ActivationId) -> Option<&ObservedAllocatorSlot> {
+        self.allocator_slots.get(activation)
     }
 
     /// An observed ordinary/lexical/external call in this exact run. The
@@ -2896,7 +2917,7 @@ impl PreparedExecution<'_> {
                         result.start_implicit(work, state, current_activation.as_ref(), ids, ImplicitCall {
                             site: ObservedCallSite::Compound { site, lane, destination },
                             graph: callee_graph, callee: SelectedCallee::Nominal(target.clone()),
-                            selector: SemanticInvocationTarget::Instance(target), arguments: args, resume_at: None,
+                            selector: SemanticInvocationTarget::Instance(target), arguments: args, resume_at: None, allocator: None,
                         });
                         break 'step;
                     }
@@ -3222,6 +3243,7 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             };
                             let align = Value::Integer(Term::constant(layout.alignment));
+                            let allocator = self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory);
                             for path in valid_paths {
                                 if let Some((callee, graph)) = &callee {
                                     let mut next = state.clone();
@@ -3231,6 +3253,7 @@ impl PreparedExecution<'_> {
                                         graph: Arc::clone(graph), callee: callee.clone(),
                                         selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
                                         arguments: vec![bytes.clone(), align.clone()], resume_at: Some(point),
+                                        allocator: allocator.clone(),
                                     });
                                 } else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
@@ -3466,6 +3489,7 @@ impl PreparedExecution<'_> {
                             allocator_operand: operand },
                         graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
                         arguments: vec![bytes, alignment], resume_at: Some(point),
+                        allocator: self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory),
                     };
                     for path in valid_paths {
                         let mut next = state.clone();
@@ -3751,10 +3775,11 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
+                                let allocator = self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory);
                                 result.start_implicit(work, state, current_activation.as_ref(), ids, ImplicitCall {
                                     site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
                                     graph: callee_graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
-                                    arguments: vec![Value::Integer(size), align], resume_at: None,
+                                    arguments: vec![Value::Integer(size), align], resume_at: None, allocator,
                                 });
                                 break 'step;
                             }
@@ -4168,6 +4193,7 @@ impl PreparedExecution<'_> {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         };
+                        let mut callback_allocator = None;
                         let (callee, selector, output_types) = match selected {
                             Selected::Concrete { callee, selector, outputs } => (callee, selector, outputs),
                             Selected::IntegerMode { target, outputs } => (
@@ -4276,6 +4302,13 @@ impl PreparedExecution<'_> {
                                 // The checked allocator argument selects the
                                 // callable field. The actual callback has no
                                 // implicit positional receiver or arguments.
+                                if let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(ordinal)) {
+                                    if let Some(Node::Expression(operand)) = operands.iter().find(|row|
+                                        row.role == Role::CallArgument(0)).map(|row| row.child)
+                                    {
+                                        callback_allocator = self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory);
+                                    }
+                                }
                                 args.clear();
                                 (callee, SemanticInvocationTarget::Core(CoreOperationId::FreeAll),
                                     vec![SemanticType::Primitive(SemanticPrimitive::Unit)])
@@ -4825,6 +4858,9 @@ impl PreparedExecution<'_> {
                                 result.root_call.as_ref().map(|row| row.activation.id().clone())),
                             observations: PlaceObservations::capture(&state),
                         });
+                        if let Some(allocator) = callback_allocator {
+                            result.allocator_slots.insert(selected.clone(), allocator);
+                        }
                         let mut child = Frame::new(callee_graph, ready_inputs(&args),
                             Some(Resume::Call { occurrence: ordinal, activation: selected.clone() }), Arc::clone(demand_authority));
                         child.instance = Some(selected_target);
@@ -5773,7 +5809,7 @@ impl PreparedExecution<'_> {
         let SemanticLookup::Found(graph) = self.graph(&target.root()) else { return None; };
         Some(ImplicitCall { site: ObservedCallSite::CheckedAccess { occurrence }, graph,
             callee: SelectedCallee::Nominal(callee.clone()), selector: SemanticInvocationTarget::Instance(callee),
-            arguments, resume_at: Some(point) })
+            arguments, resume_at: Some(point), allocator: None })
     }
 
     fn prepare_allocator_access(
@@ -5869,6 +5905,39 @@ impl PreparedExecution<'_> {
             }
             _ => None,
         }
+    }
+
+    fn allocator_slot_at(&mut self, root: &Root, operand: usize, frame: &Frame,
+        modules: &ModuleCells, memory: &Memory<Value>,
+    ) -> Option<ObservedAllocatorSlot> {
+        let SemanticLookup::Found(operation) = self.operation(root, operand) else { return None; };
+        if operation.operation != Op::ReadName { return None; }
+        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+        let cell = match operation.ty.substitute_arguments(arguments)? {
+            SemanticType::CheckedReference { .. } => {
+                let Value::Place(SymbolicPlace::Cell(cell)) = one(&frame.values, Node::Expression(operand))?
+                    else { return None; };
+                cell
+            }
+            SemanticType::Struct { .. } => {
+                let SemanticLookup::Found(storage) = self.storage(root, operand) else { return None; };
+                match storage {
+                    SemanticStorageFact::Local(slot) => frame.locals.get(&slot)?,
+                    SemanticStorageFact::Module(symbol) => modules.get(&symbol)?,
+                    SemanticStorageFact::Capture { slot } => {
+                        let CaptureSource::Cell { cell, deferred: None } = &frame.captures.get(slot)?.source else { return None; };
+                        cell
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let version = match memory.observe(cell)? {
+            super::CellObservation { version, state: CellState::Initialized(Value::Record(_)) } => version,
+            _ => return None,
+        };
+        Some(ObservedAllocatorSlot { operand: Node::Expression(operand), cell: cell.clone(), version: version.clone() })
     }
 
     fn observed_free_all(&mut self, inputs: &[SemanticType], arguments: &[Value]) -> Option<SelectedCallee> {
