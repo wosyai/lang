@@ -34,6 +34,10 @@ pub struct GeneratedSymbol {
     ordinal: BigUint,
 }
 
+/// Opaque proof/analysis evidence allocated within one live evaluation.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RefinementEvidence(GeneratedSymbol);
+
 /// Snapshot of the current allocator position, valid only in this
 /// evaluation. Not a persistent identity or an authored source position.
 pub struct InputBoundary {
@@ -71,6 +75,10 @@ impl EvaluationIds {
     pub(crate) fn next(&mut self) -> GeneratedSymbol {
         self.sequence += 1_u32;
         GeneratedSymbol { scope: self.scope.clone(), ordinal: self.sequence.clone() }
+    }
+
+    pub fn refinement_evidence(&mut self) -> RefinementEvidence {
+        RefinementEvidence(self.next())
     }
 
     pub fn input_boundary(&self) -> InputBoundary {

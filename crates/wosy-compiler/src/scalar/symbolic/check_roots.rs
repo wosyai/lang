@@ -35,12 +35,30 @@ pub enum ClosedContracts {
     FirstViolation(AuthoredCheckOutput),
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum CheckVerdict {
+    Success,
+    Failure(CheckFailure),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CheckFailure {
+    Diagnostic(crate::Diagnostic),
+    Authored(AuthoredCheckOutput),
+}
+
 impl CheckRoots {
     pub fn is_closed(&self) -> bool {
         self.missing_templates.is_empty()
             && matches!(&self.main, SemanticLookup::Found(main) if main.pending.is_empty())
             && self.additional.iter().all(|work|
                 matches!(&work.execution, SemanticLookup::Found(run) if run.pending.is_empty()))
+    }
+
+    fn belongs_to(&self, prepared: &super::super::PreparedScalarProject) -> bool {
+        matches!(&self.main, SemanticLookup::Found(main) if main.matches_prepared(prepared))
+            && self.additional.iter().all(|work|
+                matches!(&work.execution, SemanticLookup::Found(run) if run.matches_prepared(prepared)))
     }
 
     fn violations(&self) -> impl Iterator<Item = &ContractFailure> {
@@ -53,12 +71,32 @@ impl CheckRoots {
 }
 
 impl PreparedExecution<'_> {
+    /// Read the one available Check verdict at a fully closed checkpoint.
+    /// A missing verdict remains work for the kernel, never a public
+    /// "inconclusive" result or permission to report success.
+    pub fn finish_check(&mut self, roots: &CheckRoots, resolver: &dyn RegionInputs)
+        -> Result<Option<CheckVerdict>, AuthoredOutputError>
+    {
+        if !roots.is_closed() || resolver.has_open_check_obligations() { return Ok(None); }
+        if !roots.belongs_to(self.prepared) { return Err(AuthoredOutputError::MismatchedPreparedSnapshot); }
+        if let Some(first) = resolver.check_diagnostics().iter()
+            .find(|row| row.severity == crate::DiagnosticSeverity::Error)
+        {
+            return Ok(Some(CheckVerdict::Failure(CheckFailure::Diagnostic(first.clone()))));
+        }
+        Ok(self.finish_closed_contracts(roots)?.map(|result| match result {
+            ClosedContracts::NoViolation => CheckVerdict::Success,
+            ClosedContracts::FirstViolation(output) => CheckVerdict::Failure(CheckFailure::Authored(output)),
+        }))
+    }
+
     /// The orchestration layer calls this after a complete work partition.
     /// `None` is internal work, not a third public semantic result.
     pub fn finish_closed_contracts(&mut self, roots: &CheckRoots)
         -> Result<Option<ClosedContracts>, AuthoredOutputError>
     {
         if !roots.is_closed() { return Ok(None); }
+        if !roots.belongs_to(self.prepared) { return Err(AuthoredOutputError::MismatchedPreparedSnapshot); }
         let mut failures = roots.violations();
         let Some(first) = failures.next() else { return Ok(Some(ClosedContracts::NoViolation)); };
         let trace = first.trace.steps();

@@ -1,7 +1,7 @@
 //! Transfer of typed values over the prepared CFG. Unhandled transfer is
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
-use super::{ActivationId, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, Relation, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::{ActivationId, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
@@ -17,6 +17,9 @@ pub enum Value {
     Bool(Condition),
     Null,
     Integer(Term),
+    Char(char),
+    Float32(u32),
+    Float64(u64),
     Array(InitializedArray),
     SparseArray(SparseArray),
     Record(SymbolicRecord),
@@ -106,13 +109,27 @@ impl SymbolicRecord {
 }
 
 impl SymbolicPlace {
-    fn has_address(&self) -> bool {
+    pub(super) fn has_address(&self) -> bool {
         match self {
             Self::Cell(_) => true,
             // Existence of the base address alone does not close a
             // projection through a potentially out-of-extent index.
             Self::Field { source, .. } => source.has_address(),
             Self::Index { .. } | Self::Unbound(_) => false,
+        }
+    }
+
+    /// Only positive identity facts. Two different projections may still
+    /// share a machine address and must not be proven unequal on syntax.
+    pub(super) fn same_address(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Cell(a), Self::Cell(b)) => a == b,
+            (Self::Field { source: a, owner: a_owner, name: a_name },
+             Self::Field { source: b, owner: b_owner, name: b_name }) =>
+                a_owner == b_owner && a_name == b_name && a.same_address(b),
+            (Self::Index { source: a, index: i }, Self::Index { source: b, index: j }) =>
+                i == j && a.same_address(b),
+            _ => false,
         }
     }
 }
@@ -170,6 +187,12 @@ pub trait RegionInputs {
     fn demand(
         &mut self, evaluator: &mut PreparedExecution<'_>, demand: RegionDemand<'_>, ids: &mut EvaluationIds,
     ) -> Option<Vec<RegionInputOutcome>>;
+
+    /// Proof diagnostics share the compiler source/label protocol. A
+    /// resolver that only supplies values cannot declare proof coverage.
+    fn check_diagnostics(&self) -> &[crate::Diagnostic] { &[] }
+
+    fn has_open_check_obligations(&self) -> bool { true }
 
     /// All states of a child activation are now classified. This is before
     /// its first caller continuation is released. An open
@@ -237,6 +260,7 @@ struct Arrival {
     modules: HashMap<SemanticSymbolId, CellId>,
     initial_arrays: InitialArrays,
     initialized: BTreeSet<SemanticModuleId>,
+    evidence: Arc<BTreeSet<RefinementEvidence>>,
     trace: PathTrace,
 }
 
@@ -437,7 +461,7 @@ impl PreparedExecution<'_> {
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root { initialized.insert(module.clone()); }
         let mut work = CallScheduler::new((graph.entry(), Arrival {
-            path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays, initialized, trace: PathTrace::default(),
+            path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays, initialized, evidence: observations.evidence, trace: PathTrace::default(),
         }));
         let mut result = ExecutionPartition {
             root_call,
@@ -483,6 +507,7 @@ impl PreparedExecution<'_> {
                                 let mut next = state.clone();
                                 next.path = outcome.path;
                                 next.initial_arrays = outcome.observations.initial_arrays;
+                                merge_evidence(&mut next.evidence, &outcome.observations.evidence);
                                 let frame = next.frames.last_mut().expect("demand frame");
                                 Arc::make_mut(&mut frame.arguments)[position] = RegionInput::Ready(outcome.value);
                                 frame.demand_count -= 1;
@@ -587,12 +612,15 @@ impl PreparedExecution<'_> {
                 }
                 if let Point::AnalysisReport { occurrence, output } = point {
                     let kind = frame.contracts.get(&occurrence).map(|(kind, _)| *kind);
-                    let output = one(&frame.values, Node::Expression(output)).cloned();
-                    match (kind, output) {
-                        (Some(kind), Some(output @ Value::AnalysisRecord(_))) =>
+                    let value = one(&frame.values, Node::Expression(output)).cloned();
+                    let output_type = match self.operation(root, output) {
+                        SemanticLookup::Found(operation) => Some(operation.ty), _ => None,
+                    };
+                    match (kind, value, output_type) {
+                        (Some(kind), Some(value @ (Value::AnalysisRecord(_) | Value::Record(_))), Some(ty)) =>
                             result.contract_failures.push(ContractFailure {
                                 root: root.clone(), occurrence, kind, path: state.path, trace: state.trace,
-                                output: AnalysisOperand { ty: SemanticType::Primitive(SemanticPrimitive::Unit), value: output },
+                                output: AnalysisOperand { ty, value },
                             }),
                         _ => result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path }),
                     }
@@ -808,7 +836,7 @@ impl PreparedExecution<'_> {
                         None => result.returns.push(ClosedReturn {
                             path: state.path, outputs, memory: state.memory, trace: state.trace,
                             observations: PlaceObservations { initial_arrays: state.initial_arrays,
-                                modules: state.modules, initialized: state.initialized },
+                                modules: state.modules, initialized: state.initialized, evidence: state.evidence },
                         }),
                     }
                     break 'step;
@@ -891,6 +919,7 @@ impl PreparedExecution<'_> {
                                 let mut next = state.clone();
                                 next.path = path;
                                 next.initial_arrays = facts.observations.initial_arrays;
+                                merge_evidence(&mut next.evidence, &facts.observations.evidence);
                                 work.schedule((point, next), group.parent.as_ref());
                                 any = true;
                             }
@@ -1123,8 +1152,17 @@ impl PreparedExecution<'_> {
             return match constant {
                 SemanticConstant::Boolean(value) => Some(vec![Value::Bool(Condition::Constant(*value))]),
                 SemanticConstant::Integer(value) => Some(vec![Value::Integer(Term::constant(value.clone()))]),
+                SemanticConstant::Char(ch) => Some(vec![Value::Char(*ch)]),
+                SemanticConstant::FloatBits(bits) => match op.ty {
+                    SemanticType::Primitive(SemanticPrimitive::F32) => {
+                        let value = f64::from_bits(*bits) as f32;
+                        value.is_finite().then(|| vec![Value::Float32(value.to_bits())])
+                    }
+                    SemanticType::Primitive(SemanticPrimitive::F64) =>
+                        f64::from_bits(*bits).is_finite().then(|| vec![Value::Float64(*bits)]),
+                    _ => None,
+                },
                 SemanticConstant::Utf8(bytes) => Some(vec![Value::Text(std::str::from_utf8(bytes).ok()?.into())]),
-                _ => None,
             };
         }
         if let Node::Expression(ordinal) = node {
@@ -1235,15 +1273,8 @@ impl PreparedExecution<'_> {
                 let op = match (left, right) {
                     (Value::Integer(_), Value::Integer(_)) => PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
-                    _ if matches!(relation, Relation::Eq | Relation::Ne) => {
-                        let same = match (left, right) {
-                            (Value::Null, Value::Null) => true,
-                            (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() => false,
-                            (Value::Place(SymbolicPlace::Cell(a)), Value::Place(SymbolicPlace::Cell(b))) if a == b => true,
-                            _ => return None,
-                        };
-                        return Some(vec![Value::Bool(Condition::Constant(if relation == Relation::Eq { same } else { !same }))]);
-                    }
+                    (Value::Null | Value::Place(_), Value::Null | Value::Place(_)) =>
+                        PureOp::ComparePointers(relation),
                     _ => return None,
                 };
                 let partition = op.transfer(path, &[left.clone(), right.clone()])?;
@@ -1457,6 +1488,7 @@ pub struct PlaceObservations {
     initial_arrays: InitialArrays,
     modules: HashMap<SemanticSymbolId, CellId>,
     initialized: BTreeSet<SemanticModuleId>,
+    evidence: Arc<BTreeSet<RefinementEvidence>>,
 }
 
 pub struct PlaceObservation {
@@ -1466,14 +1498,27 @@ pub struct PlaceObservation {
 
 impl PlaceObservations {
     fn capture(state: &Arrival) -> Self {
-        Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(), initialized: state.initialized.clone() }
+        Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(),
+            initialized: state.initialized.clone(), evidence: Arc::clone(&state.evidence) }
     }
 
     /// Keep the entry module bindings while sharing known initial cells
     /// from the matching feasible return path. These are observations of
     /// immutable initial data, not later program writes.
     pub fn with_initial_cells_from(&self, returning: &Self) -> Self {
-        Self { initial_arrays: returning.initial_arrays.clone(), modules: self.modules.clone(), initialized: self.initialized.clone() }
+        let mut evidence = Arc::clone(&self.evidence);
+        merge_evidence(&mut evidence, &returning.evidence);
+        Self { initial_arrays: returning.initial_arrays.clone(), modules: self.modules.clone(),
+            initialized: self.initialized.clone(), evidence }
+    }
+
+    pub fn evidence(&self) -> impl Iterator<Item = &RefinementEvidence> {
+        self.evidence.iter()
+    }
+
+    pub fn with_evidence(mut self, token: RefinementEvidence) -> Self {
+        Arc::make_mut(&mut self.evidence).insert(token);
+        self
     }
 
     pub fn read(
@@ -1481,9 +1526,19 @@ impl PlaceObservations {
     ) -> Option<PlaceObservation> {
         let read = read_place(place, path, memory, &self.initial_arrays, ids)?;
         Some(PlaceObservation {
-            values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone(), initialized: self.initialized.clone() })).collect(),
+            values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone(),
+                initialized: self.initialized.clone(), evidence: Arc::clone(&self.evidence) })).collect(),
             outside: read.outside,
         })
+    }
+}
+
+fn merge_evidence(kept: &mut Arc<BTreeSet<RefinementEvidence>>, added: &Arc<BTreeSet<RefinementEvidence>>) {
+    if Arc::ptr_eq(kept, added) || added.is_subset(kept) { return; }
+    if kept.is_empty() {
+        *kept = Arc::clone(added);
+    } else {
+        Arc::make_mut(kept).extend(added.iter().cloned());
     }
 }
 

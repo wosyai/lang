@@ -31,7 +31,7 @@ pub use flow::{EdgePath, ExecutionGraph};
 
 mod state;
 
-pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, ReturningState};
+pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, RefinementEvidence, ReturningState};
 
 mod scheduler;
 mod evaluate;
@@ -59,10 +59,10 @@ mod trace;
 pub use trace::{PathTrace, TraceStep};
 
 mod selected_state;
-pub use selected_state::{IntegerInterval, SelectedState, SelectedValue};
+pub use selected_state::{IntegerInterval, SelectedState, SelectedValue, SelectedVariant};
 
 mod check_roots;
-pub use check_roots::{AdditionalRoot, CheckRoots, ClosedContracts, RootCoverage};
+pub use check_roots::{AdditionalRoot, CheckFailure, CheckRoots, CheckVerdict, ClosedContracts, RootCoverage};
 
 mod authored_output;
 pub use authored_output::{AuthoredCheckOutput, AuthoredFile, AuthoredFileContent, AuthoredOutputError};

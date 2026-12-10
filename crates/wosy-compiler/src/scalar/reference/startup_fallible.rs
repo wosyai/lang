@@ -279,6 +279,11 @@ impl StartupReads<'_> {
             Binary { left, right, .. } => Path::Sequence(vec![self.expression(left), self.expression(right)]),
             Unary { operand, .. } => self.expression(operand),
             Call { arguments, .. } => {
+                if matches!(self.nodes.target(value),
+                    Ok(ModuleInitializationCallTarget::Core(CoreOperationId::Require | CoreOperationId::Narrow)))
+                {
+                    return Path::Sequence(Vec::new());
+                }
                 let mut order = arguments.iter().map(|argument| self.expression(argument)).collect::<Vec<_>>();
                 match self.nodes.target(value) {
                     Ok(ModuleInitializationCallTarget::Core(CoreOperationId::SystemPanic)) =>

@@ -1980,6 +1980,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::Call { arguments, .. } => {
                 let target = self.call_target(expression, ordinal)?;
+                if matches!(target, ResolvedCallTarget::Core(CoreOperationId::Require | CoreOperationId::Narrow)) {
+                    // The typed Check graph owns these arguments. Build has
+                    // no evaluation, capture, move or loan for them.
+                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                    return Ok(ReferenceValue::Other);
+                }
                 let selected = if matches!(&target,
                     ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. })
                 {
@@ -7792,6 +7798,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) semantic_operands: super::semantic::SemanticOperandCache,
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
+    pub(super) analysis_contracts: HashSet<OccurrenceOrdinal>,
     pub(super) analysis_containers: HashMap<OccurrenceOrdinal, super::semantic::AnalysisContainer>,
     pub(super) call_type_arguments: HashMap<OccurrenceOrdinal, Vec<ScalarType>>,
     pub(super) match_arms: HashMap<OccurrenceOrdinal, Vec<Option<u32>>>,
@@ -7837,6 +7844,7 @@ impl OccurrenceStructure {
             semantic_operands: super::semantic::SemanticOperandCache::default(),
             checked_types: CheckedOccurrenceTypes::default(),
             constants: HashMap::new(),
+            analysis_contracts: HashSet::new(),
             analysis_containers: HashMap::new(),
             call_type_arguments: HashMap::new(),
             match_arms: HashMap::new(),
@@ -9034,6 +9042,10 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             {
                 self.structure.enum_constructors.insert(ordinal, (enumeration, tag));
             }
+        }
+        if matches!(expression, ScalarExpression::Call { receiver: Some(receiver), name, .. }
+            if receiver == "core" && matches!(name.as_str(), "require" | "narrow")) {
+            self.structure.analysis_contracts.insert(ordinal);
         }
         if let Some(container) = self.occurrence_typing.take_analysis_container(expression) {
             self.structure.analysis_containers.insert(ordinal, container);

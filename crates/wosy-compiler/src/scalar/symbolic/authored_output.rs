@@ -1,9 +1,9 @@
 //! Materialize the author-selected output for a single structural failure.
 //! This module never writes a file or renders internal solver/trace state.
 
-use super::{AnalysisOperand, ConditionFact, ContractFailure, IntegerInterval, PathCondition,
-    PreparedExecution, SelectedState, SelectedValue, Value};
-use super::super::{SemanticPrimitive, SemanticType};
+use super::{AnalysisOperand, CellContent, ConditionFact, ContractFailure, IntegerInterval, PathCondition,
+    PreparedExecution, SelectedState, SelectedValue, Term, Value};
+use super::super::{SemanticDefinition, SemanticLookup, SemanticPrimitive, SemanticType};
 use serde_json::{json, Map, Number, Value as Json};
 use std::{collections::BTreeSet, str::FromStr};
 
@@ -31,13 +31,14 @@ pub enum AuthoredFileContent {
 pub enum AuthoredOutputError {
     Empty,
     MismatchedStructuralPath,
+    MismatchedPreparedSnapshot,
     NonConcrete(&'static str),
     InvalidShape,
     DuplicatePath(String),
     StateNotRefined,
 }
 
-type Values<'a> = Vec<(&'a PathCondition, &'a AnalysisOperand)>;
+type Values = Vec<(PathCondition, AnalysisOperand)>;
 
 impl PreparedExecution<'_> {
     pub fn materialize_authored_output(&mut self, witnesses: &[&ContractFailure])
@@ -50,10 +51,10 @@ impl PreparedExecution<'_> {
             || w.kind != first.kind || w.trace.steps() != trace) {
             return Err(Error::MismatchedStructuralPath);
         }
-        let values: Values<'_> = witnesses.iter().map(|w| (&w.path, &w.output)).collect();
-        let stdout = singleton_text(&named(&values, "stdout")?, "stdout")?;
-        let stderr = singleton_text(&named(&values, "stderr")?, "stderr")?;
-        let codes = named(&values, "code")?;
+        let values: Values = witnesses.iter().map(|w| (w.path.clone(), w.output.clone())).collect();
+        let stdout = singleton_text(&self.named(&values, "stdout")?, "stdout")?;
+        let stderr = singleton_text(&self.named(&values, "stderr")?, "stderr")?;
+        let codes = self.named(&values, "code")?;
         let code = singleton(&codes, |path, operand| {
             let Value::Integer(term) = &operand.value else { return None; };
             let range = path.integers().bounds(term);
@@ -61,15 +62,15 @@ impl PreparedExecution<'_> {
             if range.high? != exact { return None; }
             i32::try_from(exact).ok()
         }).ok_or(Error::NonConcrete("code"))?;
-        let sources = named(&values, "files")?;
+        let sources = self.named(&values, "files")?;
         let len = list_length(&sources)?;
         let mut paths = BTreeSet::new();
         let mut files = Vec::with_capacity(len);
         for index in 0..len {
             let candidates = list_item(&sources, index)?;
-            let path = singleton_text(&named(&candidates, "path")?, "path")?;
+            let path = singleton_text(&self.named(&candidates, "path")?, "path")?;
             if !paths.insert(path.clone()) { return Err(Error::DuplicatePath(path)); }
-            let content = match (named(&candidates, "text"), named(&candidates, "state")) {
+            let content = match (self.named(&candidates, "text"), self.named(&candidates, "state")) {
                 (Ok(text), Err(Error::InvalidShape)) =>
                     AuthoredFileContent::Text(singleton_text(&text, "text")?),
                 (Err(Error::InvalidShape), Ok(state)) =>
@@ -81,14 +82,15 @@ impl PreparedExecution<'_> {
         Ok(AuthoredCheckOutput { stdout, stderr, code, files })
     }
 
-    fn authored_state(&mut self, values: &Values<'_>) -> Result<Json, AuthoredOutputError> {
+    fn authored_state(&mut self, values: &Values) -> Result<Json, AuthoredOutputError> {
         use AuthoredOutputError as Error;
         let (_, first) = values.first().ok_or(Error::Empty)?;
         match &first.value {
             Value::AnalysisRecord(fields) => {
                 let mut output = Map::new();
                 for (name, _) in fields.iter() {
-                    output.insert(name.clone(), self.authored_state(&named(values, name)?)?);
+                    let field = self.named(values, name)?;
+                    output.insert(name.clone(), self.authored_state(&field)?);
                 }
                 if values.iter().any(|(_, operand)| !matches!(&operand.value,
                     Value::AnalysisRecord(other) if other.len() == fields.len())) { return Err(Error::InvalidShape); }
@@ -104,7 +106,7 @@ impl PreparedExecution<'_> {
             }
             _ => {
                 if values.iter().any(|(_, operand)| operand.ty != first.ty) { return Err(Error::InvalidShape); }
-                let paths = values.iter().map(|(path, operand)| ((*path).clone(), operand.value.clone()))
+                let paths = values.iter().map(|(path, operand)| (path.clone(), operand.value.clone()))
                     .collect::<Vec<_>>();
                 let observed = self.select_state(&first.ty, &paths).ok_or(Error::StateNotRefined)?;
                 encode(&observed).ok_or(Error::StateNotRefined)
@@ -113,37 +115,83 @@ impl PreparedExecution<'_> {
     }
 }
 
-fn named<'a>(values: &Values<'a>, name: &str) -> Result<Values<'a>, AuthoredOutputError> {
-    values.iter().map(|(path, value)| {
-        let Value::AnalysisRecord(fields) = &value.value else { return Err(AuthoredOutputError::InvalidShape); };
-        Ok((*path, fields.get(name).ok_or(AuthoredOutputError::InvalidShape)?))
-    }).collect()
+impl PreparedExecution<'_> {
+    fn named(&mut self, values: &Values, name: &str) -> Result<Values, AuthoredOutputError> {
+        use AuthoredOutputError as Error;
+        values.iter().map(|(path, operand)| {
+            let value = match &operand.value {
+                Value::AnalysisRecord(fields) => fields.get(name).cloned().ok_or(Error::InvalidShape)?,
+                Value::Record(record) => {
+                    let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) =
+                        self.nominal_definition(&record.owner) else { return Err(Error::StateNotRefined); };
+                    let field = fields.into_iter().find(|field| field.name == name).ok_or(Error::InvalidShape)?;
+                    AnalysisOperand { ty: field.ty,
+                        value: record.field(&record.owner, name).cloned().ok_or(Error::InvalidShape)? }
+                }
+                _ => return Err(Error::InvalidShape),
+            };
+            Ok((path.clone(), value))
+        }).collect()
+    }
 }
 
-fn list_item<'a>(values: &Values<'a>, index: usize) -> Result<Values<'a>, AuthoredOutputError> {
-    values.iter().map(|(path, value)| {
-        let Value::AnalysisList(items) = &value.value else { return Err(AuthoredOutputError::InvalidShape); };
-        Ok((*path, items.get(index).ok_or(AuthoredOutputError::InvalidShape)?))
-    }).collect()
+fn list_item(values: &Values, index: usize) -> Result<Values, AuthoredOutputError> {
+    use AuthoredOutputError as Error;
+    let mut results = Vec::new();
+    for (path, value) in values {
+        if let Value::AnalysisList(items) = &value.value {
+            results.push((path.clone(), items.get(index).cloned().ok_or(Error::InvalidShape)?));
+            continue;
+        }
+        let element = match &value.ty {
+            SemanticType::Array { element, .. } | SemanticType::RuntimeArray { element } => element,
+            _ => return Err(Error::InvalidShape),
+        };
+        let index = Term::constant(index);
+        let selected = match &value.value {
+            Value::Array(array) => {
+                let read = array.project(path, &index);
+                if !read.outside.is_empty() { return Err(Error::InvalidShape); }
+                read.values
+            }
+            Value::SparseArray(array) => array.cells.read(path, &index).into_iter().map(|(path, cell)| match cell {
+                CellContent::Known(value) => Ok((path, value)),
+                CellContent::Unwritten { .. } => Err(Error::NonConcrete("files")),
+            }).collect::<Result<Vec<_>, _>>()?,
+            _ => return Err(Error::InvalidShape),
+        };
+        results.extend(selected.into_iter().map(|(path, value)| (path, AnalysisOperand {
+            ty: element.as_ref().clone(), value,
+        })));
+    }
+    Ok(results)
 }
 
-fn list_length(values: &Values<'_>) -> Result<usize, AuthoredOutputError> {
-    singleton(values, |_, value| match &value.value {
-        Value::AnalysisList(items) => Some(items.len()), _ => None,
-    }).ok_or(AuthoredOutputError::InvalidShape)
+fn list_length(values: &Values) -> Result<usize, AuthoredOutputError> {
+    singleton(values, |path, operand| match &operand.value {
+        Value::AnalysisList(items) => Some(items.len()),
+        Value::Array(items) => Some(items.authored_length()),
+        Value::SparseArray(items) => {
+            let bounds = path.integers().bounds(&items.extent);
+            let low = bounds.low?;
+            if bounds.high? != low { return None; }
+            usize::try_from(low).ok()
+        }
+        _ => None,
+    }).ok_or(AuthoredOutputError::NonConcrete("files"))
 }
 
-fn singleton_text(values: &Values<'_>, field: &'static str) -> Result<String, AuthoredOutputError> {
+fn singleton_text(values: &Values, field: &'static str) -> Result<String, AuthoredOutputError> {
     singleton(values, |_, value| match &value.value {
         Value::Text(text) => Some(text.to_string()), _ => None,
     }).ok_or(AuthoredOutputError::NonConcrete(field))
 }
 
-fn singleton<T: Eq>(values: &Values<'_>, mut select: impl FnMut(&PathCondition, &AnalysisOperand) -> Option<T>)
+fn singleton<T: Eq>(values: &Values, mut select: impl FnMut(&PathCondition, &AnalysisOperand) -> Option<T>)
     -> Option<T>
 {
     let (first, rest) = values.split_first()?;
-    let expected = select(first.0, first.1)?;
+    let expected = select(&first.0, &first.1)?;
     rest.iter().all(|(path, value)| select(path, value).as_ref() == Some(&expected)).then_some(expected)
 }
 
@@ -154,9 +202,12 @@ fn type_json(ty: &SemanticType) -> Option<Json> {
             SemanticPrimitive::I8 => "i8", SemanticPrimitive::I16 => "i16", SemanticPrimitive::I32 => "i32",
             SemanticPrimitive::I64 => "i64", SemanticPrimitive::I128 => "i128",
             SemanticPrimitive::U8 => "u8", SemanticPrimitive::U16 => "u16", SemanticPrimitive::U32 => "u32",
-            SemanticPrimitive::U64 => "u64", SemanticPrimitive::U128 => "u128", _ => return None,
+            SemanticPrimitive::U64 => "u64", SemanticPrimitive::U128 => "u128",
+            SemanticPrimitive::F32 => "f32", SemanticPrimitive::F64 => "f64",
+            SemanticPrimitive::Char => "char", _ => return None,
         } }),
         SemanticType::Struct { name, .. } => json!({ "kind": "struct", "name": name }),
+        SemanticType::Enum { name, .. } => json!({ "kind": "enum", "name": name }),
         SemanticType::Array { element, length } =>
             json!({ "kind": "array", "length": length, "element": type_json(element)? }),
         _ => return None,
@@ -169,6 +220,16 @@ fn encode(state: &SelectedState) -> Option<Json> {
         SelectedValue::Boolean(ConditionFact::AlwaysTrue) => Json::Bool(true),
         SelectedValue::Boolean(ConditionFact::AlwaysFalse) => Json::Bool(false),
         SelectedValue::Boolean(ConditionFact::BothPossible) => json!({ "kind": "alternatives", "values": [false, true] }),
+        SelectedValue::Char(values) => alternatives(values.iter().map(|value| Some(Json::String(value.to_string()))))?,
+        SelectedValue::Text(values) => alternatives(values.iter().map(|value| Some(Json::String(value.clone()))))?,
+        SelectedValue::Float32(values) => alternatives(values.iter().map(|bits|
+            Number::from_str(&f32::from_bits(*bits).to_string()).ok().map(Json::Number)))?,
+        SelectedValue::Float64(values) => alternatives(values.iter().map(|bits|
+            Number::from_f64(f64::from_bits(*bits)).map(Json::Number)))?,
+        SelectedValue::Enumeration(variants) => alternatives(variants.iter().map(|variant| {
+            let payload = variant.payload.iter().map(encode).collect::<Option<Vec<_>>>()?;
+            Some(json!({ "variant": variant.name, "payload": payload }))
+        }))?,
         SelectedValue::Integer(intervals) => match intervals.as_slice() {
             [] => return None,
             [single] => interval_json(single)?,
@@ -179,6 +240,15 @@ fn encode(state: &SelectedState) -> Option<Json> {
         SelectedValue::Array(elements) => Json::Array(elements.iter().map(encode).collect::<Option<Vec<_>>>()?),
     };
     Some(json!({ "type": type_json(&state.ty)?, "value": value }))
+}
+
+fn alternatives(values: impl IntoIterator<Item = Option<Json>>) -> Option<Json> {
+    let mut values = values.into_iter().collect::<Option<Vec<_>>>()?;
+    match values.len() {
+        0 => None,
+        1 => values.pop(),
+        _ => Some(json!({ "kind": "alternatives", "values": values })),
+    }
 }
 
 fn interval_json(interval: &IntegerInterval) -> Option<Json> {

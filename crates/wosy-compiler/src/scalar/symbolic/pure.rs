@@ -10,6 +10,7 @@ pub enum PureOp {
     Or,
     CompareIntegers(Relation),
     CompareBooleans(Relation),
+    ComparePointers(Relation),
     AddChecked(IntegerType),
     SubChecked(IntegerType),
     AddWrapping(IntegerType),
@@ -45,6 +46,15 @@ impl PureOp {
                 let same = Condition::Or(and(left.clone(), right.clone()), and(not(left), not(right)));
                 one(Value::Bool(if *op == Relation::Eq { same } else { Condition::Not(Box::new(same)) }))
             },
+            (ComparePointers(op @ (Relation::Eq | Relation::Ne)), [left, right]) => {
+                let same = match (left, right) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() => false,
+                    (Value::Place(a), Value::Place(b)) if a.same_address(b) => true,
+                    _ => return None,
+                };
+                one(Value::Bool(Condition::Constant(if *op == Relation::Eq { same } else { !same })))
+            }
             (AddChecked(ty), [Value::Integer(left), Value::Integer(right)]) => {
                 if let Some(displacement) = right.exact_constant() {
                     Some(checked(ty, path, left.translate(displacement.clone())))

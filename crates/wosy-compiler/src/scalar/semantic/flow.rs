@@ -155,7 +155,7 @@ pub(super) fn graph(
                 let condition = find(Role::CallArgument(0));
                 let output = find(Role::CallArgument(1));
                 if let (Some(test @ Node::Expression(condition)), Some(record @ Node::Expression(output))) = (condition, output) {
-                    if structure.analysis_containers.contains_key(&reference::OccurrenceOrdinal(output)) {
+                    if structure.analysis_contracts.contains(&reference::OccurrenceOrdinal(ordinal)) {
                         let gate = Point::AnalysisGate { occurrence: ordinal, condition };
                         let report = Point::AnalysisReport { occurrence: ordinal, output };
                         push(selected, Point::Enter(test), Guard::Next);

@@ -7,6 +7,7 @@ use super::super::{
     SemanticDefinition, SemanticLookup, SemanticNominalId, SemanticNominalKind, SemanticPrimitive, SemanticType,
 };
 use num_bigint::BigInt;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IntegerInterval {
@@ -18,11 +19,22 @@ pub struct IntegerInterval {
 pub enum SelectedValue {
     Unit,
     Boolean(ConditionFact),
+    Char(Vec<char>),
+    Float32(Vec<u32>),
+    Float64(Vec<u64>),
+    Text(Vec<String>),
+    Enumeration(Vec<SelectedVariant>),
     /// Ordered, non-overlapping intervals. A singleton is exact and
     /// separated intervals preserve alternatives across disjunctive paths.
     Integer(Vec<IntegerInterval>),
     Record(Vec<(String, SelectedState)>),
     Array(Vec<SelectedState>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedVariant {
+    pub name: String,
+    pub payload: Vec<SelectedState>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +80,46 @@ impl PreparedExecution<'_> {
                 }
                 SelectedValue::Integer(disjoint(intervals))
             }
+            SemanticType::Primitive(SemanticPrimitive::Char) => {
+                SelectedValue::Char(unique(values, |value| match value { Value::Char(ch) => Some(*ch), _ => None })?)
+            }
+            SemanticType::Primitive(SemanticPrimitive::F32) => {
+                SelectedValue::Float32(unique(values, |value| match value { Value::Float32(bits) => Some(*bits), _ => None })?)
+            }
+            SemanticType::Primitive(SemanticPrimitive::F64) => {
+                SelectedValue::Float64(unique(values, |value| match value { Value::Float64(bits) => Some(*bits), _ => None })?)
+            }
+            SemanticType::Enum { module, name } => {
+                let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Enum };
+                let SemanticLookup::Found(SemanticDefinition::Enum { variants, .. }) =
+                    self.nominal_definition(&owner) else { return None; };
+                let mut seen = BTreeMap::<_, Vec<_>>::new();
+                for (path, value) in values {
+                    let Value::Enumeration(value) = value else { return None; };
+                    if value.owner != owner { return None; }
+                    seen.entry(value.tag).or_default().push((path, &value.payload));
+                }
+                let mut selected = Vec::with_capacity(seen.len());
+                for (tag, instances) in seen {
+                    let variant = variants.iter().find(|row| row.tag == tag)?;
+                    if instances.iter().any(|(_, payload)| payload.len() != variant.payload.len()) { return None; }
+                    let mut payload = Vec::with_capacity(variant.payload.len());
+                    for (position, ty) in variant.payload.iter().enumerate() {
+                        let candidates = instances.iter().map(|(path, payload)|
+                            ((*path).clone(), payload[position].clone())).collect::<Vec<_>>();
+                        payload.push(self.select_state(ty, &candidates)?);
+                    }
+                    selected.push(SelectedVariant { name: variant.name.clone(), payload });
+                }
+                SelectedValue::Enumeration(selected)
+            }
+            SemanticType::Struct { module, name } if module.package == "std" && name == "utf8"
+                && values.iter().all(|(_, value)| matches!(value, Value::Text(_))) =>
+            {
+                SelectedValue::Text(unique(values, |value| match value {
+                    Value::Text(text) => Some(text.to_string()), _ => None,
+                })?)
+            }
             SemanticType::Struct { module, name } => {
                 let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
                 let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) =
@@ -107,6 +159,10 @@ impl PreparedExecution<'_> {
         };
         Some(SelectedState { ty: ty.clone(), value: known })
     }
+}
+
+fn unique<T: Ord>(values: &[(PathCondition, Value)], mut pick: impl FnMut(&Value) -> Option<T>) -> Option<Vec<T>> {
+    Some(values.iter().map(|(_, value)| pick(value)).collect::<Option<BTreeSet<_>>>()?.into_iter().collect())
 }
 
 fn disjoint(mut values: Vec<IntegerInterval>) -> Vec<IntegerInterval> {
