@@ -4,6 +4,77 @@ use crate::graph::{Edge, EdgeKind, Error, Node, NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The original authored region, before the real compiler closes a
+/// specialization. This node is not an evaluator or a result.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuthoredFragment {
+    pub package: wosy_protocol::Identity,
+    pub identifier: String,
+    pub source: wosy_syntax::SourceIdentity,
+    pub selector: Vec<u32>,
+    pub span: wosy_syntax::ByteSpan,
+}
+
+pub struct DiscoveredFragment {
+    authored: AuthoredFragment,
+    node: Node,
+}
+
+impl DiscoveredFragment {
+    pub fn authored(&self) -> &AuthoredFragment { &self.authored }
+    pub fn node(&self) -> &Node { &self.node }
+    pub fn into_node(self) -> Node { self.node }
+}
+
+impl AuthoredFragment {
+    /// Resolve only files actually authorized by this project's current
+    /// source root, using the canonical CST already stored there.
+    pub fn selected(
+        graph: &crate::graph::GraphRead<'_>, package: wosy_protocol::Identity,
+        source: &wosy_syntax::SourceIdentity,
+    ) -> Result<Vec<DiscoveredFragment>, Error> {
+        let known = graph.selected_file(package, &source.path)?
+            .ok_or(Error::Invalid("compile-time region source is not selected"))?;
+        let current = known.executable_provenance(source.project.clone(), source.package.clone());
+        if &current != source {
+            return Err(Error::Invalid("compile-time fragment belongs to a different executable revision"));
+        }
+        let canonical = known.canonical_cst(current, false)?;
+        canonical.root.descendants().filter_map(|node| wosy_syntax::comptime_fragment_syntax(&node)).map(|block| {
+            let selector = canonical.unique_executable_selector(block.span, wosy_syntax::SyntaxKind::ComptimeExpr)
+                .ok_or(Error::Invalid("compile-time region is not uniquely anchored"))?;
+            let fragment = Self { package, identifier: block.identifier.text().to_owned(),
+                source: canonical.source.clone(), selector, span: block.span };
+            let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&fragment)?,
+                vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: known.executable_file() }])?;
+            Ok(DiscoveredFragment { authored: fragment, node })
+        }).collect()
+    }
+}
+
+pub struct DuplicateIdentifier {
+    pub earlier: AuthoredFragment,
+    pub repeated: AuthoredFragment,
+}
+
+/// Source declaration identity is per package. No body hash or ordinal
+/// can turn two declarations of the same identifier into specializations.
+pub fn package_fragments(
+    fragments: impl IntoIterator<Item = DiscoveredFragment>,
+) -> Result<BTreeMap<(wosy_protocol::Identity, String), DiscoveredFragment>, DuplicateIdentifier> {
+    let mut selected = BTreeMap::new();
+    for fragment in fragments {
+        let key = (fragment.authored.package, fragment.authored.identifier.clone());
+        match selected.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(fragment); }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                return Err(DuplicateIdentifier { earlier: entry.get().authored.clone(), repeated: fragment.authored });
+            }
+        }
+    }
+    Ok(selected)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComptimeInputs {
     /// Stable package identity; changing an unrelated file should not

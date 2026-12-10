@@ -10,7 +10,7 @@ struct WosyParser;
 
 /// Bytes and contract whose change invalidates a retained syntax receipt.
 pub const BASE_GRAMMAR: &[u8] = include_bytes!("grammar.pest");
-pub const CANONICAL_CST_CONTRACT: u32 = 1;
+pub const CANONICAL_CST_CONTRACT: u32 = 2;
 
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -116,6 +116,7 @@ pub enum SyntaxKind {
     BitFieldWidth,
     AllocatorQualifier,
     FallibleAllocationOperator,
+    ComptimeExpr,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -226,6 +227,7 @@ impl Language for WosyLanguage {
             98 => SyntaxKind::BitFieldWidth,
             99 => SyntaxKind::AllocatorQualifier,
             100 => SyntaxKind::FallibleAllocationOperator,
+            101 => SyntaxKind::ComptimeExpr,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -255,6 +257,25 @@ pub fn namespace_head(node: &CstNode) -> Option<NamespaceHead> {
     let package = tokens.find(|token| token.kind() == SyntaxKind::Identifier)?;
     let path = tokens.find(|token| token.kind() == SyntaxKind::String)?;
     Some(NamespaceHead { binding, package, path, span: byte_span(node) })
+}
+
+/// One authored compile-time fragment in the canonical CST. The
+/// fragment's semantic identity and specialization are assigned by Prepare.
+#[derive(Clone, Debug)]
+pub struct ComptimeFragmentSyntax {
+    pub identifier: CstToken,
+    pub body: CstNode,
+    pub span: ByteSpan,
+}
+
+pub fn comptime_fragment_syntax(node: &CstNode) -> Option<ComptimeFragmentSyntax> {
+    if node.kind() != SyntaxKind::ComptimeExpr { return None; }
+    let identifier = node.children_with_tokens().find_map(|part| {
+        let token = part.into_token()?;
+        (token.kind() == SyntaxKind::Identifier).then_some(token)
+    })?;
+    let body = node.children().find(|child| child.kind() == SyntaxKind::Block)?;
+    Some(ComptimeFragmentSyntax { identifier, body, span: byte_span(node) })
 }
 
 #[derive(Clone, Debug)]
@@ -1101,6 +1122,8 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::qualified_member => SyntaxKind::QualifiedMember,
         Rule::assignment_target | Rule::non_indexed_assignment_target => SyntaxKind::AssignmentTarget,
         Rule::unsafe_expr => SyntaxKind::Unsafe,
+        Rule::comptime_expr => SyntaxKind::ComptimeExpr,
+        Rule::comptime_keyword => SyntaxKind::Punctuation,
         Rule::assignment => SyntaxKind::Assignment,
         Rule::compound_targets => SyntaxKind::AssignmentTargets,
         Rule::compound_operator => SyntaxKind::CompoundAssignmentOperator,
@@ -3312,4 +3335,16 @@ u64 answer = operations[3]();
         assert_eq!(literals[0].1, ByteSpan::new(16, 28));
         assert_eq!(literals[1].1, ByteSpan::new(38, 42));
     }
+    #[test]
+    fn compile_time_fragment_keeps_its_identifier_body_and_canonical_selector() {
+        let text = "%%start\ni32 value = 1 + comptime schema_bundle { 42 };\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let syntax = result.root.descendants().find_map(|node| comptime_fragment_syntax(&node)).unwrap();
+        assert_eq!(syntax.identifier.text(), "schema_bundle");
+        assert_eq!(syntax.body.to_string(), "{ 42 }");
+        assert!(result.canonical_cst().unique_executable_selector(syntax.span, SyntaxKind::ComptimeExpr).is_some());
+    }
+
 }

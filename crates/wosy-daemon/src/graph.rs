@@ -112,6 +112,7 @@ pub enum NodeKind {
     ComptimeInvocation,
     ArtifactRecipe,
     AstFragment,
+    ComptimeSource,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

@@ -11519,3 +11519,9 @@ fn array_value_widening_does_not_change_callable_abi() {
     assert!(!scalar_type_equal(&exact, &callable(dynamic.clone(), fixed.clone())));
     assert!(!scalar_type_equal(&exact, &callable(fixed, dynamic)));
 }
+
+#[test]
+fn unresolved_compile_time_fragment_is_never_a_runtime_scalar_expression() {
+    let validation = validate_text("%%start\ni32 value = comptime fixture { 42 };\n%%end");
+    assert!(validation.diagnostics.iter().any(|diagnostic| diagnostic.code == "B0190"));
+}

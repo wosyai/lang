@@ -252,6 +252,17 @@ impl SourceCatalog<'_, '_> {
         (source.package, source.path.clone(), source.project_name.clone(), source.package_name.clone())
     }
 
+    /// Discover source declarations only through this Prepare's admitted
+    /// catalog. Neither the path nor occurrence comes from the runner.
+    pub fn authored_comptime_fragments(&self, selected: &SelectedSource)
+        -> Result<Vec<crate::comptime::DiscoveredFragment>, Error>
+    {
+        let (_, source) = self.current.selected_file_provenance(
+            selected.package, &selected.path, selected.project_name.clone(), selected.package_name.clone(),
+        )?.ok_or(Error::Invalid("comptime needs a resolved source in the selected package"))?;
+        crate::comptime::AuthoredFragment::selected(self.current, selected.package, &source)
+    }
+
     pub fn declarations(&mut self, selected: &SelectedSource) -> Result<Option<&ScalarSourceDeclarations>, Error> {
         use std::collections::btree_map::Entry;
         let output = match self.files.entry(Self::key(selected)) {

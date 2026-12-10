@@ -2967,6 +2967,22 @@ fn collect_scalar_diagnostics(
             NodeOrToken::Node(node) if node.kind() == SyntaxKind::FixedArrayLength => {
                 lengths.extend(fixed_array_length_diagnostic(&canonical.source, &node));
             }
+            NodeOrToken::Node(node) if node.kind() == SyntaxKind::ComptimeExpr => {
+                // A syntax fragment is not a value. Until a canonical typed
+                // specialization was supplied, do not lower it as runtime code.
+                let message = "compile-time block has no prepared specialization";
+                projections.push(Diagnostic {
+                    code: "B0190".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    message: message.to_owned(),
+                    labels: vec![DiagnosticLabel {
+                        kind: DiagnosticLabelKind::Primary,
+                        span: SourceSpan::new(canonical.source.clone(), wosy_syntax::byte_span(&node)),
+                        message: message.to_owned(),
+                    }],
+                    notes: Vec::new(),
+                });
+            }
             NodeOrToken::Node(node) if node.kind() == SyntaxKind::InvalidTemporaryPlace => {
                 let message = "a field of a temporary is not an assignable or borrowable place";
                 projections.push(Diagnostic {
