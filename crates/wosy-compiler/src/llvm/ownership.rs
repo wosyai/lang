@@ -1744,8 +1744,12 @@ fn emit_physical_backing<'ctx, 'module>(
                 drop_view: merge(policy.drop_view, "array_drop_or_null")?,
             })
         } else { None };
-        let present = state.builder.build_not(failed, "allocation_present").map_err(builder_error)?;
-        return Ok(PhysicalBacking { pointer: result, release, present });
+        // Size failure can enter the empty arm before any allocator
+        // call or null comparison. Merge the actual arm, not that test.
+        let boolean = context.bool_type();
+        let present = state.builder.build_phi(boolean, "allocation_present").map_err(builder_error)?;
+        present.add_incoming(&[(&boolean.const_all_ones(), success), (&boolean.const_zero(), empty)]);
+        return Ok(PhysicalBacking { pointer: result, release, present: present.as_basic_value().into_int_value() });
     }
     let continue_block = context.append_basic_block(function, "allocation_continue");
     state
