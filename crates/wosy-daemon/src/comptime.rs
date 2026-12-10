@@ -74,7 +74,7 @@ type Invocation = ([u8; 32], [u8; 32]);
 
 fn result_root(results: impl IntoIterator<Item = (Invocation, ComptimeKey, Node)>) -> Result<(Node, Vec<Node>), Error> {
     let mut bindings = BTreeMap::new();
-    let mut values = BTreeMap::new();
+    let mut values: BTreeMap<[u8; 32], (NodeId, Node)> = BTreeMap::new();
     for (invocation, key, value) in results {
         let id = value.id()?;
         if value.kind() != NodeKind::Comptime {
