@@ -216,7 +216,8 @@ impl<'a> SemanticQuerySession<'a> {
             | Point::MaterializeGenerator { occurrence }
             | Point::Iterate { generator: occurrence } =>
                 self.current_source_span(root, SemanticNode::Expression(occurrence)),
-            Point::PreviousValues(Site::Block { block, item }) | Point::Item { block, item } => {
+            Point::PreviousValues(Site::Block { block, item })
+            | Point::Item { block, item } | Point::Install { block, item } => {
                 self.current_source_span(root, SemanticNode::Block(block)).bind(|container| {
                     execution(self.prepared, root).bind(|scope| {
                         scope.assignment_group_row(block, item).map_or(SemanticLookup::Absent,
@@ -224,8 +225,8 @@ impl<'a> SemanticQuerySession<'a> {
                     })
                 })
             }
-            // A multi-receiver installation has no unique receiver span
-            // unless the obligation carries that receiver independently.
+            // Other structural points lack a unique authored source label.
+            // Keep the obligation even when it cannot label source.
             _ => SemanticLookup::Absent,
         }
     }

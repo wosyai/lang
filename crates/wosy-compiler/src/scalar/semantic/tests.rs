@@ -230,9 +230,8 @@ fn layout_is_read_only_by_consumers_that_ask_for_it() {
 fn previous_values_are_observed_after_all_places_and_before_first_write() {
     let from = source("p", "assignment");
     let id = SemanticBodyId { module: (&from).into(), name: "f".into() };
-    let prepared = prepare(from,
-        "i32() f = fn() { i32 left = 1; i32 right = 2; left, right = 3, 4; left + right };",
-        ScalarTargetLayout::NATIVE64);
+    let text = "i32() f = fn() { i32 left = 1; i32 right = 2; left, right = 3, 4; left + right };";
+    let prepared = prepare(from.clone(), text, ScalarTargetLayout::NATIVE64);
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
     let block = body.root_block();
     let assignments = body.assignments(block).expect("root block");
@@ -245,6 +244,20 @@ fn previous_values_are_observed_after_all_places_and_before_first_write() {
             && edge.to == previous));
     assert!(flow.edges.iter().any(|edge| edge.from == previous
         && edge.to == (SemanticFlowPoint::Install { block, item: 2 })));
+    let SemanticLookup::Found(templates) = prepared.semantic_templates(&id).result else { panic!("f"); };
+    let [template] = templates.as_slice() else { panic!("one template"); };
+    let root = SemanticExecutionAddress::Callable(template.id.clone());
+    let query = prepared.semantic_queries();
+    let authored = format!("%%start\n{text}\n%%end");
+    for point in [previous, SemanticFlowPoint::Install { block, item: 2 }] {
+        let SemanticLookup::Found(span) = query.current_flow_source_span(&root, point)
+            else { panic!("exact assignment anchor at {point:?}"); };
+        assert_eq!(span.source, from);
+        assert_eq!(authored[span.range.start as usize..span.range.end as usize].trim_end_matches(';'),
+            "left, right = 3, 4");
+    }
+    assert!(matches!(query.current_flow_source_span(&root, SemanticFlowPoint::Terminal),
+        SemanticLookup::Absent));
 }
 
 #[test]
