@@ -3774,24 +3774,26 @@ impl PreparedExecution<'_> {
                             };
                             let nonreturn = unchanged_entry.then(|| match &selected_target {
                                 ActivationTarget::Nominal(callee)
-                                    if matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation)
+                                    if matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation | EvalPurpose::SnapshotObservation)
                                         && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == callee) =>
                                 {
                                     let group = repeated_cycle_groups.entry(callee.clone()).or_insert_with(||
                                         self.readonly_template_applications(
                                             (callee.template.clone(), callee.type_arguments.clone()), false, false, true,
                                         )).as_ref()?;
-                                    (purpose == EvalPurpose::RuntimeObservation || resolver.permits_proven_nonreturn(group))
+                                    (matches!(purpose, EvalPurpose::RuntimeObservation | EvalPurpose::SnapshotObservation)
+                                        || resolver.permits_proven_nonreturn(group))
                                         .then(|| TraceStep::ProvenNonReturn { caller: root.clone(), occurrence: ordinal, target: callee.clone() })
                                 }
                                 ActivationTarget::ParametricCall { template, type_arguments }
-                                    if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot)
+                                    if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot | EvalPurpose::SnapshotObservation)
                                         && matches!(&cycle.selector, SemanticInvocationTarget::Template { target, .. } if target == template) =>
                                 {
                                     let key = (template.clone(), type_arguments.to_vec());
                                     let group = repeated_parametric_groups.entry(key.clone()).or_insert_with(||
                                         self.readonly_template_applications(key, false, true, true)).as_ref()?;
-                                    resolver.permits_proven_nonreturn(group).then(|| TraceStep::ParametricNonReturn {
+                                    (purpose == EvalPurpose::SnapshotObservation || resolver.permits_proven_nonreturn(group))
+                                        .then(|| TraceStep::ParametricNonReturn {
                                         caller: root.clone(), occurrence: ordinal, template: template.clone(),
                                         type_arguments: Arc::clone(type_arguments),
                                     })
