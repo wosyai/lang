@@ -229,7 +229,14 @@ impl CommandPlan {
                 Err(error) => std::io::Error::other(error).into(),
             }
         })?;
-        crate::comptime::watch_evidence(anchor, Identity(self.selection.local_package),
+        let consumer = Identity(self.selection.local_package);
+        let rules = selected.rules();
+        if wosy_protocol::comptime_key::WatchIdentities::rule_identity(
+            reported, consumer, &rules.owner, &rules.consumer,
+        )? != report.observed_rules {
+            return Err(Error::ObservationChanged);
+        }
+        crate::comptime::watch_evidence(anchor, consumer,
             binding, selected.rules(), &wosy_project::comptime_watch::WatchObservation {
                 owner: report.owner_files, consumer: report.consumer_files,
             })

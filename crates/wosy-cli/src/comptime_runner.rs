@@ -111,9 +111,13 @@ pub fn observe_watch_report(
     declaration: &wosy_protocol::ComptimeDeclaration,
 ) -> io::Result<wosy_protocol::comptime_key::WatchReport> {
     let (_, selected) = admitted_declaration(selection, declaration)?;
+    let rules = selected.rules();
+    let observed_rules = wosy_protocol::comptime_key::WatchIdentities::rule_identity(
+        declaration, Identity(selection.local_package), &rules.owner, &rules.consumer,
+    )?;
     let observed = selected.observe()?;
     Ok(wosy_protocol::comptime_key::WatchReport {
-        declaration: declaration.clone(),
+        declaration: declaration.clone(), observed_rules,
         owner_files: observed.owner,
         consumer_files: observed.consumer,
     })

@@ -50,6 +50,7 @@ fn valid_local_name(name: &str) -> bool { !name.is_empty() && !name.contains(':'
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WatchReport {
     pub declaration: ComptimeDeclaration,
+    pub observed_rules: Identity,
     pub owner_files: BTreeMap<String, [u8; 32]>,
     pub consumer_files: BTreeMap<String, [u8; 32]>,
 }
@@ -63,19 +64,25 @@ pub struct WatchIdentities {
 }
 
 impl WatchIdentities {
-    pub fn observed(
-        declaration: &ComptimeDeclaration, consumer: Identity,
-        owner_rules: &[String], consumer_rules: &[String],
-        owner_files: &BTreeMap<String, [u8; 32]>, consumer_files: &BTreeMap<String, [u8; 32]>,
-    ) -> io::Result<Self> {
+    pub fn rule_identity(
+        declaration: &ComptimeDeclaration, consumer: Identity, owner_rules: &[String], consumer_rules: &[String],
+    ) -> io::Result<Identity> {
         if !valid_local_name(&declaration.identifier) || declaration.dependency_binding.as_deref()
             .is_some_and(|binding| !valid_local_name(binding))
             || !owner_rules.is_sorted_by(|a, b| a < b) || !consumer_rules.is_sorted_by(|a, b| a < b)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "noncanonical comptime watch rules"));
         }
-        let rules = observation_id("Wosy comptime client watch rules v1",
-            &(declaration, consumer, owner_rules, consumer_rules))?;
+        observation_id("Wosy comptime client watch rules v1",
+            &(declaration, consumer, owner_rules, consumer_rules))
+    }
+
+    pub fn observed(
+        declaration: &ComptimeDeclaration, consumer: Identity,
+        owner_rules: &[String], consumer_rules: &[String],
+        owner_files: &BTreeMap<String, [u8; 32]>, consumer_files: &BTreeMap<String, [u8; 32]>,
+    ) -> io::Result<Self> {
+        let rules = Self::rule_identity(declaration, consumer, owner_rules, consumer_rules)?;
         let mut files = BTreeMap::new();
         for (side, package, observed) in [
             ("owner", declaration.package, owner_files),
