@@ -3738,6 +3738,48 @@ impl PreparedExecution<'_> {
                         break 'step;
                     };
                     let selected = match invocation.target.clone() {
+                        SemanticInvocationTarget::Indirect => {
+                            let selected = (|| {
+                                let SemanticLookup::Found(operation) = self.operation(root, occurrence) else { return None; };
+                                if operation.operation != Op::InvokePlace { return None; }
+                                let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence))
+                                    else { return None; };
+                                let mut places = operands.iter().filter(|row| row.role == Role::IndexedCallablePlace);
+                                let place = places.next()?.child;
+                                if places.next().is_some() { return None; }
+                                let Value::Place(place) = one(&frame.values, place)? else { return None; };
+                                let [after] = graph.successors(point) else { return None; };
+                                if after.guard != Guard::Next { return None; }
+                                let signature = SemanticType::Callable {
+                                    parameters: instantiate_types(&invocation.signature.inputs)?,
+                                    outputs: outputs.clone(),
+                                };
+                                let read = self.read_place_from_prepare(place, &state.path, &state.memory, &state.initial_arrays, ids)?;
+                                Some((*after, signature, read))
+                            })();
+                            let Some((after, signature, selected)) = selected else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            };
+                            result.pending.extend(selected.outside.into_iter().map(|path| PendingExecution {
+                                root: root.clone(), trace: state.trace.clone(), point, path,
+                            }));
+                            for (path, value, initial_arrays) in selected.values {
+                                let Some(callee) = callable_value(&value, &signature) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                    continue;
+                                };
+                                let mut next = state.clone();
+                                next.path = path;
+                                next.initial_arrays = initial_arrays;
+                                // Freeze this actual callable before any
+                                // argument can replace its array slot.
+                                next.frames.last_mut().expect("indexed callable frame").selected.insert(occurrence,
+                                    Selected::Concrete { callee, selector: SemanticInvocationTarget::Indirect, outputs: outputs.clone() });
+                                work.schedule((after.to, next), current_activation.as_ref());
+                            }
+                            break 'step;
+                        }
                         ref selector @ SemanticInvocationTarget::Instance(ref instance) => Selected::Concrete {
                             callee: SelectedCallee::Nominal(instance.clone()), selector: selector.clone(), outputs,
                         },
