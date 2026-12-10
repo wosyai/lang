@@ -1534,6 +1534,58 @@ pub(super) fn local_imported_reference_release(
         obligations, terminal_states })
 }
 
+/// The selected result was authored as discarded by the receiver.
+/// It gets a short-lived obligation from invocation completion to the
+/// actual discard point, with no synthetic lexical slot or allocation.
+pub(super) fn local_discarded_reference_release(
+    input: &mut ReleaseInputs<'_>,
+    invocation: usize,
+    output: usize,
+    discard: Point,
+) -> Result<LocalReleaseRoute, PendingRoute> {
+    let facts = input.facts;
+    let call = facts.calls.get(invocation).ok_or(PendingRoute::UnresolvedTransport)?;
+    let SemanticFlowPoint::Execute(node @ SemanticNode::Expression(_)) = call.invocation.execution
+        else { return Err(PendingRoute::UnresolvedTransport); };
+    let normal = *facts.points.get(&SemanticFlowPoint::Leave(node)).ok_or(PendingRoute::UnresolvedTransport)?;
+    let loan = facts.call_loans.iter().find(|row|
+        row.invocation == invocation && row.output == output && row.projection.is_none())
+        .ok_or(PendingRoute::UnresolvedTransport)?.loan;
+    let family = region_loan_family([loan], &input.observed.reborrow_grants);
+    if input.observed.resources.iter().any(|(event, _)| input.solver.is_reachable(event.point)
+        && !matches!(event.intent, ResourceIntent::AllocateRaw { .. }))
+    {
+        return Err(PendingRoute::UnresolvedRelease);
+    }
+    let owner = Holder(0); // Private to this single already-materialized backing.
+    let mut actions = BTreeMap::<usize, Vec<Effect>>::new();
+    let mut got = false;
+    let mut dropped = false;
+    for (edge, row) in facts.graph.edges.iter().enumerate() {
+        if facts.graph.impossible.contains(&edge) || !input.solver.is_reachable(row.from) { continue; }
+        if row.from == call.point && row.to == normal {
+            actions.entry(edge).or_default().push(Effect::AcquireTransferred(owner));
+            got = true;
+        }
+        if row.from == discard {
+            let live = input.solver.candidates_at(row.to).filter(|(loan, _)| family.contains(loan))
+                .collect::<Vec<_>>();
+            if live.into_iter().any(|(loan, origin)| input.solver.reaches_via(edge, origin, loan)) {
+                return Err(PendingRoute::DependentLoan);
+            }
+            actions.entry(edge).or_default().push(Effect::EndScope(owner));
+            dropped = true;
+        }
+    }
+    if !got || !dropped { return Err(PendingRoute::UnresolvedTransport); }
+    let obligations = validate_anchored(&input.topology, State::Unmaterialized, ReleasePolicy::Individual,
+        &[facts.completion], &actions);
+    let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
+        .cloned().unwrap_or_default();
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, argument: None,
+        obligations, terminal_states })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ArgumentDeparture {
     pub(super) selection: Point,

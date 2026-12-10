@@ -902,6 +902,72 @@ impl OwnershipDerivation<'_> {
     }
 }
 
+/// A discarded checked result still carries its already-created backing.
+/// It cannot be released as a named caller binding because no such
+/// binding was installed, and it never transfers to an arbitrary sibling.
+pub(super) struct DiscardedReferenceBoundary {
+    pub(super) callee: Context,
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) output: usize,
+    pub(super) owner_handoff: PlannedOwnerHandoff,
+    pub(super) caller_releases: Vec<AnchoredRelease>,
+}
+
+impl OwnershipDerivation<'_> {
+    pub(super) fn standard_discarded_returned_reference(
+        &self,
+        caller: &Context,
+        selected: SemanticFlowPoint,
+        output: usize,
+        placement: Placement,
+    ) -> Result<DiscardedReferenceBoundary, OpenArgumentHandoff> {
+        use OpenArgumentHandoff as Open;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
+            else { return Err(Open::OpaqueCall); };
+        let mut reached = observed.reachable_calls.iter().filter_map(|&index| {
+            let inv = &local.calls[index].invocation;
+            (inv.selection == selected).then_some((index, inv))
+        });
+        let (index, call) = reached.next().ok_or(Open::OpaqueCall)?;
+        if reached.next().is_some() { return Err(Open::OpaqueCall); }
+        let SemanticInvocationTarget::Instance(id) = &call.call.target else { return Err(Open::OpaqueCall); };
+        if !matches!(call.call.signature.outputs.get(output), Some(SemanticType::CheckedReference { .. })) {
+            return Err(Open::OpaqueCall);
+        }
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution
+            else { return Err(Open::OpaqueCall); };
+        let mut consumers = local.transfers.iter().filter(|row| row.producer == producer && row.projection == output);
+        let use_site = consumers.next().ok_or(Open::OpaqueCall)?;
+        if consumers.next().is_some() || !matches!(use_site.target, TransferTarget::DiscardedOutput { .. }) {
+            return Err(Open::OpaqueCall);
+        }
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+            (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
+        let Some(BodyDerivation::Observed { local: producing, observed: source, .. }) = self.bodies.get(&callee)
+            else { return Err(Open::OpaqueCall); };
+        let mut producer = ReleaseInputs::new(producing, source);
+        let route = ownership_resources::standard_reference_handoff(&mut producer, placement, output)
+            .map_err(|why| Open::Callee(OpenReleaseSchedule::Route(why)))?;
+        if route.obligations.at.get(&producing.completion) !=
+            Some(&BTreeSet::from([ownership_resources::State::Transferred]))
+        {
+            return Err(Open::Callee(OpenReleaseSchedule::NoBranchPartition));
+        }
+        let source_ports = producing.resource_ports();
+        let owned = source_ports.bindings.get(placement.receiver)
+            .ok_or(Open::Callee(OpenReleaseSchedule::MissingAnchor))?;
+        let owner_handoff = anchor_owner_handoff(producing, source_ports, owned, route).map_err(Open::Callee)?;
+        let mut receives = ReleaseInputs::new(local, observed);
+        let route = ownership_resources::local_discarded_reference_release(&mut receives, index, output, use_site.commit)
+            .map_err(|why| Open::Caller(OpenReleaseSchedule::Route(why)))?;
+        let allocation = ResourcePort::ReturnedBacking { executed: call.execution, output };
+        let ports = ResourcePorts { bindings: vec![allocation.clone()], formals: Vec::new(),
+            fields: Vec::new(), explicit: Vec::new() };
+        let caller_releases = anchor_release_schedule(local, &ports, &allocation, route).map_err(Open::Caller)?;
+        Ok(DiscardedReferenceBoundary { callee, executed: call.execution, output, owner_handoff, caller_releases })
+    }
+}
+
 /// Backend-neutral schedule for one unescaped local allocation. This
 /// deliberately does not certify unsupported bodies or decide if any
 /// allocation is necessary. The same rows can drive Native64 and WASI.
