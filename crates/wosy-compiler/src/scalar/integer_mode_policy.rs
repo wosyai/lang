@@ -18,6 +18,8 @@ pub(crate) fn binary_policy(operation: BinaryOperator) -> Option<(IntegerArithme
         BinaryOperator::Subtract => Some((Kind::Subtract, Mode::Checked)),
         BinaryOperator::Divide => Some((Kind::Divide, Mode::Checked)),
         BinaryOperator::Remainder => Some((Kind::Remainder, Mode::Checked)),
+        BinaryOperator::ShiftLeft => Some((Kind::ShiftLeft, Mode::Checked)),
+        BinaryOperator::ShiftRight => Some((Kind::ShiftRight, Mode::Checked)),
         _ => None,
     }
 }
@@ -51,11 +53,11 @@ impl ModeHelper {
         kind: IntegerArithmeticKind,
         mode: IntegerArithmeticMode,
     ) -> Result<Self, String> {
-        if mode == IntegerArithmeticMode::Checked
-            && !matches!(kind, IntegerArithmeticKind::Add | IntegerArithmeticKind::Subtract
-                | IntegerArithmeticKind::Divide | IntegerArithmeticKind::Remainder)
+        if (mode == IntegerArithmeticMode::Checked && kind == IntegerArithmeticKind::Multiply)
+            || (mode != IntegerArithmeticMode::Checked
+                && matches!(kind, IntegerArithmeticKind::ShiftLeft | IntegerArithmeticKind::ShiftRight))
         {
-            return Err("no checked arithmetic policy for this operator".into());
+            return Err("no integer policy for this operator and mode".into());
         }
         let (scalar, signed, width) = match ty {
             ScalarType::I8 => ("i8", true, 8),
@@ -76,8 +78,14 @@ impl ModeHelper {
             IntegerArithmeticKind::Multiply => "mul",
             IntegerArithmeticKind::Divide => "div",
             IntegerArithmeticKind::Remainder => "rem",
+            IntegerArithmeticKind::ShiftLeft => "shl",
+            IntegerArithmeticKind::ShiftRight => "shr",
         };
         Ok(Self { tag, scalar, kind, mode, signed, width })
+    }
+
+    pub(crate) fn is_shift(&self) -> bool {
+        matches!(self.kind, IntegerArithmeticKind::ShiftLeft | IntegerArithmeticKind::ShiftRight)
     }
 
     pub(crate) fn symbol(&self) -> String {
@@ -105,6 +113,16 @@ impl ModeHelper {
     fn std_call(&self) -> (&'static str, String) {
         use IntegerArithmeticKind::*;
         use IntegerArithmeticMode::*;
+        if self.is_shift() {
+            let name = match (self.kind, self.signed) {
+                (ShiftLeft, false) => "checked_shl_unsigned",
+                (ShiftLeft, true) => "checked_shl_signed",
+                (ShiftRight, false) => "checked_shr_unsigned",
+                (ShiftRight, true) => "checked_shr_signed",
+                _ => unreachable!("only checked shifts select a width policy"),
+            };
+            return (name, format!("left, right, {}", self.width));
+        }
         let (name, bound_count) = match (self.kind, self.mode, self.signed) {
             (Add, Checked, false) => ("checked_add_unsigned", 0),
             (Subtract, Checked, false) => ("checked_sub_unsigned", 0),
@@ -129,6 +147,7 @@ impl ModeHelper {
             (Add, Saturating, true) => ("sat_add_signed", 2),
             (Subtract, Saturating, true) => ("sat_sub_signed", 2),
             (Multiply, Saturating, true) => ("sat_mul_signed", 2),
+            (ShiftLeft | ShiftRight, _, _) => unreachable!("handled by the selected shift policy"),
         };
         let mut args = String::from("left, right");
         if bound_count != 0 {

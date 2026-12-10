@@ -2018,7 +2018,7 @@ pub enum BinaryOperator {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum IntegerArithmeticKind { Add, Subtract, Multiply, Divide, Remainder }
+pub enum IntegerArithmeticKind { Add, Subtract, Multiply, Divide, Remainder, ShiftLeft, ShiftRight }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IntegerArithmeticMode { Wrapping, Saturating, Checked }

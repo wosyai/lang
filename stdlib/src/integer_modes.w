@@ -1,4 +1,44 @@
 %%start
+u8(u8, u8, u8) checked_shl_unsigned = fn(left, right, width) {
+    core.require(right < width, {
+        .stdout = "";
+        .stderr = "integer shift count is outside the machine width";
+        .code = 1;
+        .files = [];
+    });
+    left << right
+};
+
+i8(i8, i8, i8) checked_shl_signed = fn(left, right, width) {
+    core.require(right >= 0 && right < width, {
+        .stdout = "";
+        .stderr = "integer shift count is outside the machine width";
+        .code = 1;
+        .files = [];
+    });
+    left << right
+};
+
+u8(u8, u8, u8) checked_shr_unsigned = fn(left, right, width) {
+    core.require(right < width, {
+        .stdout = "";
+        .stderr = "integer shift count is outside the machine width";
+        .code = 1;
+        .files = [];
+    });
+    left >> right
+};
+
+i8(i8, i8, i8) checked_shr_signed = fn(left, right, width) {
+    core.require(right >= 0 && right < width, {
+        .stdout = "";
+        .stderr = "integer shift count is outside the machine width";
+        .code = 1;
+        .files = [];
+    });
+    left >> right
+};
+
 u8(u8, u8) checked_add_unsigned = fn(left, right) {
     u8 result = core.add_wrapping<u8>(left, right);
     core.require(result >= left, {

@@ -3321,6 +3321,9 @@ fn resolved_binary_policy(
     state: &EmitState<'_, '_>, expression: &ScalarExpression, operator: BinaryOperator,
 ) -> Result<Option<(IntegerArithmeticKind, IntegerArithmeticMode)>, String> {
     let Some(policy) = binary_policy(operator) else { return Ok(None); };
+    if state.mechanical_shift_body && matches!(operator, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) {
+        return Ok(None);
+    }
     if matches!(operator, BinaryOperator::IntegerMode(..)) {
         return Ok(Some(policy));
     }
@@ -3432,7 +3435,8 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
         }
         ScalarExpression::Binary { operator, left, right, .. }
             if integer && state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()).is_some()
-                && binary_policy(*operator).is_some() =>
+                && binary_policy(*operator).is_some()
+                && !(state.mechanical_shift_body && matches!(operator, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight)) =>
         {
             let mode = binary_policy(*operator).expect("typed regular integer policy");
             emit_integer_mode(context, state, expected, mode, [left, right], path)

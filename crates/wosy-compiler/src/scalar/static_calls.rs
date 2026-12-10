@@ -361,6 +361,11 @@ impl PreparedScalarProject {
         })
     }
 
+    pub(super) fn is_runtime_policy_module(&self, module: &semantic::SemanticModuleId) -> bool {
+        self.integer_mode_bindings.as_ref().and_then(|modes| modes.values().next())
+            .is_some_and(|binding| &binding.instance.template.function.module == module)
+    }
+
     pub(super) fn check_integer_policies(&self) -> Option<&super::integer_mode_policy::CheckIntegerPolicies> {
         self.check_integer_policies.as_ref()
     }

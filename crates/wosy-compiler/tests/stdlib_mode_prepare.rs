@@ -298,3 +298,106 @@ fn a_patched_regular_requirement_keeps_its_std_source_and_stays_out_of_llvm() {
         .expect("Build may not require Check success").to_text();
     assert!(!ir.contains("this authored patch denies the add"));
 }
+
+#[test]
+fn regular_shifts_use_the_effective_authored_contract_and_emit_only_machine_shifts() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let effective = include_str!("../../../stdlib/src/integer_modes.w");
+    let patched = effective.replace("right >= 0 && right < width, {", "right >= 0 && right < width && right < 3, {");
+    assert_ne!(effective, patched);
+    let note = "integer shift count is outside the machine width";
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (count, std, fails) in [("3", effective, false), ("-1", effective, true),
+            ("8", effective, true), ("3", patched.as_str(), true)]
+        {
+            let source = SourceIdentity::new("project".into(), "fixture".into(), "shift.w".into(), count.into());
+            let authored = format!(r#"%%start
+                i8(i8, i8) shift_right = fn(value, count) {{ value >> count }};
+                u8(u8, u8) shift_left = fn(value, count) {{ value << count }};
+                i8 output = shift_right(-8, {count});
+                u8 doubled = shift_left(3, 1);
+                core.require(output == -1 && doubled == 6, {{.stdout = ""; .stderr = "wrong shift result"; .code = 1; .files = [];}});
+                %%end"#);
+            let parsed = parse_source(source.clone(), authored, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let policy = StdlibPolicySource {
+                identity: SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "shift-policy".into()),
+                text: std.into(), comment_categories: Vec::new(), used: AtomicBool::new(false),
+            };
+            let prepared = prepare_scalar_project(vec![
+                (derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])
+            ], vec![source.clone()], ScalarPreparationInputs { target_layout: target })
+                .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+                .with_effective_integer_policy(&policy).expect("prepare the real authored shift bodies");
+            let mut execution = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(roots) = execution.check_roots(
+                &(&source).into(), RootCoverage::MainFlowOnly, &mut NoDemands,
+            ) else { panic!("real startup"); };
+            let verdict = execution.finish_closed_contracts(&roots).unwrap();
+            if fails {
+                let Some(ClosedContracts::FirstViolation(output)) = verdict else { panic!("{verdict:?}"); };
+                assert_eq!(output.stderr, note);
+            } else {
+                assert_eq!(verdict, Some(ClosedContracts::NoViolation));
+            }
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_cli_artifact_llvm(&build, false, None, ResolvedStdlibPolicies::default())
+                .expect("ordinary Build still independent").to_text();
+            assert!(ir.contains(" ashr i8") && ir.contains(" shl i8"), "{ir}");
+            assert!(!ir.contains(note) && !ir.contains("wrong shift result"));
+        }
+    }
+}
+
+#[test]
+fn a_shift_used_only_in_a_contract_keeps_its_policy_out_of_build_and_requires_real_source() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "erased_shift.w".into(), "fixture".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+      i8 value = -8;
+      i8 count = 3;
+      core.require((value >> count) == -1, {.stdout = ""; .stderr = "wrong shift"; .code = 1; .files = [];});
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for (effective, closed) in [
+        (include_str!("../../../stdlib/src/integer_modes.w"), Some(ClosedContracts::NoViolation)),
+        ("%%start
+u8(u8, u8) wrap_add = fn(left, right) { core.add_wrapping<u8>(left, right) };
+%%end", None),
+    ] {
+        let policy = StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "integer_modes.w".into(), "check-shift".into()),
+            text: effective.into(), comment_categories: vec![], used: AtomicBool::new(false),
+        };
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+            .with_effective_integer_policy(&policy).expect("erased shift does not require any runtime helpers");
+        assert_eq!(prepared.project().modules.len(), 1);
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = execution.check_roots(
+            &(&source).into(), RootCoverage::MainFlowOnly, &mut NoDemands,
+        ) else { panic!("typed startup"); };
+        assert_eq!(execution.finish_closed_contracts(&roots).unwrap(), closed);
+        assert_eq!(prepared.project().modules.len(), 1);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_cli_artifact_llvm(&build, false, None, ResolvedStdlibPolicies::default())
+            .expect("no shift from the erased argument").to_text();
+        assert!(!ir.contains(" ashr ") && !ir.contains("wrong shift"));
+    }
+}

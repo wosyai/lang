@@ -225,6 +225,13 @@ impl<'a> SemanticQuerySession<'a> {
         if matches!(query, SemanticQuery::SelectedIntegerMode { .. } | SemanticQuery::SelectedCompoundIntegerMode { .. }) {
             if let Some(policies) = check {
                 return integer_policy_request(prepared, query).bind(|mode| {
+                    if mode.is_shift() && (extension.is_some()
+                        || query.exact_module().is_some_and(|module| self.prepared.is_runtime_policy_module(module)))
+                    {
+                        // The typed companion owns the implementation of
+                        // the selected policy. Its own shift is mechanical.
+                        return SemanticLookup::Absent;
+                    }
                     self.prepared.integer_mode_binding(&mode).map(|binding| binding.instance.clone())
                         .or_else(|| policies.resolve(&mode))
                         .map_or(SemanticLookup::Unavailable, |instance|
@@ -841,9 +848,15 @@ fn compare_query(
                 SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
             }),
         SemanticQuery::SelectedIntegerMode { .. } | SemanticQuery::SelectedCompoundIntegerMode { .. } =>
-            integer_policy_request(prepared, query).bind(|request|
+            integer_policy_request(prepared, query).bind(|request| {
+                if request.is_shift()
+                    && query.exact_module().is_some_and(|module| prepared.is_runtime_policy_module(module))
+                {
+                    return SemanticLookup::Absent;
+                }
                 prepared.integer_mode_binding(&request).map_or(SemanticLookup::Unavailable, |binding|
-                    SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))),
+                    SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))
+            }),
         SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
         SemanticQuery::OccurrenceLocation { root, ordinal } => execution(prepared, root)

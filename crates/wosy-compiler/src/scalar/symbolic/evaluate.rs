@@ -3311,6 +3311,7 @@ impl PreparedExecution<'_> {
                     frame.selected.insert(occurrence, selected);
                 } else if let Point::Execute(Node::Expression(ordinal)) = point {
                     frame.match_views.remove(&ordinal);
+                    let mut missing_shift_policy = false;
                     let selected = frame.selected.remove(&ordinal).or_else(|| {
                         if !self.prepared.has_integer_mode_bindings() { return None; }
                         let SemanticLookup::Found(op) = self.operation(root, ordinal) else { return None; };
@@ -3318,12 +3319,22 @@ impl PreparedExecution<'_> {
                             if crate::scalar::integer_mode_policy::binary_policy(operator).is_some())
                         { return None; }
                         let type_arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
-                        let SemanticLookup::Found(target) = self.selected_integer_mode(root, ordinal, type_arguments)
-                            else { return None; };
+                        let target = match self.selected_integer_mode(root, ordinal, type_arguments) {
+                            SemanticLookup::Found(target) => target,
+                            SemanticLookup::Absent => return None,
+                            _ => {
+                                missing_shift_policy = matches!(op.operation, Op::Binary(Bin::ShiftLeft | Bin::ShiftRight));
+                                return None;
+                            }
+                        };
                         let SemanticType::Callable { outputs, .. } = &target.template.signature else { return None; };
                         let outputs = outputs.clone();
                         Some(Selected::IntegerMode { target, outputs })
                     });
+                    if missing_shift_policy {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    }
                     if let Some(selected) = selected {
                         let args = if let Some(generation) = frame.generations.get(&ordinal) {
                             Some(vec![Value::Integer(Term::constant(generation.next))])
@@ -4389,7 +4400,9 @@ impl PreparedExecution<'_> {
                     }
                     Point::Execute(Node::Expression(ordinal)) => {
                         let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
-                        if matches!(operation.operation, Op::Binary(operator)
+                        let standalone_shift = !self.prepared.has_integer_mode_bindings()
+                            && matches!(operation.operation, Op::Binary(Bin::ShiftLeft | Bin::ShiftRight));
+                        if !standalone_shift && matches!(operation.operation, Op::Binary(operator)
                             if crate::scalar::integer_mode_policy::binary_policy(operator).is_some()
                                 && matches!(operation.ty.substitute_arguments(arguments),
                                     Some(SemanticType::Primitive(ty)) if IntegerType::from_primitive(ty).is_some()))
@@ -4397,9 +4410,13 @@ impl PreparedExecution<'_> {
                             // Authored integer modes execute the selected std
                             // helper, not an assumed pure primitive. It can
                             // participate only under its exact Prepare receipt.
-                            let SemanticLookup::Found(helper) = self.selected_integer_mode(&root, ordinal, arguments)
-                                else { return None; };
-                            work.push(Visit::Enter(helper.template, helper.type_arguments));
+                            match self.selected_integer_mode(&root, ordinal, arguments) {
+                                SemanticLookup::Found(helper) =>
+                                    work.push(Visit::Enter(helper.template, helper.type_arguments)),
+                                SemanticLookup::Absent if matches!(operation.operation,
+                                    Op::Binary(Bin::ShiftLeft | Bin::ShiftRight)) => (),
+                                _ => return None,
+                            }
                         }
                         if matches!(operation.operation, Op::Assign(_) | Op::ConstructCallable | Op::GenerateArray)
                             || (!observation && matches!(operation.operation, Op::RawAddress | Op::CheckedAddress(_)))
