@@ -10,6 +10,15 @@ pub mod source;
 
 pub const PROTOCOL_VERSION: u16 = 7;
 
+/// Base input can project the original source exactly from the executable
+/// CST and its annotation plane. Other lowerings need their own source map.
+pub fn base_syntax_schema() -> (Identity, Identity) {
+    let grammar = Identity(*blake3::hash(wosy_syntax::BASE_GRAMMAR).as_bytes());
+    let mut lowering = blake3::Hasher::new_derive_key("Wosy base canonical CST schema v1");
+    lowering.update(&wosy_syntax::CANONICAL_CST_CONTRACT.to_be_bytes());
+    (grammar, Identity(*lowering.finalize().as_bytes()))
+}
+
 /// Both the client and daemon select the declared artifact by this identity;
 /// it never depends on a binary, an installation path or an invocation nonce.
 pub fn artifact_variant(package: &[u8; 32], target: &str, artifact: &str, profile: &str) -> io::Result<Identity> {

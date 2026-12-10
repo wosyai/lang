@@ -32,12 +32,7 @@ pub struct ToolingEntry<'a> {
 /// The parser grammar and executable CST rewrite rule identity shared by
 /// local tooling and incremental compiler requests. The current parser
 /// accepts base CST directly, with no extra high-to-base rewrite here.
-pub fn base_schema() -> (Identity, Identity) {
-    let grammar = Identity(*blake3::hash(wosy_syntax::BASE_GRAMMAR).as_bytes());
-    let mut lowering = blake3::Hasher::new_derive_key("Wosy base canonical CST schema v1");
-    lowering.update(&wosy_syntax::CANONICAL_CST_CONTRACT.to_be_bytes());
-    (grammar, Identity(*lowering.finalize().as_bytes()))
-}
+pub use wosy_protocol::base_syntax_schema as base_schema;
 
 pub fn syntax_context(grammar: Identity, lowering: Identity, categories: &[String]) -> Identity {
     let mut hash = blake3::Hasher::new_derive_key("Wosy local parser and lowering context v1");

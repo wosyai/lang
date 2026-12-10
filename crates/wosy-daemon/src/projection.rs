@@ -83,11 +83,11 @@ impl ProjectionPublication {
                 return Err(Error::Invalid("Build recipe and partition do not share the selected compiler inputs"));
             }
         }
-        Self::new(snapshot, Producer::Build { version }, comptime, result, evidence, nodes)
+        Self::new(snapshot, Producer::Build { version }, comptime, result, evidence, nodes, None)
     }
 
     pub fn check(
-        snapshot: Snapshot, version: [u8; 32], comptime: NodeId, result: &CheckRecord,
+        snapshot: Snapshot, version: [u8; 32], comptime: NodeId, result: &CheckRecord, metadata: Option<NodeId>,
         evidence: impl IntoIterator<Item = NodeId>, nodes: Vec<Node>,
     ) -> Result<Self, Error> {
         let evidence: Vec<_> = evidence.into_iter().collect();
@@ -98,7 +98,7 @@ impl ProjectionPublication {
             return Err(Error::Invalid("the Check witness is not rooted in the selected result"));
         }
         crate::witness::verify_node(witness, version)?;
-        Self::new(snapshot, Producer::Check { version }, comptime, result, evidence, nodes)
+        Self::new(snapshot, Producer::Check { version }, comptime, result, evidence, nodes, metadata)
     }
 
     /// Snapshot is selected by the daemon, not submitted from the wire.
@@ -111,6 +111,7 @@ impl ProjectionPublication {
         result: &T,
         evidence_roots: impl IntoIterator<Item = NodeId>,
         mut additions: Vec<Node>,
+        metadata: Option<NodeId>,
     ) -> Result<Self, Error> {
         let prepare = snapshot.roots.get(&RootKind::Preparation).copied()
             .ok_or(Error::Invalid("projection lacks real Prepare root"))?;
@@ -127,6 +128,12 @@ impl ProjectionPublication {
             Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: prepare },
             Edge { kind: EdgeKind::DerivedFrom, slot: 1, to: comptime },
         ];
+        if let Some(to) = metadata {
+            if role != RootKind::Check || snapshot.roots.get(&RootKind::Annotations) != Some(&to) {
+                return Err(Error::Invalid("authored source metadata belongs to another Check snapshot"));
+            }
+            edges.push(Edge { kind: EdgeKind::DerivedFrom, slot: 2, to });
+        }
         for (slot, to) in evidence_roots.into_iter().enumerate() {
             edges.push(Edge {
                 kind: EdgeKind::Contains,
@@ -162,6 +169,7 @@ pub struct ReadyProjection {
     pub inputs: SnapshotId,
     pub job: Option<crate::graph::JobId>,
     pub projection: wosy_protocol::Projection,
+    pub(crate) check_metadata: Option<NodeId>,
     occurrence_context: crate::graph::RevisionEvent,
 }
 
@@ -174,6 +182,7 @@ pub async fn admit_projection(
     occurrence_context: crate::graph::RevisionEvent,
     comptime: NodeId,
     nodes: Vec<Node>,
+    observes_authored_source: bool,
 ) -> Result<ReadyProjection, Error> {
     use crate::graph::{JobPhase, JobPriority, JobRequest};
     use wosy_protocol::Projection;
@@ -189,16 +198,23 @@ pub async fn admit_projection(
         snapshot.roots.remove(&RootKind::Build);
         snapshot.roots.remove(&RootKind::Check);
     }
+    let check_metadata = if observes_authored_source {
+        if !matches!(projection, Projection::Check(_)) {
+            return Err(Error::Invalid("authored source metadata is not an executable Build dependency"));
+        }
+        Some(*snapshot.roots.get(&RootKind::Annotations)
+            .ok_or(Error::Invalid("source-aware Check requires original annotations"))?)
+    } else { None };
     let inputs = store.publish_with_lease(&snapshot, nodes, Some(grant)).await?;
     let job = if let Some((phase, producer, check_options)) = job {
         let request = JobRequest {
-            phase, producer, check_options, occurrence_context: Some(occurrence_context), inputs: vec![prepare, comptime],
+            phase, producer, check_options, occurrence_context: Some(occurrence_context), inputs: [prepare, comptime].into_iter().chain(check_metadata).collect(),
         };
         Some(store.enqueue(inputs, request, JobPriority::Requested).await?)
     } else {
         None
     };
-    Ok(ReadyProjection { inputs, job, projection, occurrence_context })
+    Ok(ReadyProjection { inputs, job, projection, occurrence_context, check_metadata })
 }
 
 /// Reattach completed work only to the same immutable compiler inputs and
@@ -232,11 +248,14 @@ pub async fn restore_projection(
         .ok_or(Error::Invalid("completed projection lacks selected Prepare"))?;
     let comptime = selected.roots.get(&RootKind::Comptime).copied()
         .ok_or(Error::Invalid("completed projection lacks selected Comptime"))?;
-    let inputs = [
-        Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: prepare },
-        Edge { kind: EdgeKind::DerivedFrom, slot: 1, to: comptime },
-    ];
-    if saved.kind() != kind || request.phase != phase || request.inputs != [prepare, comptime]
+    if ready.check_metadata.is_some_and(|metadata| selected.roots.get(&RootKind::Annotations) != Some(&metadata)) {
+        return Err(Error::Invalid("saved Check metadata belongs to a different annotation plane"));
+    }
+    let prerequisites: Vec<_> = [prepare, comptime].into_iter().chain(ready.check_metadata).collect();
+    let inputs: Vec<_> = prerequisites.iter().enumerate()
+        .map(|(slot, &to)| Edge { kind: EdgeKind::DerivedFrom, slot: slot as u32, to })
+        .collect();
+    if saved.kind() != kind || request.phase != phase || request.inputs != prerequisites
         || request.occurrence_context != Some(ready.occurrence_context)
         || request.check_options != match ready.projection { Projection::Check(options) => Some(options), _ => None }
         || !saved.edges().iter().filter(|edge| edge.kind == EdgeKind::DerivedFrom).eq(inputs.iter())

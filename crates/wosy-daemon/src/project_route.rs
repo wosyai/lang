@@ -91,6 +91,13 @@ impl CommandPlan {
         })
     }
 
+    pub fn source_metadata<'read, 'graph>(
+        &'read self, selected: &'read crate::graph::GraphRead<'graph>,
+        authority: &'read crate::source_metadata::LanguageAuthority,
+    ) -> Result<crate::source_metadata::MetadataSession<'read, 'graph>, Error> {
+        crate::source_metadata::MetadataSession::bind(selected, authority, &self.package_sources)
+    }
+
     pub fn policy_sources(&self, read: &crate::graph::GraphRead<'_>) -> Result<crate::canonical_build::PolicySources, Error> {
         crate::canonical_build::PolicySources::resolve(read, &self.packages(), self.project_name()?, &self.package_sources)
     }

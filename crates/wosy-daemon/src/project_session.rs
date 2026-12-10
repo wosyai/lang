@@ -6,7 +6,7 @@ use crate::{
     graph::{CasStore, Error, GraphStore, Node, NodeId},
     prepare::{PreparationRequest, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
     project_route::{BuildEnvironment, CommandPlan}, projection::ReadyProjection,
-    session::{CompilerProducers, DeriveAttempt, ProjectionResult, SelectedComptime},
+    session::{CompilerProducers, DeriveAttempt, ProjectionResult, SelectedComptime}, source_metadata::LanguageAuthority,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, io, path::{Path, PathBuf}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
@@ -45,8 +45,13 @@ pub trait Engines {
         &mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision,
         result: &wosy_compiler::ScalarBuildValidation<'_>,
     ) -> Result<crate::canonical_build::BuildEvidence, Error>;
+    /// Only report false with actual evidence that no authored output needs
+    /// original source. A source-aware result is never shared across a change
+    /// to the annotation/position plane.
+    fn observes_authored_source(&mut self, store: &GraphStore, command: &CommandPlan,
+        prepared: &PreparedRevision, coverage: CheckOptions) -> Result<bool, Error>;
     fn check(&mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision,
-        ready: &ReadyProjection, coverage: CheckOptions)
+        ready: &ReadyProjection, coverage: CheckOptions, source: Option<&LanguageAuthority>)
         -> impl std::future::Future<Output = Result<Option<Checked<Self::Witness>>, Error>>;
 }
 
@@ -55,6 +60,7 @@ pub struct ProjectSession<E> {
     plan: Option<CommandPlan>,
     cas: Arc<CasStore>,
     engines: E,
+    language: LanguageAuthority,
     maximum_ir_bytes: u64,
     maximum_witness_bytes: u64,
 }
@@ -62,12 +68,12 @@ pub struct ProjectSession<E> {
 impl<E> ProjectSession<E> {
     /// The caller supplies the registry-authorized workspace root, never a
     /// path from an OpenWorkspace or compilation frame.
-    pub fn new(workspace: &Path, cas: Arc<CasStore>, engines: E, maximum_ir_bytes: u64,
+    pub fn new(workspace: &Path, cas: Arc<CasStore>, engines: E, language: LanguageAuthority, maximum_ir_bytes: u64,
         maximum_witness_bytes: u64) -> Result<Self, Error> {
         if !workspace.is_absolute() || maximum_ir_bytes == 0 || maximum_witness_bytes == 0 {
             return Err(Error::Invalid("invalid registered compiler workspace or output limits"));
         }
-        Ok(Self { workspace: workspace.to_path_buf(), plan: None, cas, engines, maximum_ir_bytes, maximum_witness_bytes })
+        Ok(Self { workspace: workspace.to_path_buf(), plan: None, cas, engines, language, maximum_ir_bytes, maximum_witness_bytes })
     }
 }
 
@@ -95,7 +101,19 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     }
 
     fn projection_version(&self, projection: Projection) -> Option<[u8; 32]> {
-        self.engines.producer_version(projection)
+        let producer = self.engines.producer_version(projection)?;
+        if !matches!(projection, Projection::Check(_)) { return Some(producer); }
+        let mut hash = blake3::Hasher::new_derive_key("Wosy Check producer and authored language metadata v1");
+        hash.update(&producer);
+        hash.update(self.language.version().as_bytes());
+        Some(*hash.finalize().as_bytes())
+    }
+
+    fn observes_authored_source(&mut self, store: &GraphStore, prepared: &PreparedRevision,
+        coverage: CheckOptions,
+    ) -> Result<bool, Error> {
+        let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
+        self.engines.observes_authored_source(store, plan, prepared, coverage)
     }
 
     async fn derive(
@@ -115,7 +133,8 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
                 }, |validation| self.engines.build_evidence(store, &plan, &prepared, validation)).await
             }
             Projection::Check(coverage) => {
-                let closed = self.engines.check(store, &plan, &prepared, ready, coverage).await?
+                let closed = self.engines.check(store, &plan, &prepared, ready, coverage,
+                    ready.check_metadata.map(|_| &self.language)).await?
                     .ok_or(Error::Invalid("Check producer returned without a finalized result"))?;
                 crate::canonical_check::publish(store, &self.cas, CheckAttempt {
                     ready, retention: attempt.retention, claim: attempt.claim, producer, now_unix_millis: &now_unix_millis,

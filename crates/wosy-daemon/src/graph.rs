@@ -714,7 +714,7 @@ mod tests {
             principal: owner, lease: LeaseId([id; 32]), expires_unix_millis: 1000,
         };
         let ready = admit_projection(&graph, first.clone(), grant(10), Projection::Check(wosy_protocol::CheckOptions::default()),
-            Some([3; 32]), first.event, comptime_id, vec![comptime]).await.unwrap();
+            Some([3; 32]), first.event, comptime_id, vec![comptime], false).await.unwrap();
         let job = ready.job.unwrap();
         let claim = JobClaim { worker_event: [4; 32], expires_unix_millis: 700 };
         assert!(graph.claim_job(job, claim, 500).await.unwrap());
@@ -727,7 +727,7 @@ mod tests {
         let publication = |version, outcome| ProjectionPublication::check(
             first.clone(), version, comptime_id, &CheckRecord {
                 witness: witness_id, outcome, diagnostics: vec![],
-            }, [witness_id], vec![witness.clone()],
+            }, None, [witness_id], vec![witness.clone()],
         );
         assert!(publication([9; 32], Outcome::Accepted).is_err());
         assert_eq!(graph.job_status(job).unwrap(), Some(JobStatus::Running(claim)));
@@ -741,7 +741,7 @@ mod tests {
         let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
         let second = Snapshot { event: RevisionEvent::from_producer_event([2; 32]), roots: first.roots };
         let ready = admit_projection(&graph, second.clone(), grant(13), Projection::Check(wosy_protocol::CheckOptions::default()),
-            Some([3; 32]), first.event, comptime_id, vec![]).await.unwrap();
+            Some([3; 32]), first.event, comptime_id, vec![], false).await.unwrap();
         assert_eq!(ready.job, Some(job));
         let Some(RestoredProjection::Check(root, retained)) =
             restore_projection(&graph, &ready, grant(14), 540).await.unwrap() else {
@@ -751,9 +751,20 @@ mod tests {
         assert_ne!(root, completed);
         assert_eq!(graph.snapshot(root).unwrap().unwrap().event, second.event);
         let broken_continuity = admit_projection(&graph, second.clone(), grant(15), Projection::Check(wosy_protocol::CheckOptions::default()),
-            Some([3; 32]), second.event, comptime_id, vec![]).await.unwrap();
+            Some([3; 32]), second.event, comptime_id, vec![], false).await.unwrap();
         assert_ne!(broken_continuity.job, Some(job));
         assert!(restore_projection(&graph, &broken_continuity, grant(16), 540).await.unwrap().is_none());
+        let source_aware = admit_projection(&graph, second.clone(), grant(17),
+            Projection::Check(wosy_protocol::CheckOptions::default()),
+            Some([3; 32]), first.event, comptime_id, vec![], true).await.unwrap();
+        assert_ne!(source_aware.job, Some(job));
+        let mut annotated = second;
+        let other_annotations = leaf(NodeKind::AnnotationTree, 71);
+        annotated.roots.insert(RootKind::Annotations, other_annotations.id().unwrap());
+        let updated_source_aware = admit_projection(&graph, annotated, grant(18),
+            Projection::Check(wosy_protocol::CheckOptions::default()),
+            Some([3; 32]), first.event, comptime_id, vec![other_annotations], true).await.unwrap();
+        assert_ne!(updated_source_aware.job, source_aware.job);
         graph.close().await.unwrap();
     }
 

@@ -14,12 +14,18 @@ pub struct ProducerSchema {
     pub lowering: Identity,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Configuration {
     project_config: Identity,
     profile: Identity,
     grammar: Identity,
     lowering: Identity,
+}
+
+pub(crate) fn recorded_schema(node: &Node) -> Result<ProducerSchema, Error> {
+    if node.kind() != NodeKind::ProjectConfig { return Err(Error::Invalid("snapshot has no canonical project configuration")); }
+    let record: Configuration = serde_json::from_slice(node.data())?;
+    Ok(ProducerSchema { grammar: record.grammar, lowering: record.lowering })
 }
 
 #[derive(Deserialize, Serialize)]

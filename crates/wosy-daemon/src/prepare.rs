@@ -707,7 +707,7 @@ mod tests {
         let build_scope = scope(6);
         let version = [17; 32];
         let ready = admit_projection(&store, snapshot, build_scope.derive_inputs, Projection::Build,
-            Some(version), after_gap.occurrence_context, values, vec![comptime]).await.unwrap();
+            Some(version), after_gap.occurrence_context, values, vec![comptime], false).await.unwrap();
         let claim = JobClaim { worker_event: [9; 32], expires_unix_millis: 900 };
         assert!(store.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
         let emitted = crate::canonical_build::complete(&store, &cas, &after_gap, BuildAttempt {

@@ -293,6 +293,52 @@ impl CanonicalCstRoot {
         }).filter_map(|node| namespace_head(&node))
     }
 
+    /// Locate a selector only when the compiler's exact span and CST kind
+    /// name one location. Repeated byte ranges cannot prove an occurrence.
+    pub fn unique_executable_selector(&self, requested: ByteSpan, kind: SyntaxKind) -> Option<Vec<u32>> {
+        use rowan::NodeOrToken;
+        let mut stack = vec![(NodeOrToken::Node(self.root.clone()), Vec::new())];
+        let mut selected = None;
+        while let Some((item, path)) = stack.pop() {
+            let range = item.text_range();
+            let span = ByteSpan::new(u32::from(range.start()), u32::from(range.end()));
+            if span.start > requested.start || span.end < requested.end { continue; }
+            if span == requested && item.kind() == kind {
+                if selected.is_some() { return None; }
+                selected = Some(path.clone());
+            }
+            if let NodeOrToken::Node(parent) = item {
+                for (offset, child) in parent.children_with_tokens()
+                    .filter(|child| child.kind() != SyntaxKind::TypedComment).enumerate()
+                {
+                    let mut child_path = path.clone();
+                    child_path.push(u32::try_from(offset).ok()?);
+                    stack.push((child, child_path));
+                }
+            }
+        }
+        selected
+    }
+
+    /// Translate an executable CST child selector to the tree with its
+    /// actual comment tokens. A selector captures structure, not a guessed
+    /// byte-offset match across revisions.
+    pub fn locate_executable_selector(&self, path: &[u32]) -> Option<(Vec<u32>, SyntaxKind, ByteSpan)> {
+        use rowan::NodeOrToken;
+        let mut location = Vec::with_capacity(path.len());
+        let mut selected = NodeOrToken::Node(self.root.clone());
+        for &part in path {
+            let NodeOrToken::Node(node) = selected else { return None; };
+            let (index, element) = node.children_with_tokens().enumerate()
+                .filter(|(_, child)| child.kind() != SyntaxKind::TypedComment)
+                .nth(usize::try_from(part).ok()?)?;
+            location.push(u32::try_from(index).ok()?);
+            selected = element;
+        }
+        let range = selected.text_range();
+        Some((location, selected.kind(), ByteSpan::new(u32::from(range.start()), u32::from(range.end()))))
+    }
+
     /// Walk stored source bytes without allocating their concatenation.
     pub fn visit_source_tokens(&self, mut visit: impl FnMut(&str)) {
         for token in self.root.descendants_with_tokens().filter_map(rowan::NodeOrToken::into_token) {

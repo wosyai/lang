@@ -49,7 +49,7 @@ pub async fn publish<W: Serialize>(
     let record = CheckRecord { witness: witness.id()?, outcome: closed.outcome, diagnostics: closed.diagnostics };
     nodes.push(witness);
     let publication = ProjectionPublication::check(
-        snapshot, attempt.producer, comptime, &record, [record.witness], nodes,
+        snapshot, attempt.producer, comptime, &record, attempt.ready.check_metadata, [record.witness], nodes,
     )?;
     let root = publication.complete(
         store, attempt.ready, attempt.retention, attempt.claim, (attempt.now_unix_millis)()?,

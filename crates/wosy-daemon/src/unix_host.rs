@@ -64,8 +64,10 @@ impl ProjectRegistry {
         if key != workspace.0 || root != *saved || fs::symlink_metadata(&root)?.uid() != local_peer {
             return Ok(None);
         }
+        let language = crate::source_metadata::LanguageAuthority::new(settings.schema, settings.language_version.clone())
+            .map_err(io::Error::other)?;
         let producers = crate::project_session::ProjectSession::new(
-            &root, Arc::clone(&cache.cas), engines(&root)?, settings.max_ir_bytes, settings.max_witness_bytes,
+            &root, Arc::clone(&cache.cas), engines(&root)?, language, settings.max_ir_bytes, settings.max_witness_bytes,
         ).map_err(io::Error::other)?;
         let grants = WorkspaceGrants::new(Retainer::from_authenticated(key),
             settings.lease_ttl, settings.schema, settings.prepare_producer)?;
@@ -76,6 +78,7 @@ impl ProjectRegistry {
 pub struct ProjectRegistration {
     pub lease_ttl: Duration,
     pub schema: ProducerSchema,
+    pub language_version: String,
     pub prepare_producer: [u8; 32],
     pub max_ir_bytes: u64,
     pub max_witness_bytes: u64,

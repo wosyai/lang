@@ -45,3 +45,6 @@ pub mod unix_host;
 
 #[cfg(feature = "compiler-kernel")]
 pub mod project_session;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod source_metadata;

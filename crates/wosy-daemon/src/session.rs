@@ -46,6 +46,8 @@ pub trait CompilerProducers {
     /// The selected engine supplies its real build/proof schema version.
     /// Parse has no derived compiler projection job.
     fn projection_version(&self, projection: Projection) -> Option<[u8; 32]>;
+    fn observes_authored_source(&mut self, store: &GraphStore, prepared: &PreparedRevision,
+        coverage: wosy_protocol::CheckOptions) -> Result<bool, Error>;
 
     fn derive(
         &mut self,
@@ -211,9 +213,13 @@ impl<P: CompilerProducers> Session<P> {
                     |requested, value| self.producers.validate_comptime(&self.store, &pending.prepared, requested, value))?;
                 let root_id = root.id()?;
                 nodes.push(root);
+                let metadata = match projection {
+                    Projection::Check(coverage) => self.producers.observes_authored_source(&self.store, &pending.prepared, coverage)?,
+                    _ => false,
+                };
                 let ready = admit_projection(
                     &self.store, prepared_snapshot.clone(), scope.derive_inputs, projection,
-                    self.producers.projection_version(projection), pending.prepared.occurrence_context, root_id, nodes,
+                    self.producers.projection_version(projection), pending.prepared.occurrence_context, root_id, nodes, metadata,
                 ).await?;
                 let result = match restore_projection(
                     &self.store, &ready, scope.result, scope.now_unix_millis,
