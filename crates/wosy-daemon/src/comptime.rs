@@ -11,6 +11,7 @@ pub struct AuthoredFragment {
     pub package: wosy_protocol::Identity,
     pub identifier: String,
     pub source: wosy_syntax::SourceIdentity,
+    pub birth: crate::graph::RevisionEvent,
     pub selector: Vec<u32>,
     pub span: wosy_syntax::ByteSpan,
 }
@@ -88,13 +89,15 @@ impl AuthoredFragment {
         if &current != source {
             return Err(Error::Invalid("compile-time fragment belongs to a different executable revision"));
         }
+        let birth = graph.selected_file_birth(package, &source.path)?
+            .unwrap_or(graph.selected_snapshot()?.event);
         let canonical = known.canonical_cst(current, false)?;
         canonical.root.descendants().filter_map(|node| wosy_syntax::comptime_fragment_syntax(&node)
             .map(|block| (node, block))).map(|(syntax, block)| {
             let selector = canonical.unique_executable_selector(block.span, wosy_syntax::SyntaxKind::ComptimeExpr)
                 .ok_or(Error::Invalid("compile-time region is not uniquely anchored"))?;
             let fragment = Self { package, identifier: block.identifier.text().to_owned(),
-                source: canonical.source.clone(), selector, span: block.span };
+                source: canonical.source.clone(), birth, selector, span: block.span };
             let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&fragment)?,
                 vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: known.executable_file() }])?;
             Ok((FragmentAnchor { authored: fragment, node }, syntax))
@@ -496,6 +499,7 @@ mod tests {
         use wosy_project::comptime_watch::{WatchObservation, WatchRules};
         let authored = AuthoredFragment {
             package: Identity([1; 32]), identifier: "table".into(),
+            birth: crate::graph::RevisionEvent::from_producer_event([2; 32]),
             source: wosy_syntax::SourceIdentity::new("repo".into(), "dep".into(), "a.w".into(), "rev".into()),
             selector: vec![3], span: wosy_syntax::ByteSpan::new(40, 65),
         };
