@@ -866,14 +866,19 @@ pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
         // publish its descriptor holder. Only the exact proven holder
         // can override the legacy lexical name escape heuristic.
         #[cfg(test)]
-        let field_detached = state.projected_producer.as_mut().is_some_and(|producer| producer.take_detached_container(pointer));
+        let field_detached = state.projected_producer.as_mut().and_then(|producer| producer.take_detached_container(pointer));
         #[cfg(not(test))]
-        let field_detached = false;
+        let field_detached: Option<Vec<Vec<crate::scalar::ScalarStructFieldId>>> = None;
         let owned_by_capture_cell = state.capture_lifetimes.as_ref()
             .is_some_and(|lifetime| lifetime.names_managed_slot(pointer));
-        if memory::uses_address_value(&ty, state.layouts) && (field_detached || !escaped.contains(&name))
+        if memory::uses_address_value(&ty, state.layouts) && (field_detached.is_some() || !escaped.contains(&name))
             && !owned_by_capture_cell && !state.storage.named_object_owners.contains_key(&pointer) {
-            runtime_array::drop_inline_owners(context, state, pointer, &ty)?;
+            if let Some(paths) = field_detached {
+                let paths = paths.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                runtime_array::drop_inline_owners_excluding(context, state, pointer, &ty, &paths)?;
+            } else {
+                runtime_array::drop_inline_owners(context, state, pointer, &ty)?;
+            }
         }
     }
     Ok(())

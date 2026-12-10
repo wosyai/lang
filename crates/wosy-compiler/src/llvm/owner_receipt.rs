@@ -683,6 +683,7 @@ pub(super) struct InstalledFieldElement<'ctx, 'p> {
     container: PointerValue<'ctx>,
     descriptor: PointerValue<'ctx>,
     element: ScalarType,
+    path: Vec<crate::scalar::ScalarStructFieldId>,
     authorization: crate::scalar::ProjectedFieldElementSite<'p>,
 }
 
@@ -699,6 +700,7 @@ impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
             .ok_or("field descriptor does not belong to this prepared receiver")?;
         let mut current = &binding.receivers.get(receiver).ok_or("missing genuine installed receiver")?.ty;
         let mut descriptor = container;
+        let mut path = Vec::new();
         for (owner, name) in fields {
             let ScalarType::Struct(id) = current else { return Err("descriptor path is not an ordinary inline field".into()); };
             let record = memory::structure(state.structs, id.clone())?;
@@ -711,11 +713,12 @@ impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
                 return Err("field descriptor must be an exact independent slot".into());
             }
             descriptor = memory::resolved_field_pointer(context, state, descriptor, &selected.id)?;
+            path.push(selected.id.clone());
             current = &selected.ty;
         }
         let ScalarType::RuntimeArray { element, .. } = current
             else { return Err("selected field has no runtime-array descriptor".into()); };
-        Ok(Self { container, descriptor, element: (**element).clone(), authorization })
+        Ok(Self { container, descriptor, element: (**element).clone(), path, authorization })
     }
 
     pub(super) fn take_on(
@@ -1724,7 +1727,7 @@ pub(super) struct ProjectedProducer<'ctx, 'module> {
     field_exits: HashMap<crate::SemanticFlowPoint, (crate::SemanticFlowEdge, Vec<usize>)>,
     pending_fields: BTreeSet<usize>,
     installed_fields: BTreeMap<usize, InstalledFieldElement<'ctx, 'module>>,
-    detached_field_containers: HashSet<PointerValue<'ctx>>,
+    detached_field_containers: HashMap<PointerValue<'ctx>, Vec<Vec<crate::scalar::ScalarStructFieldId>>>,
 }
 
 #[cfg(test)]
@@ -1763,10 +1766,12 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
             pending_fields.insert(field.output());
         }
         Ok(Self { prepared, scope, instance, sites, selected, field_sites, field_exits, pending_fields,
-            installed: BTreeMap::new(), installed_fields: BTreeMap::new(), detached_field_containers: HashSet::new() })
+            installed: BTreeMap::new(), installed_fields: BTreeMap::new(), detached_field_containers: HashMap::new() })
     }
 
-    pub(super) fn take_detached_container(&mut self, container: PointerValue<'ctx>) -> bool {
+    pub(super) fn take_detached_container(&mut self, container: PointerValue<'ctx>)
+        -> Option<Vec<Vec<crate::scalar::ScalarStructFieldId>>>
+    {
         self.detached_field_containers.remove(&container)
     }
 
@@ -1859,13 +1864,15 @@ pub(super) fn publish_installed_field_at_exit<'ctx, 'module>(
     // do not invoke authored callbacks, so there is no teardown order
     // imposed by the output iteration.
     for (output, edge, installed) in producer.take_fields_at_exit(exit)? {
+        let mut installed = installed;
         let container = installed.container;
+        let path = std::mem::take(&mut installed.path);
         publish_projected_field_array(context, state, installed, edge, output)?;
         let producer = state.projected_producer.as_mut().ok_or("missing published field producer")?;
         if !producer.pending_fields.remove(&output) {
             return Err("a published field backing left its producer twice".into());
         }
-        producer.detached_field_containers.insert(container);
+        producer.detached_field_containers.entry(container).or_default().push(path);
         state.fresh_return_outputs.remove(&output);
     }
     Ok(())

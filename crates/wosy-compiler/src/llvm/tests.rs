@@ -385,8 +385,8 @@ if (inspect() != 1) { core.system_panic(); };
         let producer = ir.split("\ndefine ").find(|part| part.lines().next()
             .is_some_and(|header| header.contains(&format!("@{symbol}(")))).expect("find the producer body");
         let body = producer.split("\n}").next().expect("the emitted producer is finite");
-        assert_eq!(body.matches("call void @__wosy_internal_array_drop_").count(), 2,
-            "the producer keeps cleanup of its container (the exported field slot is already empty): {target:?}: {body}");
+        assert_eq!(body.matches("call void @__wosy_internal_array_drop_").count(), 1,
+            "the producer cleans only the other field; the exported field must not be checked again: {target:?}: {body}");
         run_linked_ownership_fixture("qualified-field-element", target, &ir);
     }
 }

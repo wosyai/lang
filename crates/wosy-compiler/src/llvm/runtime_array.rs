@@ -237,7 +237,7 @@ pub(super) fn clear_inline_owners<'ctx, 'module>(
             .map_err(builder_error)?;
         Ok(())
     };
-    visit_inline_owners(context, state, ptr, ty, &mut clear)
+    visit_inline_owners(context, state, ptr, ty, &[], &mut clear)
 }
 
 fn visit_inline_owners<'ctx, 'module>(
@@ -245,8 +245,16 @@ fn visit_inline_owners<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     ptr: PointerValue<'ctx>,
     ty: &ScalarType,
+    detached: &[&[crate::scalar::ScalarStructFieldId]],
     visit: &mut impl FnMut(&mut EmitState<'ctx, 'module>, PointerValue<'ctx>, &ScalarType) -> Result<(), String>,
 ) -> Result<(), String> {
+    if detached.iter().any(|tail| tail.is_empty()) {
+        return if detached.len() == 1 && matches!(ty, ScalarType::RuntimeArray { .. }) { Ok(()) }
+            else { Err("detach path does not identify one runtime array owner".into()) };
+    }
+    if !detached.is_empty() && !matches!(ty, ScalarType::Struct(_)) {
+        return Err("detach path crossed a non-inline field container".into());
+    }
     if !has_inline_owner(state, ty)? {
         return Ok(());
     }
@@ -254,10 +262,23 @@ fn visit_inline_owners<'ctx, 'module>(
         ScalarType::RuntimeArray { .. } => visit(state, ptr, ty),
         ScalarType::Struct(id) => {
             let fields = structure(state.structs, id.clone())?.fields.clone();
+            let mut matched = 0;
             for field in &fields {
+                let tails = detached.iter().filter_map(|path| {
+                    let (first, tail) = path.split_first()?;
+                    (first == &field.id).then_some(tail)
+                }).collect::<Vec<_>>();
+                matched += tails.len();
+                if matches!(tails.as_slice(), [tail] if tail.is_empty()) {
+                    if !matches!(field.ty, ScalarType::RuntimeArray { .. }) {
+                        return Err("detached field does not have a runtime array descriptor".into());
+                    }
+                    continue;
+                }
                 let slot = memory::resolved_field_pointer(context, state, ptr, &field.id)?;
-                visit_inline_owners(context, state, slot, &field.ty, visit)?;
+                visit_inline_owners(context, state, slot, &field.ty, &tails, visit)?;
             }
+            if matched != detached.len() { return Err("detached descriptor path does not appear in the actual container".into()); }
             Ok(())
         }
         ScalarType::Enum(id) => {
@@ -279,7 +300,7 @@ fn visit_inline_owners<'ctx, 'module>(
                 state.builder.position_at_end(block);
                 for (field, offset) in types.iter().zip(offsets) {
                     let slot = memory::byte_layout_field_pointer(context, state, ptr, *offset, "enum.owner.field")?;
-                    visit_inline_owners(context, state, slot, field, visit)?;
+                    visit_inline_owners(context, state, slot, field, &[], visit)?;
                 }
                 state.builder.build_unconditional_branch(merge).map_err(builder_error)?;
             }
@@ -289,7 +310,7 @@ fn visit_inline_owners<'ctx, 'module>(
         ScalarType::Array { element, length, .. } => {
             let extent = context.i64_type().const_int(*length, false);
             for_elements(context, state, ptr, extent, element, |state, slot| {
-                visit_inline_owners(context, state, slot, element, visit)
+                visit_inline_owners(context, state, slot, element, &[], visit)
             })
         }
         _ => Err("missing inline runtime-array ownership layout".to_owned()),
@@ -337,7 +358,14 @@ pub(super) fn drop_inline_owners<'ctx, 'module>(
     ptr: PointerValue<'ctx>,
     ty: &ScalarType,
 ) -> Result<(), String> {
-    visit_inline_owners(context, state, ptr, ty, &mut |state, slot, ty| {
+    drop_inline_owners_excluding(context, state, ptr, ty, &[])
+}
+
+pub(super) fn drop_inline_owners_excluding<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, ptr: PointerValue<'ctx>,
+    ty: &ScalarType, detached: &[&[crate::scalar::ScalarStructFieldId]],
+) -> Result<(), String> {
+    visit_inline_owners(context, state, ptr, ty, detached, &mut |state, slot, ty| {
         let drop = runtime_array_drop_function(context, state, ty)?;
         state.builder.build_call(drop, &[slot.into()], "drop_runtime_array")
             .map_err(builder_error)?;
