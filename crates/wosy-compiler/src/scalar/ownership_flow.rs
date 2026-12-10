@@ -3,6 +3,7 @@
 
 use super::ownership_conflicts::{refine_conflicts, resolved_loan_place, PotentialAccessConflict,
     PotentialBorrowConflict, Probe};
+use super::ownership_index::IndexResolutions;
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
 use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexComparison, IndexRelation, MissingPlaceFact, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
 use super::{
@@ -311,7 +312,7 @@ pub(super) fn lower_origins_in_context(
     root: &SemanticExecutionAddress,
     instance: Option<&super::SemanticInstanceId>,
 ) -> Result<LocalOriginFacts, LoweringError> {
-    lower_origins_with_demand(session, root, instance, &[], &[])
+    lower_origins_with_demand(session, root, instance, &[], &[], &IndexResolutions::default())
 }
 
 /// A concrete caller asks only for the leaves it actually consumes.
@@ -334,11 +335,13 @@ pub(super) fn lower_origins_with_demand(
     instance: Option<&super::SemanticInstanceId>,
     projected_outputs: &[ProjectedReturnDemand],
     projected_inputs: &[ProjectedArgumentDemand],
+    resolutions: &IndexResolutions,
 ) -> Result<LocalOriginFacts, LoweringError> {
     use SemanticFlowPoint as Flow;
     let context = Context::validated(root, instance)?;
     let mut access = ownership_prepare::place_accesses(session, root)?;
     context.accesses(session, &mut access)?;
+    resolutions.apply(&mut access);
     let mut points = HashMap::new();
     let mut ordered_points = Vec::new();
     for point in [access.flow.entry, access.flow.completion].into_iter()

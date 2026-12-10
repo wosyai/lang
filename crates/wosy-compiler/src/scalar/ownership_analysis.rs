@@ -6,6 +6,7 @@ use super::ownership_descriptor_summary::{self, DescriptorPort, Provider};
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand, TransferTarget};
+use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
 use super::ownership_origins::Loan;
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
 use super::ownership_resources::{self, AllocatorVersion, PendingRoute, Placement, RegionDemand, ScalarPlacement};
@@ -217,7 +218,16 @@ impl LocalOriginFacts {
 pub(super) fn derive(
     prepared: &PreparedScalarProject,
     selected: impl IntoIterator<Item = Context>,
+    compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
+) -> OwnershipDerivation {
+    derive_with_index_literals(prepared, selected, compare_indexes, |_, _| IndexRelation::Unknown)
+}
+
+pub(super) fn derive_with_index_literals(
+    prepared: &PreparedScalarProject,
+    selected: impl IntoIterator<Item = Context>,
     mut compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
+    mut compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
 ) -> OwnershipDerivation {
     let mut selected = selected.into_iter().collect::<BTreeSet<_>>();
     let mut pending = selected.clone();
@@ -226,18 +236,24 @@ pub(super) fn derive(
     let mut formals = BTreeMap::<Context, Vec<super::ownership_subplaces::ProjectedInput>>::new();
     let mut links = BTreeMap::<Context, BTreeSet<(Context, usize)>>::new();
     let mut sessions = BTreeMap::new();
+    let mut resolutions = BTreeMap::<Context, IndexResolutions>::new();
     let mut lowered = BTreeMap::new();
     while let Some(context) = pending.pop_first() {
         // Expanding the contextual leaf frontier can revisit this same
         // body. Reuse immutable Prepare reads, but keep each concrete
         // context's actual receipt set separate.
         let session = sessions.entry(context.clone()).or_insert_with(|| prepared.semantic_queries());
+        let indexes = resolutions.entry(context.clone()).or_default();
         let local = ownership_flow::lower_origins_with_demand(
             session, &context.scope, context.instance.as_ref(),
             projected.get(&context).map(Vec::as_slice).unwrap_or_default(),
             arguments.get(&context).map(Vec::as_slice).unwrap_or_default(),
+            indexes,
         );
         if let Ok(local) = &local {
+            if indexes.refine(local, |query| compare_literal(&context, query)) {
+                pending.insert(context.clone());
+            }
             // A lexical construction is part of an already-selected
             // execution, including startup and concrete generic bodies.
             // Only that same instantiation is inherited; a foreign

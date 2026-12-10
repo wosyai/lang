@@ -4298,6 +4298,8 @@ mod ownership_conflicts;
 #[cfg(test)]
 mod ownership_descriptor_summary;
 #[cfg(test)]
+mod ownership_index;
+#[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]
 mod ownership_origins;
