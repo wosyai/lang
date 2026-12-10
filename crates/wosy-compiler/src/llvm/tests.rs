@@ -57,11 +57,11 @@ struct Packet { u8 prefix; u32 payload; }
         let item = prepared.project().modules[0].items.iter().position(|item|
             matches!(item, ScalarItem::Function(function) if function.name == "inspect")).unwrap();
         let fixture = crate::scalar::ProjectedBodyFixture::derive(&prepared, 0, item).unwrap();
-        let (shape, site) = fixture.resolved(&prepared).unwrap();
-        assert_eq!(shape, crate::scalar::OwnerResultSlot::Projected);
+        let layout = fixture.resolved(&prepared).unwrap();
+        assert_eq!(layout.lanes, vec![(0, crate::scalar::OwnerResultSlot::Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: (0, item), scope: &fixture.scope,
-            lanes: vec![(0, shape)], sites: vec![site],
+            lanes: layout.lanes, sites: layout.projected_sites,
         };
         let build = analyze_scalar_build(&prepared);
         let partition = super::emit_project_llvm_inner(

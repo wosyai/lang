@@ -115,6 +115,11 @@ impl ProjectedOwnerSite<'_> {
     }
 }
 
+pub(crate) struct OwnerResultTransport<'a> {
+    pub(crate) lanes: Vec<(usize, OwnerResultSlot)>,
+    pub(crate) projected_sites: Vec<ProjectedOwnerSite<'a>>,
+}
+
 pub(super) use super::OwnerResultSlot;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,10 +167,8 @@ impl<'p> ProjectedBodyFixture<'p> {
         Ok(Self { scope, context, abi })
     }
 
-    pub(crate) fn resolved(&self, prepared: &PreparedScalarProject) -> Result<(OwnerResultSlot, ProjectedOwnerSite<'_>), String> {
-        let slot = self.abi.output_slot(prepared, &self.context, 0).map_err(|failure| format!("{failure:?}"))?;
-        let site = self.abi.projected_owner_site(prepared, &self.context, 0).map_err(|failure| format!("{failure:?}"))?;
-        Ok((slot, site))
+    pub(crate) fn resolved(&self, prepared: &PreparedScalarProject) -> Result<OwnerResultTransport<'_>, String> {
+        self.abi.transport(prepared, &self.context).map_err(|failure| format!("{failure:?}"))
     }
 }
 
@@ -229,6 +232,22 @@ impl OwnerResultAbi<'_> {
     /// The producer has one hidden obligation per backing, not per
     /// exported reference. Caller paths must still bind the joint
     /// lifetime before consuming this grouped layout.
+    pub(super) fn transport(
+        &self, prepared: &PreparedScalarProject, callee: &Context,
+    ) -> Result<OwnerResultTransport<'_>, OpenReleaseSchedule> {
+        let outputs = self.bind(prepared, callee)?;
+        let mut lanes = Vec::with_capacity(outputs.len());
+        let mut projected_sites = Vec::new();
+        for (&output, handoff) in outputs {
+            let shape = self.grouped_output_slot(prepared, callee, output)?;
+            if shape == OwnerResultSlot::Projected {
+                projected_sites.push(self.projected_site_from_lane(output, handoff)?);
+            }
+            lanes.push((output, shape));
+        }
+        Ok(OwnerResultTransport { lanes, projected_sites })
+    }
+
     pub(super) fn grouped_output_slot(
         &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
     ) -> Result<OwnerResultSlot, OpenReleaseSchedule> {
