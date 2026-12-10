@@ -158,3 +158,50 @@ fn workspace_roots(inputs: &Inputs, source: &SourcePlan) -> io::Result<SourceRoo
         annotations: *annotations.finalize().as_bytes(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unacknowledged_cst_survives_client_restart_without_reparsing() {
+        let directory = std::env::temp_dir().join(format!("wosy-observer-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _remove = Remove(directory.clone());
+        let inputs = || Inputs {
+            git: None,
+            project_config: Identity([1; 32]),
+            dependencies: Identity([2; 32]),
+            grammar: Identity([3; 32]),
+            lowering: Identity([4; 32]),
+            profile: Identity([5; 32]),
+            statement_limit: 1000,
+        };
+        let file = || SelectedFile {
+            package: Identity([6; 32]),
+            project_name: "fixture".into(),
+            package_name: "main".into(),
+            path: "main.w".into(),
+            text: "%%start\nu8 value = 7;\n%%end\n".into(),
+            comment_categories: vec![],
+        };
+        let mut state = ClientState::open(&directory).unwrap();
+        let cst = CstStore::open(&directory).unwrap();
+        let first = observe_base_sources(
+            &mut state, &cst, "fixture", inputs(), Projection::Build, [file()],
+        ).unwrap();
+        assert_eq!((first.parsed, first.reused), (1, 0));
+        assert!(first.request.local.delta_base.is_none());
+        drop(state);
+
+        let mut state = ClientState::open(&directory).unwrap();
+        let second = observe_base_sources(
+            &mut state, &cst, "fixture", inputs(), Projection::Build, [file()],
+        ).unwrap();
+        assert_eq!((second.parsed, second.reused), (0, 1));
+        assert_eq!(second.request.local.event_id(), first.request.local.event_id());
+        assert_eq!(second.request.source.deltas, first.request.source.deltas);
+    }
+}
