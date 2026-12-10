@@ -440,7 +440,7 @@ impl PureOp {
                     // when neither argument is fixed. The remainder must
                     // still be computed from those same live operands.
                     let Some(quotient) = fixed_varying_quotient(ty, path, left, right) else {
-                        if remainder { return None; }
+                        if remainder { return first_unit_remainder(path, left, right); }
                         let quotient_on = |row: &PathCondition| super::ReciprocalQuotient::observed(ty, row, left, right)
                             .map(|value| Value::ReciprocalQuotient(std::sync::Arc::new(value)));
                         if let Some(value) = quotient_on(path) { return one(value); }
@@ -834,6 +834,24 @@ fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {
         Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated()),
         _ => difference_value(path, &as_difference(value)?.negate()),
     })
+}
+
+/// The exact arithmetic range can constrain the quotient to zero or
+/// one without telling us which. Split only on the actual order of the
+/// existing numerator and divisor and retain the correct remainder.
+fn first_unit_remainder(path: &PathCondition, left: &Value, right: &Value) -> Option<PurePartition> {
+    let lhs = integer_bounds(path, left)?;
+    let rhs = integer_bounds(path, right)?;
+    let floor = rhs.low?;
+    if lhs.low? < BigInt::ZERO || floor <= BigInt::ZERO || lhs.high? >= floor * 2_u8 { return None; }
+    let unit = integer_comparison(path, left, right, Relation::Ge)?;
+    let mut values: Vec<_> = path.refine(&unit, false).into_iter().map(|row| (row, left.clone())).collect();
+    for row in path.refine(&unit, true) {
+        let rest = difference(&row, left, right).map(|diff| difference_value(&row, &diff))
+            .or_else(|| combine_scaled(&row, left, right, true).map(|rest| scaled_value(&row, &rest)))?;
+        values.push((row, rest));
+    }
+    Some(PurePartition { values, arithmetic_violation: Vec::new() })
 }
 
 /// An enclosing magnitude interval can prove a *single* quotient
