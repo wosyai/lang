@@ -4702,6 +4702,11 @@ impl PreparedExecution<'_> {
                     Bin::Greater => Relation::Gt, Bin::GreaterEqual => Relation::Ge,
                     _ => unreachable!("comparison operator"),
                 };
+                if matches!(relation, Relation::Eq | Relation::Ne)
+                    && super::raw::disjoint_live_addresses(path, memory, left, right)
+                {
+                    return Some(vec![Value::Bool(Condition::Constant(relation == Relation::Ne))]);
+                }
                 if let (Value::ArtifactId(a), Value::ArtifactId(b)) = (left, right) {
                     return Some(vec![Value::Bool(Condition::Constant(match relation {
                         Relation::Eq => a == b, Relation::Ne => a != b, _ => return None,

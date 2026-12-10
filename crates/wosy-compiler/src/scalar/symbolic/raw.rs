@@ -394,6 +394,25 @@ impl RawAllocation {
     }
 }
 
+/// Distinct successful standard allocations cannot overlap while both
+/// are live. We require a byte strictly inside each one: adjacent
+/// one-past addresses, zero-size allocations, and later reuse do not
+/// establish distinct raw addresses.
+pub(super) fn disjoint_live_addresses(
+    path: &PathCondition, memory: &Memory<Value>, left: &Value, right: &Value,
+) -> bool {
+    let Value::Place(SymbolicPlace::Raw { allocation: first, offset: a }) = left else { return false; };
+    let Value::Place(SymbolicPlace::Raw { allocation: second, offset: b }) = right else { return false; };
+    if first == second { return false; }
+    let byte = ScalarLayout { size: 1, alignment: 1 };
+    [ (first, a), (second, b) ].into_iter().all(|(cell, offset)| {
+        let Some(CellState::Initialized(Value::RawAllocation(storage))) = memory.observe(cell).map(|row| row.state)
+            else { return false; };
+        storage.span(path, offset, &byte)
+            .is_some_and(|inside| path.fact(&inside) == super::ConditionFact::AlwaysTrue)
+    })
+}
+
 /// A typed primitive may split the arriving path. Memory writes are
 /// returned on only the paths on which the exact destination was observed.
 #[derive(Default)]

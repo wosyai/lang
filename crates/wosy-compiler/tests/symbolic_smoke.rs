@@ -2900,3 +2900,42 @@ fn an_ordinary_external_raw_result_keeps_null_and_nonnull_as_the_same_opaque_val
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn distinct_live_raw_allocations_compare_distinct_at_their_interior_bytes() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "disjoint-live-raw.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool() inspected = fn { unsafe {
+            *?u8 first = core.alloc(3, 1, core.global_region());
+            if (first == null) { true } else {
+                *?u8 second = core.alloc(5, 1, core.global_region());
+                if (second == null) {
+                    core.free(first, core.global_region());
+                    true
+                } else {
+                    *?u8 a = core.offset<u8>(first, 2);
+                    *?u8 b = core.offset<u8>(second, 4);
+                    bool distinct = a != b;
+                    core.free(second, core.global_region());
+                    core.free(first, core.global_region());
+                    distinct
+                }
+            }
+        } };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "inspected".into(),
+    }).result else { panic!("typed allocation root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual distinct allocation flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 3);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
