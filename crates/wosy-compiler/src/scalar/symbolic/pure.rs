@@ -710,57 +710,75 @@ fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
     // an analysis quota or the full (up to 128-bit) count value domain.
     let width = usize::try_from((ty.high() - ty.low() + 1_u8).bits()).ok()?.checked_sub(1)?;
     let count = integer_bounds(path, right)?;
-    let low = usize::try_from(count.low?).ok()?;
-    let high = usize::try_from(count.high?).ok()?;
-    if high >= width { return None; }
+    let max_count = BigInt::from(width.checked_sub(1)?);
     let mut rows = PurePartition::default();
-    for count in low..=high {
-        let selected = integer_comparison(path, right, &Value::Integer(Term::constant(count)), Relation::Eq)?;
-        for path in path.refine(&selected, true) {
-            if count != 0 && operator == BinaryOperator::ShiftLeft {
-                let factor = Value::Integer(Term::constant(BigInt::from(1) << count));
-                rows.values.extend(PureOp::MulWrapping(ty.clone()).transfer(&path, &[left.clone(), factor])?.values);
-                continue;
-            }
-            let value = if count == 0 {
-                left.clone()
-            } else {
-                let value = match operator {
-                    BinaryOperator::ShiftRight => {
-                        let bounds = integer_bounds(&path, left)?;
-                        let (min, max) = (bounds.low? >> count, bounds.high? >> count);
-                        if min == max { min } else {
-                            let divisor = BigInt::from(1_u8) << count;
-                            match left {
-                                Value::IntegerQuotient(quotient) =>
-                                    rows.values.extend(quotient.floor_again(&path, divisor)?.into_iter()
-                                        .map(|(path, floor)| (path, Value::IntegerQuotient(floor)))),
-                                Value::MachineResidue(image) =>
-                                    rows.values.push((path, Value::MachineResidue(image.shift_right_aligned(&divisor)?))),
-                                Value::ScaledInteger(affine) if &affine.scale % &divisor == BigInt::ZERO => {
-                                    let fractional = ((&affine.bias % &divisor) + &divisor) % &divisor;
-                                    let floor = ScaledInteger { term: affine.term.clone(), scale: &affine.scale / &divisor,
-                                        bias: (&affine.bias - fractional) / divisor };
-                                    let value = scaled_value(&path, &floor);
-                                    rows.values.push((path, value));
+    let allowed = match (count.low.as_ref(), count.high.as_ref()) {
+        (Some(low), Some(high)) if low >= &BigInt::ZERO && high <= &max_count => vec![path.clone()],
+        _ => {
+            let integer = |value| Value::Integer(Term::constant(value));
+            let valid = Condition::And(
+                Box::new(integer_comparison(path, right, &integer(BigInt::ZERO), Relation::Ge)?),
+                Box::new(integer_comparison(path, right, &integer(max_count.clone()), Relation::Le)?),
+            );
+            // An out-of-range mechanical operation supplies no value.
+            // Keep its paths pending for the ordinary authored std policy;
+            // this is not itself a requirement or a runtime check.
+            rows.arithmetic_violation = path.refine(&valid, false);
+            path.refine(&valid, true)
+        }
+    };
+    for arrival in allowed {
+        let bounds = integer_bounds(&arrival, right)?;
+        let low = usize::try_from(bounds.low.unwrap_or_default().max(BigInt::ZERO)).ok()?;
+        let high = usize::try_from(bounds.high.unwrap_or_else(|| max_count.clone()).min(max_count.clone())).ok()?;
+        for count in low..=high {
+            let selected = integer_comparison(&arrival, right, &Value::Integer(Term::constant(count)), Relation::Eq)?;
+            for path in arrival.refine(&selected, true) {
+                if count != 0 && operator == BinaryOperator::ShiftLeft {
+                    let factor = Value::Integer(Term::constant(BigInt::from(1) << count));
+                    rows.values.extend(PureOp::MulWrapping(ty.clone()).transfer(&path, &[left.clone(), factor])?.values);
+                    continue;
+                }
+                let value = if count == 0 {
+                    left.clone()
+                } else {
+                    let value = match operator {
+                        BinaryOperator::ShiftRight => {
+                            let bounds = integer_bounds(&path, left)?;
+                            let (min, max) = (bounds.low? >> count, bounds.high? >> count);
+                            if min == max { min } else {
+                                let divisor = BigInt::from(1_u8) << count;
+                                match left {
+                                    Value::IntegerQuotient(quotient) =>
+                                        rows.values.extend(quotient.floor_again(&path, divisor)?.into_iter()
+                                            .map(|(path, floor)| (path, Value::IntegerQuotient(floor)))),
+                                    Value::MachineResidue(image) =>
+                                        rows.values.push((path, Value::MachineResidue(image.shift_right_aligned(&divisor)?))),
+                                    Value::ScaledInteger(affine) if &affine.scale % &divisor == BigInt::ZERO => {
+                                        let fractional = ((&affine.bias % &divisor) + &divisor) % &divisor;
+                                        let floor = ScaledInteger { term: affine.term.clone(), scale: &affine.scale / &divisor,
+                                            bias: (&affine.bias - fractional) / divisor };
+                                        let value = scaled_value(&path, &floor);
+                                        rows.values.push((path, value));
+                                    }
+                                    Value::ScaledInteger(affine) => {
+                                        let floor = super::IntegerQuotient::floor_affine(affine, divisor)?;
+                                        rows.values.push((path, Value::IntegerQuotient(floor)));
+                                    }
+                                    _ => {
+                                        let floor = super::IntegerQuotient::floor(as_difference(left)?, divisor)?;
+                                        rows.values.push((path, Value::IntegerQuotient(floor)));
+                                    }
                                 }
-                                Value::ScaledInteger(affine) => {
-                                    let floor = super::IntegerQuotient::floor_affine(affine, divisor)?;
-                                    rows.values.push((path, Value::IntegerQuotient(floor)));
-                                }
-                                _ => {
-                                    let floor = super::IntegerQuotient::floor(as_difference(left)?, divisor)?;
-                                    rows.values.push((path, Value::IntegerQuotient(floor)));
-                                }
+                                continue;
                             }
-                            continue;
                         }
-                    }
-                    _ => return None,
+                        _ => return None,
+                    };
+                    Value::Integer(wrap_constant(ty, value))
                 };
-                Value::Integer(wrap_constant(ty, value))
-            };
-            rows.values.push((path, value));
+                rows.values.push((path, value));
+            }
         }
     }
     Some(rows)

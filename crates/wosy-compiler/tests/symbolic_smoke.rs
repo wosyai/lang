@@ -584,6 +584,25 @@ fn a_known_bit_prefix_preserves_unknown_low_bits_without_enumeration() {
 }
 
 #[test]
+fn a_mechanical_shift_partitions_legal_counts_without_inventing_the_invalid_result() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::I8).unwrap();
+    let (path, count) = ty.constrain_input(&PathCondition::default(), Variable(47)).unwrap();
+    let result = PureOp::Bitwise(BinaryOperator::ShiftRight, ty).transfer(&path, &[
+        Value::Integer(Term::constant(-4)), Value::Integer(count.clone()),
+    ]).unwrap();
+    assert_eq!(result.values.len(), 8);
+    assert_eq!(result.arithmetic_violation.len(), 2);
+    assert!(path.uncovered_by(result.values.iter().map(|(row, _)| row)
+        .chain(&result.arithmetic_violation)).is_empty());
+    for (index, (row, outcome)) in result.values.iter().enumerate() {
+        assert!(matches!(outcome, Value::Integer(term) if *term == Term::constant(-4_i8 >> index)));
+        let exact = Condition::Compare(Difference::new(count.clone(), Term::constant(index)), Relation::Eq);
+        assert_eq!(row.fact(&exact), ConditionFact::AlwaysTrue);
+        assert!(result.arithmetic_violation.iter().all(|outside| outside.intersection(row).is_none()));
+    }
+}
+
+#[test]
 fn wrapping_translation_does_not_create_a_different_low_bit_origin() {
     let ty = IntegerType::from_primitive(SemanticPrimitive::I64).unwrap();
     let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(44)).unwrap();
