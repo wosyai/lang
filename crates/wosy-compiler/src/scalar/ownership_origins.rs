@@ -89,6 +89,7 @@ fn predecessor_origins(
 pub(super) struct Origins<'a> {
     graph: &'a Graph,
     incoming: Vec<Vec<usize>>,
+    outgoing: Vec<Vec<usize>>,
     reachable: Vec<bool>,
     global: Vec<BTreeSet<Loan>>,
     live: Vec<BTreeSet<Origin>>,
@@ -150,7 +151,7 @@ impl<'a> Origins<'a> {
         // no point-specific subset relation and never visits an unreachable
         // predecessor. Record only pairs demanded by an actual use.
         let mut pass = Self {
-            graph, incoming, reachable, global, live: vec![BTreeSet::new(); graph.points],
+            graph, incoming, outgoing, reachable, global, live: vec![BTreeSet::new(); graph.points],
             stats: PrecisionStats::default(),
         };
         pass.demand(graph.uses.iter().copied());
@@ -330,6 +331,23 @@ impl<'a> Origins<'a> {
                     return true;
                 }
                 work.push(prior);
+            }
+        }
+        false
+    }
+
+    /// Only queried for concrete, potentially authorizing issuances.
+    /// The same static site may produce different dynamic loans in a loop.
+    pub(super) fn can_reissue(&self, point: Point) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = self.outgoing[point.0].iter()
+            .map(|&index| self.graph.edges[index].to).collect::<Vec<_>>();
+        while let Some(row) = work.pop() {
+            if row == point {
+                return true;
+            }
+            if seen.insert(row) {
+                work.extend(self.outgoing[row.0].iter().map(|&index| self.graph.edges[index].to));
             }
         }
         false

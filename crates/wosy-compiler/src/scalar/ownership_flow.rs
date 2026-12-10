@@ -935,6 +935,9 @@ fn checked_provenance(
 pub(super) struct CheckedCooccurrence {
     pub(super) operand: Origin,
     pub(super) accompanying: Vec<Loan>,
+    /// A concrete through-reference witness, not a verdict about other
+    /// overlapping loans (including children of this loan).
+    pub(super) direct_authority: Option<Loan>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1006,9 +1009,18 @@ fn refine_conflicts(
             }
             let accompanying = operand_candidates.as_deref().unwrap_or_default().iter().copied().filter(|&candidate|
                 origins.iter().any(|&source| solver.reaches_together(probe.point, (source, loan), (operand, candidate)))
-            ).collect();
+            ).collect::<Vec<_>>();
+            let grants_requested_access = matches!(&probe.place.root,
+                PlaceRoot::CheckedReference { ty: SemanticType::CheckedReference { mutability, .. }, .. }
+                    if !probe.needs_exclusive || *mutability == ScalarReferenceMutability::Mutable
+            );
+            let direct_authority = (accompanying == [loan] && grants_requested_access
+                && facts.sites.get(loan.0).is_some_and(|site|
+                    (!probe.needs_exclusive || site.mode == ScalarReferenceMutability::Mutable)
+                        && !solver.can_reissue(site.creation)
+                )).then_some(loan);
             return Some(ObservedConflict { loan, overlap,
-                checked: Some(CheckedCooccurrence { operand, accompanying }) });
+                checked: Some(CheckedCooccurrence { operand, accompanying, direct_authority }) });
         }
         origins.into_iter().any(|origin|
             solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint
@@ -1510,6 +1522,24 @@ u8() inspect = fn {
         let [moved] = observed.moved_storage.as_slice() else { panic!("expected one existing-source move"); };
         assert_eq!(moved.place.steps.len(), 1);
         assert!(observed.moved_uses.is_empty());
+    }
+
+    #[test]
+    fn an_acyclic_exclusive_reference_authorizes_its_own_normal_access() {
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8 data = 4;
+    *!u8 writer = &!data;
+    *writer = 5;
+    *writer
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared exclusive reference");
+        let [site] = facts.sites.as_slice() else { panic!("expected one local loan"); };
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert!(observed.access_candidates.iter().any(|row|
+            row.checked.as_ref().is_some_and(|checked| checked.direct_authority == Some(site.loan))));
     }
 
     #[test]
