@@ -11533,4 +11533,11 @@ fn unresolved_compile_time_fragment_is_never_a_runtime_scalar_expression() {
         Some((ScalarExpression::Integer { value, .. }, _)) if value == &BigInt::from(42)));
     let validation = validate_text(text);
     assert!(validation.diagnostics.iter().any(|diagnostic| diagnostic.code == "B0190"));
+    let declarations = derive_scalar_declarations_from_cst(cst);
+    let Err(pending) = prepare_scalar_project(vec![(declarations, vec![])], vec![cst.source.clone()],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 }) else {
+        panic!("an observed contextual type is not an evaluated comptime value")
+    };
+    assert!(pending.comptime_type_observations().iter().any(|observed|
+        observed.site.identifier == "fixture" && observed.result == ScalarType::I32));
 }

@@ -775,6 +775,19 @@ fn validate_lexical_callable_body(
     }
 }
 
+fn record_comptime_scope_type(
+    block: &ScalarBlock, source: &SourceIdentity, expected: Option<&ScalarType>, result: &ScalarType,
+    diagnostics: &mut Vec<Diagnostic>, diagnostic_start: usize, inference: &mut ScalarInferenceBuilder<'_>,
+) {
+    let Some(site) = &block.compile_time else { return; };
+    if diagnostics[diagnostic_start..].iter().all(|diagnostic| diagnostic.code == "B0190") {
+        inference.record_comptime_type(block, source, expected, result);
+    }
+    // The canonical type is available. The successful value, feasible
+    // specializations, and executable substitution still have not occurred.
+    diagnostics.push(unprepared_comptime_diagnostic(source, site.span));
+}
+
 pub(super) fn block_type_in_module(
     block: &ScalarBlock,
     scope: &BTreeMap<String, ScalarType>,
@@ -787,10 +800,7 @@ pub(super) fn block_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    if let Some(site) = &block.compile_time {
-        diagnostics.push(unprepared_comptime_diagnostic(module.source, site.span));
-        return ScalarType::Error;
-    }
+    let diagnostic_start = diagnostics.len();
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;
@@ -807,6 +817,7 @@ pub(super) fn block_type_in_module(
             result = ScalarType::Unit;
         }
     }
+    record_comptime_scope_type(block, module.source, None, &result, diagnostics, diagnostic_start, inference);
     result
 }
 
@@ -823,10 +834,7 @@ pub(super) fn block_type_in_module_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    if let Some(site) = &block.compile_time {
-        diagnostics.push(unprepared_comptime_diagnostic(module.source, site.span));
-        return ScalarType::Error;
-    }
+    let diagnostic_start = diagnostics.len();
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;
@@ -862,6 +870,7 @@ pub(super) fn block_type_in_module_expected(
             result = ScalarType::Unit;
         }
     }
+    record_comptime_scope_type(block, module.source, expected, &result, diagnostics, diagnostic_start, inference);
     result
 }
 
@@ -9160,10 +9169,7 @@ pub(super) fn block_type(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    if let Some(site) = &block.compile_time {
-        diagnostics.push(unprepared_comptime_diagnostic(program.source, site.span));
-        return ScalarType::Error;
-    }
+    let diagnostic_start = diagnostics.len();
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;
@@ -9180,6 +9186,7 @@ pub(super) fn block_type(
             result = ScalarType::Unit;
         }
     }
+    record_comptime_scope_type(block, program.source, None, &result, diagnostics, diagnostic_start, inference);
     result
 }
 
@@ -9195,10 +9202,7 @@ fn block_type_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    if let Some(site) = &block.compile_time {
-        diagnostics.push(unprepared_comptime_diagnostic(program.source, site.span));
-        return ScalarType::Error;
-    }
+    let diagnostic_start = diagnostics.len();
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;
@@ -9233,6 +9237,7 @@ fn block_type_expected(
             result = ScalarType::Unit;
         }
     }
+    record_comptime_scope_type(block, program.source, Some(expected), &result, diagnostics, diagnostic_start, inference);
     result
 }
 

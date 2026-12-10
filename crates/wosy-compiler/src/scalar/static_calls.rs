@@ -183,6 +183,7 @@ pub struct PreparedScalarProject {
 pub struct ScalarProjectPreparationRejection {
     inspection: ScalarProjectValidation,
     kind: ProjectPreparationRejectionKind,
+    comptime_types: Vec<ComptimeTypeObservation>,
 }
 
 enum ProjectPreparationRejectionKind {
@@ -212,7 +213,14 @@ impl ScalarProjectPreparationRejection {
         Self {
             inspection,
             kind: ProjectPreparationRejectionKind::ExtractionOrTyping,
+            comptime_types: Vec::new(),
         }
+    }
+
+    /// Real contextual types from an otherwise-typing-successful project
+    /// waiting only for compile-time evaluation. This is not a Build or Check.
+    pub fn comptime_type_observations(&self) -> &[ComptimeTypeObservation] {
+        &self.comptime_types
     }
 
     /// Take ownership of the rejected project and preparation diagnostics.
@@ -259,9 +267,20 @@ impl PreparedScalarProject {
     pub(crate) fn new(project: ScalarProject) -> Result<Self, ScalarProjectPreparationRejection> {
         let (validation, occurrence_typing) = typecheck_scalar_project_with_occurrences(project);
         if !validation.diagnostics.is_empty() {
-            return Err(ScalarProjectPreparationRejection::extraction_or_typing(
-                validation,
-            ));
+            let only_comptime = validation.diagnostics.iter().all(|diagnostic| diagnostic.code == "B0190");
+            let mut rejection = ScalarProjectPreparationRejection::extraction_or_typing(validation);
+            if only_comptime {
+                let mut observed: Vec<_> = occurrence_typing.into_iter()
+                    .flat_map(PreparationOccurrenceTyping::into_comptime_types).collect();
+                observed.sort_by(|left, right| {
+                    (&left.source.project, &left.source.package, &left.source.path, &left.source.revision,
+                        left.site.span.start, left.site.span.end)
+                        .cmp(&(&right.source.project, &right.source.package, &right.source.path, &right.source.revision,
+                            right.site.span.start, right.site.span.end))
+                });
+                rejection.comptime_types = observed;
+            }
+            return Err(rejection);
         }
         let project = validation.project;
         let calls = reference::resolve_project_call_sites_with_occurrences(
@@ -279,6 +298,7 @@ impl PreparedScalarProject {
                     diagnostics,
                 },
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
+                comptime_types: Vec::new(),
             });
         }
         Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new() })

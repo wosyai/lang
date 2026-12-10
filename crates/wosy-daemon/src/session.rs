@@ -182,7 +182,7 @@ impl<P: CompilerProducers> Session<P> {
                 let prepared_lease = wire_lease(scope.prepared);
                 match prepare_revision(&self.store, scope, request, inputs, |catalog| self.producers.route(catalog)).await {
                     Ok(PreparationResponse::ReconcileBase) => Ok(Response::MissingBase),
-                    Ok(PreparationResponse::Rejected { source_snapshot, diagnostics }) => {
+                    Ok(PreparationResponse::Rejected { source_snapshot, diagnostics, .. }) => {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
@@ -194,7 +194,7 @@ impl<P: CompilerProducers> Session<P> {
                     }
                     Err(crate::prepare::PrepareError::Graph(Error::ObservationChanged)) => Ok(Response::ObservationChanged),
                     Err(crate::prepare::PrepareError::Graph(error)) => Err(error),
-                    Err(crate::prepare::PrepareError::User(_)) => {
+                    Err(crate::prepare::PrepareError::User(_) | crate::prepare::PrepareError::Draft { .. }) => {
                         Err(Error::Invalid("Prepare rejection lacked its committed source root"))
                     }
                 }

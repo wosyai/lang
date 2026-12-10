@@ -79,6 +79,9 @@ impl ScalarAssignmentTyping {
 // update fields in place. Keys are compared only and never dereferenced or published.
 pub(super) struct PreparationOccurrenceTyping {
     module_assignments: HashMap<*const ScalarAssignment, Vec<ScalarType>>,
+    // Source spans order observations within this one module invocation.
+    // They are not stable occurrence identities.
+    comptime_types: BTreeMap<(u32, u32), Vec<ComptimeTypeObservation>>,
     assignment_results: HashMap<*const ScalarAssignment, ScalarOutputSequence>,
     calls: HashMap<*const ScalarExpression, CheckedCallSignature>,
     tail_conditional_outputs: HashMap<*const ScalarExpression, Vec<ScalarType>>,
@@ -104,6 +107,10 @@ pub(super) enum CheckedMember {
 }
 
 impl PreparationOccurrenceTyping {
+    pub(super) fn into_comptime_types(self) -> impl Iterator<Item = ComptimeTypeObservation> {
+        self.comptime_types.into_values().flatten()
+    }
+
     pub(super) fn take_literal_field(
         &mut self,
         value: &ScalarExpression,
@@ -291,6 +298,24 @@ impl<'a> ScalarInferenceBuilder<'a> {
         let is_raw = matches!(check_pointer(self), ScalarType::RawPointer(_));
         self.suppress_checked_occurrences = previous;
         is_raw
+    }
+
+    pub(super) fn record_comptime_type(
+        &mut self, block: &ScalarBlock, source: &SourceIdentity, expected: Option<&ScalarType>, result: &ScalarType,
+    ) {
+        let Some(site) = &block.compile_time else { return; };
+        if self.suppress_checked_occurrences || contains_error_type(result) || expected.is_some_and(contains_error_type) {
+            return;
+        }
+        let observations = self.occurrences.comptime_types.entry((site.span.start, site.span.end)).or_default();
+        if observations.iter().any(|row| &row.source == source && row.lexical_callable_span == self.lexical_callable
+            && row.site == **site && row.expected.as_ref() == expected && &row.result == result) {
+            return;
+        }
+        observations.push(ComptimeTypeObservation {
+            source: source.clone(), lexical_callable_span: self.lexical_callable, site: (**site).clone(),
+            expected: expected.cloned(), result: result.clone(),
+        });
     }
 
     pub(super) fn record_expression_type(

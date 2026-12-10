@@ -2193,6 +2193,17 @@ pub struct ScalarComptimeSite {
     pub span: ByteSpan,
 }
 
+/// A contextual type observation from the canonical lexical analysis.
+/// It does not certify reachability, finite specializations, or captures.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComptimeTypeObservation {
+    pub source: SourceIdentity,
+    pub lexical_callable_span: Option<ByteSpan>,
+    pub site: ScalarComptimeSite,
+    pub expected: Option<ScalarType>,
+    pub result: ScalarType,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScalarBlock {
     pub items: Vec<ScalarBlockItem>,
@@ -3605,7 +3616,9 @@ fn typecheck_scalar_project_with_occurrences(
     }
     drop(module_items);
     drop(modules);
-    let occurrence_typing = if diagnostics.is_empty() {
+    // Pending comptime preserves the canonical typing context, but the
+    // preparation constructor still cannot expose this as accepted code.
+    let occurrence_typing = if diagnostics.iter().all(|diagnostic| diagnostic.code == "B0190") {
         record_project_overload_selections(&mut project, &overloads);
         project
             .modules

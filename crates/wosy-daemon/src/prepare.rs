@@ -218,6 +218,7 @@ impl PreparedRevision {
 pub enum PrepareError {
     Graph(Error),
     User(ScalarProjectPreparationRejection),
+    Draft { snapshot: crate::graph::SnapshotId, rejection: ScalarProjectPreparationRejection },
 }
 
 impl From<Error> for PrepareError { fn from(error: Error) -> Self { Self::Graph(error) } }
@@ -344,17 +345,21 @@ impl PrepareBatch {
         source.roots.remove(&RootKind::Build);
         source.roots.remove(&RootKind::Check);
         source.roots.remove(&RootKind::Comptime);
+        source.roots.remove(&RootKind::ComptimeDraft);
         let mut ast_nodes = Vec::new();
         let mut declarations = Vec::new();
         let mut edges = Vec::new();
         let mut routing = Vec::new();
+        let mut sources = Vec::new();
         let mut files_rederived = 0;
         let mut files_reused = 0;
         let mut changed_items_derived = 0;
         let mut changed_items_reused = 0;
         for (slot, (entry, aliases)) in self.inputs.into_iter().enumerate() {
+            let ast_id = entry.value.id()?;
+            sources.push((entry.ast.source().clone(), ast_id));
             edges.push(Edge {
-                to: entry.value.id()?,
+                to: ast_id,
                 kind: EdgeKind::Contains,
                 slot: u32::try_from(slot).map_err(|_| Error::Invalid("prepare inputs exceed graph format"))?,
             });
@@ -378,7 +383,31 @@ impl PrepareBatch {
         }).map_err(Error::from)?;
         let root = Node::new(NodeKind::Lowered, data, edges)?;
         let root_id = root.id()?;
-        let typed = prepare_scalar_project(declarations, initialization_order, options).map_err(PrepareError::User)?;
+        let typed = match prepare_scalar_project(declarations, initialization_order, options) {
+            Ok(typed) => typed,
+            Err(rejection) if !rejection.comptime_type_observations().is_empty() => {
+                let mut facts = vec![Edge { to: root_id, kind: EdgeKind::DerivedFrom, slot: 0 }];
+                for (slot, observation) in rejection.comptime_type_observations().iter().enumerate() {
+                    let (_, authored_ast) = sources.iter().find(|(source, _)| source == &observation.source)
+                        .ok_or(Error::Invalid("comptime typing has no canonical AST input"))?;
+                    let fact = Node::new(NodeKind::ComptimeTyping,
+                        serde_json::to_vec(&observation).map_err(Error::from)?,
+                        vec![Edge { to: *authored_ast, kind: EdgeKind::DerivedFrom, slot: 0 }])?;
+                    facts.push(Edge {
+                        to: fact.id()?, kind: EdgeKind::Contains,
+                        slot: u32::try_from(slot).map_err(|_| Error::Invalid("comptime typing exceeds graph format"))?,
+                    });
+                    ast_nodes.push(fact);
+                }
+                let draft = Node::new(NodeKind::ComptimeDraft, b"comptime-typing-v1".to_vec(), facts)?;
+                source.roots.remove(&RootKind::Preparation);
+                source.roots.insert(RootKind::ComptimeDraft, draft.id()?);
+                ast_nodes.extend([root, draft]);
+                let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
+                return Err(PrepareError::Draft { snapshot, rejection });
+            }
+            Err(rejection) => return Err(PrepareError::User(rejection)),
+        };
         let prepared = OnceLock::from(Ok(typed));
         source.roots.insert(RootKind::Preparation, root_id);
         ast_nodes.push(root);
@@ -419,6 +448,7 @@ pub enum PreparationResponse {
     Prepared(PreparedRevision),
     Rejected {
         source_snapshot: crate::graph::SnapshotId,
+        draft: Option<crate::graph::SnapshotId>,
         diagnostics: Vec<wosy_protocol::Diagnostic>,
     },
     ReconcileBase,
@@ -523,7 +553,7 @@ pub async fn prepare_revision(
             Ok(routing) => routing,
             Err(RoutingError::Graph(error)) => return Err(error.into()),
             Err(RoutingError::Rejected(diagnostics)) => return Ok(PreparationResponse::Rejected {
-                source_snapshot: current, diagnostics,
+                source_snapshot: current, draft: None, diagnostics,
             }),
         };
         let batch = PrepareBatch::from_source(catalog, routing.selected_files)?;
@@ -532,7 +562,11 @@ pub async fn prepare_revision(
     match batch.finish(store, prepared, routing.0, routing.1, occurrence_context).await {
         Ok(value) => Ok(PreparationResponse::Prepared(value)),
         Err(PrepareError::User(rejection)) => Ok(PreparationResponse::Rejected {
-            source_snapshot: current,
+            source_snapshot: current, draft: None,
+            diagnostics: rejection.into_ordered_diagnostics().into_iter().map(compiler_diagnostic).collect(),
+        }),
+        Err(PrepareError::Draft { snapshot, rejection }) => Ok(PreparationResponse::Rejected {
+            source_snapshot: current, draft: Some(snapshot),
             diagnostics: rejection.into_ordered_diagnostics().into_iter().map(compiler_diagnostic).collect(),
         }),
         Err(error) => Err(error),
@@ -602,6 +636,61 @@ mod tests {
                 target: ScalarPreparationInputs { target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64 },
             })
         }).await
+    }
+
+    #[tokio::test]
+    async fn comptime_types_are_persistent_but_do_not_authorize_projection() {
+        use crate::graph::RootKind;
+        let path = std::env::temp_dir().join(format!("wosy-comptime-types-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _remove = Remove(path.clone());
+        let path = path.as_path();
+        let store = GraphStore::open(path, 1_048_576, 1_048_576).await.unwrap();
+        let source = SourceIdentity::new("worktree".into(), "main".into(), "a.w".into(), String::new());
+        let parsed = wosy_syntax::parse(source, "%%start\ni32 value = comptime fixture { 42 };\n%%end".into(), &[]);
+        assert!(parsed.errors.is_empty());
+        let structure = FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap();
+        let package = Identity([4; 32]);
+        let schema = ProducerSchema { grammar: Identity([5; 32]), lowering: Identity([6; 32]) };
+        let principal = Retainer::from_authenticated([3; 32]);
+        let lease = |index| LeaseGrant { principal, lease: LeaseId([index; 32]), expires_unix_millis: 1000 };
+        let scope = PreparationScope {
+            source: lease(0), prepared: lease(1), derive_inputs: lease(2), result: lease(3),
+            now_unix_millis: 500, schema, prepare_producer: [12; 32],
+        };
+        let revision = WorkspaceRevision {
+            event: Identity([10; 32]), previous_observation: None,
+            executable_inputs: Identity([10; 32]), git: None,
+            project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
+            grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
+            target: None, parameter_overrides: Default::default(),
+        };
+        let result = prepare_fixture(&store, scope, PreparationRequest {
+            projection: wosy_protocol::Projection::Check(wosy_protocol::CheckOptions { main_flow_only: false, dependencies: false }), base: None, revision,
+            deltas: vec![structure.delta(package, "a.w".into(), None).unwrap()],
+        }, &[("a.w", &structure)], package).await.unwrap();
+        let PreparationResponse::Rejected { source_snapshot, draft: Some(draft), diagnostics } = result
+            else { panic!("unresolved comptime must retain its type observations without accepting Prepare"); };
+        assert_ne!(source_snapshot, draft);
+        assert!(diagnostics.iter().any(|diag| diag.code == "B0190"));
+        store.close().await.unwrap();
+        drop(store);
+        let store = GraphStore::open(path, 1_048_576, 1_048_576).await.unwrap();
+        let snapshot = store.read_authorized(draft.wire(), principal, 500).await.unwrap().unwrap().1;
+        for role in [RootKind::Preparation, RootKind::Comptime, RootKind::Build, RootKind::Check] {
+            assert!(snapshot.component(role).unwrap().is_none());
+        }
+        let root = snapshot.component(RootKind::ComptimeDraft).unwrap().unwrap();
+        let edge = root.edges().iter().find(|edge| edge.kind == EdgeKind::Contains).unwrap();
+        let node = snapshot.selected_child_async(&root, edge.to.wire()).await.unwrap().unwrap();
+        assert_eq!(node.kind(), NodeKind::ComptimeTyping);
+        let typing: wosy_compiler::ComptimeTypeObservation = serde_json::from_slice(node.data()).unwrap();
+        assert_eq!(typing.site.identifier, "fixture");
+        assert_eq!(typing.result, wosy_compiler::ScalarType::I32);
     }
 
     #[tokio::test]

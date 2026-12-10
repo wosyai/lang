@@ -70,6 +70,7 @@ pub enum RootKind {
     Check,
     Provenance,
     AcceptedArtifact,
+    ComptimeDraft,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -113,6 +114,8 @@ pub enum NodeKind {
     ArtifactRecipe,
     AstFragment,
     ComptimeSource,
+    ComptimeDraft,
+    ComptimeTyping,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -477,6 +480,7 @@ fn root_matches(role: RootKind, kind: NodeKind) -> bool {
         RootKind::Annotations => kind == NodeKind::AnnotationTree,
         RootKind::Dependencies => kind == NodeKind::Dependency,
         RootKind::Comptime => kind == NodeKind::Comptime,
+        RootKind::ComptimeDraft => kind == NodeKind::ComptimeDraft,
         RootKind::Preparation => kind == NodeKind::Lowered,
         RootKind::Build => kind == NodeKind::Build,
         RootKind::Check => kind == NodeKind::Check,
@@ -488,6 +492,12 @@ fn root_matches(role: RootKind, kind: NodeKind) -> bool {
 fn validate_root_roles(s: &Snapshot) -> Result<(), Error> {
     for required in [RootKind::ProjectConfig, RootKind::ExecutableSource, RootKind::Annotations, RootKind::Dependencies] {
         if !s.roots.contains_key(&required) { return Err(Error::Invalid("incomplete snapshot")); }
+    }
+    if s.roots.contains_key(&RootKind::ComptimeDraft)
+        && [RootKind::Comptime, RootKind::Preparation, RootKind::Check, RootKind::Build]
+            .iter().any(|role| s.roots.contains_key(role))
+    {
+        return Err(Error::Invalid("draft types cannot authorize final preparation or projections"));
     }
     if (s.roots.contains_key(&RootKind::Build) || s.roots.contains_key(&RootKind::Check))
         && (!s.roots.contains_key(&RootKind::Comptime) || !s.roots.contains_key(&RootKind::Preparation))
