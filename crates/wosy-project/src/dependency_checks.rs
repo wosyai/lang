@@ -106,5 +106,11 @@ mod tests {
         assert_eq!(check.profile, "dev");
         assert_eq!(check.entry.as_path(), Path::new("tests/smoke.w"));
         assert_eq!(check.target_layout.pointer_size, 4);
+        let profile = crate::compilation_selection::Selection::dependency_profile_identity;
+        let first = profile([1; 32], &check).unwrap();
+        assert_eq!(first, profile([1; 32], &check).unwrap());
+        assert_ne!(first, profile([2; 32], &check).unwrap());
+        let changed = primary("standard", [7; 32], doc.as_table(), [9; 32], vec![]).unwrap();
+        assert_ne!(first, profile([1; 32], &changed).unwrap());
     }
 }

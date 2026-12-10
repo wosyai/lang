@@ -78,11 +78,16 @@ impl Selection {
     pub fn check_dependency(mut self, binding: &str, manifest: [u8; 32]) -> Result<Option<Self>, String> {
         let selected = crate::dependency_checks::PrimaryCheck::selected(&self, binding)?;
         if selected.manifest != manifest { return Ok(None); }
-        self.profile_inputs = fingerprint("Wosy selected dependency Check profile v1",
-            &(self.profile_inputs, &selected))?;
+        self.profile_inputs = Self::dependency_profile_identity(self.profile_inputs, &selected)?;
         self.target_layout = selected.target_layout;
         self.check_dependency = Some(selected);
         Ok(Some(self))
+    }
+
+    pub fn dependency_profile_identity(
+        consumer_profile: [u8; 32], selection: &crate::dependency_checks::PrimaryCheck,
+    ) -> Result<[u8; 32], String> {
+        fingerprint("Wosy selected dependency Check profile v1", &(consumer_profile, selection))
     }
 
 }

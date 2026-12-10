@@ -143,24 +143,23 @@ where
     drop(initial);
     let mut results = Vec::with_capacity(targets.len());
     for dependency in targets {
-        let load = || LocalTarget::load_dependency(command.project, target, profile, parameters, &dependency);
-        let selected = load()?.selected;
-        if selected.inputs.project_config.0 != baseline.0 || selected.inputs.dependencies.0 != baseline.1 {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "dependency Check project configuration changed").into());
-        }
-        let worktree = selected.worktree_key()?;
+        let expected_profile = Selection::dependency_profile_identity(baseline.2, &dependency).map_err(io::Error::other)?;
+        let load = || {
+            let selected = LocalTarget::load_dependency(command.project, target, profile, parameters, &dependency)?.selected;
+            if (selected.inputs.project_config.0, selected.inputs.dependencies.0, selected.inputs.profile.0)
+                != (baseline.0, baseline.1, expected_profile)
+            {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "dependency Check effective inputs changed").into());
+            }
+            Ok(selected)
+        };
+        let worktree = load()?.worktree_key()?;
         let result = run_target(ProjectCommand {
             project: command.project, socket: command.socket, workspace: command.workspace, worktree: &worktree,
             projection: Projection::Check(wosy_protocol::CheckOptions { dependencies: false, ..options }),
             max_payload_bytes: command.max_payload_bytes, attempts: command.attempts,
             retry_interval: command.retry_interval, dirty_retention: None,
-        }, || {
-            let current = load()?.selected;
-            if current.inputs.project_config.0 != baseline.0 || current.inputs.dependencies.0 != baseline.1 {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "dependency Check project configuration changed").into());
-            }
-            Ok(current)
-        }, |preparation, fragment| execute_comptime(dependency.clone(), preparation, fragment)).await?;
+        }, load, |preparation, fragment| execute_comptime(dependency.clone(), preparation, fragment)).await?;
         // Read and verify the witness while this leaf still owns its lease.
         // The consumer may stage bytes privately but only displays or writes
         // user outputs after the group snapshot checks below have succeeded.
