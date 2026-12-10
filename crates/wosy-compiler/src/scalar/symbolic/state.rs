@@ -286,6 +286,12 @@ impl<V> Default for Memory<V> {
 }
 
 impl<V> Memory<V> {
+    /// Capture values, not the chronological write-event log. Used
+    /// only by authored reports which borrow an immutable backing view.
+    pub(super) fn frozen_values(&self) -> Self {
+        Self { root: self.root.clone(), journal: MemoryJournal::default() }
+    }
+
     /// Check identity of the exact persistent store, not equality of
     /// values under separately allocated/released cell versions.
     pub fn same_snapshot(&self, other: &Self) -> bool {

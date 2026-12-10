@@ -253,6 +253,7 @@ fn encode_sparse_array(
         GeneratedArrayBasis::Index => json!({ "kind": "index" }),
         GeneratedArrayBasis::IndexQuotient(divisor) => json!({ "kind": "index_quotient", "divisor": divisor.get() }),
         GeneratedArrayBasis::Unwritten => json!({ "kind": "unwritten" }),
+        GeneratedArrayBasis::RawBacking => json!({ "kind": "raw_backing" }),
     };
     let overrides = overrides.iter().map(|(index, value)|
         Some(json!({"index": integer_json(index)?, "value": encode(value)?}))).collect::<Option<Vec<_>>>()?;

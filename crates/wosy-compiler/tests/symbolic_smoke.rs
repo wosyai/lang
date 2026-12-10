@@ -1841,6 +1841,52 @@ fn a_selected_sparse_value_keeps_its_variable_length_instead_of_choosing_one() {
 }
 
 #[test]
+fn an_authored_rebound_view_reports_only_its_own_frozen_final_bytes() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "rebound-report.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit(u64) report = fn(count) {
+            u8[count] bytes;
+            unsafe {
+                *?u8 raw = core.alloc(6, 1, core.global_region());
+                if (raw != null) {
+                    core.store<u8>(raw, 99);
+                    *?u8 first = core.offset<u8>(raw, 2);
+                    core.rebind(&bytes, first, 3);
+                    bytes[1] = 7;
+                    core.store<u8>(core.offset<u8>(raw, 3), 19);
+                    core.store<u8>(core.offset<u8>(raw, 5), 88);
+                    core.require(false, {.stdout = ""; .stderr = "selected rebound view"; .code = 1;
+                        .files = [{.path = "selected.json"; .state = {.selected = bytes;};}];});
+                    core.free(raw, core.global_region());
+                    core.invalidate(&bytes);
+                };
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("actual report root"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the whole authored rebound value is a reportable state"); };
+    let [file] = output.files.as_slice() else { panic!("one authored file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed selected rebound array"); };
+    let selected = &state["value"]["selected"]["value"];
+    assert_eq!(selected["kind"], "partially_observed_sparse_array");
+    assert_eq!(selected["elements"]["kind"], "raw_backing");
+    assert_eq!(selected["length"]["value"], 3);
+    let [cell] = selected["observations"].as_array().unwrap().as_slice()
+        else { panic!("the other raw bytes are outside the view: {selected:#}"); };
+    assert_eq!(cell["coordinate"]["value"], 1);
+    assert_eq!(cell["value"]["value"], 19);
+    assert_eq!(cell["may_be_outside_view"], false);
+}
+
+#[test]
 fn authored_sparse_observations_report_final_values_at_nonsingleton_coordinates() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "symbolic-sparse-report.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

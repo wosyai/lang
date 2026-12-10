@@ -6,7 +6,7 @@ use super::{CellState, Condition, EvaluationIds, Memory,
 use super::super::{CoreOperationId as Core, ScalarByteOrder, ScalarLayout, SemanticExecutionAddress as Root,
     ScalarTargetLayout, SemanticDefinition, SemanticLayout, SemanticLookup, SemanticNominalId, SemanticNominalKind,
     SemanticPrimitive, SemanticType};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct RawAllocation {
@@ -124,6 +124,38 @@ impl RawAllocation {
                 prior: self.history.0.clone(),
             }))),
         })
+    }
+
+    /// Coordinates derivable from observed bytes, relative to one
+    /// selected typed view. A coordinate is a candidate, not a write
+    /// receipt or an assertion about the value currently inhabiting it.
+    pub(super) fn report_cell_coordinates(
+        &self, path: &PathCondition, base: &RawByteAddress, stride: u64,
+    ) -> BTreeSet<super::ArrayIndex> {
+        let mut indices = BTreeSet::new();
+        if stride == 0 { return indices; }
+        let stride_value = num_bigint::BigInt::from(stride);
+        let mut node = self.history.0.as_deref();
+        while let Some(entry) = node {
+            node = entry.prior.as_deref();
+            let Some(write) = entry.typed() else { continue; };
+            if write.width == 0 { continue; }
+            if let Some(index) = write.offset.relative_element(base, path, stride) {
+                indices.insert(index);
+            }
+            // Narrow writes may be sub-byte-layout offsets inside an
+            // element, rather than exact multiples of its stride.
+            // Probe only the touched endpoints; larger regions are not
+            // expanded into a list of unseen lanes.
+            let offsets = write.offset.difference_bounds(base, path);
+            let Some(begin) = offsets.low.filter(|value| Some(value) == offsets.high.as_ref()) else { continue; };
+            let end = &begin + write.width - 1_u8;
+            for byte in [begin, end] {
+                let index = super::scaled_integer::floor_quotient(byte, &stride_value);
+                if index >= num_bigint::BigInt::ZERO { indices.insert(Term::constant(index).into()); }
+            }
+        }
+        indices
     }
 
     pub(super) fn read(

@@ -121,6 +121,9 @@ pub enum GeneratedArrayBasis {
     IndexQuotient(std::num::NonZeroU64),
     /// The element type's full initial domain, not one shared constant.
     Unwritten,
+    /// Only the final typed lanes identified in this raw view are known.
+    /// Do not assume that the other bytes were unwritten or initialized.
+    RawBacking,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -314,6 +317,17 @@ impl PreparedExecution<'_> {
                     SemanticType::Array { length, .. } => Some(usize::try_from(*length).ok()?),
                     _ => None,
                 };
+                if values.iter().any(|(_, value, _)| matches!(value, Value::ReboundArray(_))) {
+                    if !matches!(ty, SemanticType::RuntimeArray { .. }) { return None; }
+                    let (rebound, other): (Vec<_>, Vec<_>) = values.iter().cloned()
+                        .partition(|(_, value, _)| matches!(value, Value::ReboundArray(_)));
+                    let projected = self.select_rebound_arrays(ty, element, &rebound)?.value;
+                    let value = if other.is_empty() { projected } else {
+                        let other = self.select_observed_state(ty, &other)?.value;
+                        SelectedValue::ArrayChoices(vec![other, projected])
+                    };
+                    return Some(SelectedState { ty: ty.clone(), value });
+                }
                 if values.iter().any(|(_, value, _)| matches!(value, Value::SparseArray(_))) {
                     if values.iter().all(|(_, value, _)| matches!(value, Value::SparseArray(_))) {
                         return self.select_generated_arrays(ty, element, expected_length, values);
@@ -466,6 +480,46 @@ impl PreparedExecution<'_> {
             _ => SelectedValue::ArrayChoices(kinds),
         };
         Some(SelectedState { ty: ty.clone(), value })
+    }
+
+    fn select_rebound_arrays(
+        &mut self, ty: &SemanticType, element: &SemanticType, values: &[SelectionRow<'_>],
+    ) -> Option<SelectedState> {
+        let coordinate_type = SemanticType::Primitive(SemanticPrimitive::U64);
+        let mut selected = Vec::new();
+        for (path, value, observations) in values {
+            let Value::ReboundArray(view) = value else { return None; };
+            let (backing, base, layout, extent) = view.authored_backing((*observations)?, element, self.prepared)?;
+            let inside = backing.backing_range_for_value(path, base, &extent.value(), layout)?;
+            if path.fact(&inside) != ConditionFact::AlwaysTrue { return None; }
+            let length = Box::new(self.select_observed_state(&coordinate_type,
+                &[(path.clone(), extent.value(), *observations)])?);
+            let mut cells = Vec::new();
+            for index in backing.report_cell_coordinates(path, base, layout.size) {
+                let Some(within) = index.within_extent(path, extent) else { continue; };
+                let possibly_absent = path.fact(&within) != ConditionFact::AlwaysTrue;
+                for arrived in path.refine(&within, true) {
+                    let Some(address) = base.index(&arrived, &index.value(), layout.size) else { continue; };
+                    let (values, open) = backing.read_in_context(self, &arrived, &address, element, layout)
+                        .unwrap_or_else(|| (Vec::new(), vec![arrived]));
+                    let lanes = values.into_iter().map(|(row, value)| (row, Some(value)))
+                        .chain(open.into_iter().map(|row| (row, None)));
+                    for (row, value) in lanes {
+                        let coordinate = self.select_observed_state(&coordinate_type,
+                            &[(row.clone(), index.value(), *observations)])?;
+                        let value = match value {
+                            Some(value) => self.select_observed_state(element, &[(row, value, *observations)])?,
+                            None => SelectedState { ty: element.clone(), value: SelectedValue::SymbolicValue },
+                        };
+                        let cell = SelectedSparseCell { coordinate, value, may_be_outside_view: possibly_absent };
+                        if !cells.contains(&cell) { cells.push(cell); }
+                    }
+                }
+            }
+            let array = SelectedSparseObservations { length, basis: GeneratedArrayBasis::RawBacking, cells };
+            if !selected.contains(&array) { selected.push(array); }
+        }
+        Some(SelectedState { ty: ty.clone(), value: SelectedValue::PartiallyObservedSparseArray(selected) })
     }
 
     fn project_sparse_cells(

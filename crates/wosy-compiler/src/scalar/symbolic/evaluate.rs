@@ -3368,7 +3368,7 @@ impl PreparedExecution<'_> {
                     let output_type = match self.operation(root, output) {
                         SemanticLookup::Found(operation) => Some(operation.ty), _ => None,
                     };
-                    let observations = PlaceObservations::capture(&state);
+                    let observations = PlaceObservations::capture_for_report(&state, self.prepared);
                     match (kind, value, output_type) {
                         (Some(kind), Some(value @ (Value::AnalysisRecord(_) | Value::Record(_))), Some(ty)) =>
                             result.contract_failures.push(ContractFailure {
@@ -4439,7 +4439,8 @@ impl PreparedExecution<'_> {
                             path: state.path, outputs, memory: state.memory, trace: state.trace,
                             observations: PlaceObservations { initial_arrays: state.initial_arrays,
                                 modules: state.modules, initialized: state.initialized, evidence: state.evidence,
-                                operand_receipts: state.operand_receipts, layout_scope: state.layout_scope },
+                                operand_receipts: state.operand_receipts, layout_scope: state.layout_scope,
+                                report_memory: None },
                         }),
                     }
                     break 'step;
@@ -6554,6 +6555,12 @@ pub struct PlaceObservations {
     evidence: Arc<BTreeSet<RefinementEvidence>>,
     operand_receipts: Arc<BTreeSet<OperandObservationId>>,
     layout_scope: Option<GeneratedSymbol>,
+    report_memory: Option<Arc<FrozenReportMemory>>,
+}
+
+struct FrozenReportMemory {
+    prepared: Arc<()>,
+    memory: Memory<Value>,
 }
 
 /// All returned partitions are interpreted against the same ambient space.
@@ -6582,6 +6589,18 @@ pub struct PlaceObservation {
     pub outside: Vec<PathCondition>,
 }
 
+impl ReboundArray {
+    pub(super) fn authored_backing<'a>(
+        &'a self, observations: &'a PlaceObservations, element: &SemanticType,
+        prepared: &super::super::PreparedScalarProject,
+    ) -> Option<(&'a super::RawAllocation, &'a super::RawByteAddress, &'a super::super::ScalarLayout, &'a ArrayIndex)> {
+        let report = observations.report_memory.as_ref()?;
+        if &self.element != element || !Arc::ptr_eq(&report.prepared, prepared.live_snapshot_token()) { return None; }
+        let Value::RawAllocation(allocation) = initialized_cell(&self.allocation, &report.memory)? else { return None; };
+        Some((allocation, &self.address, &self.layout, &self.extent))
+    }
+}
+
 impl PlaceObservations {
     pub(super) fn report_initial_reads(&self, instance: &ArrayInstance) -> impl Iterator<Item = super::InitialRead<'_>> {
         self.initial_arrays.get(instance).into_iter().flat_map(InitialCells::reads)
@@ -6590,7 +6609,19 @@ impl PlaceObservations {
     fn capture(state: &Arrival) -> Self {
         Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(),
             initialized: state.initialized.clone(), evidence: Arc::clone(&state.evidence),
-            operand_receipts: Arc::clone(&state.operand_receipts), layout_scope: state.layout_scope.clone() }
+            operand_receipts: Arc::clone(&state.operand_receipts), layout_scope: state.layout_scope.clone(),
+            report_memory: None }
+    }
+
+    fn capture_for_report(state: &Arrival, prepared: &super::super::PreparedScalarProject) -> Self {
+        // Needed only by authored values which still designate actual
+        // storage. It never becomes an ordinary/proof observation memo
+        // or a durable fact/diagnostic payload.
+        let report = FrozenReportMemory {
+            prepared: Arc::clone(prepared.live_snapshot_token()),
+            memory: state.memory.frozen_values(),
+        };
+        Self { report_memory: Some(Arc::new(report)), ..Self::capture(state) }
     }
 
     /// Keep the entry module bindings while sharing known initial cells
@@ -6603,6 +6634,7 @@ impl PlaceObservations {
         Some(Self {
             initial_arrays, modules: self.modules.clone(), initialized: self.initialized.clone(), evidence,
             operand_receipts: Arc::clone(&self.operand_receipts), layout_scope: self.layout_scope.clone(),
+            report_memory: None,
         })
     }
 
@@ -6642,6 +6674,7 @@ impl PlaceObservations {
     ) -> Option<(PathCondition, Self)> {
         let mut projected = path.clone();
         let mut observations = self.clone();
+        observations.report_memory = None;
         let mut pending = vec![value];
         let mut owned = BTreeSet::new();
         while let Some(value) = pending.pop() {
@@ -6714,6 +6747,7 @@ impl PlaceObservations {
     }
 
     pub fn with_evidence(mut self, token: RefinementEvidence) -> Self {
+        self.report_memory = None;
         Arc::make_mut(&mut self.evidence).insert(token);
         self
     }
@@ -6737,7 +6771,8 @@ impl PlaceObservations {
         PlaceObservation {
             values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone(),
                 initialized: self.initialized.clone(), evidence: Arc::clone(&self.evidence),
-                operand_receipts: Arc::clone(&self.operand_receipts), layout_scope: self.layout_scope.clone() })).collect(),
+                operand_receipts: Arc::clone(&self.operand_receipts), layout_scope: self.layout_scope.clone(),
+                report_memory: None })).collect(),
             outside: read.outside,
         }
     }
