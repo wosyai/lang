@@ -359,6 +359,26 @@ impl ComptimeInputs {
         Ok(vec![target, runner, permissions, builder])
     }
 
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn validate_commands(&self, held: &BTreeMap<NodeId, Node>) -> Result<(), Error> {
+        use wosy_project::comptime_config::ComptimeCommandEvidence;
+        let actual = self.command_fingerprints
+            .ok_or(Error::Invalid("comptime selection lacks current consuming commands"))?;
+        for (node, fingerprint) in [
+            (self.target_and_profile, actual.target_and_profile),
+            (self.runner_and_toolchain, actual.runner_and_toolchain),
+            (self.build_permissions, actual.build_permissions),
+            (self.comptime_builder, actual.comptime_builder),
+        ] {
+            if !held.get(&node).is_some_and(|node| node.kind() == NodeKind::TargetInput
+                && ComptimeCommandEvidence::fingerprint(node.data()) == fingerprint.0)
+            {
+                return Err(Error::Invalid("consuming comptime command does not match its own graph evidence"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn wire_inputs(&self) -> wosy_protocol::comptime_key::EffectiveComptimeInputs {
         let mut wire = wosy_protocol::comptime_key::EffectiveComptimeInputs {
             package: self.package,
@@ -864,6 +884,19 @@ mod tests {
         };
         let anchor = FragmentAnchor { node: Node::new(NodeKind::ComptimeSource,
             serde_json::to_vec(&authored).unwrap(), vec![]).unwrap(), authored };
+        let actual = plan.comptime_command_evidence().unwrap();
+        let command = selection.comptime_commands().unwrap();
+        let client = wosy_project::comptime_config::ComptimeCommandEvidence::selected(&selection, &command).unwrap();
+        assert_eq!(actual.fingerprints(), client.fingerprints());
+        let mut recipe = inputs();
+        let staged = recipe.install_commands(actual).unwrap();
+        let staged = staged.into_iter().map(|node| (node.id().unwrap(), node)).collect();
+        assert!(recipe.validate_commands(&staged).is_ok());
+        assert_ne!(recipe.wire_inputs().comptime_builder, recipe.comptime_builder.wire());
+        let mut changed = recipe.clone();
+        changed.command_fingerprints.as_mut().unwrap().runner_and_toolchain = fill;
+        assert!(changed.validate_commands(&staged).is_err());
+        assert_ne!(changed.key().unwrap(), recipe.key().unwrap());
         let selected = selection.comptime_watches(None, "table").unwrap();
         let declaration = wosy_protocol::ComptimeDeclaration { package, identifier: "table".into(), dependency_binding: None };
         let observed = selected.observe().unwrap();
@@ -922,6 +955,8 @@ mod tests {
         input.comptime_builder = dep_id;
         input.watch_rules = dep_id;
         input.watch_fingerprints = Some(wosy_protocol::comptime_key::WatchIdentities { rules: dep_id.wire(), files: BTreeMap::new() });
+        let fingerprint = wosy_project::comptime_config::ComptimeCommandEvidence::fingerprint(dep.data());
+        input.command_fingerprints = Some([fingerprint; 4].into());
         let anchor = |birth: u8| {
             let authored = AuthoredFragment { package: Identity(input.package),
                 identifier: input.identifier.clone(), source: source.clone(),

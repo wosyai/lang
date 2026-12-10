@@ -44,6 +44,7 @@ impl SelectedComptime {
             if row.inputs.watch_fingerprints.is_none() {
                 return Err(Error::Invalid("comptime selection lacks client watch observations"));
             }
+            row.inputs.validate_commands(&staged)?;
             let source_id = row.authored.node().id()?;
             let code_id = row.code.id();
             if !distinct.insert((source_id, row.inputs.specialize)) {

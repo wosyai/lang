@@ -52,11 +52,13 @@ impl ComptimeCommandEvidence {
     }
 
     pub fn fingerprints(&self) -> [[u8; 32]; 4] {
-        self.records.each_ref().map(|data| {
-            let mut hash = blake3::Hasher::new_derive_key("Wosy compile-time command evidence v1");
-            hash.update(data);
-            *hash.finalize().as_bytes()
-        })
+        self.records.each_ref().map(|data| Self::fingerprint(data))
+    }
+
+    pub fn fingerprint(data: &[u8]) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new_derive_key("Wosy compile-time command evidence v1");
+        hash.update(data);
+        *hash.finalize().as_bytes()
     }
 }
 
