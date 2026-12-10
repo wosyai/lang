@@ -1405,46 +1405,6 @@ fn emit_scalar_build_project_with_policy(
     )
 }
 
-/// The old Build validator may consume an owned lexical-output fact
-/// only when this same artifact lowering will install its exact backing
-/// transport. Source location is a local adapter for the legacy CFG key.
-fn prepared_lexical_origin_keys(
-    prepared: &crate::PreparedScalarProject,
-    rows: &[crate::scalar::PreparedTransportProducer<'_>],
-) -> Result<HashSet<(wosy_syntax::SourceIdentity, wosy_syntax::ByteSpan, usize)>, String> {
-    use crate::{SemanticExecutionAddress::Closure, SemanticLexicalRoot::Callable, SemanticLookup::Found};
-    let mut keys = HashSet::new();
-    for row in rows {
-        // Generic capture analysis and startup use separate validation
-        // contexts. Keep this bridge on the exact non-generic callable.
-        if row.instance.is_some() || row.layout.projected_fields.is_empty() { continue; }
-        let Closure { root: Callable(template), path } = row.scope else { continue; };
-        let Some((&first, children)) = path.split_first() else {
-            return Err("lexical backing transport does not identify its authored construction".into());
-        };
-        let Found(templates) = prepared.semantic_templates(&template.function).result else {
-            return Err("missing exact prepared template for lexical output transport".into());
-        };
-        let body = templates.into_iter().find(|candidate| &candidate.id == template)
-            .ok_or("missing selected template for lexical output transport")?.body;
-        let Found(mut selected) = body.closure(first) else {
-            return Err("missing exact prepared lexical output provider".into());
-        };
-        for &child in children {
-            let Found(next) = selected.closure(child) else {
-                return Err("missing prepared descendant for lexical output transport".into());
-            };
-            selected = next;
-        }
-        for site in &row.layout.projected_fields {
-            if !keys.insert((body.provenance().clone(), selected.provenance, site.output())) {
-                return Err("duplicate field output on one exact lexical provider".into());
-            }
-        }
-    }
-    Ok(keys)
-}
-
 /// Lower the authenticated result transport using the ordinary LLVM
 /// partition emitter. The consumer, not the emitter, owns the derivation.
 pub(crate) fn emit_prepared_owner_transport(
@@ -1459,9 +1419,8 @@ pub(crate) fn emit_prepared_owner_transport(
     if let Some(finding) = transport.structural_diagnostics().first() {
         return Err(format!("{}: {}", finding.code, finding.message));
     }
-    let rows = transport.rows().map_err(|issue| issue.to_string())?;
-    let transported = prepared_lexical_origin_keys(prepared, &rows)?;
-    let validation = &crate::scalar::analyze_scalar_build_for_owner_transport(prepared, &transported);
+    let (rows, origins) = transport.artifact_rows()?;
+    let validation = &crate::scalar::analyze_scalar_build_for_owner_transport(prepared, &origins)?;
     if !validation.diagnostics().is_empty() {
         return Err(format!("cannot emit LLVM for an invalid prepared project: {:?}", validation.diagnostics()));
     }

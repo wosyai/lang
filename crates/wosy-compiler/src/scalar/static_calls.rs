@@ -649,10 +649,19 @@ impl<'a> ScalarBuildValidation<'a> {
 }
 
 pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
-    analyze_scalar_build_for_owner_transport(prepared, &std::collections::HashSet::new())
+    analyze_scalar_build_layout(prepared, &std::collections::HashSet::new())
 }
 
 pub(crate) fn analyze_scalar_build_for_owner_transport<'p>(
+    prepared: &'p PreparedScalarProject,
+    origins: &super::ownership_emission::PreparedLegacyLexicalOrigins<'_>,
+) -> Result<ScalarBuildValidation<'p>, String> {
+    let transported = origins.exact_keys(prepared)
+        .ok_or("lexical owner layout input belongs to another Prepare snapshot")?;
+    Ok(analyze_scalar_build_layout(prepared, transported))
+}
+
+fn analyze_scalar_build_layout<'p>(
     prepared: &'p PreparedScalarProject,
     transported: &std::collections::HashSet<(SourceIdentity, ByteSpan, usize)>,
 ) -> ScalarBuildValidation<'p> {

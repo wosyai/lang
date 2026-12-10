@@ -1128,7 +1128,71 @@ impl std::fmt::Display for PreparedTransportIssue<'_> {
     }
 }
 
+/// Narrow compatibility input for the legacy layout/validation adapter.
+/// Only an exact prepared transport can mint it. The locations are translated
+/// into legacy lookup keys inside this immutable Prepare, never durable IDs.
+pub(crate) struct PreparedLegacyLexicalOrigins<'p> {
+    snapshot: &'p PreparedScalarProject,
+    keys: HashSet<(wosy_syntax::SourceIdentity, wosy_syntax::ByteSpan, usize)>,
+}
+
+impl PreparedLegacyLexicalOrigins<'_> {
+    pub(super) fn exact_keys(&self, prepared: &PreparedScalarProject)
+        -> Option<&HashSet<(wosy_syntax::SourceIdentity, wosy_syntax::ByteSpan, usize)>>
+    {
+        std::ptr::eq(self.snapshot, prepared).then_some(&self.keys)
+    }
+}
+
+/// The old Build validator may consume an owned lexical-output fact
+/// only when this same artifact lowering will install its exact backing
+/// transport. Source location is a local adapter for the legacy CFG key.
+fn prepared_lexical_origin_keys(
+    prepared: &crate::PreparedScalarProject,
+    rows: &[PreparedTransportProducer<'_>],
+) -> Result<HashSet<(wosy_syntax::SourceIdentity, wosy_syntax::ByteSpan, usize)>, String> {
+    use crate::{SemanticExecutionAddress::Closure, SemanticLexicalRoot::Callable, SemanticLookup::Found};
+    let mut keys = HashSet::new();
+    for row in rows {
+        // Generic capture analysis and startup use separate validation
+        // contexts. Keep this bridge on the exact non-generic callable.
+        if row.instance.is_some() || row.layout.projected_fields.is_empty() { continue; }
+        let Closure { root: Callable(template), path } = row.scope else { continue; };
+        let Some((&first, children)) = path.split_first() else {
+            return Err("lexical backing transport does not identify its authored construction".into());
+        };
+        let Found(templates) = prepared.semantic_templates(&template.function).result else {
+            return Err("missing exact prepared template for lexical output transport".into());
+        };
+        let body = templates.into_iter().find(|candidate| &candidate.id == template)
+            .ok_or("missing selected template for lexical output transport")?.body;
+        let Found(mut selected) = body.closure(first) else {
+            return Err("missing exact prepared lexical output provider".into());
+        };
+        for &child in children {
+            let Found(next) = selected.closure(child) else {
+                return Err("missing prepared descendant for lexical output transport".into());
+            };
+            selected = next;
+        }
+        for site in &row.layout.projected_fields {
+            if !keys.insert((body.provenance().clone(), selected.provenance, site.output())) {
+                return Err("duplicate field output on one exact lexical provider".into());
+            }
+        }
+    }
+    Ok(keys)
+}
+
 impl<'p> PreparedProjectedTransport<'p> {
+    pub(crate) fn artifact_rows(&self)
+        -> Result<(Vec<PreparedTransportProducer<'_>>, PreparedLegacyLexicalOrigins<'p>), String>
+    {
+        let rows = self.rows().map_err(|issue| issue.to_string())?;
+        let keys = prepared_lexical_origin_keys(self.prepared, &rows)?;
+        Ok((rows, PreparedLegacyLexicalOrigins { snapshot: self.prepared, keys }))
+    }
+
     pub(super) fn from_ownership(
         prepared: &'p PreparedScalarProject, roots: impl IntoIterator<Item = Context>,
         runtime: impl ownership_analysis::RuntimeFacts,
