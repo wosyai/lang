@@ -1106,8 +1106,10 @@ fn emit_prepared_call<'ctx, 'module>(
                 return Err("indirect callable storage differs from the exact checked signature".into());
             }
             #[cfg(test)]
-            if let Some((site, lanes)) = state.projected_callers.iter().find_map(|caller|
-                caller.descriptor_lanes(state.body_call_nodes?, expression)) {
+            if let Some((site, lanes)) = state.body_call_nodes.and_then(|nodes| {
+                let site = crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(nodes.expression_ordinal(expression)?));
+                state.projected_callers.call(site)?.descriptor_lanes(nodes, expression)
+            }) {
                 return callable_value::invoke_projected_descriptor(context, state, address, &expected, site, lanes, arguments, project);
             }
             return callable_value::invoke(context, state, address, &expected, span, arguments, project);
@@ -1155,7 +1157,7 @@ fn emit_prepared_call<'ctx, 'module>(
         {
             let occurrence = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
                 .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal)))
-                .or_else(|| state.projected_callers.first()?.startup_call_site(state.initializer_nodes?, expression));
+                .or_else(|| state.projected_callers.startup()?.startup_call_site(state.initializer_nodes?, expression));
             emit_call_values_inner(context, state, target, values.values, occurrence)?
         }
         #[cfg(not(test))]
@@ -3073,8 +3075,7 @@ fn emit_call_values_inner<'ctx, 'module>(
         return Err(format!("LLVM callable {name} has no callable signature"));
     };
     #[cfg(test)]
-    if let Some(projected) = state.projected_callers.iter().find(|caller|
-        occurrence == Some(caller.executed))
+    if let Some(projected) = occurrence.and_then(|site| state.projected_callers.call(site))
     {
         if !projected.matches_named(name) || !projected.staged.is_empty() {
             return Err("prepared projected call does not match its producer or still has a pending receipt".into());
@@ -3085,7 +3086,7 @@ fn emit_call_values_inner<'ctx, 'module>(
         }
         let call = state.builder.build_call(function, &arguments, "call").map_err(builder_error)?;
         state.call_owner_receipts.clear();
-        state.projected_callers.iter_mut().find(|caller| occurrence == Some(caller.executed)).expect("same prepared caller").staged = slots;
+        occurrence.and_then(|site| state.projected_callers.call_mut(site)).expect("same prepared caller").staged = slots;
         let ScalarType::Callable { outputs, .. } = &state.signatures[name] else {
             return Err("projected result lost its checked outputs".into());
         };

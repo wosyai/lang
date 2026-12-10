@@ -873,6 +873,88 @@ impl<'p> ProjectedCallerCase<'p> {
 }
 
 #[cfg(test)]
+pub(super) struct ProjectedBodyRoutes<'ctx, 'p> {
+    calls: HashMap<crate::SemanticFlowPoint, ProjectedCaller<'ctx, 'p>>,
+    installs: HashMap<crate::SemanticFlowPoint, crate::SemanticFlowPoint>,
+    scope_exit: Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)>,
+    relay: Option<crate::SemanticFlowPoint>,
+}
+
+#[cfg(test)]
+impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
+    pub(super) fn empty() -> Self {
+        Self { calls: HashMap::new(), installs: HashMap::new(), scope_exit: None, relay: None }
+    }
+
+    pub(super) fn bind(cases: impl IntoIterator<Item = ProjectedCallerCase<'p>>) -> Result<Self, String> {
+        let mut routes = Self::empty();
+        for case in cases {
+            let caller = case.bind_caller()?;
+            let site = caller.executed;
+            match caller.authorization {
+                ProjectedCallUse::Relay(_) => {
+                    if routes.relay.replace(site).is_some() || routes.scope_exit.replace((caller.install, site)).is_some() {
+                        return Err("multiple ownership publications need a joint scope-release order".into());
+                    }
+                }
+                ProjectedCallUse::Retain(authorization) => {
+                    let (_, _, leave) = authorization.ordinary_binding(caller.prepared, caller.producer)
+                        .ok_or("retained transport has no exact lexical retirement point")?;
+                    if routes.scope_exit.replace((leave, site)).is_some() {
+                        return Err("multiple retained owners need a joint scope-release order".into());
+                    }
+                }
+                ProjectedCallUse::Discard(_) => {}
+            }
+            if !caller.relays() && routes.installs.insert(caller.install, site).is_some() {
+                return Err("two owner routes name the same installation".into());
+            }
+            if routes.calls.insert(site, caller).is_some() {
+                return Err("two owner routes name the same invocation".into());
+            }
+        }
+        Ok(routes)
+    }
+
+    pub(super) fn call(&self, site: crate::SemanticFlowPoint) -> Option<&ProjectedCaller<'ctx, 'p>> {
+        self.calls.get(&site)
+    }
+
+    pub(super) fn call_mut(&mut self, site: crate::SemanticFlowPoint) -> Option<&mut ProjectedCaller<'ctx, 'p>> {
+        self.calls.get_mut(&site)
+    }
+
+    pub(super) fn startup(&self) -> Option<&ProjectedCaller<'ctx, 'p>> {
+        (self.calls.len() == 1).then(|| self.calls.values().next()).flatten()
+    }
+
+    pub(super) fn installed_at(&self, install: crate::SemanticFlowPoint) -> Option<crate::SemanticFlowPoint> {
+        self.installs.get(&install).copied()
+    }
+
+    pub(super) fn leaving_at(&self, leave: crate::SemanticFlowPoint) -> Option<crate::SemanticFlowPoint> {
+        self.scope_exit.and_then(|(endpoint, site)| (endpoint == leave).then_some(site))
+    }
+
+    pub(super) fn remove(&mut self, site: crate::SemanticFlowPoint) -> Option<ProjectedCaller<'ctx, 'p>> {
+        self.calls.remove(&site)
+    }
+
+    pub(super) fn replace(&mut self, caller: ProjectedCaller<'ctx, 'p>) {
+        let previous = self.calls.insert(caller.executed, caller);
+        debug_assert!(previous.is_none());
+    }
+
+    pub(super) fn relay(&self) -> Option<&ProjectedCaller<'ctx, 'p>> {
+        self.relay.and_then(|site| self.call(site))
+    }
+
+    pub(super) fn verify_consumed(&self) -> Result<(), String> {
+        self.calls.values().try_for_each(ProjectedCaller::verify_consumed)
+    }
+}
+
+#[cfg(test)]
 impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
     pub(super) fn bind_descriptor_call(
         prepared: &'p crate::PreparedScalarProject, producer: &'p crate::SemanticExecutionAddress,

@@ -395,7 +395,7 @@ pub(super) fn invoke_projected_descriptor<'ctx, 'module>(
     let result = call_selected_descriptor(context, state, location, bare, parameters,
         |state, parameters| expression::emit_contextual_arguments(context, state, arguments, parameters, project),
         |state, values| {
-            if !state.projected_callers.iter().find(|caller| caller.executed == site)
+            if !state.projected_callers.call(site)
                 .is_some_and(|caller| caller.lanes == lanes && caller.staged.is_empty()) {
                 return Err("projected descriptor lost its call or has an unmatched owner".into());
             }
@@ -403,7 +403,7 @@ pub(super) fn invoke_projected_descriptor<'ctx, 'module>(
         },
         |state, slots| {
             state.call_owner_receipts.clear();
-            state.projected_callers.iter_mut().find(|caller| caller.executed == site)
+            state.projected_callers.call_mut(site)
                 .ok_or("projected descriptor lost its exact invocation")?.staged = slots;
             Ok(())
         },

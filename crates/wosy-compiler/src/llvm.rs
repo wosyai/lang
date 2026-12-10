@@ -331,7 +331,7 @@ struct EmitState<'ctx, 'module> {
     #[cfg(test)]
     projected_producer: Option<owner_receipt::ProjectedProducer<'ctx, 'module>>,
     #[cfg(test)]
-    projected_callers: Vec<owner_receipt::ProjectedCaller<'ctx, 'module>>,
+    projected_callers: owner_receipt::ProjectedBodyRoutes<'ctx, 'module>,
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
@@ -3011,8 +3011,11 @@ fn store_binding_outputs<'ctx, 'module>(
         }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         #[cfg(test)]
-        let projected_owner = state.body_call_nodes.is_some_and(|nodes| state.projected_callers.iter()
-            .any(|caller| caller.owns_binding_receiver(nodes, binding, position)));
+        let projected_owner = state.body_call_nodes.and_then(|nodes| {
+            let install = nodes.semantic_binding_install(binding)?;
+            let site = state.projected_callers.installed_at(install)?;
+            state.projected_callers.call(site).map(|caller| (caller, nodes))
+        }).is_some_and(|(caller, nodes)| caller.owns_binding_receiver(nodes, binding, position));
         #[cfg(not(test))]
         let projected_owner = false;
         if !projected_owner {
@@ -3665,7 +3668,7 @@ fn emit_function<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_callers: Vec::new(),
+        projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -3895,7 +3898,7 @@ fn emit_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_callers: Vec::new(),
+        projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4125,7 +4128,7 @@ fn emit_project_function<'ctx, 'module>(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
         #[cfg(test)]
-        projected_callers: projected_cases.into_iter().map(owner_receipt::ProjectedCallerCase::bind_caller).collect::<Result<Vec<_>, _>>()?,
+        projected_callers: owner_receipt::ProjectedBodyRoutes::bind(projected_cases)?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -4241,7 +4244,7 @@ fn emit_project_function<'ctx, 'module>(
             }
     }
     #[cfg(test)]
-    let relays = state.projected_callers.iter().any(owner_receipt::ProjectedCaller::relays);
+    let relays = state.projected_callers.relay().is_some();
     #[cfg(not(test))]
     let relays = false;
     let single_output = if state.capture_lifetimes.is_none() && function.body.items.len() == 1 && !relays {
@@ -4318,7 +4321,7 @@ fn emit_project_function<'ctx, 'module>(
         return Ok(returned);
     }
     #[cfg(test)]
-    for caller in &state.projected_callers { caller.verify_consumed()?; }
+    state.projected_callers.verify_consumed()?;
     emit_return(context, &mut state, result, outputs)
 }
 
@@ -4404,7 +4407,7 @@ fn emit_project_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_callers: projected_startup.into_iter().map(owner_receipt::ProjectedCallerCase::bind_caller).collect::<Result<Vec<_>, _>>()?,
+        projected_callers: owner_receipt::ProjectedBodyRoutes::bind(projected_startup)?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4441,7 +4444,7 @@ fn emit_project_main<'ctx, 'module>(
         &mut vec![false; modules.len()],
     )?;
     #[cfg(test)]
-    for caller in &state.projected_callers { caller.verify_consumed()?; }
+    state.projected_callers.verify_consumed()?;
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_external_scope(context, builder)?;
     }
@@ -4646,10 +4649,12 @@ fn initialize_project_module<'ctx, 'module>(
                 }
                 register_startup_region_receivers(state, binding)?;
                 #[cfg(test)]
-                if let Some(nodes) = state.initializer_nodes {
-                    for caller in &mut state.projected_callers {
-                        caller.finish_startup_binding(context, state.builder, nodes, binding)?;
-                    }
+                if let Some((nodes, site)) = state.initializer_nodes.and_then(|nodes| {
+                    let install = nodes.semantic_binding_install(binding)?;
+                    Some((nodes, state.projected_callers.installed_at(install)?))
+                }) {
+                    let caller = state.projected_callers.call_mut(site).ok_or("missing anchored startup transport")?;
+                    caller.finish_startup_binding(context, state.builder, nodes, binding)?;
                 }
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
@@ -4992,13 +4997,13 @@ fn emit_project_block_at<'ctx, 'module>(
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
     #[cfg(test)]
-    if !state.projected_callers.is_empty() {
-        let nodes = state.body_call_nodes.ok_or("projected caller lost its prepared scope nodes")?;
-        let mut callers = std::mem::take(&mut state.projected_callers);
-        for caller in &mut callers {
-            caller.finish_scope(context, state, nodes, block)?;
-        }
-        state.projected_callers = callers;
+    if let Some((nodes, site)) = state.body_call_nodes.and_then(|nodes| {
+        let endpoint = nodes.semantic_scope_exit(block)?;
+        Some((nodes, state.projected_callers.leaving_at(endpoint)?))
+    }) {
+        let mut caller = state.projected_callers.remove(site).ok_or("missing anchored ownership route")?;
+        caller.finish_scope(context, state, nodes, block)?;
+        state.projected_callers.replace(caller);
     }
     ownership::release_scope_named_objects(context, state, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
@@ -7439,13 +7444,13 @@ fn emit_project_block_item<'ctx, 'module>(
             let value = emit_project_binding_value(context, state, binding, module, modules)?;
             store_binding_outputs(context, state, binding, value)?;
             #[cfg(test)]
-            if !state.projected_callers.is_empty() {
-                let nodes = state.body_call_nodes.ok_or("projected caller lost its prepared binding nodes")?;
-                let mut callers = std::mem::take(&mut state.projected_callers);
-                for caller in &mut callers {
-                    caller.finish_binding(context, state, nodes, binding)?;
-                }
-                state.projected_callers = callers;
+            if let Some((nodes, site)) = state.body_call_nodes.and_then(|nodes| {
+                let endpoint = nodes.semantic_binding_install(binding)?;
+                Some((nodes, state.projected_callers.installed_at(endpoint)?))
+            }) {
+                let mut caller = state.projected_callers.remove(site).ok_or("missing anchored ownership route")?;
+                caller.finish_binding(context, state, nodes, binding)?;
+                state.projected_callers.replace(caller);
             }
             Ok(EmitValue::Unit)
         }
