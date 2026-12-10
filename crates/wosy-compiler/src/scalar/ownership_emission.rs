@@ -1137,6 +1137,15 @@ impl<'p> PreparedProjectedTransport<'p> {
         })
     }
 
+    /// Body identity belongs to Prepare and its resolved instance. The
+    /// reads are live evidence, not a promise that dense analysis state
+    /// can be reloaded as a stable plan in a later Prepare.
+    pub(crate) fn body_read_sets(&self) -> impl Iterator<
+        Item = (&super::SemanticExecutionAddress, Option<&super::SemanticInstanceId>, &super::SemanticReads),
+    > {
+        self.body_reads.iter().map(|(context, reads)| (&context.scope, context.instance.as_ref(), reads))
+    }
+
     pub(crate) fn read_sets(&self) -> impl Iterator<Item = &super::SemanticReads> {
         // A certified batch carries its same immutable snapshot on each
         // answered edge. Preserve the edge evidence in observations, but
@@ -1146,7 +1155,7 @@ impl<'p> PreparedProjectedTransport<'p> {
         let runtime_reads = self.observations.values().flatten().filter_map(|row| row.reads.as_deref())
             .filter(move |reads| seen.insert(std::ptr::from_ref(*reads)));
         std::iter::once(&self.inventory_reads).chain(std::iter::once(&self.selection_reads))
-            .chain(self.body_reads.values())
+            .chain(self.body_read_sets().map(|(_, _, reads)| reads))
             .chain(runtime_reads)
             .chain(self.inventory.producers.values().filter_map(|producer| producer.as_ref().ok())
                 .flat_map(|producer| producer.fields.values().map(|(plan, _)| &plan.reads)))
