@@ -1860,8 +1860,17 @@ fn route_owner(
             if birth.success_edge.map_or(edge.from != birth.install, |edge| edge != placement.materialization) {
                 return Err(PendingRoute::UnknownPlacement);
             }
-            if departure.is_some() && birth.allocator.is_some() {
-                return Err(PendingRoute::Escape);
+            if let (Some(departure), Some(allocator)) = (departure, birth.allocator.as_ref()) {
+                // A region-owning result has a different token and
+                // transfer rule. This path certifies only an individual
+                // allocation and its exact sampled callback.
+                if !matches!(departure, OwnerDeparture::ThroughReference(_))
+                    || allocator.protocol.free.is_none() || allocator.protocol.free_all.is_some()
+                    || lexical_allocator_version(facts,
+                        &AllocatorSelections::new(facts, observed, input.topology), input.topology, allocator).is_none()
+                {
+                    return Err(PendingRoute::Escape);
+                }
             }
             let policy = match birth.allocator.as_ref().map(|allocator| &allocator.protocol) {
                 None => ReleasePolicy::Individual,

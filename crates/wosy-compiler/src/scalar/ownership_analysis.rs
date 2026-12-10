@@ -969,6 +969,7 @@ pub(super) enum OpenReleaseSchedule {
     LiveTerminalOwner,
     NoBranchPartition,
     MissingOriginalBackingReceipt { executed: SemanticFlowPoint, output: usize },
+    MissingCapturedAllocatorReceipt { executed: SemanticFlowPoint, output: usize },
     MissingAnchor,
 }
 
@@ -1060,6 +1061,9 @@ pub(super) struct PlannedOwnerHandoff {
     /// The callee's actual checked address; when interior, the stored
     /// receipt must supply the original allocation base separately.
     pub(super) returned_address: Option<super::ownership_subplaces::Path>,
+    /// An individual custom backing retains this exact callback and its
+    /// environment; it never silently becomes a standard allocation.
+    pub(super) returned_allocator: Option<super::ownership_emission::AllocatorReceipt>,
 }
 
 impl PlannedOwnerHandoff {
@@ -1101,9 +1105,14 @@ pub(super) fn local_reference_owner_handoff(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    let birth = local.bindings[placement.receiver].success_edge
-        .filter(|&edge| edge == placement.materialization);
-    anchor_owner_handoff(local, ports, allocation, route, birth)
+    let binding = &local.bindings[placement.receiver];
+    let birth = binding.success_edge.filter(|&edge| edge == placement.materialization);
+    let mut plan = anchor_owner_handoff(local, ports, allocation, route, birth)?;
+    if let Some(allocator) = &binding.allocator {
+        let acquired = edge_anchor(local, placement.materialization)?;
+        plan.returned_allocator = Some(local.capture_allocator(allocator, acquired, placement.materialization)?);
+    }
+    Ok(plan)
 }
 
 pub(super) fn formal_owner_schedule(
@@ -1146,7 +1155,8 @@ fn anchor_owner_handoff(
     let owns_on_all_normal_returns = rows.at.get(&local.completion) ==
         Some(&BTreeSet::from([ownership_resources::State::Transferred]));
     let local_releases = anchor_release_schedule(local, ports, allocation, route)?;
-    Ok(PlannedOwnerHandoff { owns_on_all_normal_returns, local_releases, returned_owner, returned_address })
+    Ok(PlannedOwnerHandoff { owns_on_all_normal_returns, local_releases, returned_owner,
+        returned_address, returned_allocator: None })
 }
 
 pub(super) fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdge, OpenReleaseSchedule> {
