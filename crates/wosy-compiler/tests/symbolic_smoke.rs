@@ -1877,6 +1877,14 @@ fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
                 product >= 0 && product <= 10000
             } else { true }
         };
+        bool(u8, u8) wrapped = fn(left, right) {
+            if (left >= 4 && left <= 5 && right >= 64 && right <= 65) {
+                u8 product = core.mul_wrapping<u8>(left, right);
+                if (left == 4) {
+                    product <= 69 && ((product == 0) == (right == 64))
+                } else { product <= 69 }
+            } else { true }
+        };
         i16(i16, i16) retained = fn(left, right) {
             if (left >= -4 && left <= -2 && right >= 2 && right <= 5) {
                 core.mul_wrapping<i16>(left, right)
@@ -1889,7 +1897,7 @@ fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut execution = PreparedExecution::new(&prepared);
-    for name in ["observed", "zero_guard", "square"] {
+    for name in ["observed", "zero_guard", "square", "wrapped"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed observed product"); };

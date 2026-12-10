@@ -1,4 +1,4 @@
-//! A mathematically exact product when the active typed path excludes wrap.
+//! Exact multiplication when the typed path proves a single wrap band.
 //! Bounds are evidence about the retained factors, not a fresh result.
 use super::{Condition, ConditionFact, IntegerBounds, IntegerType, PathCondition, Relation, Value};
 use num_bigint::BigInt;
@@ -8,21 +8,30 @@ use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
 pub struct IntegerProduct {
     factors: [Value; 2],
     square: bool,
+    shift: BigInt,
 }
 
 impl IntegerProduct {
-    pub(super) fn without_wrap(path: &PathCondition, ty: &IntegerType, left: &Value, right: &Value)
+    pub(super) fn in_single_wrap_band(path: &PathCondition, ty: &IntegerType, left: &Value, right: &Value)
         -> Option<Arc<Self>>
     {
         let square = same_factor(path, left, right);
         let lhs = super::pure::integer_bounds(path, left)?;
         let bounds = if square { squared(lhs) } else { multiply(lhs, super::pure::integer_bounds(path, right)?) }?;
-        if bounds.low.as_ref()? < ty.low() || bounds.high.as_ref()? > ty.high() { return None; }
-        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square }))
+        let period = ty.high() - ty.low() + 1_u8;
+        let band = |value: &BigInt| {
+            let input = value - ty.low();
+            let index = &input / &period;
+            if input % &period < BigInt::ZERO { index - 1_u8 } else { index }
+        };
+        let first = band(bounds.low.as_ref()?);
+        if first != band(bounds.high.as_ref()?) { return None; }
+        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square, shift: first * period }))
     }
 
     pub(super) fn same_product(&self, path: &PathCondition, other: &Self) -> bool {
         if std::ptr::eq(self, other) { return true; }
+        if self.shift != other.shift { return false; }
         let same_factor = |left: &Value, right: &Value| same_factor(path, left, right);
         (same_factor(&self.factors[0], &other.factors[0]) && same_factor(&self.factors[1], &other.factors[1]))
             || (same_factor(&self.factors[0], &other.factors[1]) && same_factor(&self.factors[1], &other.factors[0]))
@@ -34,13 +43,13 @@ impl IntegerProduct {
         let [a, b] = &self.factors;
         for (fixed, variable) in [(a, b), (b, a)] {
             let Some(factor) = super::pure::exact_integer_value(path, fixed) else { continue; };
-            if factor == BigInt::ZERO { return Some(Value::Integer(super::Term::constant(0))); }
+            if factor == BigInt::ZERO { return Some(Value::Integer(super::Term::constant(-&self.shift))); }
             return Some(Value::ScaledInteger(match variable {
                 Value::ScaledInteger(value) => super::ScaledInteger {
-                    term: value.term.clone(), scale: &value.scale * &factor, bias: &value.bias * &factor,
+                    term: value.term.clone(), scale: &value.scale * &factor, bias: &value.bias * &factor - &self.shift,
                 },
                 value => super::ScaledInteger {
-                    term: super::pure::as_difference(value)?, scale: factor, bias: BigInt::ZERO,
+                    term: super::pure::as_difference(value)?, scale: factor, bias: -&self.shift,
                 },
             }));
         }
@@ -48,8 +57,10 @@ impl IntegerProduct {
     }
 
     pub(super) fn zero_condition(&self, path: &PathCondition) -> Option<Condition> {
-        // Every node is a mathematical, non-wrapping product. A single
-        // zero factor is sufficient; no opaque operand is assumed nonzero.
+        // Zero distributes only through *unshifted* products. A
+        // wrapped nested factor stays a real observed numeric value;
+        // its underlying factors do not determine this zero predicate.
+        if self.shift != BigInt::ZERO { return None; }
         let mut pending = self.factors.iter().collect::<Vec<_>>();
         let mut seen = HashSet::new();
         let mut conditions = VecDeque::new();
@@ -57,8 +68,10 @@ impl IntegerProduct {
         let zero = Value::Integer(super::Term::constant(0));
         while let Some(factor) = pending.pop() {
             if let Value::IntegerProduct(nested) = factor {
-                if seen.insert(Arc::as_ptr(nested)) { pending.extend(nested.factors.iter()); }
-                continue;
+                if nested.shift == BigInt::ZERO {
+                    if seen.insert(Arc::as_ptr(nested)) { pending.extend(nested.factors.iter()); }
+                    continue;
+                }
             }
             let Some(test) = super::pure::integer_comparison(path, factor, &zero, Relation::Eq)
                 else { unknown = true; continue; };
@@ -77,11 +90,16 @@ impl IntegerProduct {
         Some(conditions.pop_front().unwrap_or(Condition::Constant(false)))
     }
 
+    fn in_machine_band(&self, bounds: IntegerBounds) -> IntegerBounds {
+        IntegerBounds { low: bounds.low.map(|x| x - &self.shift), high: bounds.high.map(|x| x - &self.shift) }
+    }
+
     pub(super) fn bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
         if !self.factors.iter().any(|factor| matches!(factor, Value::IntegerProduct(_))) {
             let lhs = super::pure::integer_bounds(path, &self.factors[0])?;
-            return if self.square { squared(lhs) }
-                else { multiply(lhs, super::pure::integer_bounds(path, &self.factors[1])?) };
+            let product = if self.square { squared(lhs) }
+                else { multiply(lhs, super::pure::integer_bounds(path, &self.factors[1])?) }?;
+            return Some(self.in_machine_band(product));
         }
         // Observe each shared subexpression once. Deep products do not
         // require a host-recursive walk or recursively repeat DAG work.
@@ -98,7 +116,7 @@ impl IntegerProduct {
                 let lhs = bounds(&product.factors[0])?;
                 let result = if product.square { squared(lhs) }
                     else { multiply(lhs, bounds(&product.factors[1])?) }?;
-                observed.insert(key, result);
+                observed.insert(key, product.in_machine_band(result));
             } else {
                 work.push((product, true));
                 for value in &product.factors[..if product.square { 1 } else { 2 }] {

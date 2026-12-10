@@ -319,7 +319,7 @@ impl PureOp {
                     if let Some(constant) = invariant_product_residue(ty, left, right) {
                         return one(Value::Integer(constant));
                     }
-                    return one(Value::IntegerProduct(super::IntegerProduct::without_wrap(path, ty, left, right)?));
+                    return one(Value::IntegerProduct(super::IntegerProduct::in_single_wrap_band(path, ty, left, right)?));
                 };
                 if !other.is_integer() { return None; }
                 if factor == BigInt::ZERO { return one(Value::Integer(Term::constant(0))); }
@@ -339,7 +339,7 @@ impl PureOp {
                     if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }
                 }
                 if matches!(other, Value::IntegerProduct(_)) {
-                    return one(Value::IntegerProduct(super::IntegerProduct::without_wrap(path, ty, left, right)?));
+                    return one(Value::IntegerProduct(super::IntegerProduct::in_single_wrap_band(path, ty, left, right)?));
                 }
                 let (term, scale, bias) = match other {
                     Value::ScaledInteger(value) => (value.term.clone(), &value.scale * &factor, &value.bias * &factor),
