@@ -15,6 +15,17 @@ pub struct Partition {
 }
 
 impl Partition {
+    pub(crate) fn from_graph(node: &Node) -> Result<Self, Error> {
+        if node.kind() != NodeKind::ArtifactPartition {
+            return Err(Error::Invalid("selected value is not an artifact partition"));
+        }
+        let partition: Self = serde_json::from_slice(node.data())?;
+        if node.blobs() != [partition.blob] {
+            return Err(Error::Invalid("partition CAS address does not belong to its graph node"));
+        }
+        Ok(partition)
+    }
+
     pub fn graph_node(&self, observed_inputs: impl IntoIterator<Item = NodeId>) -> Result<Node, Error> {
         let edges = observed_inputs.into_iter().enumerate().map(|(slot, to)| {
             Ok(Edge { kind: EdgeKind::DerivedFrom,
@@ -57,8 +68,8 @@ pub(crate) async fn read(
     if node.kind() != NodeKind::ArtifactPartition || selected.bytes == 0 {
         return Err(Error::Invalid("invalid partition selection"));
     }
-    let partition: Partition = serde_json::from_slice(node.data())?;
-    if node.blobs() != [partition.blob] || partition.producer != version || partition.blob != inputs.ir_content {
+    let partition = Partition::from_graph(&node)?;
+    if partition.producer != version || partition.blob != inputs.ir_content {
         return Err(Error::Invalid("partition CAS address does not belong to its graph node"));
     }
     // Keep the graph read barrier live until the requested bytes are read.

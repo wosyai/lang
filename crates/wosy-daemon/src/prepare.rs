@@ -519,12 +519,14 @@ mod tests {
         assert_ne!(after_gap.occurrence_context, same_inputs.occurrence_context);
 
         use crate::canonical_build::{BuildAttempt, Variant};
-        use crate::graph::{CasStore, JobClaim};
+        use crate::graph::{CasStore, JobClaim, RootKind};
         use crate::projection::{admit_projection, restore_projection, RestoredProjection};
         use wosy_protocol::{Outcome, Projection, Response};
 
         let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
         let snapshot = store.snapshot(after_gap.snapshot).unwrap().unwrap();
+        let artifact_source = snapshot.roots[&RootKind::ExecutableSource];
+        let artifact_dependencies = snapshot.roots[&RootKind::Dependencies];
         // The fixture has no comptime syntax; this is its actual empty
         // invocation set, not a substitute for any Symbolic/Proof producer.
         let (comptime, _) = crate::comptime::accept_results(
@@ -542,7 +544,7 @@ mod tests {
         let emitted = crate::canonical_build::complete(&store, &cas, &after_gap, BuildAttempt {
             ready: &ready, grant: build_scope.result, claim, now_unix_millis: 520, producer: version,
         }, vec![Variant {
-            artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
+            package: package.0, source: artifact_source, dependencies: artifact_dependencies, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
             backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
             builder: [7; 32], builder_arguments: vec![], root_exports: None,
             stdlib: wosy_compiler::ResolvedStdlibPolicies { checked_access: None, integer_modes: None },

@@ -52,7 +52,7 @@ impl ProjectionPublication {
         if result.outcome == wosy_protocol::Outcome::Rejected && !result.artifacts.is_empty() {
             return Err(Error::Invalid("rejected Build selected artifacts"));
         }
-        let recipes = nodes.iter().filter(|node| node.kind() == NodeKind::ArtifactRecipe)
+        let typed_nodes = nodes.iter().filter(|node| matches!(node.kind(), NodeKind::ArtifactRecipe | NodeKind::ArtifactPartition))
             .map(|node| Ok((node.id()?, node))).collect::<Result<std::collections::BTreeMap<_, _>, Error>>()?;
         for artifact in &result.artifacts {
             if !partitions.contains(&artifact.partition) || !partitions.contains(&artifact.recipe.wire())
@@ -60,16 +60,26 @@ impl ProjectionPublication {
             {
                 return Err(Error::Invalid("Build variant is not closed by the selected projection"));
             }
-            let recipe = recipes.get(&artifact.recipe)
+            let recipe = typed_nodes.get(&artifact.recipe)
                 .ok_or(Error::Invalid("Build selected no canonical recipe for an artifact"))?;
             let inputs = crate::artifact::ArtifactInputs::from_recipe(recipe)?;
             if inputs.variant_identity()? != artifact.variant || inputs.codegen_identity()? != artifact.codegen
                 || inputs.key()?.0 != artifact.key.0 || inputs.partitioned_ir.wire() != artifact.partition
                 || inputs.producer != version
-                || snapshot.roots.get(&RootKind::ExecutableSource) != Some(&inputs.source)
-                || snapshot.roots.get(&RootKind::Dependencies) != Some(&inputs.dependencies)
             {
                 return Err(Error::Invalid("Build artifact disagrees with its canonical recipe"));
+            }
+            let partition = typed_nodes.get(&inputs.partitioned_ir)
+                .ok_or(Error::Invalid("Build selected no typed artifact partition"))?;
+            let contents = crate::partition::Partition::from_graph(partition)?;
+            let prepare = snapshot.roots.get(&RootKind::Preparation).copied()
+                .ok_or(Error::Invalid("artifact partition lacks the target's Prepare"))?;
+            let expected = [prepare, inputs.comptime_values, inputs.build_inputs];
+            if contents.blob != inputs.ir_content || contents.producer != version
+                || !partition.edges().iter().map(|edge| (edge.kind, edge.to)).eq(
+                    expected.into_iter().map(|node| (EdgeKind::DerivedFrom, node)))
+            {
+                return Err(Error::Invalid("Build recipe and partition do not share the selected compiler inputs"));
             }
         }
         Self::new(snapshot, Producer::Build { version }, comptime, result, evidence, nodes)

@@ -9,6 +9,9 @@ pub struct ArtifactKey(pub(crate) [u8; 32]);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactInputs {
+    /// Stable declared package identity; the selected source revision is a
+    /// separate graph input so independent packages cannot collide by name.
+    pub package: [u8; 32],
     pub artifact: String,
     pub profile: String,
     pub target: String,
@@ -32,22 +35,22 @@ pub struct ArtifactInputs {
 
 impl ArtifactInputs {
     pub fn key(&self) -> Result<ArtifactKey, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact inputs v2");
+        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact inputs v3");
         hash.update(&serde_json::to_vec(self)?);
         Ok(ArtifactKey(*hash.finalize().as_bytes()))
     }
 
     pub fn variant_identity(&self) -> Result<wosy_protocol::Identity, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy declared artifact variant v1");
-        hash.update(&serde_json::to_vec(&(&self.target, &self.artifact, &self.profile))?);
+        let mut hash = blake3::Hasher::new_derive_key("Wosy declared artifact variant v2");
+        hash.update(&serde_json::to_vec(&(&self.package, &self.target, &self.artifact, &self.profile))?);
         Ok(wosy_protocol::Identity(*hash.finalize().as_bytes()))
     }
 
     /// Code generation compares only inputs that can change the binary.
     /// Source revision and lock/patch receipts stay in the signed full key.
     pub fn codegen_identity(&self) -> Result<wosy_protocol::Identity, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact codegen inputs v2");
-        let variant = (&self.artifact, &self.profile, &self.target, &self.backend, &self.output);
+        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact codegen inputs v3");
+        let variant = (&self.package, &self.artifact, &self.profile, &self.target, &self.backend, &self.output);
         let compiler = (self.producer, self.compiler_rules, self.builder, &self.builder_arguments);
         let program = (self.ir_content, self.comptime_values, self.build_inputs, &self.parameters);
         hash.update(&serde_json::to_vec(&(variant, compiler, program))?);
@@ -101,7 +104,7 @@ impl Manifest {
 
     /// Signs the exact canonical input list and the digest, not its location.
     pub fn signing_message(&self) -> Result<Vec<u8>, Error> {
-        let mut bytes = b"Wosy artifact manifest v2\0".to_vec();
+        let mut bytes = b"Wosy artifact manifest v3\0".to_vec();
         bytes.extend(serde_json::to_vec(self)?);
         Ok(bytes)
     }
@@ -184,12 +187,14 @@ mod tests {
         let node = |label| Node::new(NodeKind::TargetInput, vec![label], vec![]).unwrap().id().unwrap();
         let blob = |label| serde_json::from_slice::<BlobId>(&serde_json::to_vec(&[label; 32]).unwrap()).unwrap();
         let first = ArtifactInputs {
-            artifact: "main".into(), profile: "debug".into(), target: "app".into(),
+            package: [13; 32], artifact: "main".into(), profile: "debug".into(), target: "app".into(),
             backend: "llvm".into(), output: "native".into(), producer: [1; 32], compiler_rules: [2; 32],
             builder: [3; 32], builder_arguments: vec![], source: node(4), patches: vec![],
             dependencies: node(5), partitioned_ir: node(6), ir_content: blob(7u8),
             comptime_values: node(8), build_inputs: node(9), parameters: BTreeMap::new(),
         };
+        let other_package = ArtifactInputs { package: [14; 32], ..first.clone() };
+        assert_ne!(first.variant_identity().unwrap(), other_package.variant_identity().unwrap());
         let relocated = ArtifactInputs { source: node(10), partitioned_ir: node(11), ..first.clone() };
         assert_eq!(first.codegen_identity().unwrap(), relocated.codegen_identity().unwrap());
         assert_ne!(first.key().unwrap(), relocated.key().unwrap());

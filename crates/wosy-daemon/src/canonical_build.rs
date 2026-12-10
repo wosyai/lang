@@ -16,6 +16,9 @@ use wosy_syntax::SourceIdentity;
 /// Resolved variant and its actual compile-time/mounted inputs. The trusted
 /// resolver, not client protocol messages, chooses these dependencies.
 pub struct Variant<'a> {
+    pub package: [u8; 32],
+    pub source: NodeId,
+    pub dependencies: NodeId,
     pub artifact: String,
     pub profile: String,
     pub target: String,
@@ -60,8 +63,6 @@ pub async fn complete(
     let component = |role| snapshot.roots.get(&role).copied()
         .ok_or(Error::Invalid("Build input lacks a required typed component"));
     let prepare = component(RootKind::Preparation)?;
-    let source = component(RootKind::ExecutableSource)?;
-    let dependencies = component(RootKind::Dependencies)?;
     let comptime = component(RootKind::Comptime)?;
     if snapshot.event != prepared_snapshot.event
         || prepared_snapshot.roots.get(&RootKind::Preparation) != Some(&prepare)
@@ -90,10 +91,11 @@ pub async fn complete(
                 producer: attempt.producer, total_bytes: uploaded.total_bytes(), blob: uploaded.id(),
             }.graph_node([prepare, variant.comptime_values, variant.build_inputs])?;
             let selection = ArtifactInputs {
-                artifact: variant.artifact, profile: variant.profile, target: variant.target,
+                package: variant.package, artifact: variant.artifact, profile: variant.profile, target: variant.target,
                 backend: variant.backend, output: variant.output, producer: attempt.producer,
                 compiler_rules: variant.compiler_rules, builder: variant.builder,
-                builder_arguments: variant.builder_arguments, source, dependencies, patches: variant.patches,
+                builder_arguments: variant.builder_arguments, source: variant.source,
+                dependencies: variant.dependencies, patches: variant.patches,
                 partitioned_ir: partition.id()?, ir_content: uploaded.id(),
                 comptime_values: variant.comptime_values, build_inputs: variant.build_inputs, parameters: variant.parameters,
             };
