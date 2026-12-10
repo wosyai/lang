@@ -448,6 +448,20 @@ pub(super) fn ordered_transport_slots<'ctx>(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn retire_projected_call_at<'ctx>(
+    context: &'ctx Context, builder: &Builder<'ctx>,
+    slots: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
+    prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
+    instance: Option<&crate::SemanticInstanceId>, executed: crate::SemanticFlowPoint,
+    edge: crate::SemanticFlowEdge, authorization: &crate::scalar::ProjectedDiscardEdge<'_>,
+) -> Result<(), String> {
+    let (lane, presence) = authorization.bind(prepared, scope, instance, executed, edge)
+        .ok_or("projected call retirement does not belong to this execution edge")?;
+    let slot = slots.remove(&lane).ok_or("projected call's original backing was not staged")?;
+    slot.retire_unused_projected(context, builder, presence)
+}
+
 /// The original type is known inside the producing branch, not at the
 /// consumer of a checked reference. Encode its retirement as callable LLVM
 /// code without storing heap metadata, recomputing the base from the result,

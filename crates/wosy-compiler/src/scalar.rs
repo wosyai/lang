@@ -4325,7 +4325,7 @@ mod ownership_environment;
 #[cfg(test)]
 mod ownership_emission;
 #[cfg(test)]
-pub(crate) use ownership_emission::{OwnerResultPresence, ProjectedBodyFixture, ProjectedOwnerSite};
+pub(crate) use ownership_emission::{OwnerResultPresence, ProjectedBodyFixture, ProjectedDiscardEdge, ProjectedOwnerSite};
 #[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]

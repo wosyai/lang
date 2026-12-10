@@ -308,6 +308,49 @@ impl OwnerResultAbi<'_> {
     }
 }
 
+/// A physical retirement authorized by one exact prepared caller edge.
+/// This receipt is ephemeral and contains no LLVM addresses.
+pub(crate) struct ProjectedDiscardEdge<'p> {
+    prepared: &'p PreparedScalarProject,
+    caller: &'p Context,
+    executed: SemanticFlowPoint,
+    edge: SemanticFlowEdge,
+    owner_lane: usize,
+    presence: OwnerResultPresence,
+}
+
+impl ProjectedDiscardEdge<'_> {
+    pub(crate) fn bind(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint, edge: SemanticFlowEdge,
+    ) -> Option<(usize, OwnerResultPresence)> {
+        (std::ptr::eq(self.prepared, prepared)
+            && &self.caller.scope == scope && self.caller.instance.as_ref() == instance
+            && self.executed == executed && self.edge == edge).then_some((self.owner_lane, self.presence))
+    }
+}
+
+impl InvocationEmission<'_, ProjectedInvocationResult<DiscardedReferenceBoundary>> {
+    pub(super) fn single_release_edge(&self) -> Result<ProjectedDiscardEdge<'_>, OpenReleaseSchedule> {
+        let ProjectedInvocationResult { owner_lane, presence, effects } = &self.effects;
+        let [release] = effects.caller_releases.as_slice() else { return Err(OpenReleaseSchedule::NoBranchPartition); };
+        let executed = effects.executed;
+        let backing = ResourcePort::ReturnedBacking { executed, output: *owner_lane };
+        if release.allocation != backing || release.holder != backing {
+            return Err(OpenReleaseSchedule::MissingAnchor);
+        }
+        let guard = match presence {
+            OwnerResultPresence::OnEveryNormalReturn => ownership_analysis::ReleaseGuard::ProvenLive,
+            OwnerResultPresence::SelectedByReceipt => ownership_analysis::ReleaseGuard::ReturnedOwner {
+                executed, output: *owner_lane,
+            },
+        };
+        if release.guard != guard { return Err(OpenReleaseSchedule::NoBranchPartition); }
+        Ok(ProjectedDiscardEdge { prepared: self.prepared, caller: &self.caller,
+            executed, edge: release.edge, owner_lane: *owner_lane, presence: *presence })
+    }
+}
+
 pub(super) struct OwnedArgumentPlacement {
     pub(super) selected: SemanticFlowPoint,
     pub(super) formal: usize,
