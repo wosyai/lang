@@ -1952,6 +1952,43 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn local_callable_projection_uses_the_exact_prepared_construction() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        use super::super::ownership_emission::OwnerResultSlot;
+        let (prepared, root) = prepare(r#"
+struct Packet { u32 first; u32 second; }
+u8() inspect = fn {
+    *u32() make = fn {
+        Packet packet = { .first = 3; .second = 7; };
+        &packet.second
+    };
+    *u32 kept = make();
+    if (kept == null) { 0 } else { 1 }
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("the authored lexical descriptor closes");
+        let analysis = &closed.analysis;
+        let BodyDerivation::Observed { local, .. } = &analysis.bodies[&caller]
+            else { panic!("prepared outer callable"); };
+        let callee = analysis.unique_observed_callee(&caller, 0).unwrap();
+        let SemanticExecutionAddress::Closure { path, .. } = &callee.scope else { panic!("a lexical provider"); };
+        let [site] = path.as_slice() else { panic!("one exact lexical construction"); };
+        let item = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, crate::ScalarItem::Function(function) if function.name == "inspect")).unwrap();
+        let crate::ScalarItem::Function(function) = &prepared.project().modules[0].items[item] else { unreachable!(); };
+        let build = crate::analyze_scalar_build(&prepared);
+        let nodes = build.bind_original_project_body(0, item, function).unwrap();
+        let [actual] = nodes.lexical_constructions() else { panic!("one bound lexical node"); };
+        assert_eq!(nodes.semantic_closure_site(*actual), Some(*site));
+        let producer = analysis.owner_result_abi_for_direct_local_return(&callee, 0).unwrap();
+        assert_eq!(producer.output_slot(&prepared, &callee, 0), Ok(OwnerResultSlot::Projected));
+        let received = analysis.projected_retained_emission_plan(&caller, local.calls[0].invocation.selection, 0, &producer).unwrap();
+        assert_eq!(received.bind(&prepared, &caller).unwrap().effects.callee, callee);
+    }
+
+    #[test]
     fn returning_custom_storage_keeps_the_selected_individual_callback() {
         use super::super::ownership_analysis::{derive, local_reference_owner_handoff, BodyDerivation};
         use super::super::ownership_resources::Placement;

@@ -35,6 +35,8 @@ pub(crate) struct InitializerCallNodes<'a> {
     module_introductions: std::collections::HashSet<*const ScalarPlace>,
     module_allocator_roots: std::collections::HashSet<*const ScalarExpression>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
+    #[cfg(test)]
+    lexical_sites: Vec<crate::SemanticClosureSite>,
     items: PhantomData<&'a [ScalarItem]>,
 }
 
@@ -140,6 +142,8 @@ impl<'a> InitializerCallNodes<'a> {
                 Some(binding.receivers.iter().filter_map(|receiver| receiver.allocator.as_ref().map(std::ptr::from_ref)))
             }).flatten().collect(),
             lexical_constructions: Vec::new(),
+            #[cfg(test)]
+            lexical_sites: Vec::new(),
             items: PhantomData,
         };
         let mut bind_call = |ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression| {
@@ -282,6 +286,8 @@ impl<'a> InitializerCallNodes<'a> {
         #[cfg(test)]
         { nodes.semantic_bindings = proof.bindings; }
         nodes.lexical_constructions = proof.lexical_constructions;
+        #[cfg(test)]
+        { nodes.lexical_sites = proof.lexical_sites; }
         if nodes.targets.len() != topology.calls.len() {
             return Err(format!(
                 "internal error: initializer call topology does not match canonical items in {:?}",
@@ -293,6 +299,11 @@ impl<'a> InitializerCallNodes<'a> {
 
     pub(crate) fn lexical_constructions(&self) -> &[AuthoredLexicalOccurrence<'a>] {
         &self.lexical_constructions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_closure_site(&self, closure: AuthoredLexicalOccurrence<'_>) -> Option<crate::SemanticClosureSite> {
+        exact_lexical_site(&self.lexical_constructions, &self.lexical_sites, closure)
     }
 
     pub(crate) fn checked_generated_array_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
@@ -424,6 +435,18 @@ pub(crate) struct CallableBodyCallNodes<'a> {
     body: PhantomData<&'a ScalarBlock>,
 }
 
+#[cfg(test)]
+fn exact_lexical_site(
+    candidates: &[AuthoredLexicalOccurrence<'_>], sites: &[crate::SemanticClosureSite],
+    closure: AuthoredLexicalOccurrence<'_>,
+) -> Option<crate::SemanticClosureSite> {
+    if candidates.len() != sites.len() { return None; }
+    let mut exact = candidates.iter().zip(sites).filter_map(|(candidate, site)|
+        std::ptr::eq(candidate.body(), closure.body()).then_some(*site));
+    let site = exact.next()?;
+    exact.next().is_none().then_some(site)
+}
+
 #[derive(Default)]
 struct CallableProofNodes<'a> {
     calls: Option<&'a FunctionCallSites>,
@@ -435,6 +458,8 @@ struct CallableProofNodes<'a> {
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
+    #[cfg(test)]
+    lexical_sites: Vec<crate::SemanticClosureSite>,
 }
 
 impl<'a> CallableProofNodes<'a> {
@@ -1091,6 +1116,11 @@ impl<'a> CallableBodyCallNodes<'a> {
         &self.proof_nodes.lexical_constructions
     }
 
+    #[cfg(test)]
+    pub(crate) fn semantic_closure_site(&self, closure: AuthoredLexicalOccurrence<'_>) -> Option<crate::SemanticClosureSite> {
+        exact_lexical_site(&self.proof_nodes.lexical_constructions, &self.proof_nodes.lexical_sites, closure)
+    }
+
     pub(crate) fn expression_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
         self.expression_types
             .get(&std::ptr::from_ref(expression))
@@ -1359,6 +1389,8 @@ impl<'a> Binder<'a, '_> {
                             return Err("literal differs from its checked lexical body receipt".into());
                         }
                         nodes.lexical_constructions.push(AuthoredLexicalOccurrence::Literal(literal, signature));
+                        #[cfg(test)]
+                        nodes.lexical_sites.push(crate::SemanticClosureSite::Literal { occurrence: ordinal.0 });
                     }
                 }
             }
@@ -1577,6 +1609,8 @@ impl<'a> Binder<'a, '_> {
                             return Err("declaration differs from its checked lexical body receipt".into());
                         }
                         nodes.lexical_constructions.push(AuthoredLexicalOccurrence::Declaration(function));
+                        #[cfg(test)]
+                        nodes.lexical_sites.push(crate::SemanticClosureSite::LocalFunction { block: ordinal.0, item });
                     }
                 }
                 Ok(())
