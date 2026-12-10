@@ -2721,7 +2721,14 @@ impl PreparedExecution<'_> {
                                 if let Some(instance) = target.instance(resolved.clone()) {
                                     return Some(SelectedCallee::Nominal(instance));
                                 }
-                                if purpose != EvalPurpose::ParametricRoot || resolved.len() != target.generic_arity {
+                                // The frame, not the evaluation purpose, owns
+                                // these scoped type binders. A proof observation
+                                // can use a prepared parametric lexical frame
+                                // without turning it into a concrete call.
+                                if matches!(purpose, EvalPurpose::RuntimeObservation | EvalPurpose::SummaryProbe)
+                                    || !substitutions.iter().any(SemanticType::has_type_parameters)
+                                    || resolved.len() != target.generic_arity
+                                {
                                     return None;
                                 }
                                 let SemanticType::Callable { parameters, outputs: selected_outputs } =

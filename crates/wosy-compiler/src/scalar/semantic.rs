@@ -73,6 +73,18 @@ pub enum SemanticType {
 }
 
 impl SemanticType {
+    pub fn has_type_parameters(&self) -> bool {
+        match self {
+            Self::TypeParameter(_) => true,
+            Self::RawPointer(inner) | Self::CheckedReference { inner, .. }
+            | Self::Array { element: inner, .. } | Self::RuntimeArray { element: inner } =>
+                inner.has_type_parameters(),
+            Self::Callable { outputs, parameters } =>
+                outputs.iter().chain(parameters).any(Self::has_type_parameters),
+            _ => false,
+        }
+    }
+
     /// Substitute the scoped binders recorded by Prepare; no inference or
     /// name lookup takes place when a prepared template is instantiated.
     pub fn substitute_arguments(&self, arguments: &[Self]) -> Option<Self> {
@@ -134,18 +146,7 @@ impl SemanticTemplateId {
     /// Identity of a concrete specialization. A symbolic parameter anywhere
     /// inside an argument makes it a template, not a concrete instance.
     pub fn instance(&self, type_arguments: Vec<SemanticType>) -> Option<SemanticInstanceId> {
-        fn concrete(ty: &SemanticType) -> bool {
-            match ty {
-                SemanticType::TypeParameter(_) => false,
-                SemanticType::RawPointer(inner) | SemanticType::CheckedReference { inner, .. }
-                | SemanticType::Array { element: inner, .. } | SemanticType::RuntimeArray { element: inner } =>
-                    concrete(inner),
-                SemanticType::Callable { outputs, parameters } =>
-                    outputs.iter().chain(parameters).all(concrete),
-                _ => true,
-            }
-        }
-        (type_arguments.len() == self.generic_arity && type_arguments.iter().all(concrete))
+        (type_arguments.len() == self.generic_arity && !type_arguments.iter().any(SemanticType::has_type_parameters))
             .then(|| SemanticInstanceId { template: self.clone(), type_arguments })
     }
 }
