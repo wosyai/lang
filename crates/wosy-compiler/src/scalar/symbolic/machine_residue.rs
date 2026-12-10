@@ -54,6 +54,22 @@ fn gcd(mut left: BigInt, mut right: BigInt) -> BigInt {
 }
 
 impl MachineResidue {
+    // Additions which have already partitioned their wrap can arrive as an
+    // affine Term with a translated intercept. Move this constant into
+    // the phase without changing the original input identity, so wrapped
+    // low bits observed through equivalent source paths still correlate.
+    fn normalize_affine_origin(
+        basis: Arc<ResidueBasis>, step: &BigInt, phase: BigInt,
+    ) -> (Arc<ResidueBasis>, BigInt) {
+        let ResidueBasis::Difference(term) = basis.as_ref() else { return (basis, phase); };
+        let (left, left_bias) = term.left.separated();
+        let (right, right_bias) = term.right.separated();
+        if left_bias == &BigInt::ZERO && right_bias == &BigInt::ZERO { return (basis, phase); }
+        let zero = || super::Term::constant(0);
+        let normalized = Difference::new(left.unwrap_or_else(zero), right.unwrap_or_else(zero));
+        (Arc::new(ResidueBasis::Difference(normalized)), phase + (left_bias - right_bias) * step)
+    }
+
     pub(super) fn new(ty: &IntegerType, input: ScaledInteger) -> Self {
         Self::from_basis(ty, Arc::new(ResidueBasis::Difference(input.term)), input.scale, input.bias)
     }
@@ -67,6 +83,7 @@ impl MachineResidue {
         let low = ty.low().clone();
         let high = ty.high().clone();
         let modulus = &high - &low + 1_u8;
+        let (basis, phase) = Self::normalize_affine_origin(basis, &step, phase);
         Self { basis, step, phase, low, high, modulus }
     }
 
@@ -88,6 +105,7 @@ impl MachineResidue {
         };
         let span = modulus - 1_u8;
         let (low, high) = if negative { (-span, BigInt::ZERO) } else { (BigInt::ZERO, span) };
+        let (basis, phase) = Self::normalize_affine_origin(basis, &step, phase);
         Some(Self { basis, step, phase, low, high, modulus: modulus.clone() })
     }
 

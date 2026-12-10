@@ -584,6 +584,29 @@ fn a_known_bit_prefix_preserves_unknown_low_bits_without_enumeration() {
 }
 
 #[test]
+fn wrapping_translation_does_not_create_a_different_low_bit_origin() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::I64).unwrap();
+    let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(44)).unwrap();
+    let exact = |value| Value::Integer(Term::constant(value));
+    let source = Value::Integer(input);
+    let mask = |row: &PathCondition, value: Value| {
+        let result = PureOp::Bitwise(BinaryOperator::BitAnd, ty.clone())
+            .transfer(row, &[value, exact(1)]).unwrap();
+        let [(_, outcome)] = result.values.as_slice() else { panic!("one rank view"); };
+        outcome.clone()
+    };
+    let before = mask(&path, source.clone());
+    let translated = PureOp::AddWrapping(ty.clone()).transfer(&path, &[source, exact(2)]).unwrap();
+    assert!(!translated.values.is_empty());
+    for (row, value) in translated.values {
+        let after = mask(&row, value);
+        let equal = PureOp::CompareIntegers(Relation::Eq).transfer(&row, &[before.clone(), after]).unwrap();
+        assert!(matches!(equal.values.as_slice(), [(_, Value::Bool(test))]
+            if row.fact(test) == ConditionFact::AlwaysTrue));
+    }
+}
+
+#[test]
 fn an_interior_machine_bit_run_keeps_its_original_signed_coordinate() {
     let ty = IntegerType::from_primitive(SemanticPrimitive::I128).unwrap();
     let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(43)).unwrap();
