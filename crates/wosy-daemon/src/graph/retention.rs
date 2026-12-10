@@ -6,6 +6,10 @@ use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 pub(super) const LEASE: u8 = 8;
 pub(super) const PIN: u8 = 9;
 const AUTHORITY: u8 = 12;
+// Most recent deadline first within the exact root's prefix. Pins have
+// permanent retention, separate from permission checks for any principal.
+const ROOT_RETAINER: u8 = 17;
+const LEASE_DEADLINE: u8 = 18;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BlobId(pub(super) [u8; 32]);
@@ -237,6 +241,79 @@ pub(super) fn recorded_authority(root: SnapshotId, record_key: &[u8]) -> Result<
     Ok(authority_key(principal, root, namespace, &record_key[33..]))
 }
 
+fn root_retainer(root: SnapshotId, deadline: u64, record: &[u8]) -> Vec<u8> {
+    let mut index = super::key(ROOT_RETAINER, root.0);
+    index.extend_from_slice(&(!deadline).to_be_bytes());
+    index.extend_from_slice(record);
+    index
+}
+fn lease_deadline(deadline: u64, record: &[u8]) -> Vec<u8> {
+    let mut index = vec![LEASE_DEADLINE];
+    index.extend_from_slice(&deadline.to_be_bytes());
+    index.extend_from_slice(record);
+    index
+}
+
+pub(super) fn root_retained(tx: &Transaction, root: SnapshotId, now: u64) -> Result<bool, Error> {
+    let begin = super::key(ROOT_RETAINER, root.0);
+    let end = super::prefix_end(&begin);
+    let mut scan = tx.range(begin, end)?;
+    scan.seek_first()?;
+    if !scan.valid() { return Ok(false); }
+    let first = scan.key().user_key();
+    match first.get(41) {
+        Some(&PIN) => Ok(true),
+        Some(&LEASE) => {
+            let descending = u64::from_be_bytes(first[33..41].try_into()
+                .map_err(|_| Error::Invalid("root lease has no indexed expiration"))?);
+            Ok(!descending > now)
+        }
+        _ => Err(Error::Invalid("root retention index has unknown record type")),
+    }
+}
+
+pub(super) fn remove_lease(
+    tx: &mut Transaction, record: &[u8], lease: &Lease,
+) -> Result<(), Error> {
+    tx.delete(recorded_authority(lease.root, record)?)?;
+    tx.delete(root_retainer(lease.root, lease.expires_unix_millis, record))?;
+    tx.delete(lease_deadline(lease.expires_unix_millis, record))?;
+    tx.delete(record.to_vec())?;
+    Ok(())
+}
+
+pub(super) fn expire_lease_batch(
+    tx: &mut Transaction, now: u64, maximum: usize,
+) -> Result<usize, Error> {
+    let mut end = vec![LEASE_DEADLINE];
+    end.extend_from_slice(&now.to_be_bytes());
+    let end = super::prefix_end(&end);
+    let candidates = {
+        let mut scan = tx.range(vec![LEASE_DEADLINE], end)?;
+        let mut keys = Vec::new();
+        scan.seek_first()?;
+        while scan.valid() && keys.len() < maximum {
+            let key = scan.key().user_key();
+            if key.get(9) != Some(&LEASE) {
+                return Err(Error::Invalid("expiration index is not a lease"));
+            }
+            keys.push(key.to_vec());
+            scan.next()?;
+        }
+        keys
+    };
+    for index in &candidates {
+        let record = &index[9..];
+        let bytes = tx.get(record)?.ok_or(Error::Invalid("indexed lease record is missing"))?;
+        let lease: Lease = serde_json::from_slice(&bytes)?;
+        if lease.expires_unix_millis > now || *index != lease_deadline(lease.expires_unix_millis, record) {
+            return Err(Error::Invalid("expiration index disagrees with its lease"));
+        }
+        remove_lease(tx, record, &lease)?;
+    }
+    Ok(candidates.len())
+}
+
 pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: SnapshotId) -> Result<(), Error> {
     let key = retained_key(LEASE, grant.principal, &grant.lease.0);
     let mut expires_unix_millis = grant.expires_unix_millis;
@@ -244,7 +321,13 @@ pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: Snapsho
         let recorded: Lease = serde_json::from_slice(&bytes)?;
         if recorded.root != root { return Err(Error::Invalid("one lease cannot be attached to different graph roots")); }
         expires_unix_millis = expires_unix_millis.max(recorded.expires_unix_millis);
+        if expires_unix_millis != recorded.expires_unix_millis {
+            tx.delete(root_retainer(root, recorded.expires_unix_millis, &key))?;
+            tx.delete(lease_deadline(recorded.expires_unix_millis, &key))?;
+        }
     }
+    tx.set(root_retainer(root, expires_unix_millis, &key), Vec::new())?;
+    tx.set(lease_deadline(expires_unix_millis, &key), Vec::new())?;
     tx.set(key, serde_json::to_vec(&Lease { root, expires_unix_millis })?)?;
     tx.set(authority_key(grant.principal, root, LEASE, &grant.lease.0), expires_unix_millis.to_be_bytes().to_vec())?;
     Ok(())
@@ -284,29 +367,6 @@ impl GraphRead<'_> {
 }
 
 impl GraphStore {
-    pub(crate) fn retained_roots(&self, now: u64) -> Result<BTreeSet<SnapshotId>, Error> {
-        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
-        let mut roots = BTreeSet::new();
-        for namespace in [PIN, LEASE] {
-            let mut scan = tx.range(vec![namespace], vec![namespace + 1])?;
-            scan.seek_first()?;
-            while scan.valid() {
-                let bytes = scan.value()?;
-                let root = if namespace == PIN {
-                    Some(serde_json::from_slice::<SnapshotId>(&bytes)?)
-                } else {
-                    let lease: Lease = serde_json::from_slice(&bytes)?;
-                    (lease.expires_unix_millis > now).then_some(lease.root)
-                };
-                if let Some(root) = root {
-                    if read_root(&tx, root)?.is_some() { roots.insert(root); }
-                }
-                scan.next()?;
-            }
-        }
-        Ok(roots)
-    }
-
     /// Authorization of the workspace root and expiration policy belong to the daemon.
     pub async fn renew_lease(
         &self, principal: Retainer, lease: LeaseId, root: SnapshotId, expires_unix_millis: u64,
@@ -391,8 +451,12 @@ impl GraphStore {
             self.tree.flush_wal(true)?;
             if let Some(bytes) = tx.get_for_update(&key)? {
                 let previous: SnapshotId = serde_json::from_slice(&bytes)?;
-                if previous != root { tx.delete(authority_key(principal, previous, PIN, name.as_bytes()))?; }
+                if previous != root {
+                    tx.delete(authority_key(principal, previous, PIN, name.as_bytes()))?;
+                    tx.delete(root_retainer(previous, u64::MAX, &key))?;
+                }
             }
+            tx.set(root_retainer(root, u64::MAX, &key), Vec::new())?;
             tx.set(key.clone(), serde_json::to_vec(&root)?)?;
             tx.set(authority_key(principal, root, PIN, name.as_bytes()), Vec::new())?;
             match tx.commit().await {
@@ -411,6 +475,7 @@ impl GraphStore {
             if let Some(bytes) = tx.get_for_update(&key)? {
                 let previous: SnapshotId = serde_json::from_slice(&bytes)?;
                 tx.delete(authority_key(principal, previous, PIN, name.as_bytes()))?;
+                tx.delete(root_retainer(previous, u64::MAX, &key))?;
             }
             tx.delete(key.clone())?;
             match tx.commit().await {

@@ -6,7 +6,7 @@ use super::{
     IN, INTERN, NODE, OUT, ROOT,
 };
 use super::jobs::{priority_key, remove_consumer_batch, visit_consumers, Job, JobStatus, JOB};
-use super::retention::{recorded_authority, CasStore, Lease, LEASE, PIN};
+use super::retention::{remove_lease, CasStore, Lease, LEASE, PIN};
 use std::collections::BTreeSet;
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 
@@ -39,7 +39,7 @@ impl GraphStore {
         for (key, bytes) in leases {
             let lease: Lease = serde_json::from_slice(&bytes)?;
             if lease.expires_unix_millis > now_unix_millis { roots.insert(lease.root.0); }
-            else { expired.push((key, lease.root)); }
+            else { expired.push((key, lease)); }
         }
         let jobs = jobs.into_iter().map(|(key, bytes)| {
             Ok((key, serde_json::from_slice::<Job>(&bytes)?))
@@ -66,10 +66,7 @@ impl GraphStore {
 
         for batch in expired.chunks(256) {
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
-            for (index, root) in batch {
-                tx.delete(recorded_authority(*root, index)?)?;
-                tx.delete(index.clone())?;
-            }
+            for (index, lease) in batch { remove_lease(&mut tx, index, lease)?; }
             tx.commit().await?;
         }
         for (index, mut job) in retired_jobs {

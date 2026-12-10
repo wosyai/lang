@@ -76,8 +76,7 @@ impl LocalCache {
                     &root.join("graph"), settings.block_cache_bytes, settings.memtable_bytes,
                 ).await?;
                 let cas = CasStore::open(&root.join("cas"), &graph)?;
-                let retained = graph.retained_roots(now_unix_millis)?;
-                let changed = graph.recover_jobs(&retained).await?;
+                let changed = graph.recover_jobs(now_unix_millis).await?;
                 Ok::<_, Error>((Arc::new(graph), Arc::new(cas), changed))
             }.await;
             (ready, false)

@@ -1,7 +1,7 @@
 use super::{key, load, read_root, Error, GraphRead, GraphStore, Node, NodeId, SnapshotId, NODE};
 use serde::{Deserialize, Serialize};
 use surrealkv::{Durability, LSMIterator, Mode};
-use std::collections::BTreeSet;
+
 
 pub(super) const JOB: u8 = 7;
 const READY: u8 = 10;
@@ -336,9 +336,7 @@ impl GraphStore {
     /// Host startup reconciles attempts from the old process against current
     /// retention. Old worker-event leases never authorize finishing in a new
     /// process, even when their original wall-clock expiry was in the future.
-    pub async fn recover_jobs(
-        &self, retained_roots: &BTreeSet<SnapshotId>,
-    ) -> Result<usize, Error> {
+    pub async fn recover_jobs(&self, now: u64) -> Result<usize, Error> {
         let mut changed = 0;
         let end = vec![JOB + 1];
         let mut cursor = vec![JOB];
@@ -368,11 +366,9 @@ impl GraphStore {
                     };
                     let Some(&last) = batch.last() else { break; };
                     for root in batch {
-                        let exists = if retained_roots.contains(&root) {
+                        let exists = {
                             let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
-                            read_root(&tx, root)?.is_some()
-                        } else {
-                            false
+                            super::retention::root_retained(&tx, root, now)? && read_root(&tx, root)?.is_some()
                         };
                         if !exists { touched |= self.release_job_consumer(id, root).await?; }
                     }
