@@ -5,7 +5,7 @@ use super::{
     adjacency, key, load, prefix_end, Error, GraphStore, NodeId, SnapshotId,
     IN, INTERN, NODE, OUT, ROOT,
 };
-use super::jobs::{priority_key, Job, JobStatus, JOB};
+use super::jobs::{priority_key, remove_consumer_batch, visit_consumers, Job, JobStatus, JOB};
 use super::retention::{recorded_authority, CasStore, Lease, LEASE, PIN};
 use std::collections::BTreeSet;
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
@@ -47,12 +47,14 @@ impl GraphStore {
         let live = |job: &Job| matches!(job.status,
             JobStatus::Running(claim) if claim.expires_unix_millis > now_unix_millis);
         for (_, job) in &jobs {
-            if live(job) { roots.extend(job.consumers.iter().map(|root| root.0)); }
+            if live(job) {
+                visit_consumers(&tx, job.request.id()?, |root| { roots.insert(root.0); false })?;
+            }
         }
         let mut protected_jobs = BTreeSet::new();
         let mut retired_jobs = Vec::new();
         for (key, job) in jobs {
-            if live(&job) || job.consumers.iter().any(|root| roots.contains(&root.0)) {
+            if live(&job) || visit_consumers(&tx, job.request.id()?, |root| roots.contains(&root.0))? {
                 protected_jobs.extend(job.request.inputs);
                 if let JobStatus::Complete(node) = job.status { protected_jobs.insert(node); }
             } else {
@@ -70,7 +72,16 @@ impl GraphStore {
             }
             tx.commit().await?;
         }
-        for (index, job) in retired_jobs {
+        for (index, mut job) in retired_jobs {
+            let id = job.request.id()?;
+            loop {
+                let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
+                let removed = remove_consumer_batch(&mut tx, id, 256)?;
+                if removed == 0 { break; }
+                job.remove_consumers(removed)?;
+                tx.set(index.clone(), serde_json::to_vec(&job)?)?;
+                tx.commit().await?;
+            }
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
             if job.status == JobStatus::Queued {
                 tx.delete(priority_key(job.priority, job.request.id()?))?;

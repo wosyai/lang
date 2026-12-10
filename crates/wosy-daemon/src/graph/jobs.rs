@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 pub(super) const JOB: u8 = 7;
 const READY: u8 = 10;
+const JOB_CONSUMER: u8 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JobId([u8; 32]);
@@ -59,15 +60,74 @@ pub(super) struct Job {
     pub(super) request: JobRequest,
     // Different snapshots may retain the same query. A single vanished
     // snapshot must not cancel work still useful to another retained root.
-    pub(super) consumers: Vec<SnapshotId>,
+    consumers: u64,
     pub(super) priority: JobPriority,
     pub(super) status: JobStatus,
+}
+
+impl Job {
+    pub(super) fn remove_consumers(&mut self, count: usize) -> Result<(), Error> {
+        self.consumers = self.consumers.checked_sub(u64::try_from(count).map_err(|_| Error::Invalid("invalid consumer count"))?)
+            .ok_or(Error::Invalid("job consumer count underflow"))?;
+        Ok(())
+    }
 }
 
 fn job_key(id: JobId) -> Vec<u8> {
     let mut key = vec![JOB];
     key.extend_from_slice(&id.0);
     key
+}
+
+fn consumer_prefix(id: JobId) -> Vec<u8> {
+    let mut index = vec![JOB_CONSUMER];
+    index.extend_from_slice(&id.0);
+    index
+}
+fn consumer_key(id: JobId, root: SnapshotId) -> Vec<u8> {
+    let mut index = consumer_prefix(id);
+    index.extend_from_slice(&(root.0).0);
+    index
+}
+
+fn consumer_batch(
+    tx: &surrealkv::Transaction, id: JobId, after: Option<SnapshotId>, maximum: usize,
+) -> Result<Vec<SnapshotId>, Error> {
+    let prefix = consumer_prefix(id);
+    let end = super::prefix_end(&prefix);
+    let begin = after.map_or(prefix, |root| super::prefix_end(&consumer_key(id, root)));
+    if begin >= end { return Ok(Vec::new()); }
+    let mut iter = tx.range(begin, end)?;
+    let mut roots = Vec::new();
+    iter.seek_first()?;
+    while iter.valid() && roots.len() < maximum {
+        let root = iter.key().user_key().get(33..).and_then(|tail| tail.try_into().ok())
+            .ok_or(Error::Invalid("invalid job consumer association"))?;
+        roots.push(SnapshotId(NodeId(root)));
+        iter.next()?;
+    }
+    Ok(roots)
+}
+
+pub(super) fn remove_consumer_batch(
+    tx: &mut surrealkv::Transaction, id: JobId, maximum: usize,
+) -> Result<usize, Error> {
+    let batch = consumer_batch(tx, id, None, maximum)?;
+    let removed = batch.len();
+    for root in batch { tx.delete(consumer_key(id, root))?; }
+    Ok(removed)
+}
+
+pub(super) fn visit_consumers(
+    tx: &surrealkv::Transaction, id: JobId, mut visit: impl FnMut(SnapshotId) -> bool,
+) -> Result<bool, Error> {
+    let mut cursor = None;
+    loop {
+        let batch = consumer_batch(tx, id, cursor, 256)?;
+        let Some(&last) = batch.last() else { return Ok(false); };
+        for root in batch { if visit(root) { return Ok(true); } }
+        cursor = Some(last);
+    }
 }
 
 pub(super) fn priority_key(priority: JobPriority, job: JobId) -> Vec<u8> {
@@ -107,7 +167,7 @@ impl GraphRead<'_> {
         let Some(bytes) = self.tx.get(job_key(id))? else { return Ok(None); };
         let job: Job = serde_json::from_slice(&bytes)?;
         if job.request.id()? != id { return Err(Error::Invalid("stored job identity mismatch")); }
-        if !job.consumers.contains(&SnapshotId(self.root)) { return Ok(None); }
+        if self.tx.get(consumer_key(id, SnapshotId(self.root)))?.is_none() { return Ok(None); }
         match job.status {
             JobStatus::Complete(result) => Ok(Some((job.request, load(&self.tx, result)?))),
             _ => Ok(None),
@@ -131,11 +191,16 @@ impl GraphStore {
             }
             let mut job: Job = match tx.get_for_update(&address)? {
                 Some(job) => serde_json::from_slice(&job)?,
-                None => Job { request: request.clone(), consumers: Vec::new(), priority, status: JobStatus::Queued },
+                None => Job { request: request.clone(), consumers: 0, priority, status: JobStatus::Queued },
             };
             if job.request != request { return Err(Error::Invalid("job identity collision")); }
             let previous = (job.status == JobStatus::Queued).then_some(job.priority);
-            if !job.consumers.contains(&snapshot) { job.consumers.push(snapshot); }
+            let association = consumer_key(id, snapshot);
+            if tx.get_for_update(&association)?.is_none() {
+                tx.set(association, Vec::new())?;
+                job.consumers = job.consumers.checked_add(1)
+                    .ok_or(Error::Invalid("job consumer count overflow"))?;
+            }
             job.priority = job.priority.max(priority);
             if job.status == JobStatus::Cancelled { job.status = JobStatus::Queued; }
             write_job(&mut tx, address.clone(), id, previous, &job)?;
@@ -175,7 +240,7 @@ impl GraphStore {
             return Err(Error::Invalid("job lease already expired"));
         }
         self.change_job(id, |job, _| {
-            if !job.consumers.is_empty() && (job.status == JobStatus::Queued
+            if job.consumers != 0 && (job.status == JobStatus::Queued
                 || matches!(job.status, JobStatus::Running(old) if old.expires_unix_millis <= now_unix_millis))
             {
                 job.status = JobStatus::Running(claim);
@@ -200,11 +265,13 @@ impl GraphStore {
     }
 
     pub async fn release_job_consumer(&self, id: JobId, snapshot: SnapshotId) -> Result<bool, Error> {
-        self.change_job(id, |job, _| {
-            let old = job.consumers.len();
-            job.consumers.retain(|consumer| *consumer != snapshot);
-            if old == job.consumers.len() { return Ok(false); }
-            if job.consumers.is_empty() && !matches!(job.status, JobStatus::Complete(_)) {
+        self.change_job(id, |job, tx| {
+            let key = consumer_key(id, snapshot);
+            if tx.get_for_update(&key)?.is_none() { return Ok(false); }
+            tx.delete(key)?;
+            job.consumers = job.consumers.checked_sub(1)
+                .ok_or(Error::Invalid("job consumer count underflow"))?;
+            if job.consumers == 0 && !matches!(job.status, JobStatus::Complete(_)) {
                 job.status = JobStatus::Cancelled;
             }
             Ok(true)
@@ -237,24 +304,36 @@ impl GraphStore {
             let Some(&last) = ids.last() else { break; };
             cursor = super::prefix_end(&job_key(last));
             for id in ids {
-                if self.change_job(id, |job, tx| {
-                    let old = job.consumers.clone();
-                    let old_status = job.status;
-                    let mut consumers = Vec::new();
-                    for &root in &job.consumers {
-                        if retained_roots.contains(&root) && read_root(tx, root)?.is_some() {
-                            consumers.push(root);
-                        }
+                let mut consumer_cursor = None;
+                let mut touched = false;
+                loop {
+                    let batch = {
+                        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+                        consumer_batch(&tx, id, consumer_cursor, 256)?
+                    };
+                    let Some(&last) = batch.last() else { break; };
+                    for root in batch {
+                        let exists = if retained_roots.contains(&root) {
+                            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+                            read_root(&tx, root)?.is_some()
+                        } else {
+                            false
+                        };
+                        if !exists { touched |= self.release_job_consumer(id, root).await?; }
                     }
-                    job.consumers = consumers;
+                    consumer_cursor = Some(last);
+                }
+                touched |= self.change_job(id, |job, tx| {
+                    let old_status = job.status;
                     job.status = match job.status {
                         JobStatus::Complete(result) if tx.get(key(NODE, result))?.is_some() =>
                             JobStatus::Complete(result),
-                        _ if job.consumers.is_empty() => JobStatus::Cancelled,
+                        _ if job.consumers == 0 => JobStatus::Cancelled,
                         _ => JobStatus::Queued,
                     };
-                    Ok(old_status != job.status || old != job.consumers)
-                }).await? { changed += 1; }
+                    Ok(old_status != job.status)
+                }).await?;
+                if touched { changed += 1; }
             }
         }
         Ok(changed)
