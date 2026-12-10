@@ -3934,11 +3934,11 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
 fn pointer_casts_preserve_null_without_inventing_an_opaque_referent() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-pointer-casts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
-        bool(*u8) expose = fn(pointer) {
-            unsafe { *?u8 raw = core.pointer_cast<*?u8>(pointer); raw == null }
-        };
-        bool(*?u8) recover = fn(pointer) {
+        bool(*?u8) recover_shared = fn(pointer) {
             unsafe { *u8 checked = core.pointer_cast<*u8>(pointer); checked == null }
+        };
+        bool(*?u8) recover_exclusive = fn(pointer) {
+            unsafe { *!u8 checked = core.pointer_cast<*!u8>(pointer); checked == null }
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -3947,7 +3947,7 @@ fn pointer_casts_preserve_null_without_inventing_an_opaque_referent() {
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut evaluator = PreparedExecution::new(&prepared);
-    for name in ["expose", "recover"] {
+    for name in ["recover_shared", "recover_exclusive"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed pointer cast {name}"); };

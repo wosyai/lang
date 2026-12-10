@@ -6087,11 +6087,8 @@ fn mechanical_core(
         return Some(vec![(path.clone(), Value::GlobalRegion)]);
     }
     if operation == CoreOperationId::PointerCast {
-        let [address @ (Value::Place(_) | Value::Null | Value::OpaqueRawPointer(_) | Value::OpaqueCheckedReference(_))] =
-            arguments else { return None; };
-        if matches!(address, Value::OpaqueCheckedReference(_))
-            || matches!(address, Value::OpaqueRawPointer(_)) && !matches!(ty, SemanticType::RawPointer(_))
-        {
+        let [address @ (Value::Place(_) | Value::Null | Value::OpaqueRawPointer(_))] = arguments else { return None; };
+        if matches!(address, Value::OpaqueRawPointer(_)) && !matches!(ty, SemanticType::RawPointer(_)) {
             return path.same_observed_value(address, &Value::Null)
                 .then(|| vec![(path.clone(), Value::Null)]);
         }
@@ -6141,13 +6138,11 @@ fn partition_null_pointer_cast(
 ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
     if operation != CoreOperationId::PointerCast { return None; }
     let [pointer] = arguments else { return None; };
-    if !matches!((pointer, destination),
-        (Value::OpaqueRawPointer(_), SemanticType::CheckedReference { .. })
-        | (Value::OpaqueCheckedReference(_), SemanticType::RawPointer(_)))
-    { return None; }
-    // Preserve the real null representation across the typed cast. A
-    // nonnull opacity port provides neither the referent of a checked
-    // cast nor an unrestricted raw address from an existing borrow.
+    if !matches!((pointer, destination), (Value::OpaqueRawPointer(_), SemanticType::CheckedReference { .. })) {
+        return None;
+    }
+    // Preserve the real null representation across the typed cast.
+    // A nonnull raw ABI value alone supplies no checked referent.
     let is_null = path.observed_equality_condition(pointer, &Value::Null)?;
     Some((path.refine(&is_null, true).into_iter().map(|row| (row, Value::Null)).collect(),
         path.refine(&is_null, false)))
