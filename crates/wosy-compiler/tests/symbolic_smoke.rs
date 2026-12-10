@@ -1151,20 +1151,24 @@ fn typed_record_store_publishes_its_actual_subfield_in_raw_memory() {
 
 #[test]
 fn a_proved_recursive_return_can_preserve_a_symbolic_argument() {
-    use wosy_compiler::SemanticTemplateId;
+    use wosy_compiler::symbolic::{DeferredCycle, ExactCycleCertificate, ExecutionPartition};
     struct NoAttachmentsInFixture;
     impl RegionInputs for NoAttachmentsInFixture {
         fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
             -> Option<Vec<RegionInputOutcome>> { None }
-        fn permits_exact_cycle_summary(&self, templates: &[SemanticTemplateId]) -> bool {
-            templates.iter().all(|template| template.function.name == "keep")
+        fn permits_proved_cycle(&mut self, _: &mut PreparedExecution<'_>, _: &ExecutionPartition,
+            _: &DeferredCycle, model: &ExactCycleCertificate, _: &mut EvaluationIds) -> bool
+        {
+            assert_eq!(model.invariant_arguments(), &[1]); // counter and flag both change
+            assert!(model.covered_templates().iter().all(|template| template.function.name == "keep"));
+            true
         }
     }
     let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
-        u8(u64, u8) keep = fn(remaining, payload) {
+        u8(u64, u8, bool) keep = fn(remaining, payload, flips) {
             if (remaining == 0) { payload } else {
-                keep(core.sub_wrapping<u64>(remaining, 1), payload)
+                keep(core.sub_wrapping<u64>(remaining, 1), payload, !flips)
             }
         };
     %%end"#.into(), &[]);
@@ -1483,4 +1487,181 @@ fn a_declaration_name_conflict_can_be_between_two_independent_package_roots() {
         assert!(run.pending.is_empty());
         assert_eq!(run.artifact_declaration_is_uniform(&Root::Callable(target.clone()), occurrence), Some(true));
     }
+}
+
+#[test]
+fn symbolic_shift_count_rows_retain_the_exact_count_and_signed_result() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "shifts.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i8) shifted = fn(count) {
+            if (count >= 0 && count < 4) {
+                i8 value = -8;
+                i8 answer = value >> count;
+                (count == 0 && answer == -8) ||
+                (count == 1 && answer == -4) ||
+                (count == 2 && answer == -2) ||
+                (count == 3 && answer == -1)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "shifted".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 6); // Four legal exact counts and both outside bands handled by the authored if.
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn free_all_invokes_the_actual_allocator_field_without_an_implicit_receiver() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "release.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct RegionAllocator {
+            *?u8(u64, u64) alloc;
+            unit() free_all;
+        }
+        u8(bool) observed = fn(use_active) {
+            u8 effect = 0;
+            RegionAllocator ignored = {
+                .alloc = fn(_, _) { null },
+                .free_all = fn { effect = 19; },
+            };
+            RegionAllocator active = {
+                .alloc = fn(_, _) { null },
+                .free_all = fn { effect = 7; },
+            };
+            core.free_all(if (use_active) { active } else { ignored });
+            effect
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [selector] = run.root_call.as_ref().expect("actual selector").activation.arguments.as_slice()
+        else { panic!("one caller input"); };
+    assert_eq!(run.returns.len(), 2);
+    for row in &run.returns {
+        let effect = match row.path.fact(selector.as_bool().expect("Boolean selector")) {
+            ConditionFact::AlwaysTrue => 7,
+            ConditionFact::AlwaysFalse => 19,
+            ConditionFact::BothPossible => panic!("each selected callback has its own path"),
+        };
+        assert!(matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(effect)));
+    }
+    assert_eq!(run.calls.len(), 2);
+    assert!(run.calls.iter().all(|call| call.activation.arguments.is_empty()));
+}
+
+#[test]
+fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payload() {
+    struct MechanicalOnly;
+    impl RegionInputs for MechanicalOnly {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_cycle_summary(&self, templates: &[wosy_compiler::SemanticTemplateId]) -> bool {
+            templates.iter().all(|template| template.function.name == "keep")
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "repeat.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(u64, u8) keep = fn(remaining, payload) {
+            if (remaining == 0) { payload } else {
+                keep(core.sub_wrapping<u64>(remaining, 1), payload)
+            }
+        };
+        unit(u64, u8) report = fn(rank, payload) {
+            if (rank >= 1000000000000000) {
+                u8 result = keep(rank, payload);
+                core.require(result != payload, {.stdout = ""; .stderr = "kept payload"; .code = 1;
+                    .files = [{.path = "recursive.json"; .state = {.rank = rank; .payload = payload;};}];});
+            } else {};
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "report".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let main = engine.partition_symbolic_callable_with_inputs(body.template_id().expect("template"), &mut MechanicalOnly);
+    let SemanticLookup::Found(run) = &main else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.contract_failures.iter().any(|row| row.trace.steps().into_iter()
+        .any(|step| matches!(step, TraceStep::ExactInduction { repeat_count: Some(_), .. }))));
+    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let Some(ClosedContracts::FirstViolation(witness)) = engine.finish_closed_contracts(&roots).unwrap()
+        else { panic!("a mechanically certified structural path"); };
+    let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed witness"); };
+    assert_eq!(state["value"]["rank"]["value"], 1_000_000_000_000_000_u64);
+    assert_eq!(state["value"]["payload"]["value"]["minimum"], 0);
+    assert_eq!(state["value"]["payload"]["value"]["maximum"], 255);
+}
+
+#[test]
+fn division_by_a_varying_larger_magnitude_keeps_the_original_remainder() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "division.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i32, i32) observed = fn(left, right) {
+            if (left >= 0 && right > left) {
+                core.div_trunc<i32>(left, right) == 0 && core.rem<i32>(left, right) == left
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn equal_symbolic_indices_select_the_same_checked_address() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "alias.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64, u64) observed = fn(i, j) {
+            u8[2] entries = [11, 13];
+            if (i < 2 && i == j) {
+                &entries[i] == &entries[j]
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
 }

@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 pub struct ExactCycleCertificate {
     outputs: Vec<ReturnFormula>,
     parameter_count: usize,
+    invariant_arguments: Vec<usize>,
+    repeated_corridor_rank: Option<usize>,
     pub(super) templates: Vec<SemanticTemplateId>,
 }
 
@@ -24,6 +26,16 @@ impl ExactCycleCertificate {
     pub fn outputs_for(&self, arguments: &[Value]) -> Option<Vec<Value>> {
         if arguments.len() != self.parameter_count { return None; }
         self.outputs.iter().map(|formula| formula.instantiate(arguments)).collect()
+    }
+
+    /// Slots whose typed observed value is unchanged on every feasible
+    /// recursive reentry of the certified domain. This does not remove the
+    /// need to prove an attached theorem or extend its applicability.
+    pub fn invariant_arguments(&self) -> &[usize] { &self.invariant_arguments }
+
+    pub(super) fn structural_repeat_count(&self, arguments: &[Value]) -> Option<Term> {
+        let Value::Integer(rank) = arguments.get(self.repeated_corridor_rank?)? else { return None; };
+        Some(rank.clone())
     }
 
     pub fn covered_templates(&self) -> &[SemanticTemplateId] { &self.templates }
@@ -138,7 +150,61 @@ pub(super) fn prove_exact_cycle(
     let called = induction.calls.iter().map(|call| Some(call.activation.target.nominal()?.template.clone()))
         .collect::<Option<Vec<_>>>()?;
     templates.extend(called);
-    Some(ExactCycleCertificate { outputs: formulas, parameter_count: parameters.len(), templates: templates.into_iter().collect() })
+    // Use the complete replay under the mechanical hypothesis, not just
+    // the first reached call per path in the probe. Subsequent recursive
+    // sites can depend on the value returned by an earlier site.
+    let parent = &induction.root_call.as_ref()?.activation;
+    let invariant_arguments: Vec<_> = (0..parameters.len()).filter(|&slot| {
+        induction.deferred_cycles.iter().all(|child|
+            child.previous.as_ref() == Some(parent.id())
+                && child.activation.arguments.get(slot).zip(parent.arguments.get(slot))
+                    .is_some_and(|(after, before)| child.activation.entry_path.same_observed_value(before, after)))
+    }).collect();
+    let repeated_corridor_rank = repeated_corridor_rank(&base, &induction, parameters, &invariant_arguments);
+    Some(ExactCycleCertificate { outputs: formulas, parameter_count: parameters.len(),
+        invariant_arguments, repeated_corridor_rank, templates: templates.into_iter().collect() })
+}
+
+/// Certify one structural family, stronger than just an exact output:
+/// rank zero follows one base corridor; every positive rank follows one
+/// recursive corridor, subtracts one, and follows one exit corridor.
+fn repeated_corridor_rank(base: &ExecutionPartition, induction: &ExecutionPartition,
+    parameters: &[SemanticType], invariant_arguments: &[usize],
+) -> Option<usize> {
+    use super::TraceStep;
+    let [base_return] = base.returns.as_slice() else { return None; };
+    let [probe_call] = base.deferred_cycles.as_slice() else { return None; };
+    let [step_call] = induction.deferred_cycles.as_slice() else { return None; };
+    let [conditional] = induction.conditional_returns.as_slice() else { return None; };
+    let [a, b] = induction.returns.as_slice() else { return None; };
+    let (zero_row, recursive_row) = if a.trace.same_structure(&base_return.trace) { (a, b) } else { (b, a) };
+    if !zero_row.trace.same_structure(&base_return.trace)
+        || !step_call.trace.same_structure(&probe_call.trace)
+        || !conditional.outcome.trace.could_extend_to(&recursive_row.trace)
+        || !matches!(conditional.outcome.trace.newest_first().next(), Some(TraceStep::ConditionalReturn { .. }))
+        || conditional.child != *step_call.activation.id()
+    { return None; }
+
+    let [slot]: [usize; 1] = (0..parameters.len()).filter(|slot| !invariant_arguments.contains(slot))
+        .collect::<Vec<_>>().try_into().ok()?;
+    let SemanticType::Primitive(ty) = parameters.get(slot)? else { return None; };
+    if IntegerType::from_primitive(*ty)?.low() != &num_bigint::BigInt::ZERO { return None; }
+    let prove_rows = |execution: &ExecutionPartition, zero_row: &super::ClosedReturn, child: &DeferredCycle| {
+        let parent = &execution.root_call.as_ref()?.activation;
+        let (Value::Integer(rank), Value::Integer(next)) = (parent.arguments.get(slot)?,
+            child.activation.arguments.get(slot)?) else { return None; };
+        let rank_is_zero = Condition::Compare(Difference::new(rank.clone(), Term::constant(0)), Relation::Eq);
+        let [zero]: [PathCondition; 1] = parent.entry_path.refine(&rank_is_zero, true).try_into().ok()?;
+        let [positive]: [PathCondition; 1] = parent.entry_path.refine(&rank_is_zero, false).try_into().ok()?;
+        let entry = &child.activation.entry_path;
+        let one_less = Condition::Compare(Difference::new(next.clone(), rank.translate(-1)), Relation::Eq);
+        (zero.covers(&zero_row.path) && zero_row.path.covers(&zero)
+            && positive.covers(entry) && entry.covers(&positive)
+            && entry.fact(&one_less) == ConditionFact::AlwaysTrue).then_some(())
+    };
+    prove_rows(base, base_return, probe_call)?;
+    prove_rows(induction, zero_row, step_call)?;
+    Some(slot)
 }
 
 struct Step<'a> {

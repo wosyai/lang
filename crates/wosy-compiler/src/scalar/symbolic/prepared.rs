@@ -50,6 +50,14 @@ impl<'p> PreparedExecution<'p> {
         std::mem::replace(&mut self.reads, self.prepared.semantic_queries()).finish()
     }
 
+    pub(super) fn allocator_protocol(&mut self, id: &SemanticNominalId)
+        -> SemanticLookup<super::super::SemanticAllocatorProtocol>
+    {
+        only(self.reads.read(SemanticQuery::AllocatorProtocol(id.clone())), |fact| match fact {
+            SemanticFact::AllocatorProtocol(protocol) => Some(protocol), _ => None,
+        })
+    }
+
     pub(super) fn generator_materialization(
         &mut self, root: &SemanticExecutionAddress, ordinal: usize,
     ) -> SemanticLookup<SemanticBindingInstall> {

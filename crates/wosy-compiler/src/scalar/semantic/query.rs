@@ -33,6 +33,7 @@ pub enum SemanticQuery {
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
     ExpressionAssignment { root: SemanticExecutionAddress, ordinal: usize },
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
+    AllocatorProtocol(SemanticNominalId),
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
     InitializationDispatch { module: SemanticModuleId, item: usize },
     AnalysisContainer { root: SemanticExecutionAddress, ordinal: usize },
@@ -102,6 +103,7 @@ pub enum SemanticFact {
     AssignmentGroup(SemanticAssignment),
     ExpressionAssignment(SemanticExpressionAssignment),
     BindingInstall(SemanticBindingInstall),
+    AllocatorProtocol(SemanticAllocatorProtocol),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
     OccurrenceLocation(wosy_syntax::SourceSpan),
     MatchPayload(Vec<SemanticLocalSlot>),
@@ -799,6 +801,8 @@ fn compare_query(
             }),
         SemanticQuery::BindingInstall { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.binding_install(*block, *item).map(SemanticFact::BindingInstall)),
+        SemanticQuery::AllocatorProtocol(id) =>
+            prepared.semantic_allocator_protocol(id).map(SemanticFact::AllocatorProtocol),
         SemanticQuery::PublishedOutputs { root, block } => execution(prepared, root)
             .bind(|scope| scope.published_outputs(*block).map(SemanticFact::PublishedOutputs)),
         // These borrowed results include provenance. An observer cannot

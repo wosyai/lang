@@ -134,32 +134,32 @@ impl CheckRoots {
     fn ready_witness(&self) -> Option<&ContractFailure> {
         self.partitions().find_map(|execution| execution.contract_failures.iter().find(|witness|
             !uses_unexpanded_summary(witness)
-                && generator_counts(witness).is_some()
+                && structural_counts(witness).is_some()
                 && !execution.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
     }
 
 }
 
 fn uses_unexpanded_summary(witness: &ContractFailure) -> bool {
-    witness.trace.steps().iter().any(|step| matches!(step, super::TraceStep::ExactInduction { .. }))
+    witness.trace.steps().iter().any(|step| matches!(step, super::TraceStep::ExactInduction { repeat_count: None, .. }))
 }
 
-fn generator_extents(trace: &super::PathTrace) -> Vec<super::Term> {
+fn repeated_corridors(trace: &super::PathTrace) -> Vec<(super::Term, num_bigint::BigInt)> {
     trace.steps().into_iter().filter_map(|step| match step {
-        super::TraceStep::ExactGenerator { extent, .. } => Some(extent.clone()),
+        super::TraceStep::ExactGenerator { extent, .. } => Some((extent.clone(), 1.into())),
+        super::TraceStep::ExactInduction { repeat_count: Some(count), .. } => Some((count.clone(), 0.into())),
         _ => None,
     }).collect()
 }
 
-/// Selecting an actual iteration count chooses a structural path, not
-/// concrete values for the otherwise unconstrained selected state. Each
-/// subsequent family is constrained in the already narrowed feasible cell.
-fn generator_counts(row: &ContractFailure) -> Option<Vec<num_bigint::BigInt>> {
+/// Choosing the exact counts materializes one structural path without
+/// forcing arbitrary concrete values for the requested output state.
+fn structural_counts(row: &ContractFailure) -> Option<Vec<num_bigint::BigInt>> {
     let mut path = row.path.clone();
     let mut counts = Vec::new();
-    for extent in generator_extents(&row.trace) {
+    for (extent, minimum) in repeated_corridors(&row.trace) {
         let count = path.integers().bounds(&extent).low?;
-        if count <= num_bigint::BigInt::ZERO { return None; }
+        if count < minimum { return None; }
         path = path.constrain_integer(&extent, count.clone(), count.clone())?;
         counts.push(count);
     }
@@ -229,7 +229,7 @@ impl PreparedExecution<'_> {
     fn output_for_structural_path(&mut self, roots: &CheckRoots, first: &ContractFailure)
         -> Result<AuthoredCheckOutput, AuthoredOutputError>
     {
-        let counts = generator_counts(first).ok_or(AuthoredOutputError::StateNotRefined)?;
+        let counts = structural_counts(first).ok_or(AuthoredOutputError::StateNotRefined)?;
         let same = roots.violations().filter(|other|
             other.root == first.root && other.occurrence == first.occurrence && other.kind == first.kind
             && other.trace.same_structure(&first.trace));
@@ -238,9 +238,10 @@ impl PreparedExecution<'_> {
         }
         let rows = same.filter_map(|other| {
             let mut path = other.path.clone();
-            let extents = generator_extents(&other.trace);
+            let extents = repeated_corridors(&other.trace);
             if counts.len() != extents.len() { return None; }
-            for (extent, count) in extents.into_iter().zip(&counts) {
+            for ((extent, minimum), count) in extents.into_iter().zip(&counts) {
+                if count < &minimum { return None; }
                 path = path.constrain_integer(&extent, count.clone(), count.clone())?;
             }
             Some(ContractFailure { root: other.root.clone(), occurrence: other.occurrence, kind: other.kind,

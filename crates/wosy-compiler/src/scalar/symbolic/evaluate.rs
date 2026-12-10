@@ -394,7 +394,7 @@ impl PathCondition {
                         Relation::Eq)) == ConditionFact::AlwaysTrue => (),
                 (Callable(left), Callable(right)) if left == right => (),
                 (Closure(left), Closure(right)) if left.target == right.target => (),
-                (Place(left), Place(right)) if left.same_address(right) => (),
+                (Place(left), Place(right)) if left.same_observed_address(right, self) => (),
                 (AnalysisRecord(left), AnalysisRecord(right)) if Arc::ptr_eq(left, right) => (),
                 (AnalysisList(left), AnalysisList(right)) if Arc::ptr_eq(left, right) => (),
                 _ => return false,
@@ -440,23 +440,33 @@ impl SymbolicPlace {
 
     /// Only positive identity facts. Two different projections may still
     /// share a machine address and must not be proven unequal on syntax.
-    pub(super) fn same_address(&self, other: &Self) -> bool {
+    /// A proved match means the same logical address lane, not merely
+    /// membership in one alias set. The inverse is not a disjointness fact:
+    /// different nominal fields or zero-sized elements can share an address.
+    pub(super) fn same_observed_address(&self, other: &Self, path: &PathCondition) -> bool {
+        let source = |a: &Self, b: &Self| a.same_observed_address(b, path);
+        let index_eq = |i: &Term, j: &Term|
+            i == j || path.integers().entails(&Difference::new(i.clone(), j.clone()), Relation::Eq);
+        let raw_eq = |p: &super::RawByteAddress, q: &super::RawByteAddress|
+            p == q || p.compare(q, path, Relation::Eq)
+                .is_some_and(|condition| path.fact(&condition) == ConditionFact::AlwaysTrue);
         match (self, other) {
             (Self::Cell(a), Self::Cell(b)) => a == b,
             (Self::ArrayView { source: left, generation: before }, Self::ArrayView { source: right, generation: after }) =>
-                before == after && left.same_address(right),
-            (Self::Raw { allocation: a, offset: p }, Self::Raw { allocation: b, offset: q }) => a == b && p == q,
+                before == after && source(left, right),
+            (Self::Raw { allocation: a, offset: p }, Self::Raw { allocation: b, offset: q }) => a == b && raw_eq(p, q),
             (Self::Field { source: a, owner: a_owner, name: a_name },
              Self::Field { source: b, owner: b_owner, name: b_name }) =>
-                a_owner == b_owner && a_name == b_name && a.same_address(b),
+                a_owner == b_owner && a_name == b_name && source(a, b),
             (Self::Payload { source: a, owner: a_owner, tag: a_tag, position: a_slot },
              Self::Payload { source: b, owner: b_owner, tag: b_tag, position: b_slot }) =>
-                a_owner == b_owner && a_tag == b_tag && a_slot == b_slot && a.same_address(b),
+                a_owner == b_owner && a_tag == b_tag && a_slot == b_slot && source(a, b),
             (Self::Index { source: a, index: i }, Self::Index { source: b, index: j }) =>
-                i == j && a.same_address(b),
+                index_eq(i, j) && source(a, b),
             _ => false,
         }
     }
+
 }
 
 impl Value {
@@ -488,6 +498,7 @@ pub struct RegionDemand<'a> {
     pub memory: &'a Memory<Value>,
     pub observations: &'a PlaceObservations,
     lexical: LexicalInputs<'a>,
+    reader: Option<LexicalInputs<'a>>,
 }
 
 impl RegionDemand<'_> {
@@ -510,18 +521,24 @@ impl RegionDemand<'_> {
     /// Borrow the original typed lexical storage or its observed Ready
     /// formal value. A capture never changes the origin of a deferred key.
     fn captured_input(&self, origin: &SemanticCaptureFact) -> Option<CapturedCell> {
+        // A deferred slot owns the original resolver authority. Its
+        // actual reader may be a distinct closure with a different capture
+        // owner. Equal structural owner alone cannot identify an activation.
+        let lexical = self.reader.as_ref()
+            .filter(|reader| reader.owner == &origin.owner && reader.owner != self.lexical.owner)
+            .unwrap_or(&self.lexical);
         let cell = match &origin.storage {
-            SemanticStorageFact::Local(slot) if &origin.owner == self.lexical.owner => {
+            SemanticStorageFact::Local(slot) if &origin.owner == lexical.owner => {
                 let input = match slot {
-                    SemanticLocalSlot::Parameter { position } => self.lexical.arguments.get(*position),
+                    SemanticLocalSlot::Parameter { position } => lexical.arguments.get(*position),
                     _ => None,
                 };
-                let Some(cell) = self.lexical.locals.get(slot) else {
+                let Some(cell) = lexical.locals.get(slot) else {
                     return Some(CapturedCell { origin: origin.clone(),
                         source: CaptureSource::ObservedFormal(input?.ready()?.clone()) });
                 };
                 let deferred = match input {
-                    Some(RegionInput::Demand(key)) => Some(self.lexical.retain(*key)),
+                    Some(RegionInput::Demand(key)) => Some(lexical.retain(*key)),
                     _ => None,
                 };
                 CaptureSource::Cell { cell: cell.clone(), deferred }
@@ -529,8 +546,10 @@ impl RegionDemand<'_> {
             SemanticStorageFact::Module(symbol) => CaptureSource::Cell {
                 cell: self.observations.modules.get(symbol)?.clone(), deferred: None,
             },
-            SemanticStorageFact::Local(_) => self.lexical.captures.iter()
+            SemanticStorageFact::Local(_) => lexical.captures.iter()
                 .find(|capture| &capture.origin == origin)?.source.clone(),
+            SemanticStorageFact::Capture { slot } if &origin.owner == lexical.owner =>
+                lexical.captures.get(*slot)?.source.clone(),
             _ => return None,
         };
         if let CaptureSource::Cell { cell, .. } = &cell {
@@ -1765,13 +1784,14 @@ impl PreparedExecution<'_> {
                 }
                 if let Some(request) = self.demanded_input(root, point, frame, &state.memory) {
                     let observations = PlaceObservations::capture(&state);
-                    let lexical = match &request {
-                        DemandedInput::Parameter { .. } =>
-                            LexicalInputs::live(root, state.frames.last().expect("demand lexical frame")),
-                        DemandedInput::Capture { lexical, .. } => LexicalInputs::deferred(lexical),
+                    let reader = state.frames.last().expect("demand lexical frame");
+                    let (lexical, reader) = match &request {
+                        DemandedInput::Parameter { .. } => (LexicalInputs::live(root, reader), None),
+                        DemandedInput::Capture { lexical, .. } =>
+                            (LexicalInputs::deferred(lexical), Some(LexicalInputs::live(root, reader))),
                     };
                     let input = RegionDemand { input: request.key(), root, point, path: &state.path,
-                        memory: &state.memory, observations: &observations, lexical,
+                        memory: &state.memory, observations: &observations, lexical, reader,
                     };
                     let boundary = ids.input_boundary();
                     let outcomes = resolver.demand(self, input, ids);
@@ -2217,7 +2237,7 @@ impl PreparedExecution<'_> {
                 } else if let Point::Execute(Node::Expression(ordinal)) = point {
                     frame.match_views.remove(&ordinal);
                     if let Some(selected) = frame.selected.remove(&ordinal) {
-                        let args = if let Some(generation) = frame.generations.get(&ordinal) {
+                        let mut args = if let Some(generation) = frame.generations.get(&ordinal) {
                             vec![Value::Integer(Term::constant(generation.next))]
                         } else {
                             let Some(args) = self.call_arguments(root, ordinal, frame) else {
@@ -2290,6 +2310,22 @@ impl PreparedExecution<'_> {
                                 immediate = Some(work.classified_boundary(id, current_activation.as_ref(), observation,
                                     parked, usize::from(!in_analysis_argument), in_analysis_argument));
                                 break 'step;
+                            }
+                            Selected::Core { operation: CoreOperationId::FreeAll, inputs, .. }
+                                if purpose != EvalPurpose::SnapshotObservation =>
+                            {
+                                let Some(callee) = self.observed_free_all(&inputs, &args) else {
+                                    result.pending.push(PendingExecution {
+                                        root: root.clone(), trace: state.trace, point, path: state.path,
+                                    });
+                                    break 'step;
+                                };
+                                // The checked allocator argument selects the
+                                // callable field. The actual callback has no
+                                // implicit positional receiver or arguments.
+                                args.clear();
+                                (callee, SemanticInvocationTarget::Core(CoreOperationId::FreeAll),
+                                    vec![SemanticType::Primitive(SemanticPrimitive::Unit)])
                             }
                             Selected::Core { operation, ty, inputs, type_arguments } => {
                                 if purpose == EvalPurpose::SnapshotObservation && matches!(operation,
@@ -2592,16 +2628,17 @@ impl PreparedExecution<'_> {
                             {
                                 let proved = exact_cycles.entry(callee.template.clone()).or_insert_with(||
                                     prove_exact_cycle(self, &callee.template, ids));
-                                if let Some(values) = proved.as_ref().and_then(|model| {
+                                if let Some((values, repeat_count)) = proved.as_ref().and_then(|model| {
                                     let values = model.outputs_for(&cycle.activation.arguments)?;
+                                    let repeat = model.structural_repeat_count(&cycle.activation.arguments);
                                     (resolver.permits_exact_cycle_summary(model.covered_templates())
-                                        || resolver.permits_proved_cycle(self, &result, &cycle, model, ids)).then_some(values)
+                                        || resolver.permits_proved_cycle(self, &result, &cycle, model, ids)).then_some((values, repeat))
                                 }) {
                                     let activation = cycle.activation;
                                     let id = activation.id().clone();
                                     let observation = result.calls.len();
                                     state.trace.push(TraceStep::ExactInduction {
-                                        caller: root.clone(), occurrence: ordinal, target: callee.clone(),
+                                        caller: root.clone(), occurrence: ordinal, target: callee.clone(), repeat_count,
                                     });
                                     result.register_call(ObservedCall {
                                         caller: root.clone(), occurrence: ordinal, selector: cycle.selector, activation,
@@ -2716,6 +2753,26 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                     if let SemanticLookup::Found(op) = self.operation(root, ordinal) {
+                        if op.constant.is_none() &&
+                            matches!(op.operation, Op::Binary(Bin::ShiftLeft | Bin::ShiftRight))
+                        {
+                            let node = Node::Expression(ordinal);
+                            match self.shift_transfer(root, node, &op, frame, &state.path) {
+                                Some(transfer) => {
+                                    for (path, value) in transfer.values {
+                                        let mut next = state.clone();
+                                        next.path = path;
+                                        next.frames.last_mut().expect("shift frame")
+                                            .values.insert(node, vec![value]);
+                                        work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                    }
+                                }
+                                None => result.pending.push(PendingExecution {
+                                    root: root.clone(), trace: state.trace, point, path: state.path,
+                                }),
+                            }
+                            break 'step;
+                        }
                         if matches!(op.operation, Op::LoadPlace | Op::LoadIndexedPlace) {
                             let Some(projection) = self.read_at(root, ordinal, frame, &state.path, &state.memory, &state.initial_arrays, ids) else {
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -3235,6 +3292,22 @@ impl PreparedExecution<'_> {
         candidates.next().is_none().then_some(instance)
     }
 
+    fn observed_free_all(&mut self, inputs: &[SemanticType], arguments: &[Value]) -> Option<SelectedCallee> {
+        let ([SemanticType::Struct { module, name }], [Value::Record(instance)]) = (inputs, arguments) else {
+            return None;
+        };
+        let id = SemanticNominalId { module: module.clone(), name: name.clone(),
+            kind: super::super::SemanticNominalKind::Struct };
+        let SemanticLookup::Found(protocol) = self.allocator_protocol(&id) else { return None; };
+        let SemanticProjection::Field { owner, name, bits: None, raw_receiver: false } = protocol.free_all?
+            else { return None; };
+        let callback = instance.field(&owner, &name)?;
+        let signature = SemanticType::Callable {
+            parameters: vec![], outputs: vec![SemanticType::Primitive(SemanticPrimitive::Unit)],
+        };
+        callable_value(callback, &signature)
+    }
+
     fn observed_callable(
         &mut self, invocation: &SemanticInvocation, frame: &Frame,
         modules: &ModuleCells, memory: &Memory<Value>,
@@ -3267,14 +3340,8 @@ impl PreparedExecution<'_> {
             }
             _ => return None,
         };
-        // Keep the original binding selector on the call independently of
-        // which nominal or lexical body was selected from the observed cell.
-        match value {
-            Value::Callable(instance) if instance.template.signature.substitute_arguments(&instance.type_arguments)? == signature =>
-                Some(SelectedCallee::Nominal(instance.clone())),
-            Value::Closure(closure) if closure.signature == signature => Some(SelectedCallee::Lexical(Arc::clone(closure))),
-            _ => None,
-        }
+        // Keep the original selector separately from the observed body.
+        callable_value(value, &signature)
     }
 
 
@@ -3608,6 +3675,18 @@ impl PreparedExecution<'_> {
         }
     }
 
+    fn shift_transfer(&mut self, root: &Root, node: Node, operation: &ObservedOperation,
+        frame: &Frame, path: &PathCondition,
+    ) -> Option<super::PurePartition> {
+        let Op::Binary(operator @ (Bin::ShiftLeft | Bin::ShiftRight)) = operation.operation else { return None; };
+        let SemanticType::Primitive(primitive) = operation.ty.substitute_arguments(
+            frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))? else { return None; };
+        let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
+        let value = |role| one(&frame.values, operands.iter().find(|operand| operand.role == role)?.child);
+        PureOp::Bitwise(operator, IntegerType::from_primitive(primitive)?).transfer(
+            path, &[value(Role::BinaryLeft)?.clone(), value(Role::BinaryRight)?.clone()])
+    }
+
     fn eval_observed(&mut self, root: &Root, node: Node, op: &ObservedOperation,
         state: &Frame, path: &PathCondition,
         memory: &Memory<Value>, modules: &ModuleCells,
@@ -3727,7 +3806,7 @@ impl PreparedExecution<'_> {
                 let [(_, result)] = partition.values.as_slice() else { return None; };
                 Some(vec![result.clone()])
             },
-            Op::Binary(operator @ (Bin::BitAnd | Bin::BitOr | Bin::BitXor | Bin::ShiftLeft | Bin::ShiftRight)) => {
+            Op::Binary(operator @ (Bin::BitAnd | Bin::BitOr | Bin::BitXor)) => {
                 let SemanticType::Primitive(primitive) = &op.ty else { return None; };
                 let left = one(&state.values, child(Role::BinaryLeft)?)?;
                 let right = one(&state.values, child(Role::BinaryRight)?)?;
@@ -4159,6 +4238,15 @@ fn stored_value<'a>(
         },
         SemanticStorageFact::Module(symbol) => initialized_cell(modules.get(symbol)?, memory),
         SemanticStorageFact::Capture { slot } => frame.captures.get(*slot)?.known(memory),
+        _ => None,
+    }
+}
+
+fn callable_value(value: &Value, signature: &SemanticType) -> Option<SelectedCallee> {
+    match value {
+        Value::Callable(instance) if &instance.template.signature.substitute_arguments(&instance.type_arguments)? == signature =>
+            Some(SelectedCallee::Nominal(instance.clone())),
+        Value::Closure(closure) if &closure.signature == signature => Some(SelectedCallee::Lexical(Arc::clone(closure))),
         _ => None,
     }
 }

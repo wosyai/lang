@@ -12,7 +12,7 @@ pub enum TraceStep {
     /// repeated at each index. Extent is not a concrete structural choice
     /// until the report selects and constrains one exact call count.
     ExactGenerator { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId, extent: Term },
-    ExactInduction { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
+    ExactInduction { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId, repeat_count: Option<Term> },
     ConditionalReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     Contract { root: SemanticExecutionAddress, occurrence: usize, kind: super::Contract },
     Dispatch { from: SemanticModuleId, item: usize, into: SemanticModuleId },
@@ -30,6 +30,9 @@ impl TraceStep {
             (Self::ExactGenerator { caller: left, occurrence: a, target: first, .. },
              Self::ExactGenerator { caller: right, occurrence: b, target: second, .. }) =>
                 left == right && a == b && first == second,
+            (Self::ExactInduction { caller: left, occurrence: a, target: first, repeat_count: Some(_) },
+             Self::ExactInduction { caller: right, occurrence: b, target: second, repeat_count: Some(_) }) =>
+                left == right && a == b && first == second,
             _ => self == other,
         }
     }
@@ -41,27 +44,29 @@ pub struct PathTrace(Option<Arc<TraceNode>>);
 struct TraceNode {
     prior: Option<Arc<TraceNode>>,
     step: TraceStep,
+    depth: usize,
 }
 
 impl PathTrace {
     pub(crate) fn push(&mut self, step: TraceStep) {
-        self.0 = Some(Arc::new(TraceNode { prior: self.0.take(), step }));
+        let depth = self.0.as_ref().map_or(1, |node| node.depth + 1);
+        self.0 = Some(Arc::new(TraceNode { prior: self.0.take(), step, depth }));
     }
 
     pub(super) fn could_extend_to(&self, later: &Self) -> bool {
-        let before = self.steps();
-        let after = later.steps();
-        before.len() <= after.len() && before.iter().zip(&after).all(|(a, b)| a.same_structure(b))
+        let Some(prefix) = self.0.as_deref() else { return true; };
+        let Some(end) = later.0.as_deref() else { return false; };
+        let Some(suffix) = end.depth.checked_sub(prefix.depth) else { return false; };
+        let right = ancestors(Some(end)).nth(suffix);
+        same_prefix(Some(prefix), right)
     }
 
     pub(super) fn same_structure(&self, other: &Self) -> bool {
-        let a = self.steps();
-        let b = other.steps();
-        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.same_structure(b))
+        same_prefix(self.0.as_deref(), other.0.as_deref())
     }
 
     pub(super) fn newest_first(&self) -> impl Iterator<Item = &TraceStep> {
-        std::iter::successors(self.0.as_deref(), |node| node.prior.as_deref()).map(|node| &node.step)
+        ancestors(self.0.as_deref()).map(|node| &node.step)
     }
 
     pub fn steps(&self) -> Vec<&TraceStep> {
@@ -76,16 +81,35 @@ impl PathTrace {
     }
 }
 
+fn ancestors(node: Option<&TraceNode>) -> impl Iterator<Item = &TraceNode> {
+    std::iter::successors(node, |node| node.prior.as_deref())
+}
+
+fn same_prefix(mut left: Option<&TraceNode>, mut right: Option<&TraceNode>) -> bool {
+    loop {
+        match (left, right) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if std::ptr::eq(a, b) => return true,
+            (Some(a), Some(b)) if a.depth == b.depth && a.step.same_structure(&b.step) => {
+                left = a.prior.as_deref();
+                right = b.prior.as_deref();
+            }
+            _ => return false,
+        }
+    }
+}
+
 impl Drop for PathTrace {
     fn drop(&mut self) {
         // Long unique traces must not recurse through Rust's call stack on
         // destruction. A shared tail remains owned by another branch.
         let mut next = self.0.take();
         while let Some(link) = next {
-            match Arc::try_unwrap(link) {
-                Ok(node) => next = node.prior,
-                Err(_) => break,
-            }
+            // Every Drop follows this path. If another thread is releasing
+            // the same shared tail, exactly one of their into_inner calls
+            // obtains the next node and keeps draining iteratively.
+            let Some(node) = Arc::into_inner(link) else { break; };
+            next = node.prior;
         }
     }
 }

@@ -62,22 +62,7 @@ impl PureOp {
                 let a = exact_integer_value(path, left);
                 let b = exact_integer_value(path, right);
                 if matches!(operator, ShiftLeft | ShiftRight) {
-                    let count = usize::try_from(b?).ok()?;
-                    let width = usize::try_from((ty.high() - ty.low() + 1_u8).bits()).ok()?.checked_sub(1)?;
-                    if count >= width { return None; } // A selected shift outside the machine domain is not a value.
-                    if count == 0 { return one(left.clone()); }
-                    if *operator == ShiftRight {
-                        let bounds = integer_bounds(path, left)?;
-                        let low = bounds.low? >> count;
-                        let high = bounds.high? >> count;
-                        if low == high { return one(Value::Integer(Term::constant(low))); }
-                    }
-                    let value = match operator {
-                        ShiftLeft => a? << count,
-                        ShiftRight => a? >> count,
-                        _ => unreachable!("typed shift"),
-                    };
-                    return one(Value::Integer(wrap_constant(ty, value)));
+                    return shifts(path, *operator, ty, left, right);
                 }
                 let same = || difference(path, left, right).is_some_and(|difference|
                     path.fact(&Condition::Compare(difference, Relation::Eq)) == super::ConditionFact::AlwaysTrue);
@@ -146,7 +131,7 @@ impl PureOp {
                         Condition::Constant(false),
                     (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() =>
                         Condition::Constant(false),
-                    (Value::Place(a), Value::Place(b)) if a.same_address(b) => Condition::Constant(true),
+                    (Value::Place(a), Value::Place(b)) if a.same_observed_address(b, path) => Condition::Constant(true),
                     (Value::Place(SymbolicPlace::Raw { allocation: a, offset: p }),
                      Value::Place(SymbolicPlace::Raw { allocation: b, offset: q })) if a == b => {
                         // These pointers were both derived on the legal
@@ -208,6 +193,24 @@ impl PureOp {
                 }
                 if compare(left, right, Relation::Eq) == Some(super::ConditionFact::AlwaysTrue) {
                     return one(if remainder { zero } else { Value::Integer(Term::constant(1)) });
+                }
+                // A varying divisor needs no enumeration when every
+                // arrival has a quotient of zero or opposite-unit quotient.
+                // Compare correlated magnitudes first, then use separated
+                // interval bounds if the forms do not fit a difference.
+                if let (Some(lhs), Some(rhs)) = (known_magnitude(path, left), known_magnitude(path, right)) {
+                    if compare(&lhs, &rhs, Relation::Lt) == Some(super::ConditionFact::AlwaysTrue)
+                        || integer_bounds(path, &lhs).and_then(|a| a.high)
+                            .zip(integer_bounds(path, &rhs).and_then(|b| b.low))
+                            .is_some_and(|(max, min)| max < min)
+                    {
+                        return one(if remainder { left.clone() } else { zero.clone() });
+                    }
+                    if ty.low() < &BigInt::ZERO && compare(&lhs, &rhs, Relation::Eq) == Some(super::ConditionFact::AlwaysTrue)
+                        && compare(left, right, Relation::Ne) == Some(super::ConditionFact::AlwaysTrue)
+                    {
+                        return one(if remainder { zero.clone() } else { Value::Integer(Term::constant(-1)) });
+                    }
                 }
                 let right = right_fixed?;
                 if right == BigInt::from(1) {
@@ -299,6 +302,48 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
         Value::IntegerDifference(term) => Some(term.clone()),
         _ => None,
     }
+}
+
+fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {
+    let bounds = integer_bounds(path, value)?;
+    if bounds.low? >= BigInt::ZERO { return Some(value.clone()); }
+    if bounds.high? > BigInt::ZERO { return None; }
+    Some(difference_value(path, &as_difference(value)?.negate()))
+}
+
+fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
+    left: &Value, right: &Value) -> Option<PurePartition>
+{
+    // This bounds the cases by the language's machine shift width, not by
+    // an analysis quota or the full (up to 128-bit) count value domain.
+    let width = usize::try_from((ty.high() - ty.low() + 1_u8).bits()).ok()?.checked_sub(1)?;
+    let count = integer_bounds(path, right)?;
+    let low = usize::try_from(count.low?).ok()?;
+    let high = usize::try_from(count.high?).ok()?;
+    if high >= width { return None; }
+    let mut rows = PurePartition::default();
+    for count in low..=high {
+        let selected = Condition::Compare(as_difference(right)?.translate(-BigInt::from(count)), Relation::Eq);
+        for path in path.refine(&selected, true) {
+            let value = if count == 0 {
+                left.clone()
+            } else {
+                let value = match operator {
+                    BinaryOperator::ShiftLeft => exact_integer_value(&path, left)? << count,
+                    BinaryOperator::ShiftRight => {
+                        let bounds = integer_bounds(&path, left)?;
+                        let (min, max) = (bounds.low? >> count, bounds.high? >> count);
+                        if min != max { return None; }
+                        min
+                    }
+                    _ => return None,
+                };
+                Value::Integer(wrap_constant(ty, value))
+            };
+            rows.values.push((path, value));
+        }
+    }
+    Some(rows)
 }
 
 pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<super::IntegerBounds> {

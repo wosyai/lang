@@ -20,7 +20,7 @@ pub use flow::{SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticF
 pub use invocation::{SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget};
 pub use lexical::{SemanticCapture, SemanticClosure, SemanticClosureSite};
 pub use nominal::{
-    SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind,
+    SemanticAllocatorProtocol, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind,
     SemanticVariant,
 };
 pub use projection::SemanticProjection;
