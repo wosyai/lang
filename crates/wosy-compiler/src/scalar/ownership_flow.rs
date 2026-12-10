@@ -2,7 +2,7 @@
 //! This module does not validate the language or issue a Build verdict.
 
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
-use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent};
+use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
@@ -71,6 +71,8 @@ pub(super) struct LocalOriginFacts {
     pub(super) resource_observations: Vec<ResourceObservation>,
     pub(super) completion: Point,
     pub(super) bindings: Vec<BindingSite>,
+    pub(super) value_sources: Vec<ValueTransport>,
+    pub(super) transfers: Vec<TransferUse>,
 }
 
 /// A destination's guarded creation and lexical exit expressed in the
@@ -120,6 +122,96 @@ fn lower_binding_sites(
             allocator: site.allocator.cloned(),
         })
     }).collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum TransferTarget {
+    Binding(SemanticStorageFact),
+    Assignment { previous: Point, destination: PreparedPlace },
+    Argument { selection: Point, position: usize },
+    Published { block: usize, output: usize },
+}
+
+/// One actual consumption channel of an ordered value snapshot. Policy and
+/// actual storage remain on the producer; completing the move validates the
+/// reached owner rather than assuming this target receives an allocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TransferUse {
+    pub(super) producer: usize,
+    pub(super) projection: usize,
+    pub(super) commit: Point,
+    pub(super) target: TransferTarget,
+}
+
+fn binding_value(
+    initialization: &SemanticBindingStep,
+    position: usize,
+) -> Result<Option<(usize, usize)>, LoweringError> {
+    let SemanticBindingStep::Values { primary, secondary } = initialization else { return Ok(None); };
+    let value = match position {
+        0 => (*primary, 0),
+        index => match secondary.get(index - 1) {
+            Some(SemanticBindingValue::Project { output }) => (*primary, *output),
+            Some(SemanticBindingValue::Evaluate { position, occurrence }) if *position == index =>
+                (*occurrence, 0),
+            _ => return Err(LoweringError::InvalidPoint),
+        },
+    };
+    Ok(Some(value))
+}
+
+fn transfer_uses(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    access: &ownership_prepare::PreparedAccesses,
+    points: &HashMap<SemanticFlowPoint, Point>,
+) -> Result<Vec<TransferUse>, LoweringError> {
+    let point = |key| points.get(&key).copied().ok_or(LoweringError::InvalidPoint);
+    let mut records = Vec::new();
+    for (install, binding) in &access.bindings {
+        for receiver in &binding.receivers {
+            if let Some((producer, projection)) = binding_value(&binding.initialization, receiver.position)? {
+                records.push(TransferUse { producer, projection, commit: point(*install)?,
+                    target: TransferTarget::Binding(receiver.storage.clone()) });
+            }
+        }
+    }
+    for group in &access.block_assignments {
+        if group.destinations.len() != group.evaluations.outputs.len() {
+            return Err(LoweringError::InvalidPoint);
+        }
+        let previous = point(group.previous)?;
+        let commit = point(group.install)?;
+        for (destination, &(producer, projection)) in group.destinations.iter().zip(&group.evaluations.outputs) {
+            records.push(TransferUse { producer, projection, commit,
+                target: TransferTarget::Assignment { previous, destination: destination.clone() } });
+        }
+    }
+    for call in &access.calls {
+        let selection = point(call.selection)?;
+        let commit = point(call.execution)?;
+        for (position, value) in &call.arguments {
+            let SemanticNode::Expression(producer) = value else { return Err(LoweringError::InvalidPoint); };
+            records.push(TransferUse { producer: *producer, projection: 0, commit,
+                target: TransferTarget::Argument { selection, position: *position } });
+        }
+    }
+    let blocks = points.keys().filter_map(|event| match event {
+        SemanticFlowPoint::Leave(SemanticNode::Block(block)) => Some(*block),
+        _ => None,
+    }).collect::<BTreeSet<_>>();
+    for block in blocks {
+        let commit = point(SemanticFlowPoint::Leave(SemanticNode::Block(block)))?;
+        let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
+            SemanticQuery::PublishedOutputs { root: root.clone(), block },
+        )? else { return Err(LoweringError::InvalidPoint); };
+        for row in outputs {
+            let SemanticNode::Expression(producer) = row.producer else { return Err(LoweringError::InvalidPoint); };
+            records.push(TransferUse { producer, projection: row.projection, commit,
+                target: TransferTarget::Published { block, output: row.position } });
+        }
+    }
+    Ok(records)
 }
 
 /// A resource transition observed at an actual call; an origin is an
@@ -425,18 +517,8 @@ pub(super) fn lower_local_origins(
             if !matches!(receiver.ty, SemanticType::CheckedReference { .. }) {
                 continue;
             }
-            let SemanticBindingStep::Values { primary, secondary } = &binding.initialization else {
+            let Some(source) = binding_value(&binding.initialization, receiver.position)? else {
                 return Err(LoweringError::UnsupportedReferenceTransport);
-            };
-            let source = if receiver.position == 0 {
-                (*primary, 0)
-            } else {
-                match secondary.get(receiver.position - 1) {
-                    Some(SemanticBindingValue::Project { output }) => (*primary, *output),
-                    Some(SemanticBindingValue::Evaluate { position, occurrence }) if *position == receiver.position =>
-                        (*occurrence, 0),
-                    _ => return Err(LoweringError::InvalidPoint),
-                }
             };
             let value = lower.value(source.0, source.1);
             lower.assignment(*point, OriginKey::Slot(receiver.storage.clone()), vec![value])?;
@@ -463,6 +545,7 @@ pub(super) fn lower_local_origins(
     }
 
     let bindings = lower_binding_sites(&access, &points)?;
+    let transfers = transfer_uses(session, root, &access, &points)?;
     let completion = points.get(&access.flow.completion).copied().ok_or(LoweringError::InvalidPoint)?;
     let resource_observations = access.resource_intents.into_iter().map(|(point, intent)| {
         let reference = match intent {
@@ -519,7 +602,7 @@ pub(super) fn lower_local_origins(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        checked_returns, resource_observations, completion, bindings,
+        checked_returns, resource_observations, completion, bindings, value_sources: access.value_sources, transfers,
     })
 }
 

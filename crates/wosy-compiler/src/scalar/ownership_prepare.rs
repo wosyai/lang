@@ -3,7 +3,7 @@
 //! re-resolve a place. All semantic reads participate in the caller's receipt.
 
 use super::{
-    CoreOperationId, ScalarReferenceMutability, SemanticAllocatorProtocol, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticCaptureFact, SemanticConstant,
+    CopyPolicy, CoreOperationId, ScalarReferenceMutability, SemanticAllocatorProtocol, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticCaptureFact, SemanticConstant,
     SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocation,
     SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticNode,
@@ -465,10 +465,67 @@ fn field_qualifiers(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ValueSource {
+    Named(PlaceRoot),
+    Place(PreparedPlace),
+    Projection { receiver: SemanticNode, projection: SemanticProjection },
+    /// A value is resolved and typed, but not a source address. The
+    /// consumer cannot treat it as empty ownership.
+    Evaluation,
+    UnresolvedStorage,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ValueTransport {
+    pub(super) occurrence: usize,
+    pub(super) point: SemanticFlowPoint,
+    pub(super) source: ValueSource,
+    pub(super) policy: CopyPolicy,
+}
+
+fn inspect_value_transport(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    ordinal: usize,
+    tag: SemanticOperation,
+) -> Result<Option<ValueTransport>, MissingPlaceFact> {
+    let node = SemanticNode::Expression(ordinal);
+    let source = match tag {
+        SemanticOperation::ReadName | SemanticOperation::ReadMember =>
+            match session.read(SemanticQuery::Storage { root: root.clone(), ordinal }) {
+                SemanticLookup::Found(SemanticFact::Storage(storage)) =>
+                    ValueSource::Named(canonical_storage(session, root, storage)?),
+                SemanticLookup::Absent => ValueSource::Evaluation,
+                SemanticLookup::Unavailable => ValueSource::UnresolvedStorage,
+                SemanticLookup::AmbiguousModule => return Err(MissingPlaceFact::Ambiguous),
+                _ => return Err(MissingPlaceFact::InvalidShape),
+            },
+        SemanticOperation::LoadPlace | SemanticOperation::LoadIndexedPlace => {
+            let SemanticNode::Place(place) = child(session, root, node, SemanticOperandRole::ExpressionPlace)?
+            else { return Err(MissingPlaceFact::InvalidShape); };
+            ValueSource::Place(prepare_place(session, root, place)?)
+        }
+        SemanticOperation::ProjectField => {
+            let receiver = child(session, root, node, SemanticOperandRole::ValueFieldReceiver)?;
+            let SemanticFact::Projection(projection) = read(session, SemanticQuery::Projection {
+                root: root.clone(), ordinal,
+            })? else { return Err(MissingPlaceFact::InvalidShape); };
+            ValueSource::Projection { receiver, projection }
+        }
+        _ => return Ok(None),
+    };
+    let SemanticFact::TransferPolicy(policy) = read(session, SemanticQuery::TransferPolicy {
+        root: root.clone(), ordinal,
+    })? else { return Err(MissingPlaceFact::InvalidShape); };
+    Ok(Some(ValueTransport { occurrence: ordinal, point: SemanticFlowPoint::Execute(node), source, policy }))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedAccesses {
     pub(super) flow: SemanticFlow,
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) calls: Vec<CallOccurrence>,
+    pub(super) value_sources: Vec<ValueTransport>,
     pub(super) resource_intents: Vec<(SemanticFlowPoint, ResourceIntent)>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
     pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
@@ -610,6 +667,7 @@ pub(super) fn place_accesses(
     }).collect::<std::collections::BTreeSet<_>>();
     let mut places = Vec::new();
     let mut calls = Vec::new();
+    let mut value_sources = Vec::new();
     let mut qualifiers = Vec::new();
     for ordinal in ordinals {
         let tag = match operation(session, root, ordinal) {
@@ -619,6 +677,9 @@ pub(super) fn place_accesses(
             Err(cause) => return Err(cause),
         };
         let node = SemanticNode::Expression(ordinal);
+        if let Some(transport) = inspect_value_transport(session, root, ordinal, tag)? {
+            value_sources.push(transport);
+        }
         if tag == SemanticOperation::ConstructStruct {
             qualifiers.extend(field_qualifiers(session, root, node)?);
         }
@@ -712,7 +773,7 @@ pub(super) fn place_accesses(
         call.resource_intent().transpose().map(|intent| intent.map(|intent| (call.execution, intent)))
     }).collect::<Result<_, _>>()?;
     Ok(PreparedAccesses {
-        flow, places, calls, resource_intents, block_assignments, bindings,
+        flow, places, calls, value_sources, resource_intents, block_assignments, bindings,
         fallible_materializations: materializations, qualifiers,
     })
 }
