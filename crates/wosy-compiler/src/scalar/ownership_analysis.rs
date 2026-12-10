@@ -4,11 +4,11 @@
 
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, LocalOriginFacts, LoweringError, ProjectedArgumentDemand, ProjectedReturnDemand};
-use super::ownership_prepare::IndexRelation;
+use super::ownership_prepare::{IndexComparison, IndexRelation};
 use super::ownership_resources::{self, MatchingRegionOwner, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
-use super::{PreparedScalarProject, SemanticFlowPoint, SemanticNode, SemanticReads};
+use super::{PreparedScalarProject, SemanticFlowPoint, SemanticReads};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) enum BodyDerivation {
@@ -37,7 +37,7 @@ pub(super) struct OwnershipDerivation {
 pub(super) fn derive(
     prepared: &PreparedScalarProject,
     selected: impl IntoIterator<Item = Context>,
-    mut compare_indexes: impl FnMut(&Context, SemanticFlowPoint, SemanticNode, SemanticNode) -> IndexRelation,
+    mut compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
 ) -> OwnershipDerivation {
     let selected = selected.into_iter().collect::<BTreeSet<_>>();
     let mut pending = selected.clone();
@@ -95,9 +95,13 @@ pub(super) fn derive(
         let result = match local {
             Ok(local) => {
                 let points = local.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<_, _>>();
-                let observed = ownership_flow::observe_body(&local, |point, left, right|
-                    points.get(&point).map_or(IndexRelation::Unknown, |&anchor|
-                        compare_indexes(&context, anchor, left, right)));
+                let observed = ownership_flow::observe_body_anchored(&local, |row| {
+                    let (Some(&at), Some(&left), Some(&right)) =
+                        (points.get(&row.at), points.get(&row.left.0), points.get(&row.right.0)) else {
+                        return IndexRelation::Unknown;
+                    };
+                    compare_indexes(&context, IndexComparison { at, left: (left, row.left.1), right: (right, row.right.1) })
+                });
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
                 BodyDerivation::Observed { reads, local, observed, scalar_placements, matching_regions }

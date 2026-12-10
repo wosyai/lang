@@ -160,6 +160,15 @@ pub(super) enum IndexRelation {
     Unknown,
 }
 
+/// The two index values were frozen at these evaluation sites. The
+/// observation context may be a later join, a write, or an access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct IndexComparison<P> {
+    pub(super) at: P,
+    pub(super) left: (P, SemanticNode),
+    pub(super) right: (P, SemanticNode),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PlaceRelation {
     Equal,

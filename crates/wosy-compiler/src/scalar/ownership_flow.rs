@@ -2,7 +2,7 @@
 //! This module does not validate the language or issue a Build verdict.
 
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
-use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
+use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexComparison, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
@@ -950,7 +950,7 @@ fn refine_conflicts(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
     probe: Probe<'_>,
-    compare_indexes: &mut impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+    compare_indexes: &mut impl FnMut(IndexComparison<Point>) -> IndexRelation,
 ) -> Vec<ObservedConflict> {
     let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
     for (loan, origin) in solver.candidates_at(probe.point) {
@@ -974,7 +974,9 @@ fn refine_conflicts(
             // cannot substitute for that older value.
             let reissued = solver.can_reissue(site.creation);
             ownership_prepare::relate_direct_places(probe.place, &site.place, |left, right|
-                if reissued { IndexRelation::Unknown } else { compare_indexes(probe.point, left, right) })
+                if reissued { IndexRelation::Unknown } else { compare_indexes(IndexComparison {
+                    at: probe.point, left: (probe.point, left), right: (site.creation, right),
+                }) })
         });
         if overlap == PlaceRelation::Disjoint {
             return None;
@@ -1190,6 +1192,13 @@ pub(super) struct BodyObservations {
 pub(super) fn observe_body(
     facts: &LocalOriginFacts,
     mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+) -> BodyObservations {
+    observe_body_anchored(facts, |row| compare_indexes(row.at, row.left.1, row.right.1))
+}
+
+pub(super) fn observe_body_anchored(
+    facts: &LocalOriginFacts,
+    mut compare_indexes: impl FnMut(IndexComparison<Point>) -> IndexRelation,
 ) -> BodyObservations {
     let mut solver = Origins::new(&facts.graph);
     let descriptors = super::ownership_closures::observe_descriptors(facts);

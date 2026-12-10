@@ -3,7 +3,7 @@
 
 use super::ownership_flow::{LocalOriginFacts, LoweringError};
 use super::ownership_origins::{Origins, Point};
-use super::ownership_prepare::{self, AccessIntent, IndexRelation, PlaceRelation, PlaceRoot,
+use super::ownership_prepare::{self, AccessIntent, IndexComparison, IndexRelation, PlaceRelation, PlaceRoot,
     PlaceStep, PreparedPlace, ValueSource, ValueTransport};
 use super::{CopyPolicy, SemanticBindingStep, SemanticBindingValue, SemanticExecutionAddress, SemanticFact,
     SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticQuery, SemanticQuerySession,
@@ -220,7 +220,7 @@ pub(super) fn moved_accesses(
     facts: &LocalOriginFacts,
     solver: &Origins<'_>,
     moves: &[MoveCandidate],
-    compare: &mut impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+    compare: &mut impl FnMut(IndexComparison<Point>) -> IndexRelation,
 ) -> Vec<PossibleMovedUse> {
     if moves.is_empty() {
         return Vec::new();
@@ -274,18 +274,26 @@ pub(super) fn moved_accesses(
         for index in candidates {
             let (point, access) = &observations[index];
             let overlap = ownership_prepare::relate_direct_places(&event.place, access,
-                |left, right| compare(*point, left, right));
+                |left, right| if solver.can_reissue(event.at) || solver.can_reissue(*point) {
+                    IndexRelation::Unknown
+                } else {
+                    compare(IndexComparison { at: *point, left: (event.at, left), right: (*point, right) })
+                });
             let relevant = match overlap {
                 PlaceRelation::Disjoint => continue,
                 PlaceRelation::Unknown => None,
-                PlaceRelation::Equal => Some(access),
-                PlaceRelation::AncestorOverlap if event.place.steps.len() <= access.steps.len() => Some(access),
-                PlaceRelation::AncestorOverlap => Some(&event.place),
+                PlaceRelation::Equal => Some((access, *point)),
+                PlaceRelation::AncestorOverlap if event.place.steps.len() <= access.steps.len() => Some((access, *point)),
+                PlaceRelation::AncestorOverlap => Some((&event.place, event.at)),
             };
-            let reaches = solver.reaches_after_without(event.at, *point, |prior| relevant.is_some_and(|relevant| {
+            let reaches = solver.reaches_after_without(event.at, *point, |prior| relevant.is_some_and(|(relevant, frozen)| {
                 writes.get(&prior).into_iter().flatten().any(|write| {
                     let relationship = ownership_prepare::relate_direct_places(write, relevant,
-                        |left, right| compare(prior, left, right));
+                        |left, right| if solver.can_reissue(prior) || solver.can_reissue(frozen) {
+                            IndexRelation::Unknown
+                        } else {
+                            compare(IndexComparison { at: prior, left: (prior, left), right: (frozen, right) })
+                        });
                     relationship == PlaceRelation::Equal
                         || (relationship == PlaceRelation::AncestorOverlap && write.steps.len() < relevant.steps.len())
                 })

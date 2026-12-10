@@ -308,7 +308,7 @@ Pair(Pair) carry = fn(input) { input };
         let caller = selected("inspect");
         let callee = selected("carry");
         let analysis = crate::scalar::ownership_analysis::derive(&prepared, [caller.clone(), callee.clone()],
-            |_, _, _, _| IndexRelation::Unknown);
+            |_, _| IndexRelation::Unknown);
         let crate::scalar::ownership_analysis::BodyDerivation::Observed { local, .. } = &analysis.bodies[&caller]
             else { panic!("expected caller observations"); };
         let input = local.incoming_loans.iter().find(|port| matches!(&port.source,
@@ -377,7 +377,7 @@ T(T) echo = fn(value) { value };
             bodies.insert(facts.context.clone(), facts);
         }
         let analysis = crate::scalar::ownership_analysis::derive(&prepared, bodies.into_keys(),
-            |_, _, _, _| IndexRelation::Unknown);
+            |_, _| IndexRelation::Unknown);
         for (context, result) in &analysis.bodies {
             use crate::scalar::ownership_analysis::BodyDerivation;
             let BodyDerivation::Observed { reads, .. } = result else {
