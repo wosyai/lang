@@ -2789,6 +2789,25 @@ mod tests {
     }
 
     #[test]
+    fn authored_transported_retirement_does_not_repeat_at_scope() {
+        let owner = Holder(0);
+        let flow = ResourceFlow {
+            points: 4, entry: Point(0), entry_state: State::Unmaterialized,
+            policy: ReleasePolicy::Individual, normal_exits: vec![Point(3)],
+            edges: vec![
+                edge(0, 1, vec![Effect::AcquireTransferred(owner)]),
+                edge(1, 2, vec![Effect::ReleaseTransportedReceipt(owner)]),
+                edge(2, 3, vec![Effect::EndScope(owner)]),
+            ],
+        };
+        let rows = validate(&flow);
+        assert!(rows.edge_issues.is_empty() && rows.exit_issues.is_empty());
+        assert!(rows.conditional_release.is_empty());
+        assert_eq!(rows.at[&Point(3)], BTreeSet::from([State::Discharged]));
+        assert_eq!(rows.release, BTreeSet::from([ScopedRelease { edge: 1, action: 0, holder: owner }]));
+    }
+
+    #[test]
     fn normal_region_discharge_preserves_borrowed_ownership_across_scope() {
         let flow = ResourceFlow {
             points: 4,
