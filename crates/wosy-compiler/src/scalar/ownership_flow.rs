@@ -8,7 +8,7 @@ use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loa
 use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexComparison, IndexRelation, MissingPlaceFact, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticCaptureFact,
-    SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
+    SemanticConstant, SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
     SemanticFlow, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
@@ -719,8 +719,19 @@ pub(super) fn lower_origins_with_demand(
     let mut uses = lower.uses.into_iter().map(|(point, origin)| (points[&point], origin)).collect::<Vec<_>>();
     uses.sort_unstable();
     let edge_guards = access.flow.edges.iter().map(|edge| edge.guard).collect();
+    let mut impossible = BTreeSet::new();
+    for (edge, row) in access.flow.edges.iter().enumerate() {
+        let SemanticFlowGuard::Boolean { condition, value } = row.guard else { continue; };
+        let (_, _, known) = ownership_prepare::operation(session, root, condition)?;
+        if let Some(SemanticConstant::Boolean(known)) = known {
+            if known != value {
+                impossible.insert(edge);
+            }
+        }
+    }
     let graph = Graph {
         points: points.len(),
+        impossible: std::sync::Arc::new(impossible),
         origins: lower.keys.len(),
         entry: points[&access.flow.entry],
         incoming_loans: incoming_loans.values().map(|port| Issuance {

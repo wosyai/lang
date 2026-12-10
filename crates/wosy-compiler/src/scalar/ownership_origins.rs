@@ -42,6 +42,7 @@ pub(super) struct Graph {
     /// locally issued loans. The caller must prove their actual authority.
     pub(super) incoming_loans: Vec<Issuance>,
     pub(super) edges: Vec<Edge>,
+    pub(super) impossible: std::sync::Arc<BTreeSet<usize>>,
     /// Origins whose current values are used immediately at these points.
     pub(super) uses: Vec<(Point, Origin)>,
 }
@@ -129,6 +130,7 @@ impl<'a> Origins<'a> {
         let mut incoming = vec![Vec::new(); graph.points];
         let mut outgoing = vec![Vec::new(); graph.points];
         for (index, edge) in graph.edges.iter().enumerate() {
+            if graph.impossible.contains(&index) { continue; }
             incoming[edge.to.0].push(index);
             outgoing[edge.from.0].push(index);
         }
@@ -152,7 +154,8 @@ impl<'a> Origins<'a> {
                 queue.push_back((issue.origin, issue.loan));
             }
         }
-        for edge in graph.edges.iter().filter(|edge| reachable[edge.from.0]) {
+        for (index, edge) in graph.edges.iter().enumerate() {
+            if !reachable[edge.from.0] || graph.impossible.contains(&index) { continue; }
             let mut destinations = BTreeSet::new();
             for assignment in &edge.assignments {
                 assert!(assignment.destination.0 < graph.origins);
@@ -388,7 +391,7 @@ impl<'a> Origins<'a> {
     pub(super) fn reaches_via(&mut self, index: usize, origin: Origin, loan: Loan) -> bool {
         let graph = self.graph;
         let edge = &graph.edges[index];
-        if !self.reachable[edge.from.0] || !self.live[edge.to.0].contains(&origin) {
+        if self.graph.impossible.contains(&index) || !self.reachable[edge.from.0] || !self.live[edge.to.0].contains(&origin) {
             return false;
         }
         predecessor_origins(edge, Some(origin), loan).any(|prior| match prior {
@@ -464,8 +467,24 @@ mod tests {
     }
 
     #[test]
-    fn child_reference_keeps_its_ancestor_live_without_carrying_its_grant() {
+    fn impossible_typed_predecessor_cannot_donate_a_loan_at_the_join() {
         let graph = Graph {
+            points: 4, origins: 1, entry: Point(0),
+            incoming_loans: vec![],
+            impossible: std::sync::Arc::new(BTreeSet::from([1])),
+            edges: vec![edge(0, 1, vec![], vec![]),
+                edge(0, 2, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
+                edge(1, 3, vec![], vec![]), edge(2, 3, vec![], vec![])],
+            uses: vec![(Point(3), Origin(0))],
+        };
+        let mut solver = Origins::new(&graph);
+        assert_eq!(solver.resolve_live(observe(3, 0, 0)), OriginVerdict::NotInFunctionWideRelation);
+        assert!(!solver.reaches_via(3, Origin(0), Loan(0)));
+    }
+
+    #[test]
+    fn child_reference_keeps_its_ancestor_live_without_carrying_its_grant() {
+        let graph = Graph { impossible: Default::default(),
             points: 3,
             origins: 2,
             entry: Point(0),
@@ -485,7 +504,7 @@ mod tests {
 
     #[test]
     fn independent_branch_origins_do_not_appear_on_the_same_path() {
-        let graph = Graph {
+        let graph = Graph { impossible: Default::default(),
             points: 4, origins: 2, entry: Point(0), incoming_loans: vec![],
             edges: vec![
                 edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
@@ -504,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_join_does_not_attribute_the_other_edges_value_to_this_edge() {
-        let graph = Graph {
+        let graph = Graph { impossible: Default::default(),
             points: 4, origins: 1, entry: Point(0), incoming_loans: vec![],
             edges: vec![
                 edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
@@ -523,7 +542,7 @@ mod tests {
 
     #[test]
     fn restored_branch_cuts_only_its_own_change_history() {
-        let graph = Graph {
+        let graph = Graph { impossible: Default::default(),
             points: 6, origins: 0, entry: Point(0), incoming_loans: vec![],
             edges: vec![
                 edge(0, 1, vec![], vec![]), edge(1, 2, vec![], vec![]), edge(1, 3, vec![], vec![]),
@@ -539,7 +558,7 @@ mod tests {
 
     #[test]
     fn refine_only_relevant_observations() {
-        let graph = Graph { points: 6, origins: 3, entry: Point(0), incoming_loans: vec![], edges: vec![
+        let graph = Graph { impossible: Default::default(), points: 6, origins: 3, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
             edge(1, 2, vec![Assignment { destination: Origin(1), sources: vec![Origin(0)] }], vec![]),
             edge(1, 3, vec![], vec![]),
@@ -558,7 +577,7 @@ mod tests {
 
     #[test]
     fn grouped_transfer_reads_previous_origins() {
-        let graph = Graph { points: 3, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
+        let graph = Graph { impossible: Default::default(), points: 3, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![
                 Issuance { origin: Origin(0), loan: Loan(0) },
                 Issuance { origin: Origin(1), loan: Loan(1) },
@@ -577,7 +596,7 @@ mod tests {
 
     #[test]
     fn use_demand_does_not_survive_strong_update() {
-        let graph = Graph { points: 4, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
+        let graph = Graph { impossible: Default::default(), points: 4, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![
                 Issuance { origin: Origin(0), loan: Loan(0) },
                 Issuance { origin: Origin(1), loan: Loan(1) },
@@ -594,7 +613,7 @@ mod tests {
 
     #[test]
     fn cyclic_flow_reaches_a_fixpoint_without_a_cutoff() {
-        let graph = Graph { points: 4, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
+        let graph = Graph { impossible: Default::default(), points: 4, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
             edge(1, 2, vec![Assignment { destination: Origin(1), sources: vec![Origin(0)] }], vec![]),
             edge(2, 1, vec![], vec![]),

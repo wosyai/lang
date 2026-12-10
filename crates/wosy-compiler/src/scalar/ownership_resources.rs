@@ -85,15 +85,24 @@ pub(super) struct Topology {
 
 impl Topology {
     pub(super) fn prepared(graph: &Graph) -> Self {
-        Self::from_edges(graph.points, graph.entry, graph.edges.iter().map(|row| (row.from, row.to)))
+        Self::from_masked_edges(graph.points, graph.entry, graph.edges.iter().map(|row| (row.from, row.to)), &graph.impossible)
     }
 
     fn from_edges(points: usize, entry: Point, edges: impl Iterator<Item = (Point, Point)> + Clone) -> Self {
+        Self::from_masked_edges(points, entry, edges, &BTreeSet::new())
+    }
+
+    fn from_masked_edges(
+        points: usize,
+        entry: Point,
+        edges: impl Iterator<Item = (Point, Point)> + Clone,
+        impossible: &BTreeSet<usize>,
+    ) -> Self {
         assert!(entry.0 < points);
         let mut offsets = vec![0; points + 1];
-        for (from, to) in edges.clone() {
+        for (index, (from, to)) in edges.clone().enumerate() {
             assert!(from.0 < points && to.0 < points);
-            offsets[from.0 + 1] += 1;
+            if !impossible.contains(&index) { offsets[from.0 + 1] += 1; }
         }
         for index in 1..offsets.len() {
             offsets[index] += offsets[index - 1];
@@ -102,8 +111,10 @@ impl Topology {
         let mut outgoing = vec![0; offsets[points]];
         let mut destinations = Vec::with_capacity(outgoing.len());
         for (index, (from, destination)) in edges.enumerate() {
-            outgoing[cursor[from.0]] = index;
-            cursor[from.0] += 1;
+            if !impossible.contains(&index) {
+                outgoing[cursor[from.0]] = index;
+                cursor[from.0] += 1;
+            }
             destinations.push(destination);
         }
         Self { entry, offsets, outgoing, destinations }

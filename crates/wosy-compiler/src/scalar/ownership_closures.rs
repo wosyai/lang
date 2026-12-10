@@ -341,6 +341,7 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
     table.unknown_storages.extend(table.unresolved);
     let graph = Graph {
         points: facts.graph.points, origins: table.origins.len(), entry: facts.graph.entry,
+        impossible: facts.graph.impossible.clone(),
         incoming_loans: table.unknown_storages.into_iter().map(|origin|
             Issuance { origin, loan: unresolved })
             .chain(formals.iter().map(|(_, row)| Issuance { origin: row.origin, loan: row.loan })).collect(),
