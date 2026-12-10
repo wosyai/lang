@@ -338,6 +338,25 @@ impl RawByteAddress {
                 }
             }
         }
+        if let ([], [(left, left_scale), (right, right_scale)]) =
+            (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice())
+        {
+            if left_scale == &-right_scale
+                && singleton(self.linear_difference_bounds(other, path))
+                    .is_some_and(|linear| linear + fixed == BigInt::ZERO)
+            {
+                let relation = if left_scale < &BigInt::ZERO {
+                    super::scalar_order::reverse_relation(relation)
+                } else {
+                    relation
+                };
+                if let Some(predicate) = super::pure::integer_comparison(path,
+                    &Value::MachineResidue(left.clone()), &Value::MachineResidue(right.clone()), relation)
+                {
+                    return Some(predicate);
+                }
+            }
+        }
         match (nonlinear.quotients.as_slice(), nonlinear.periodics.is_empty()) {
             ([one], true) => {
                 if let Some(linear) = singleton(self.linear_difference_bounds(other, path)) {

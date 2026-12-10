@@ -6045,8 +6045,11 @@ fn raw_byte_offsets_keep_the_actual_periodic_typed_array_lane() {
                     core.store<u32>(write_lane, 41);
                     *?u32 read_lane = core.offset<u32>(scalar, input & 1);
                     u32 observed_value = core.load<u32>(read_lane);
+                    i64 shift = core.add_wrapping<i64>(input, 2);
+                    *?u32 same_lane = core.offset<u32>(scalar, shift & 1);
+                    u32 equivalent_value = core.load<u32>(same_lane);
                     core.free(raw, core.global_region());
-                    observed_value == 41
+                    observed_value == 41 && equivalent_value == 41
                 }
             }
         };
