@@ -740,11 +740,54 @@ pub(super) struct LocalReleaseRoute {
     pub(super) terminal_states: BTreeSet<State>,
 }
 
+/// The body topology and origin dataflow are reused for every
+/// materialized owner. Only the effects for an individual backing are
+/// a per-plan overlay.
+pub(super) struct ReleaseInputs<'a> {
+    facts: &'a LocalOriginFacts,
+    observed: &'a BodyObservations,
+    topology: Topology,
+    bindings: HashMap<&'a SemanticStorageFact, Option<usize>>,
+    by_source: HashMap<&'a SemanticStorageFact, Vec<usize>>,
+    uncertain_moves: BTreeSet<usize>,
+    solver: Origins<'a>,
+}
+
+impl<'a> ReleaseInputs<'a> {
+    pub(super) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
+        let mut bindings = HashMap::new();
+        for (index, binding) in facts.bindings.iter().enumerate() {
+            bindings.entry(&binding.storage).and_modify(|index| *index = None).or_insert(Some(index));
+        }
+        let mut by_source = HashMap::<_, Vec<_>>::new();
+        for (index, event) in observed.moved_storage.iter().enumerate() {
+            if let PlaceRoot::Storage(storage) = &event.place.root {
+                by_source.entry(storage).or_default().push(index);
+            }
+        }
+        let mut solver = Origins::new(&facts.graph);
+        solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+        solver.demand(observed.captured_publications.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+        Self { facts, observed, topology: Topology::prepared(&facts.graph), bindings, by_source,
+            uncertain_moves: observed.moved_uses.iter().map(|row| row.moved).collect(), solver }
+    }
+}
+
 pub(super) fn local_release_route(
     facts: &LocalOriginFacts,
     observed: &BodyObservations,
     placement: Placement,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
+    local_release_route_with(&mut ReleaseInputs::new(facts, observed), placement)
+}
+
+pub(super) fn local_release_route_with(
+    input: &mut ReleaseInputs<'_>,
+    placement: Placement,
+) -> Result<LocalReleaseRoute, PendingRoute> {
+    let facts = input.facts;
+    let observed = input.observed;
+    let binding = |storage: &SemanticStorageFact| input.bindings.get(storage).copied().flatten();
     let birth = facts.bindings.get(placement.receiver).ok_or(PendingRoute::UnknownPlacement)?;
     let birth_edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
     if birth.success_edge.map_or(birth_edge.from != birth.install, |edge| edge != placement.materialization) {
@@ -757,14 +800,6 @@ pub(super) fn local_release_route(
         Some(_) => return Err(PendingRoute::UnresolvedRelease),
     };
 
-    let bindings = facts.bindings.iter().enumerate().map(|(index, site)| (&site.storage, index))
-        .collect::<HashMap<_, _>>();
-    let mut by_source = HashMap::<_, Vec<_>>::new();
-    for (index, event) in observed.moved_storage.iter().enumerate() {
-        if let PlaceRoot::Storage(storage) = &event.place.root {
-            by_source.entry(storage).or_default().push(index);
-        }
-    }
     let mut reached_holders = BTreeSet::new();
     let mut forwarded = Vec::new();
     let mut work = vec![placement.receiver];
@@ -772,16 +807,16 @@ pub(super) fn local_release_route(
         if !reached_holders.insert(index) {
             continue;
         }
-        for &moved in by_source.get(&facts.bindings[index].storage).into_iter().flatten() {
+        for &moved in input.by_source.get(&facts.bindings[index].storage).into_iter().flatten() {
             let entry = &observed.moved_storage[moved];
             let mut consumers = entry.destinations.iter();
             let output = consumers.next().copied().ok_or(PendingRoute::UnresolvedTransport)?;
-            if consumers.next().is_some() || !entry.place.steps.is_empty() || observed.moved_uses.iter().any(|row| row.moved == moved) {
+            if consumers.next().is_some() || !entry.place.steps.is_empty() || input.uncertain_moves.contains(&moved) {
                 return Err(PendingRoute::UnresolvedTransport);
             }
             let transfer = &facts.transfers[output];
             let TransferTarget::Binding(target) = &transfer.target else { return Err(PendingRoute::UnresolvedTransport); };
-            let &destination = bindings.get(target).ok_or(PendingRoute::UnknownHolder)?;
+            let destination = binding(target).ok_or(PendingRoute::UnknownHolder)?;
             forwarded.push((entry.at, transfer.commit, index, destination));
             work.push(destination);
         }
@@ -789,20 +824,20 @@ pub(super) fn local_release_route(
 
     if facts.dynamic_writes.iter().any(|write| observed.reachable_dynamic_writes.contains(&write.at)
         && match &write.place.root {
-            PlaceRoot::Storage(storage) => !bindings.get(storage).is_some_and(|index| !reached_holders.contains(index)),
+            PlaceRoot::Storage(storage) => !binding(storage).is_some_and(|index| !reached_holders.contains(&index)),
             _ => true,
         }) {
         return Err(PendingRoute::UnresolvedTransport);
     }
     let refers_to_route = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0).is_some_and(|site| {
         matches!(&site.place.root, PlaceRoot::Storage(storage) if
-            bindings.get(storage).is_some_and(|index| reached_holders.contains(index)))
+            binding(storage).is_some_and(|index| reached_holders.contains(&index)))
     });
-    let mut solver = Origins::new(&facts.graph);
+    let solver = &mut input.solver;
     let passes_through_aggregate = facts.projected_returns.iter()
         .map(|(_, point, origin)| (*point, *origin))
         .chain(facts.projected_arguments.iter().map(|(_, point, origin)| (*point, *origin)))
-        .any(|(point, origin)| reaching_loans(&mut solver, point, origin)
+        .any(|(point, origin)| reaching_loans(solver, point, origin)
             .into_iter().any(refers_to_route));
     if passes_through_aggregate
         || observed.captured_publications.iter().flat_map(|row| &row.possible_loans)
@@ -811,7 +846,7 @@ pub(super) fn local_release_route(
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
         || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))
         || observed.environment_cells.iter().any(|cell|
-            cell.cell.owner == facts.root && bindings.get(&cell.cell.storage).is_some_and(|index| reached_holders.contains(index))
+            cell.cell.owner == facts.root && binding(&cell.cell.storage).is_some_and(|index| reached_holders.contains(&index))
                 && (!cell.publications.is_empty() || !cell.pending_uses.is_empty()))
     {
         return Err(PendingRoute::Escape);
@@ -879,7 +914,6 @@ pub(super) fn local_release_route(
     }
 
     let mut actions = BTreeMap::<_, Vec<_>>::new();
-    solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
     for (index, edge) in facts.graph.edges.iter().enumerate() {
         if index == placement.materialization {
             actions.entry(index).or_default().push(Effect::Materialize(Holder(placement.receiver)));
@@ -896,8 +930,7 @@ pub(super) fn local_release_route(
             actions.entry(index).or_default().extend(holders.iter().copied().map(Effect::EndScope));
         }
     }
-    let topology = Topology::prepared(&facts.graph);
-    let obligations = validate_anchored(&topology, State::Unmaterialized, policy, &[facts.completion], &actions);
+    let obligations = validate_anchored(&input.topology, State::Unmaterialized, policy, &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
     Ok(LocalReleaseRoute { holders: reached_holders, obligations, terminal_states })
