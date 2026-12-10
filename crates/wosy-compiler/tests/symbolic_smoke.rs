@@ -2021,6 +2021,8 @@ fn an_observed_remainder_keeps_its_actual_divisor_and_dividend_relations() {
                 u64 quotient = core.div_trunc<u64>(numerator, divisor);
                 u64 multiple = core.mul_wrapping<u64>(quotient, divisor);
                 remainder < divisor && remainder <= numerator && ((remainder == numerator) == (numerator < divisor))
+                    && multiple <= numerator && ((multiple < divisor) == (numerator < divisor))
+                    && ((multiple == 0) == (numerator < divisor))
                     && core.add_wrapping<u64>(multiple, remainder) == numerator
                     && core.sub_wrapping<u64>(numerator, multiple) == remainder
             } else { true }
@@ -2031,6 +2033,7 @@ fn an_observed_remainder_keeps_its_actual_divisor_and_dividend_relations() {
                 i64 quotient = core.div_trunc<i64>(numerator, divisor);
                 i64 multiple = core.mul_wrapping<i64>(quotient, divisor);
                 remainder > divisor && remainder >= numerator && ((remainder == numerator) == (numerator > divisor))
+                    && multiple >= numerator
                     && core.add_wrapping<i64>(multiple, remainder) == numerator
                     && core.sub_wrapping<i64>(numerator, multiple) == remainder
             } else { true }

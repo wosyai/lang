@@ -710,6 +710,14 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
         if matches!((left, right), (Value::DivisorMultiple(a), Value::DivisorMultiple(b)) if a == b) {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
         }
+        if let Value::DivisorMultiple(value) = left {
+            if let Some(test) = value.multiple_against(path, right, relation) { return Some(test); }
+        }
+        if let Value::DivisorMultiple(value) = right {
+            if let Some(test) = value.multiple_against(path, left, super::scalar_order::reverse_relation(relation)) {
+                return Some(test);
+            }
+        }
         let (a, b) = (integer_bounds(path, left)?, integer_bounds(path, right)?);
         return super::IntegerBounds {
             low: a.low.zip(b.high).map(|(x, y)| x - y),

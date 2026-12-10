@@ -409,6 +409,36 @@ impl DivisorRemainder {
             else { IntegerBounds { low: Some(BigInt::ZERO), high: original.high } })
     }
 
+    pub(super) fn multiple_against(&self, path: &PathCondition, other: &Value, relation: Relation)
+        -> Option<Condition>
+    {
+        self.multiple_bounds(path)?;
+        if matches!(other, Value::DivisorMultiple(_) | Value::DivisorRemainder(_)) { return None; }
+        let zero = Value::Integer(super::Term::constant(0));
+        let quotient_boundary = if observed_equal(path, other, &zero) {
+            Some(BigInt::ZERO)
+        } else if observed_equal(path, other, &self.divisor_value()) {
+            Some(BigInt::from(1_u8))
+        } else { None };
+        if let Some(point) = quotient_boundary {
+            // Comparing P = q*d to 0 or the original d is a comparison
+            // of the actual q with 0 or 1, reversed exactly for d < 0.
+            let relation = if self.divisor_negative { super::scalar_order::reverse_relation(relation) }
+                else { relation };
+            return self.quotient.compare_constant(path, &point, relation);
+        }
+        if !self.matches_numerator(path, other) { return None; }
+        let relation = if self.numerator_negative { super::scalar_order::reverse_relation(relation) }
+            else { relation };
+        // The truncated multiple never exceeds the magnitude of the
+        // original dividend. Equality is not implied: d must divide n.
+        match relation {
+            Relation::Le => Some(Condition::Constant(true)),
+            Relation::Gt => Some(Condition::Constant(false)),
+            _ => None,
+        }
+    }
+
     pub(super) fn against(&self, path: &PathCondition, other: &Value, relation: Relation) -> Option<Condition> {
         if matches!(other, Value::DivisorRemainder(_)) { return None; }
         self.bounds(path)?;
