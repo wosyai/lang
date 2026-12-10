@@ -284,7 +284,7 @@ fn bitwise_same_prefix(
     Some(difference_value(path, &output))
 }
 
-fn as_difference(value: &Value) -> Option<Difference> {
+pub(super) fn as_difference(value: &Value) -> Option<Difference> {
     match value {
         Value::Integer(term) => Some(Difference::new(term.clone(), Term::constant(0))),
         Value::IntegerDifference(term) => Some(term.clone()),
@@ -339,7 +339,7 @@ fn difference(path: &PathCondition, left: &Value, right: &Value) -> Option<Diffe
     None
 }
 
-fn difference_value(path: &PathCondition, difference: &Difference) -> Value {
+pub(super) fn difference_value(path: &PathCondition, difference: &Difference) -> Value {
     let bounds = path.integers().difference_bounds(difference);
     if let Some(constant) = bounds.low.filter(|low| Some(low) == bounds.high.as_ref()) {
         return Value::Integer(Term::constant(constant));

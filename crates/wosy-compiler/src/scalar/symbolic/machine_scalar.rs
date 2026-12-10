@@ -1,7 +1,7 @@
 //! Mechanical scalar conversions, after Prepare has selected the primitive.
 //! A runtime poison or out-of-domain result is never turned into a value.
 
-use super::{Condition, ConditionFact, FiniteOrder, IntegerType, PathCondition, Relation, Term, Value};
+use super::{Condition, ConditionFact, Difference, FiniteOrder, IntegerType, PathCondition, Relation, Term, Value};
 use super::super::{CoreOperationId, SemanticPrimitive as P, SemanticType};
 use num_bigint::BigInt;
 
@@ -99,6 +99,9 @@ pub(super) fn bitcast_partition(
         }
         return None;
     }
+    if let Some(concrete) = bitcast_numeric(path, input, output, value) {
+        return Some(vec![(path.clone(), concrete)]);
+    }
     if let (Some(source_type), Some(target_type)) =
         (IntegerType::from_primitive(*source), IntegerType::from_primitive(*target))
     {
@@ -110,7 +113,60 @@ pub(super) fn bitcast_partition(
         let result = super::PureOp::IntTrunc(target_type).transfer(path, std::slice::from_ref(value))?;
         return result.arithmetic_violation.is_empty().then_some(result.values);
     }
-    Some(vec![(path.clone(), bitcast_numeric(path, input, output, value)?)])
+    if let (Some(order), Some(integer)) = (float_order(*source), IntegerType::from_primitive(*target)) {
+        let width = bits(*source)?;
+        if bits(*target)? != width { return None; }
+        let (observed, rank) = FiniteOrder::observe(value)?;
+        if observed != order { return None; }
+        let sign = BigInt::from(1) << (width - 1);
+        let negative = Condition::Compare(Difference::new(rank.clone(), Term::constant(sign.clone())), Relation::Lt);
+        let top = if integer.low() < &BigInt::ZERO { BigInt::from(-1) } else { (&sign << 1_u32) - 1_u8 };
+        let mut rows = Vec::new();
+        for lane in path.refine(&negative, true) {
+            let bits = Difference::new(Term::constant(top.clone()), rank.clone());
+            let bits = super::pure::difference_value(&lane, &bits);
+            rows.push((lane, bits));
+        }
+        rows.extend(path.refine(&negative, false).into_iter().map(|lane|
+            (lane, Value::Integer(rank.translate(-&sign)))));
+        return Some(rows);
+    }
+    if let (Some(source_type), Some(order)) = (IntegerType::from_primitive(*source), float_order(*target)) {
+        let width = bits(*target)?;
+        if bits(*source)? != width { return None; }
+        let limits = super::pure::integer_bounds(path, value)?;
+        if limits.low.as_ref()? < source_type.low() || limits.high.as_ref()? > source_type.high() {
+            return None;
+        }
+        let unsigned = IntegerType::from_primitive(match order { FiniteOrder::F32 => P::U32, FiniteOrder::F64 => P::U64,
+            FiniteOrder::Char => return None })?;
+        let raw = super::PureOp::IntTrunc(unsigned).transfer(path, std::slice::from_ref(value))?;
+        if !raw.arithmetic_violation.is_empty() { return None; }
+        let sign = BigInt::from(1) << (width - 1);
+        let mask = (&sign << 1_u32) - 1_u8;
+        let (minimum, maximum) = order.domain();
+        let mut rows = Vec::new();
+        for (lane, value) in raw.values {
+            let repr = super::pure::as_difference(&value)?;
+            let negative = Condition::Compare(repr.translate(-&sign), Relation::Ge);
+            for (signed, rank) in [(false, repr.translate(sign.clone())), (true, repr.negate().translate(mask.clone()))] {
+                for region in lane.refine(&negative, signed) {
+                    let bounds = region.integers().difference_bounds(&rank);
+                    if bounds.low? < BigInt::from(minimum) || bounds.high? > BigInt::from(maximum) {
+                        return None; // Some raw bits are nonfinite; no output is fabricated or silently erased.
+                    }
+                    let Value::Integer(rank) = super::pure::difference_value(&region, &rank) else { return None; };
+                    rows.push((region, Value::OrderedScalar { order, rank }));
+                }
+            }
+        }
+        return Some(rows);
+    }
+    None
+}
+
+fn float_order(primitive: P) -> Option<FiniteOrder> {
+    match primitive { P::F32 => Some(FiniteOrder::F32), P::F64 => Some(FiniteOrder::F64), _ => None }
 }
 
 pub(super) fn transfer(

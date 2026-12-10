@@ -513,3 +513,29 @@ fn truncation_normalizes_a_distant_wide_band_before_splitting() {
         assert!(matches!(value, Value::Integer(term) if *term == Term::constant(expected)));
     }
 }
+
+#[test]
+fn float_bitcasts_keep_exact_finite_bits_including_both_zeros() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f64) exact_bits = fn(value) {
+            i64 bits = core.bitcast<i64>(value);
+            f64 restored = core.bitcast<f64>(bits);
+            core.bitcast<i64>(restored) == bits
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "exact_bits".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let template = body.template_id().expect("template");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(result) = engine.partition_symbolic_callable(template) else { panic!("typed input domain"); };
+    assert!(result.pending.is_empty() && result.terminal_paths.is_empty());
+    assert_eq!(result.returns.len(), 2, "preserve separate negative and positive IEEE bit bands");
+    assert!(result.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(prop)] if row.path.fact(prop) == ConditionFact::AlwaysTrue)));
+}
