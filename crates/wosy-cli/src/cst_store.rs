@@ -338,7 +338,7 @@ mod tests {
         let _remove = Remove(directory.clone());
         let text = "%%start\n#WHY: UTF-8 ê\nu8 value = 7;\n%%end\n".to_owned();
         let raw = blake3::hash(text.as_bytes());
-        let source = wosy_syntax::SourceIdentity::new("project".into(), "main".into(), "src/main.w".into(), raw.to_hex().into());
+        let source = wosy_syntax::SourceIdentity::new("project".into(), "main".into(), "src/main.w".into(), raw.to_hex().to_string());
         let categories = vec![String::from("WHY")];
         let parsed = wosy_syntax::parse(source.clone(), text, &categories);
         assert!(parsed.errors.is_empty());

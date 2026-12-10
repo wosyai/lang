@@ -15,7 +15,7 @@ pub struct CheckAttempt<'a> {
     pub retention: LeaseGrant,
     pub claim: JobClaim,
     pub producer: [u8; 32],
-    pub now_unix_millis: u64,
+    pub now_unix_millis: &'a (dyn Fn() -> Result<u64, Error> + Sync),
 }
 
 /// Must be assembled from the real engine's finalized result. The caller
@@ -52,7 +52,7 @@ pub async fn publish<W: Serialize>(
         snapshot, attempt.producer, comptime, &record, [record.witness], nodes,
     )?;
     let root = publication.complete(
-        store, attempt.ready, attempt.retention, attempt.claim, attempt.now_unix_millis,
+        store, attempt.ready, attempt.retention, attempt.claim, (attempt.now_unix_millis)()?,
     ).await?;
     drop(upload);
     Ok(ProjectionResult {

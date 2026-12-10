@@ -603,7 +603,7 @@ mod tests {
         let claim = JobClaim { worker_event: [9; 32], expires_unix_millis: 900 };
         assert!(store.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
         let emitted = crate::canonical_build::complete(&store, &cas, &after_gap, BuildAttempt {
-            ready: &ready, grant: build_scope.result, claim, now_unix_millis: 520, producer: version,
+            ready: &ready, grant: build_scope.result, claim, now_unix_millis: &|| Ok(520), producer: version,
         }, vec![Variant {
             package: package.0, source: artifact_source, dependencies: artifact_dependencies,
             target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),

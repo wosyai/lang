@@ -101,7 +101,7 @@ pub struct BuildAttempt<'a> {
     pub ready: &'a ReadyProjection,
     pub grant: LeaseGrant,
     pub claim: JobClaim,
-    pub now_unix_millis: u64,
+    pub now_unix_millis: &'a (dyn Fn() -> Result<u64, Error> + Sync),
     pub producer: [u8; 32],
 }
 
@@ -188,7 +188,7 @@ pub async fn complete(
     let publication = ProjectionPublication::build(
         snapshot, attempt.producer, comptime, &record, evidence, nodes,
     )?;
-    let root = publication.complete(store, attempt.ready, attempt.grant, attempt.claim, attempt.now_unix_millis).await?;
+    let root = publication.complete(store, attempt.ready, attempt.grant, attempt.claim, (attempt.now_unix_millis)()?).await?;
     drop(leases);
     Ok(ProjectionResult {
         root, outcome, diagnostics: record.diagnostics, witness: None,
