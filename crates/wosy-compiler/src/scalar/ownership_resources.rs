@@ -1962,25 +1962,40 @@ fn route_owner(
         }
         let direct = loans.len() == 1 && first_birth == *creation
             && !input.topology.reachable_avoiding(facts.graph.entry, at, &[*creation]);
-        if !direct && !input.solver.always_carried_by(at, origin, &loans) {
-            return Err(PendingRoute::Escape);
-        }
-        // Returning the direct address of a fallible binding can
-        // publish the original owner only on paths where it materialized.
-        // This narrow route neither replaces the backing nor transports
-        // a receipt from a different declaration.
+        // Returning an address of a fallible binding can publish the
+        // original owner only on paths where it materialized. A projected
+        // address must prove this correlation for the exact public lane.
         let mut optional = false;
         if let Some(success) = facts.bindings.get(receiver).and_then(|site| site.success_edge) {
             let materialized = input.topology.destinations[success];
             optional = input.topology.only_reachable_incoming(materialized) != Some(success)
                 || loans.iter().any(|loan| input.topology.reachable_avoiding(facts.graph.entry,
                     facts.sites[loan.0].creation, &[materialized]));
-            if optional && (!direct || !paths[0].suffix().is_empty() || holder != receiver || !forwarded.is_empty()
-                || observed.resources.iter().any(|(operation, _)| input.solver.is_reachable(operation.point)
-                    && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })))
-            {
-                return Err(PendingRoute::Escape);
+            if optional {
+                if holder != receiver || !forwarded.is_empty()
+                    || observed.resources.iter().any(|(operation, _)| input.solver.is_reachable(operation.point)
+                        && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })) {
+                    return Err(PendingRoute::Escape);
+                }
+                if !direct || !paths[0].suffix().is_empty() {
+                    let binding = &facts.bindings[receiver];
+                    let failure = binding.failure_edge.ok_or(PendingRoute::Escape)?;
+                    if facts.places.iter().any(|row| row.intent == AccessIntent::Write
+                        && input.solver.is_reachable(facts.points[&row.point]))
+                    {
+                        return Err(PendingRoute::Escape);
+                    }
+                    let address_guards = facts.allocation_address_guards.iter().filter_map(|(&edge, (slot, live))|
+                        (slot == &binding.storage).then_some((edge, *live))).collect();
+                    let partition = super::ownership_origins::BirthPartition { success, failure, address_guards: &address_guards };
+                    if !input.solver.matches_birth_partition(at, origin, &loans, &facts.authored_null_values, &partition) {
+                        return Err(PendingRoute::Escape);
+                    }
+                }
             }
+        }
+        if !optional && !direct && !input.solver.always_carried_by(at, origin, &loans) {
+            return Err(PendingRoute::Escape);
         }
         Ok(PublishedReference { loans, origin, holder, optional, addresses: paths })
     };
