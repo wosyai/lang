@@ -263,9 +263,26 @@ pub struct CanonicalCstRoot {
     pub root: CstNode,
 }
 
+/// Immutable tree payload without a thread-confined Rowan red cursor.
+#[derive(Clone)]
+pub struct FrozenCanonicalCst {
+    source: SourceIdentity,
+    green: rowan::GreenNode,
+}
+
+impl FrozenCanonicalCst {
+    pub fn restore(&self) -> CanonicalCstRoot {
+        CanonicalCstRoot::new(self.source.clone(), CstNode::new_root(self.green.clone()))
+    }
+}
+
 impl CanonicalCstRoot {
     pub fn new(source: SourceIdentity, root: CstNode) -> Self {
         Self { source, root }
+    }
+
+    pub fn freeze(&self) -> FrozenCanonicalCst {
+        FrozenCanonicalCst { source: self.source.clone(), green: self.root.green().into_owned() }
     }
 
     pub fn namespace_heads(&self) -> impl Iterator<Item = NamespaceHead> + '_ {

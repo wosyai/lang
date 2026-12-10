@@ -21,6 +21,18 @@ pub struct CommandPlan {
     package_sources: BTreeMap<(String, String), Identity>,
 }
 
+/// Build inputs established by the actual compiler and client comptime
+/// phase. These nodes cannot come directly from a transport message.
+pub struct BuildEnvironment<'a> {
+    pub compiler_rules: [u8; 32],
+    pub build_inputs: crate::graph::Node,
+    pub auxiliary_nodes: Vec<crate::graph::Node>,
+    pub patches: Vec<crate::graph::NodeId>,
+    pub effective_parameters: BTreeMap<String, String>,
+    pub maximum_ir_bytes: u64,
+    pub clock: &'a (dyn Fn() -> Result<u64, Error> + Sync),
+}
+
 impl CommandPlan {
     pub fn load(workspace: &std::path::Path, requested: &crate::prepare::PreparationRequest) -> Result<Self, Error> {
         let target = requested.revision.target.as_ref().ok_or(Error::Invalid("command has no selected target/profile"))?;
@@ -80,6 +92,69 @@ impl CommandPlan {
 
     pub fn policy_sources(&self, read: &crate::graph::GraphRead<'_>) -> Result<crate::canonical_build::PolicySources, Error> {
         crate::canonical_build::PolicySources::resolve(read, &self.packages(), self.project_name()?, &self.package_sources)
+    }
+
+    /// Materialize the configured artifact variants through the one emitter
+    /// and its real Build validation. This never calls Check or a runner.
+    pub async fn complete_build(
+        &self, store: &crate::graph::GraphStore, cas: &crate::graph::CasStore,
+        prepared: &crate::prepare::PreparedRevision, ready: &crate::projection::ReadyProjection,
+        authority: crate::session::DeriveAttempt, producer: [u8; 32], mut environment: BuildEnvironment<'_>,
+    ) -> Result<crate::session::ProjectionResult, Error> {
+        use crate::graph::RootKind;
+        let read = store.read(ready.inputs).await?
+            .ok_or(Error::Invalid("selected Build input snapshot is unavailable"))?;
+        let snapshot = read.selected_snapshot()?;
+        let component = |role| snapshot.roots.get(&role).copied()
+            .ok_or(Error::Invalid("selected Build input component is unavailable"));
+        let source = component(RootKind::ExecutableSource)?;
+        let dependencies = component(RootKind::Dependencies)?;
+        let comptime_values = component(RootKind::Comptime)?;
+        if environment.build_inputs.kind() != crate::graph::NodeKind::TargetInput {
+            return Err(Error::Invalid("mounted build input provenance is not a target input"));
+        }
+        let build_inputs = environment.build_inputs.id()?;
+        let project = &self.selection.project;
+        let target = self.selection.configuration.targets.get(&self.selection.target)
+            .ok_or(Error::Invalid("selected Build target no longer exists"))?;
+        let portable_entry = project.source_root.to_str().ok_or(Error::Invalid("entry path is not UTF-8"))?
+            .replace('\\', "/");
+        let (_, entry) = read.selected_file_provenance(
+            Identity(self.selection.local_package), &portable_entry,
+            self.project_name()?.to_owned(), project.package.clone(),
+        )?.ok_or(Error::Invalid("entry source is not in the selected Build graph"))?;
+        let stdlib = self.policy_sources(&read)?;
+        let mut variants = Vec::new();
+        for artifact in target.artifacts.values() {
+            let Some(profile) = artifact.profiles.get(&self.selection.profile) else { continue; };
+            let builder = self.selection.configuration.builders.get(&profile.builder)
+                .ok_or(Error::Invalid("selected artifact builder is unknown"))?;
+            let mut builder_identity = blake3::Hasher::new_derive_key("Wosy resolved artifact builder v1");
+            builder_identity.update(&serde_json::to_vec(builder)?);
+            let layout = profile.target_layout().map_err(std::io::Error::other)?;
+            if layout != self.selection.target_layout {
+                return Err(Error::Invalid("artifact layout needs its own selected Prepare"));
+            }
+            let target_layout = match (layout.pointer_size, layout.pointer_alignment) {
+                (4, 4) => wosy_compiler::ScalarTargetLayout::WASM32,
+                (8, 8) => wosy_compiler::ScalarTargetLayout::NATIVE64,
+                _ => return Err(Error::Invalid("artifact layout is not supported")),
+            };
+            variants.push(crate::canonical_build::Variant {
+                package: self.selection.local_package, source, dependencies, target_layout,
+                artifact: artifact.artifact.clone(), profile: self.selection.profile.clone(),
+                target: self.selection.target.clone(), backend: profile.backend.clone(), output: profile.output.clone(),
+                compiler_rules: environment.compiler_rules, builder: *builder_identity.finalize().as_bytes(),
+                builder_arguments: builder.args.clone(), root_exports: profile.exports.as_ref().map(|exports| (&entry, exports)),
+                stdlib: stdlib.fork_emission(), patches: environment.patches.clone(), comptime_values, build_inputs,
+                parameters: environment.effective_parameters.clone(), maximum_ir_bytes: environment.maximum_ir_bytes,
+            });
+        }
+        drop(read);
+        environment.auxiliary_nodes.push(environment.build_inputs);
+        crate::canonical_build::complete(store, cas, prepared, crate::canonical_build::BuildAttempt {
+            ready, grant: authority.retention, claim: authority.claim, producer, now_unix_millis: environment.clock,
+        }, variants, environment.auxiliary_nodes).await
     }
 
     pub fn configuration(&self) -> Result<crate::prepare::ResolvedConfiguration, Error> {

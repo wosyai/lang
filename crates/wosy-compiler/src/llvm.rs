@@ -502,33 +502,38 @@ fn declare_core_runtime<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
 /// Source and identity of a policy module from the project's resolved `std`.
 pub struct StdlibPolicySource {
     pub identity: wosy_syntax::SourceIdentity,
-    pub text: String,
+    pub text: std::sync::Arc<str>,
     pub comment_categories: Vec<String>,
     pub used: std::sync::atomic::AtomicBool,
-    canonical: Option<wosy_syntax::CanonicalCstRoot>,
+    canonical: Option<wosy_syntax::FrozenCanonicalCst>,
 }
 
 impl StdlibPolicySource {
     pub fn new(identity: wosy_syntax::SourceIdentity, text: String, comment_categories: Vec<String>) -> Self {
-        Self { identity, text, comment_categories, used: std::sync::atomic::AtomicBool::new(false), canonical: None }
+        Self { identity, text: text.into(), comment_categories, used: std::sync::atomic::AtomicBool::new(false), canonical: None }
     }
 
     /// The incremental daemon has already validated and reconstructed this
     /// file from its selected source graph. Do not run the source parser
     /// again merely because an LLVM partition needs a std policy.
     pub fn from_canonical(canonical: wosy_syntax::CanonicalCstRoot) -> Self {
-        Self { identity: canonical.source.clone(), text: canonical.root.text().to_string(),
+        Self { identity: canonical.source.clone(), text: canonical.root.text().to_string().into(),
             comment_categories: Vec::new(), used: std::sync::atomic::AtomicBool::new(false),
-            canonical: Some(canonical) }
+            canonical: Some(canonical.freeze()) }
     }
 
-    fn canonical(&self, policy: &str) -> Result<std::borrow::Cow<'_, wosy_syntax::CanonicalCstRoot>, String> {
-        if let Some(canonical) = &self.canonical { return Ok(std::borrow::Cow::Borrowed(canonical)); }
-        let parsed = crate::parse_source(self.identity.clone(), self.text.clone(), &self.comment_categories);
+    pub fn fork_emission(&self) -> Self {
+        Self { identity: self.identity.clone(), text: self.text.clone(), comment_categories: self.comment_categories.clone(),
+            used: std::sync::atomic::AtomicBool::new(false), canonical: self.canonical.clone() }
+    }
+
+    fn canonical(&self, policy: &str) -> Result<wosy_syntax::CanonicalCstRoot, String> {
+        if let Some(canonical) = &self.canonical { return Ok(canonical.restore()); }
+        let parsed = crate::parse_source(self.identity.clone(), self.text.to_string(), &self.comment_categories);
         if let Some(diagnostic) = parsed.diagnostics.first() {
             return Err(format!("{}: invalid {policy} policy: {diagnostic:?}", self.identity.path));
         }
-        Ok(std::borrow::Cow::Owned(parsed.result.canonical_root))
+        Ok(parsed.result.canonical_root)
     }
 }
 

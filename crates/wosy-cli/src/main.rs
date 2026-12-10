@@ -714,8 +714,8 @@ fn compile_project(
             }
         });
     }
-    let checked_access = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "checked_access.w")?;
-    let integer_modes = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "integer_modes.w")?;
+    let checked_access = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, wosy_project::compilation_selection::CHECKED_ACCESS_POLICY)?;
+    let integer_modes = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, wosy_project::compilation_selection::INTEGER_MODES_POLICY)?;
     let llvm = emit_scalar_build_cli_artifact_llvm(
         &validation,
         graph.nodes.len() == 1,

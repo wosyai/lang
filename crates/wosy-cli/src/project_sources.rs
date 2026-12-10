@@ -107,7 +107,26 @@ pub(crate) fn observe_target(
             })))
         };
         match load_reachable_source_graph_from(&packages, entry, &mut read) {
-            Ok(_) | Err(SourceGraphReadError::Graph(_)) => Ok(()),
+            Ok(graph) => {
+                // These are the compiler's explicitly resolved std policy
+                // inputs, not a walk of the dependency directory. They are
+                // staged for Build, but do not become user startup modules.
+                if projection == Projection::Build {
+                    use wosy_project::compilation_selection::{CHECKED_ACCESS_POLICY, INTEGER_MODES_POLICY};
+                    for policy in [CHECKED_ACCESS_POLICY, INTEGER_MODES_POLICY] {
+                        let policy = PackageRelativePath::source_file(policy.into()).map_err(io::Error::other)?;
+                        let Some(resolved) = packages.resolve("std", &policy) else { continue; };
+                        let project_name = resolved.dependency.map_or(root_name, |dependency| &dependency.identity.project);
+                        if !graph.nodes.iter().any(|node| node.source.project == project_name
+                            && node.source.package == resolved.package && node.source.path.as_path() == resolved.path.as_path())
+                        {
+                            read(project_name, resolved.package, &resolved.path)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(SourceGraphReadError::Graph(_)) => Ok(()),
             Err(SourceGraphReadError::Provider(error)) => Err(error),
         }
     })();

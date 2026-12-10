@@ -3,6 +3,9 @@
 use crate::{comptime_config, CompilationMetadata, ProjectConfiguration, ProjectContext, ResolvedPackage, TargetLayout};
 use std::{collections::BTreeMap, path::Path};
 
+pub const CHECKED_ACCESS_POLICY: &str = "checked_access.w";
+pub const INTEGER_MODES_POLICY: &str = "integer_modes.w";
+
 pub struct Selection {
     pub project: ProjectContext,
     pub configuration: ProjectConfiguration,

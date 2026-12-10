@@ -52,6 +52,7 @@ impl PolicySources {
         selected: &crate::graph::GraphRead<'_>, packages: &wosy_project::NamespacePackages<'_>,
         root_project: &str, package_sources: &BTreeMap<(String, String), Identity>,
     ) -> Result<Self, Error> {
+        use wosy_project::compilation_selection::{CHECKED_ACCESS_POLICY, INTEGER_MODES_POLICY};
         let snapshot = selected.selected_snapshot()?;
         let component = |kind| snapshot.roots.get(&kind).copied()
             .ok_or(Error::Invalid("std policy source lacks workspace provenance"));
@@ -72,9 +73,16 @@ impl PolicySources {
         Ok(Self {
             source_tree: component(RootKind::ExecutableSource)?,
             dependencies: component(RootKind::Dependencies)?,
-            checked_access: pick("checked_access.w")?,
-            integer_modes: pick("integer_modes.w")?,
+            checked_access: pick(CHECKED_ACCESS_POLICY)?,
+            integer_modes: pick(INTEGER_MODES_POLICY)?,
         })
+    }
+
+    pub(crate) fn fork_emission(&self) -> Self {
+        let fork = |policy: &(NodeId, StdlibPolicySource)| (policy.0, policy.1.fork_emission());
+        Self { source_tree: self.source_tree, dependencies: self.dependencies,
+            checked_access: self.checked_access.as_ref().map(fork),
+            integer_modes: self.integer_modes.as_ref().map(fork) }
     }
 
     fn compiler(&self) -> ResolvedStdlibPolicies<'_> {
