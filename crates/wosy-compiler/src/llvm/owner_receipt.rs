@@ -485,6 +485,25 @@ pub(super) struct InstalledProjectedCall<'ctx> {
 }
 
 #[cfg(test)]
+impl<'ctx> InstalledProjectedCall<'ctx> {
+    pub(super) fn retire_at_normal_scope_exit(
+        self, context: &'ctx Context, builder: &Builder<'ctx>,
+        prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
+        instance: Option<&crate::SemanticInstanceId>, executed: crate::SemanticFlowPoint,
+        nodes: &CallableBodyCallNodes<'_>, block: &ScalarBlock,
+        receivers: &crate::scalar::ProjectedRetainedReceivers<'_>,
+    ) -> Result<(), String> {
+        let leave = nodes.semantic_scope_exit(block).ok_or("parked receipt has no prepared lexical exit")?;
+        let presence = receivers.normal_scope_retirement(prepared, scope, instance, executed, leave, self.owner_lane)
+            .ok_or("parked receipt cannot retire on this scope edge")?;
+        if presence != self.presence {
+            return Err("parked receipt changed its proven presence".into());
+        }
+        self.slot.retire_unused_projected(context, builder, presence)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn move_projected_call_into_binding<'ctx>(
     context: &'ctx Context, state: &EmitState<'ctx, '_>,
     published: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,

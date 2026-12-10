@@ -442,6 +442,34 @@ impl ProjectedRetainedReceivers<'_> {
         matched.next().is_none().then_some((exported_lane, self.use_site.owner_lane, self.use_site.presence))
     }
 
+    /// Ordinary lexical cleanup can consume the parked receipt only
+    /// when the one scheduled move is on that exact scope's normal edge.
+    pub(crate) fn normal_scope_retirement(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint,
+        leave: SemanticFlowPoint, owner_lane: usize,
+    ) -> Option<OwnerResultPresence> {
+        if !std::ptr::eq(self.prepared, prepared) || &self.caller.scope != scope
+            || self.caller.instance.as_ref() != instance || self.use_site.owner_lane != owner_lane
+            || self.use_site.effects.executed != executed
+            || !matches!(leave, SemanticFlowPoint::Leave(SemanticNode::Block(_)))
+        {
+            return None;
+        }
+        let [retirement] = self.use_site.effects.receiving_releases.as_slice() else { return None; };
+        let bound_owner = &self.use_site.effects.receiving_backing;
+        let expected = match self.use_site.presence {
+            OwnerResultPresence::OnEveryNormalReturn => ownership_analysis::ReleaseGuard::ProvenLive,
+            OwnerResultPresence::SelectedByReceipt => ownership_analysis::ReleaseGuard::ReturnedOwner {
+                executed, output: owner_lane,
+            },
+        };
+        (retirement.edge.from == leave && retirement.edge.guard == SemanticFlowGuard::Next
+            && &retirement.allocation == bound_owner && retirement.guard == expected
+            && self.use_site.effects.retained_aliases.iter().any(|(_, holder)| holder == &retirement.holder)
+        ).then_some(self.use_site.presence)
+    }
+
     pub(crate) fn installed_receiver_count(&self) -> usize {
         self.use_site.effects.retained_aliases.len()
     }
