@@ -1390,6 +1390,29 @@ u8() inspect = fn {
         assert_eq!(expression.discarded, [(*second, 1)]);
     }
 
+    #[test]
+    fn standalone_call_discards_only_its_unpublished_lanes() {
+        let (prepared, root) = prepare(r#"
+(u8, u8)() pair = fn { 3, 4 };
+u8() inspect = fn {
+    pair();
+    pair()
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let local = lower_local_origins(&mut query, &root).expect("prepared standalone call graph");
+        let lane = |call: &DeferredInvocation| {
+            let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.invocation.execution
+                else { panic!("expected call expression"); };
+            local.transfers.iter().filter(|row| row.producer == producer
+                && matches!(row.target, TransferTarget::DiscardedOutput { .. }))
+                .map(|row| row.projection).collect::<Vec<_>>()
+        };
+        let [statement, result] = local.calls.as_slice() else { panic!("two calls"); };
+        assert_eq!(lane(statement), [0, 1]);
+        assert_eq!(lane(result), [1]);
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();

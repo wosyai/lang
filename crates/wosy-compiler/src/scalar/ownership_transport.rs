@@ -101,7 +101,11 @@ pub(super) fn transfer_uses(
             target: TransferTarget::Aggregate { occurrence: row.consumer, member: row.member },
         });
     }
+    let mut output_sources = HashMap::with_capacity(access.calls.len());
     for call in &access.calls {
+        if let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution {
+            if output_sources.insert(producer, call).is_some() { return Err(LoweringError::InvalidPoint); }
+        }
         let selection = point(call.selection)?;
         let commit = point(call.execution)?;
         for (position, value) in &call.arguments {
@@ -119,6 +123,31 @@ pub(super) fn transfer_uses(
         let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
             SemanticQuery::PublishedOutputs { root: root.clone(), block },
         )? else { return Err(LoweringError::InvalidPoint); };
+        if !output_sources.is_empty() {
+            // A discarded producer can be a statement rather than a
+            // replacement RHS. The authored item and exact selected
+            // final outputs, not expression spelling, determine that.
+            let published = outputs.iter().map(|row| (row.producer, row.projection)).collect::<HashSet<_>>();
+            let SemanticFact::Operands(operands) = ownership_prepare::read(session, SemanticQuery::Operands {
+                root: root.clone(), parent: SemanticNode::Block(block),
+            })? else { return Err(LoweringError::InvalidPoint); };
+            let mut seen = HashSet::new();
+            for operand in operands {
+                if !matches!(operand.role, SemanticOperandRole::ExpressionItem { .. } | SemanticOperandRole::FinalOutput { .. }) {
+                    continue;
+                }
+                let SemanticNode::Expression(producer) = operand.child else { continue; };
+                if !seen.insert(producer) { continue; }
+                let Some(call) = output_sources.get(&producer) else { continue; };
+                let commit = point(SemanticFlowPoint::Leave(operand.child))?;
+                for projection in 0..call.call.signature.outputs.len() {
+                    if !published.contains(&(operand.child, projection)) {
+                        records.push(TransferUse { producer, projection, commit,
+                            target: TransferTarget::DiscardedOutput { occurrence: producer } });
+                    }
+                }
+            }
+        }
         for row in outputs {
             let SemanticNode::Expression(producer) = row.producer else { return Err(LoweringError::InvalidPoint); };
             records.push(TransferUse { producer, projection: row.projection, commit,
