@@ -412,21 +412,36 @@ pub(super) fn bind_owner_outputs<'ctx>(
     outputs: impl IntoIterator<Item = (usize, crate::scalar::OwnerResultSlot)>,
     slots: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
 ) -> Result<(), String> {
-    use crate::scalar::OwnerResultSlot as Shape;
     let mut index = u32::try_from(first_parameter).map_err(|_| "owner parameters exceeded the LLVM index range")?;
+    ordered_transport_slots(outputs, slots, |_, shape| BoundOwnerResultSlot::receive(function, &mut index, shape))
+}
+
+/// Both ends consume the same ordered rows. A shared result chooses an
+/// already-bound backing but supplies no parameter or extra owner.
+pub(super) fn ordered_transport_slots<'ctx>(
+    outputs: impl IntoIterator<Item = (usize, crate::scalar::OwnerResultSlot)>,
+    slots: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
+    mut transport: impl FnMut(usize, crate::scalar::OwnerResultSlot) -> Result<Option<BoundOwnerResultSlot<'ctx>>, String>,
+) -> Result<(), String> {
+    use crate::scalar::OwnerResultSlot as Shape;
     let mut previous = None;
     for (output, shape) in outputs {
         if previous.is_some_and(|prev| prev >= output) {
             return Err("return ownership ABI must use each output once in lane order".into());
         }
         previous = Some(output);
-        if let Shape::SharedAlias { owner_output } = shape {
-            if owner_output >= output || !slots.contains_key(&owner_output) {
-                return Err("shared reference has no original backing slot in this result".into());
+        match shape {
+            Shape::SharedAlias { owner_output } => {
+                if owner_output >= output || !slots.contains_key(&owner_output) {
+                    return Err("shared reference has no original backing slot in this result".into());
+                }
             }
-        } else if let Some(slot) = BoundOwnerResultSlot::receive(function, &mut index, shape)? {
-            if slots.insert(output, slot).is_some() {
-                return Err("return ownership ABI contains a second result binding".into());
+            Shape::ExistingResult => {}
+            Shape::Whole | Shape::Projected => {
+                let slot = transport(output, shape)?.ok_or("owned result has no physical transport")?;
+                if slots.insert(output, slot).is_some() {
+                    return Err("return ownership ABI contains a second result binding".into());
+                }
             }
         }
     }

@@ -3103,22 +3103,10 @@ fn stage_owner_result_slots<'ctx>(
     arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
 ) -> Result<BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>, String> {
     let mut slots = BTreeMap::new();
-    let mut previous = None;
-    for (output, shape) in outputs {
-        if previous.is_some_and(|prev| prev >= output) {
-            return Err("checked arguments require the same ordered owner outputs as the producer".into());
-        }
-        previous = Some(output);
-        if let crate::scalar::OwnerResultSlot::SharedAlias { owner_output } = shape {
-            if owner_output >= output || !slots.contains_key(&owner_output) {
-                return Err("shared result has no staged original backing".into());
-            }
-        } else if let Some(slot) = owner_receipt::BoundOwnerResultSlot::stage(
-            context, state, shape, arguments, &format!("checked_return_owner_{output}"),
-        )? {
-            slots.insert(output, slot);
-        }
-    }
+    owner_receipt::ordered_transport_slots(outputs, &mut slots, |output, shape|
+        owner_receipt::BoundOwnerResultSlot::stage(context, state, shape, arguments,
+            &format!("checked_return_owner_{output}"))
+    )?;
     Ok(slots)
 }
 
