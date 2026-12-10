@@ -171,8 +171,13 @@ fn retained_key(namespace: u8, owner: Retainer, name: &[u8]) -> Vec<u8> {
 
 pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: SnapshotId) -> Result<(), Error> {
     let key = retained_key(LEASE, grant.principal, &grant.lease.0);
-    tx.get_for_update(&key)?;
-    tx.set(key, serde_json::to_vec(&Lease { root, expires_unix_millis: grant.expires_unix_millis })?)?;
+    let mut expires_unix_millis = grant.expires_unix_millis;
+    if let Some(bytes) = tx.get_for_update(&key)? {
+        let recorded: Lease = serde_json::from_slice(&bytes)?;
+        if recorded.root != root { return Err(Error::Invalid("one lease cannot be attached to different graph roots")); }
+        expires_unix_millis = expires_unix_millis.max(recorded.expires_unix_millis);
+    }
+    tx.set(key, serde_json::to_vec(&Lease { root, expires_unix_millis })?)?;
     Ok(())
 }
 
@@ -215,12 +220,10 @@ impl GraphStore {
         &self, principal: Retainer, lease: LeaseId, root: SnapshotId, expires_unix_millis: u64,
     ) -> Result<(), Error> {
         let _publication = self.publication.read().await;
-        let key = retained_key(LEASE, principal, &lease.0);
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
             if read_root(&tx, root)?.is_none() { return Err(Error::Missing(root.0)); }
-            tx.get_for_update(&key)?;
-            tx.set(key.clone(), serde_json::to_vec(&Lease { root, expires_unix_millis })?)?;
+            write_lease(&mut tx, LeaseGrant { principal, lease, expires_unix_millis }, root)?;
             match tx.commit().await {
                 Ok(()) => return Ok(()),
                 Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,

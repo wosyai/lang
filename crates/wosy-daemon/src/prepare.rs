@@ -230,6 +230,7 @@ pub struct PreparationRequest {
 pub struct PreparationScope {
     pub source: crate::graph::LeaseGrant,
     pub prepared: crate::graph::LeaseGrant,
+    pub result: crate::graph::LeaseGrant,
     pub now_unix_millis: u64,
     pub schema: crate::source_revision::ProducerSchema,
 }
@@ -245,7 +246,7 @@ pub async fn prepare_revision(
     inputs: ResolvedInputs,
 ) -> Result<PreparationResponse, PrepareError> {
     use crate::source_revision::SourcePublication;
-    let PreparationScope { source, prepared, now_unix_millis, schema } = scope;
+    let PreparationScope { source, prepared, now_unix_millis, schema, .. } = scope;
     if source.principal != prepared.principal || source.lease == prepared.lease {
         return Err(Error::Invalid("source and Prepare require distinct leases of the same workspace").into());
     }
@@ -345,9 +346,10 @@ mod tests {
         let package = Identity([4; 32]);
         let schema = ProducerSchema { grammar: Identity([5; 32]), lowering: Identity([6; 32]) };
         let principal = Retainer::from_authenticated([3; 32]);
-        let scope = || PreparationScope {
-            source: LeaseGrant { principal, lease: LeaseId([1; 32]), expires_unix_millis: 1000 },
-            prepared: LeaseGrant { principal, lease: LeaseId([2; 32]), expires_unix_millis: 1000 },
+        let scope = |event: u8| PreparationScope {
+            source: LeaseGrant { principal, lease: LeaseId([event * 3; 32]), expires_unix_millis: 1000 },
+            prepared: LeaseGrant { principal, lease: LeaseId([event * 3 + 1; 32]), expires_unix_millis: 1000 },
+            result: LeaseGrant { principal, lease: LeaseId([event * 3 + 2; 32]), expires_unix_millis: 1000 },
             now_unix_millis: 500,
             schema,
         };
@@ -356,7 +358,7 @@ mod tests {
             project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
             grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
         };
-        let PreparationResponse::Prepared(cold) = prepare_revision(&store, scope(), PreparationRequest {
+        let PreparationResponse::Prepared(cold) = prepare_revision(&store, scope(1), PreparationRequest {
             base: None, revision: revision(1), deltas: vec![
                 a.delta(package, "a.w".into(), None).unwrap(),
                 b.delta(package, "b.w".into(), None).unwrap(),
@@ -368,7 +370,7 @@ mod tests {
         store.close().await.unwrap();
         drop(store);
         let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
-        let PreparationResponse::Prepared(warm) = prepare_revision(&store, scope(), PreparationRequest {
+        let PreparationResponse::Prepared(warm) = prepare_revision(&store, scope(2), PreparationRequest {
             base: Some(base), revision: revision(2),
             deltas: vec![edited.delta(package, "b.w".into(), Some(&b)).unwrap()],
         }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("edited Prepare was rejected"); };

@@ -88,8 +88,13 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
         scope: PreparationScope,
         request: Request,
     ) -> Result<Response, Error> {
-        if scope.source.principal != self.principal || scope.prepared.principal != self.principal {
-            return Err(Error::Invalid("session and command belong to different workspaces"));
+        if [scope.source, scope.prepared, scope.result].iter().any(|grant|
+            grant.principal != self.principal || grant.expires_unix_millis <= scope.now_unix_millis)
+            || scope.source.lease == scope.prepared.lease
+            || scope.prepared.lease == scope.result.lease
+            || scope.result.lease == scope.source.lease
+        {
+            return Err(Error::Invalid("session requires three distinct active leases of the authenticated workspace"));
         }
         match request {
             Request::Prepare { base, revision, lowered } => {
@@ -134,12 +139,12 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 let root_id = root.id()?;
                 nodes.push(root);
                 let result = self.producers.derive(
-                    self.store, scope.prepared, pending.prepared, root_id, nodes, projection,
+                    self.store, scope.result, pending.prepared, root_id, nodes, projection,
                 ).await?;
                 let Some((_, authorized)) = self.store.read_authorized(
                     result.root.wire(), self.principal, scope.now_unix_millis,
                 ).await? else { return Err(Error::Invalid("producer returned no retained result root")); };
-                if !authorized.matches_grant(scope.prepared, scope.now_unix_millis)? {
+                if !authorized.matches_grant(scope.result, scope.now_unix_millis)? {
                     return Err(Error::Invalid("published projection has no exact session lease"));
                 }
                 let selected = authorized.selected_snapshot()?;
@@ -161,7 +166,7 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 }
                 Ok(Response::Published {
                     snapshot: result.root.wire(),
-                    lease: wire_lease(scope.prepared),
+                    lease: wire_lease(scope.result),
                     projection,
                     outcome: result.outcome,
                     diagnostics: result.diagnostics,
