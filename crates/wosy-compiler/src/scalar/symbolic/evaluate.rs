@@ -4514,13 +4514,18 @@ impl PreparedExecution<'_> {
                             work.returned(&activation, row, (destination, state));
                         }
                         Some(Resume::CheckedAccess { occurrence, resume: destination, activation }) => {
-                            if !matches!(outputs.as_slice(), [Value::Unit])
+                            if !matches!(outputs.as_slice(), [] | [Value::Unit])
                                 || (!purpose.erases_analysis_contracts() && !returned.access_requirement_satisfied)
                             {
                                 result.pending.push(PendingExecution { root: root.clone(), point,
                                     trace: state.trace, path: state.path });
                                 break 'step;
                             }
+                            // The selected helper's ABI was authenticated as
+                            // Unit. A terminal statement can have no published
+                            // value lane; normalize only that actual return,
+                            // and keep the caller's prepared operands intact.
+                            let outputs = if outputs.is_empty() { vec![Value::Unit] } else { outputs };
                             let parent = state.frames.last_mut().expect("checked-access caller");
                             parent.checked_access_after = Some(destination);
                             state.trace.push(TraceStep::CheckedAccessReturn { caller: parent.graph.root().clone(), occurrence });

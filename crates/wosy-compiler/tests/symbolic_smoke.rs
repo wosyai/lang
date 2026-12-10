@@ -299,7 +299,9 @@ fn runtime_array_access_observes_the_selected_std_requirement_before_any_element
         assert!(matches!(site, SemanticLookup::Found(SemanticFact::CheckedAccessSite(
             wosy_compiler::SemanticCheckedAccessSite::RuntimeExtent { .. }))));
         if index == 2 {
-            assert!(run.pending.is_empty() && run.contract_failures.is_empty());
+            assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "pending={:?}, failures={:?}",
+                run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>(),
+                run.contract_failures.iter().map(|row| (&row.root, row.occurrence)).collect::<Vec<_>>());
             assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
                 if row.path.fact(value) == ConditionFact::AlwaysTrue)));
         } else if require {
@@ -356,7 +358,9 @@ fn checked_dereference_runs_the_selected_non_null_requirement_before_loading() {
                 else { panic!("the actual null passed through the selected rule"); };
             assert_eq!(output.stderr, "patched null obligation");
         } else {
-            assert!(run.pending.is_empty() && run.contract_failures.is_empty());
+            assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "pending={:?}, failures={:?}",
+                run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>(),
+                run.contract_failures.iter().map(|row| (&row.root, row.occurrence)).collect::<Vec<_>>());
             assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..], [Value::Bool(condition)]
                 if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
         }
