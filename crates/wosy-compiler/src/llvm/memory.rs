@@ -1144,7 +1144,9 @@ pub(super) fn emit_typed_expression<'ctx, 'module>(
             context, state, expression, expected, ExpressionPath::Single),
         (_, ScalarType::RuntimeArray { .. }) => super::expression::emit_contextual_runtime_array(
             context, state, expression, expected, ExpressionPath::Single),
-        (ScalarExpression::If { .. } | ScalarExpression::Block(_), ty @ (ScalarType::Struct(_) | ScalarType::Callable { .. })) => {
+        (ScalarExpression::If { .. } | ScalarExpression::Block(_),
+            ty @ (ScalarType::Struct(_) | ScalarType::Callable { .. } | ScalarType::RawPointer(_))) =>
+        {
             emit_contextual_aggregate(context, state, expression, ty, ExpressionPath::Single)
         }
 

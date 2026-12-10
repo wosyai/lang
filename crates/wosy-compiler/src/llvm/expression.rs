@@ -608,7 +608,7 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
             emit_contextual_runtime_array(context, state, expression, expected,
                 ExpressionPath::Project { module, modules }),
         ScalarExpression::If { .. } | ScalarExpression::Block(_)
-            if matches!(expected, ScalarType::Struct(_) | ScalarType::Callable { .. }) =>
+            if matches!(expected, ScalarType::Struct(_) | ScalarType::Callable { .. } | ScalarType::RawPointer(_)) =>
         {
             emit_contextual_aggregate(context, state, expression, expected, ExpressionPath::Project { module, modules })
         }

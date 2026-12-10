@@ -4876,7 +4876,8 @@ impl<'a, 'ctx> BlockEmission<'a, 'ctx> {
             Self::Return(outputs) | Self::TailArm(outputs) => match outputs.outputs.as_slice() {
                 [output]
                     if integer_width(&output.ty).is_some()
-                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Struct(_) | ScalarType::RuntimeArray { .. } | ScalarType::Callable { .. }) =>
+                        || matches!(output.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Struct(_)
+                            | ScalarType::RuntimeArray { .. } | ScalarType::Callable { .. } | ScalarType::RawPointer(_)) =>
                 {
                     Some(&output.ty)
                 }
