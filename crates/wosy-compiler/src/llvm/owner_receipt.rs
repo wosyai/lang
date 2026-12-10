@@ -663,6 +663,16 @@ impl ProjectedCallUse<'_> {
         match self { Self::Discard(row) => row.caller(), Self::Retain(row) => row.caller(), Self::Relay(row) => row.caller() }
     }
 
+    fn scope_retirement(
+        &self, prepared: &crate::PreparedScalarProject, producer: &crate::SemanticExecutionAddress,
+    ) -> Option<crate::SemanticFlowPoint> {
+        match self {
+            Self::Discard(_) => None,
+            Self::Retain(row) => row.ordinary_binding(prepared, producer).map(|(_, _, leave)| leave),
+            Self::Relay(row) => row.ordinary_return(prepared, producer).map(|(_, leave)| leave),
+        }
+    }
+
     fn ordinary_event(
         &self, prepared: &crate::PreparedScalarProject, producer: &crate::SemanticExecutionAddress,
     ) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
@@ -708,15 +718,15 @@ impl<'p> ProjectedProducerDefinition<'p> {
         }
         let mut placements = HashSet::new();
         let mut retirements = HashSet::new();
-        let mut callers = HashMap::<_, bool>::new();
+        let mut scope_retirements = HashSet::new();
         let mut starts = 0;
         for &(caller, ref authorization) in &self.ordinary_callers {
             use crate::SemanticExecutionAddress as Scope;
-            let is_discard = matches!(authorization, ProjectedCallUse::Discard(_));
             let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope)
                 .ok_or("projected call lacks an exact execution and retirement edge")?;
-            if callers.insert(caller, is_discard).is_some_and(|previous_discard| !previous_discard || !is_discard)
-                || !placements.insert((caller, executed)) || !retirements.insert((caller, retirement)) {
+            let scope_conflict = authorization.scope_retirement(self.prepared, self.scope)
+                .is_some_and(|endpoint| !scope_retirements.insert((caller, endpoint)));
+            if scope_conflict || !placements.insert((caller, executed)) || !retirements.insert((caller, retirement)) {
                 return Err("projected calls need distinct endpoints or an explicit joint cleanup order".into());
             }
             let scope = match caller {
@@ -876,14 +886,14 @@ impl<'p> ProjectedCallerCase<'p> {
 pub(super) struct ProjectedBodyRoutes<'ctx, 'p> {
     calls: HashMap<crate::SemanticFlowPoint, ProjectedCaller<'ctx, 'p>>,
     installs: HashMap<crate::SemanticFlowPoint, crate::SemanticFlowPoint>,
-    scope_exit: Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)>,
+    scope_exits: HashMap<crate::SemanticFlowPoint, crate::SemanticFlowPoint>,
     relay: Option<crate::SemanticFlowPoint>,
 }
 
 #[cfg(test)]
 impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
     pub(super) fn empty() -> Self {
-        Self { calls: HashMap::new(), installs: HashMap::new(), scope_exit: None, relay: None }
+        Self { calls: HashMap::new(), installs: HashMap::new(), scope_exits: HashMap::new(), relay: None }
     }
 
     pub(super) fn bind(cases: impl IntoIterator<Item = ProjectedCallerCase<'p>>) -> Result<Self, String> {
@@ -891,20 +901,15 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
         for case in cases {
             let caller = case.bind_caller()?;
             let site = caller.executed;
-            match caller.authorization {
-                ProjectedCallUse::Relay(_) => {
-                    if routes.relay.replace(site).is_some() || routes.scope_exit.replace((caller.install, site)).is_some() {
-                        return Err("multiple ownership publications need a joint scope-release order".into());
-                    }
+            if caller.relays() && routes.relay.replace(site).is_some() {
+                return Err("multiple ownership publications need a joint return ABI".into());
+            }
+            if !matches!(caller.authorization, ProjectedCallUse::Discard(_)) {
+                let leave = caller.authorization.scope_retirement(caller.prepared, caller.producer)
+                    .ok_or("transport has no exact lexical retirement point")?;
+                if routes.scope_exits.insert(leave, site).is_some() {
+                    return Err("multiple owners on one endpoint need a joint scope-release order".into());
                 }
-                ProjectedCallUse::Retain(authorization) => {
-                    let (_, _, leave) = authorization.ordinary_binding(caller.prepared, caller.producer)
-                        .ok_or("retained transport has no exact lexical retirement point")?;
-                    if routes.scope_exit.replace((leave, site)).is_some() {
-                        return Err("multiple retained owners need a joint scope-release order".into());
-                    }
-                }
-                ProjectedCallUse::Discard(_) => {}
             }
             if !caller.relays() && routes.installs.insert(caller.install, site).is_some() {
                 return Err("two owner routes name the same installation".into());
@@ -933,7 +938,7 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
     }
 
     pub(super) fn leaving_at(&self, leave: crate::SemanticFlowPoint) -> Option<crate::SemanticFlowPoint> {
-        self.scope_exit.and_then(|(endpoint, site)| (endpoint == leave).then_some(site))
+        self.scope_exits.get(&leave).copied()
     }
 
     pub(super) fn remove(&mut self, site: crate::SemanticFlowPoint) -> Option<ProjectedCaller<'ctx, 'p>> {
