@@ -179,6 +179,7 @@ pub struct PreparedScalarProject {
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
     integer_mode_bindings: Option<BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>>,
+    check_integer_policies: Option<super::integer_mode_policy::CheckIntegerPolicies>,
 }
 
 /// Rejected preparation with read-only `project` and `diagnostics` inspection.
@@ -284,7 +285,7 @@ impl PreparedScalarProject {
             });
         }
         Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new(), live_snapshot: std::sync::Arc::new(()),
-            integer_mode_bindings: None })
+            integer_mode_bindings: None, check_integer_policies: None })
     }
 
     pub(super) fn install_integer_mode_bindings(
@@ -308,6 +309,11 @@ impl PreparedScalarProject {
         if self.integer_mode_bindings.is_some() {
             return Err("effective integer policy already selected for this Prepare".into());
         }
+        let target = self.project.modules.first().ok_or("no prepared program target")?.target_layout;
+        if self.project.modules.iter().any(|module| module.target_layout != target) {
+            return Err("one prepared policy must use the program's exact target layout".into());
+        }
+        self.check_integer_policies = Some(super::integer_mode_policy::CheckIntegerPolicies::new(source, target));
         let modes = self.calls.integer_mode_requests()?;
         if modes.is_empty() {
             self.install_integer_mode_bindings(BTreeMap::new());
@@ -317,10 +323,6 @@ impl PreparedScalarProject {
         let selected = SemanticModuleId::from(&generated_policy_source(&source.identity));
         if self.project.modules.iter().any(|module| SemanticModuleId::from(&module.source) == selected) {
             return Err(format!("{}: the compiler-generated policy identity already exists in this preparation", source.identity.path));
-        }
-        let target = self.project.modules.first().ok_or("no prepared program target")?.target_layout;
-        if self.project.modules.iter().any(|module| module.target_layout != target) {
-            return Err("one prepared policy must use the program's exact target layout".into());
         }
         let policy = AuthoredIntegerPolicies::parse(source.identity.clone(), source.text.clone(), &source.comment_categories)?
             .prepare(&modes, target)?;
@@ -349,6 +351,10 @@ impl PreparedScalarProject {
             return Some(wosy_syntax::SourceSpan::new(source.clone(), range));
         };
         std::iter::once(first).chain(origins).find_map(|mode| mode.occurrence(range))
+    }
+
+    pub(super) fn check_integer_policies(&self) -> Option<&super::integer_mode_policy::CheckIntegerPolicies> {
+        self.check_integer_policies.as_ref()
     }
 
     pub(crate) fn prepared_integer_modes(&self)

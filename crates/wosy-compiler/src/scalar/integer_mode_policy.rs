@@ -120,6 +120,7 @@ impl ModeHelper {
 /// Every expansion carries a position in the original authored CST.
 pub(crate) struct AuthoredIntegerPolicies {
     source: SourceIdentity,
+    generated: SourceIdentity,
     comments: Vec<String>,
     templates: BTreeMap<String, CstNode>,
 }
@@ -253,7 +254,16 @@ impl AuthoredIntegerPolicies {
         if let Some(diagnostic) = declarations.diagnostics().first() {
             return Err(format!("{}: invalid integer-mode declaration: {diagnostic:?}", source.path));
         }
-        Ok(Self { source, comments: comments.to_vec(), templates: authored_templates(&parsed.result)? })
+        Ok(Self {
+            generated: generated_policy_source(&source), source,
+            comments: comments.to_vec(), templates: authored_templates(&parsed.result)?,
+        })
+    }
+
+    pub(super) fn only_for_check(mut self, mode: &ModeHelper) -> Self {
+        self.generated.path.push_str("/check/");
+        self.generated.path.push_str(&mode.symbol());
+        self
     }
 
     /// Materialize only concrete requests, using ordinary Prepare for the
@@ -264,7 +274,7 @@ impl AuthoredIntegerPolicies {
         let (declarations, origins) = self.lower_modes(modes)?;
         let prepared = crate::prepare_scalar_project(
             vec![(declarations, vec![])],
-            vec![generated_policy_source(&self.source)], crate::ScalarPreparationInputs { target_layout },
+            vec![self.generated.clone()], crate::ScalarPreparationInputs { target_layout },
         ).map_err(|error| {
             let mut result = format!("{}: selected integer policies did not prepare", self.source.path);
             for diagnostic in error.into_ordered_diagnostics() {
@@ -273,6 +283,16 @@ impl AuthoredIntegerPolicies {
             result
         })?;
         Ok(PreparedIntegerPolicies { prepared, origins })
+    }
+
+    pub(super) fn prepare_for_check(
+        self, mode: &ModeHelper, target: crate::ScalarTargetLayout,
+    ) -> Result<(crate::PreparedScalarProject, PreparedIntegerMode), String> {
+        let policy = self.only_for_check(mode).prepare(std::slice::from_ref(mode), target)?;
+        let binding = policy.binding(mode)?;
+        let mut prepared = policy.prepared;
+        prepared.install_integer_mode_bindings(BTreeMap::from([(mode.symbol(), binding.clone())]));
+        Ok((prepared, binding))
     }
 
     fn lower_modes(&self, modes: &[ModeHelper])
@@ -287,7 +307,7 @@ impl AuthoredIntegerPolicies {
             }
         }
         output.push_str("%%end\n");
-        let parsed = crate::parse_source(generated_policy_source(&self.source), output, &self.comments);
+        let parsed = crate::parse_source(self.generated.clone(), output, &self.comments);
         if let Some(diagnostic) = parsed.diagnostics.first() {
             return Err(format!("{}: could not materialize selected integer policies ({})",
                 self.source.path, diagnostic.message));
@@ -301,7 +321,7 @@ impl AuthoredIntegerPolicies {
             format!("{}: missing integer policy {name}", self.source.path))?;
         let pieces = mode.write_specialization(out, body);
         let range = body.text_range();
-        Ok(PolicyOrigin { body: SourceSpan::new(self.source.clone(), ByteSpan::new(range.start().into(), range.end().into())), generated: generated_policy_source(&self.source), pieces })
+        Ok(PolicyOrigin { body: SourceSpan::new(self.source.clone(), ByteSpan::new(range.start().into(), range.end().into())), generated: self.generated.clone(), pieces })
     }
 }
 
@@ -413,4 +433,53 @@ u8(u8, u8) wrap_add = fn(left, right) {
             if path.fact(condition) == ConditionFact::AlwaysTrue));
     }
 
+}
+
+/// Derived helper bodies only, bound to the selected immutable std source
+/// and one target layout. This does not store any Check state or verdict.
+pub(super) struct CheckIntegerPolicies {
+    source: SourceIdentity,
+    text: String,
+    comments: Vec<String>,
+    target: crate::ScalarTargetLayout,
+    capsules: std::sync::Mutex<CheckCapsules>,
+}
+
+#[derive(Default)]
+struct CheckCapsules {
+    by_request: BTreeMap<String, Option<crate::SemanticInstanceId>>,
+    by_module: BTreeMap<super::SemanticModuleId, std::sync::Arc<crate::PreparedScalarProject>>,
+}
+
+impl CheckIntegerPolicies {
+    pub(super) fn new(source: &crate::StdlibPolicySource, target: crate::ScalarTargetLayout) -> Self {
+        Self {
+            source: source.identity.clone(), text: source.text.clone(), comments: source.comment_categories.clone(),
+            target, capsules: std::sync::Mutex::new(CheckCapsules::default()),
+        }
+    }
+
+    pub(super) fn source(&self) -> &SourceIdentity { &self.source }
+
+    pub(super) fn resolve(&self, mode: &ModeHelper) -> Option<crate::SemanticInstanceId> {
+        let symbol = mode.symbol();
+        let mut capsules = self.capsules.lock().ok()?;
+        if let Some(existing) = capsules.by_request.get(&symbol) { return existing.clone(); }
+        let result = AuthoredIntegerPolicies::parse(self.source.clone(), self.text.clone(), &self.comments)
+            .and_then(|policy| policy.prepare_for_check(mode, self.target));
+        let identity = match result {
+            Ok((prepared, binding)) => {
+                capsules.by_module.insert(binding.instance.template.function.module.clone(),
+                    std::sync::Arc::new(prepared));
+                Some(binding.instance)
+            }
+            Err(_) => None,
+        };
+        capsules.by_request.insert(symbol, identity.clone());
+        identity
+    }
+
+    pub(super) fn lookup(&self, module: &super::SemanticModuleId) -> Option<std::sync::Arc<crate::PreparedScalarProject>> {
+        self.capsules.lock().ok()?.by_module.get(module).cloned()
+    }
 }

@@ -170,7 +170,7 @@ impl PreparedExecution<'_> {
     pub(crate) fn run_check(
         &mut self, root: &SemanticModuleId, coverage: RootCoverage, resolver: &mut dyn RegionInputs,
     ) -> Result<SemanticLookup<CheckRun>, AuthoredOutputError> {
-        let _prior_session = self.take_reads();
+        self.use_check_policy_scope();
         let roots = match self.check_roots(root, coverage, resolver) {
             SemanticLookup::Found(roots) => roots,
             SemanticLookup::Absent => return Ok(SemanticLookup::Absent),
@@ -262,6 +262,7 @@ impl PreparedExecution<'_> {
     pub fn check_roots(
         &mut self, root: &SemanticModuleId, coverage: RootCoverage, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<CheckRoots> {
+        self.use_check_policy_scope();
         let mut ids = EvaluationIds::default();
         let main = self.partition_target_with_ids(root, &mut ids, resolver);
         let mut result = CheckRoots { main, additional: Vec::new(), additional_bindings: Vec::new(), missing_templates: Vec::new() };

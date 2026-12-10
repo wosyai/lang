@@ -8335,6 +8335,30 @@ impl ProjectCallSiteResults {
             assignments: &HashMap<(BlockOrdinal, usize), AssignmentGroup>,
             modes: &mut BTreeMap<String, ModeHelper>,
         ) -> Result<(), String> {
+            // These authored operands enter the canonical Check CFG only.
+            // Their helpers may not leak into the executable module inventory.
+            let mut erased = HashSet::new();
+            if !structure.analysis_contracts.is_empty() {
+                let mut children = HashMap::<OccurrenceParent, Vec<OccurrenceParent>>::new();
+                let mut work = Vec::new();
+                for (&(parent, role), child) in &structure.edges {
+                    let child = match *child {
+                        OccurrenceNode::Expression(ordinal) => OccurrenceParent::Expression(ordinal),
+                        OccurrenceNode::Place(ordinal) => OccurrenceParent::Place(ordinal),
+                        OccurrenceNode::Block(ordinal) => OccurrenceParent::Block(ordinal),
+                    };
+                    if matches!((parent, role), (OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(_))
+                        if structure.analysis_contracts.contains(&call))
+                    {
+                        work.push(child);
+                    }
+                    children.entry(parent).or_default().push(child);
+                }
+                while let Some(node) = work.pop() {
+                    if !erased.insert(node) { continue; }
+                    if let Some(edges) = children.get(&node) { work.extend(edges.iter().copied()); }
+                }
+            }
             let mut record = |operation, ty: Option<&ScalarType>| {
                 if let BinaryOperator::IntegerMode(kind, mode) = operation {
                     let ty = ty.ok_or_else(|| "a prepared integer mode has no typed operand".to_owned())?;
@@ -8344,18 +8368,21 @@ impl ProjectCallSiteResults {
                 Ok::<_, String>(())
             };
             for (ordinal, occurrence) in occurrences.iter().enumerate() {
+                if erased.contains(&OccurrenceParent::Expression(OccurrenceOrdinal(ordinal))) { continue; }
                 if let SemanticOperation::Binary(operation @ BinaryOperator::IntegerMode(..)) = occurrence.operation {
                     record(operation, structure.checked_types.expressions.get(&OccurrenceOrdinal(ordinal)))?;
                 }
             }
-            for assignment in assignments.values() {
+            for ((block, _), assignment) in assignments {
+                if erased.contains(&OccurrenceParent::Block(*block)) { continue; }
                 if let Some(operation @ BinaryOperator::IntegerMode(..)) = assignment.compound {
                     for slot in assignment.destinations() {
                         record(operation, structure.checked_types.places.get(&slot.destination))?;
                     }
                 }
             }
-            for assignment in structure.expression_assignments.values() {
+            for (ordinal, assignment) in &structure.expression_assignments {
+                if erased.contains(&OccurrenceParent::Expression(*ordinal)) { continue; }
                 if let Some(operation @ BinaryOperator::IntegerMode(..)) = assignment.compound {
                     for destination in &assignment.destinations {
                         record(operation, structure.checked_types.places.get(&OccurrenceOrdinal(*destination)))?;

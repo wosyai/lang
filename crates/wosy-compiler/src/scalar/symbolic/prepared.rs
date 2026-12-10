@@ -44,10 +44,21 @@ impl<'p> PreparedExecution<'p> {
         Self { reads: project.semantic_queries(), graphs: HashMap::new(), prepared: project }
     }
 
+    /// Opt in only in the Check driver and its proof subregions. Runtime
+    /// observations use the ordinary Prepare without the Check-only lens.
+    pub(crate) fn use_check_policy_scope(&mut self) {
+        if self.reads.begin_check() {
+            self.graphs.clear();
+            let _previous = self.reads.drain();
+        }
+    }
+
+    pub(super) fn is_check_policy_scope(&self) -> bool { self.reads.is_check_only() }
+
     pub(crate) fn take_reads(&mut self) -> super::super::SemanticReads {
         // The next receipt session must observe its own Flow dependencies.
         self.graphs.clear();
-        std::mem::replace(&mut self.reads, self.prepared.semantic_queries()).finish()
+        self.reads.drain()
     }
 
     pub(super) fn allocator_protocol(&mut self, id: &SemanticNominalId)

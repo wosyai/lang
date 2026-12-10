@@ -4819,13 +4819,8 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
     let compound = node.children_with_tokens()
         .find(|child| child.kind() == SyntaxKind::CompoundAssignmentOperator)
         .map(|element| {
-            let operator = match element.to_string().as_str() {
-                "+=" => BinaryOperator::Add,
-                "-=" => BinaryOperator::Subtract,
-                "*=" => BinaryOperator::Multiply,
-                "/=" => BinaryOperator::Divide,
-                _ => unreachable!("compound assignment grammar"),
-            };
+            let text = element.to_string();
+            let operator = typecheck::operator(text.strip_suffix('=').expect("compound assignment grammar"));
             let range = element.text_range();
             ScalarAssignmentCompound { operator, span: ByteSpan::new(range.start().into(), range.end().into()) }
         });

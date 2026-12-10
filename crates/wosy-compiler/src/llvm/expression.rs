@@ -3342,6 +3342,16 @@ fn emit_integer_mode<'ctx>(
 ) -> Result<EmitValue<'ctx>, String> {
     let left = take_basic(emit_contextual_numeric(context, state, left, ty, path)?)?;
     let right = take_basic(emit_contextual_numeric(context, state, right, ty, path)?)?;
+    emit_integer_mode_values(context, state, ty, (kind, mode), [left, right])
+}
+
+pub(super) fn emit_integer_mode_values<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    ty: &ScalarType,
+    (kind, mode): (IntegerArithmeticKind, IntegerArithmeticMode),
+    [left, right]: [BasicValueEnum<'ctx>; 2],
+) -> Result<EmitValue<'ctx>, String> {
     let spec = integer_modes::ModeHelper::new(ty, kind, mode)?;
     let symbol = spec.symbol();
     let ty = integer_type(context, ty)?;

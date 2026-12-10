@@ -1734,6 +1734,9 @@ impl PreparedExecution<'_> {
         root_captures: Arc<[CapturedCell]>,
         mut runtime_probe: Option<RuntimeProbe<'_>>,
     ) -> SemanticLookup<ExecutionPartition> {
+        if purpose == EvalPurpose::RuntimeObservation && self.is_check_policy_scope() {
+            return SemanticLookup::Unavailable;
+        }
         let graph = match self.graph(root) {
             SemanticLookup::Found(graph) => graph,
             SemanticLookup::Absent => return SemanticLookup::Absent,

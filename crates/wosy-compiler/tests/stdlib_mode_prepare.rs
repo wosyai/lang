@@ -13,7 +13,14 @@ fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "fixture".into());
         let parsed = parse_source(source.clone(), r#"%%start
             u16(u16, u16) add = fn(left, right) { left +@ right };
+            u16(u16, u16) update = fn(left, right) {
+                u16 local = left;
+                local +@= right;
+                u16 before = (local +@= right);
+                if (before == 19) { local } else { 0 }
+            };
             u16 observed = add(2, 3);
+            u16 compound = update(2, 3);
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let policy = StdlibPolicySource {
@@ -48,6 +55,8 @@ fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
             ir.split_once(header).and_then(|(_, tail)| tail.split_once('}')).expect("function body").0
         };
         assert!(function(&encoded("add")).contains(&format!("__{adapter}(")), "{ir}");
+        assert_eq!(function(&encoded("update")).matches(&format!("__{adapter}(")).count(), 2);
+
         assert!(function(&adapter).contains(&format!("__{implementation}(")), "{ir}");
         assert!(function(&implementation).contains("ret i16 19"), "{ir}");
         assert!(function(&encoded("wrap_add")).contains("ret i8 19"), "{ir}");
@@ -63,4 +72,51 @@ fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
         assert!(rejection.contains("integer mode was not prepared"), "{rejection}");
         assert!(!policy.used.load(Ordering::Relaxed));
     }
+}
+
+#[test]
+fn a_mode_used_only_in_a_contract_does_not_enter_build() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution, RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "erased.w".into(), "fixture".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u16 left = 2;
+        u16 right = 3;
+        core.require((left +@ right) == 19, {.stdout = ""; .stderr = "wrong selected policy"; .code = 1; .files = [];});
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let policy = StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "integer_modes.w".into(), "check-patch".into()),
+        text: "%%start
+u8(u8, u8) wrap_add = fn(left, right) { left; right; 19 };
+%%end".into(),
+        comment_categories: vec![], used: AtomicBool::new(false),
+    };
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let build = |prepared: &wosy_compiler::PreparedScalarProject| {
+        let validation = analyze_scalar_build(prepared);
+        assert!(validation.diagnostics().is_empty(), "{:?}", validation.diagnostics());
+        emit_scalar_build_cli_artifact_llvm(&validation, false, None, ResolvedStdlibPolicies::default()).unwrap().to_text()
+    };
+    let baseline = build(&prepared);
+    let prepared = prepared.with_effective_integer_policy(&policy).expect("install source authority");
+    assert_eq!(prepared.project().modules.len(), 1);
+    assert_eq!(build(&prepared), baseline);
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut NoDemands)
+        else { panic!("accepted startup"); };
+    assert_eq!(eval.finish_closed_contracts(&roots).unwrap(), Some(ClosedContracts::NoViolation));
+    let receipt = eval.finish().receipts().any(|row| matches!(row.result,
+        SemanticLookup::Found(wosy_compiler::SemanticFact::EffectiveIntegerPolicySource(source))
+            if source == policy.identity));
+    assert!(receipt, "the lazy selected mode must retain a read of the exact effective source");
+    assert_eq!(prepared.project().modules.len(), 1);
+    assert_eq!(build(&prepared), baseline);
 }

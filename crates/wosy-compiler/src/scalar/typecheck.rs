@@ -1926,6 +1926,10 @@ pub(super) fn assignment_type_in_module(
         match expected.first().and_then(Option::as_ref) {
             None => diagnostics.push(module_diagnostic(module, "B0001",
                 "compound assignment requires existing destination storage", assignment.targets[0].target_span)),
+            Some(ty) if !is_error_type(ty) && !is_integer_type(ty)
+                && matches!(compound.operator, BinaryOperator::IntegerMode(..)) =>
+                diagnostics.push(module_diagnostic(module, "B0002",
+                    "wrapping and saturating compound assignments require an integer destination", compound.span)),
             Some(ty) if !is_error_type(ty) && !is_integer_type(ty) && !is_float_type(ty) =>
                 diagnostics.push(module_diagnostic(module, "B0002",
                     "compound arithmetic assignment requires a numeric destination", compound.span)),
@@ -9624,6 +9628,10 @@ pub(super) fn assignment_type(
         match expected.first().and_then(Option::as_ref) {
             None => diagnostics.push(diagnostic(program, "B0001",
                 "compound assignment requires existing destination storage", assignment.targets[0].target_span)),
+            Some(ty) if !is_error_type(ty) && !is_integer_type(ty)
+                && matches!(compound.operator, BinaryOperator::IntegerMode(..)) =>
+                diagnostics.push(diagnostic(program, "B0002",
+                    "wrapping and saturating compound assignments require an integer destination", compound.span)),
             Some(ty) if !is_error_type(ty) && !is_integer_type(ty) && !is_float_type(ty) =>
                 diagnostics.push(diagnostic(program, "B0002",
                     "compound arithmetic assignment requires a numeric destination", compound.span)),

@@ -20,6 +20,7 @@ pub enum SemanticQuery {
     OccurrenceLocation { root: SemanticExecutionAddress, ordinal: usize },
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
     SelectedIntegerMode { root: SemanticExecutionAddress, ordinal: usize, type_arguments: Vec<SemanticType> },
+    EffectiveIntegerPolicySource,
     SelectedCompoundIntegerMode {
         root: SemanticExecutionAddress, site: super::SemanticAssignmentSite, lane: usize, type_arguments: Vec<SemanticType>,
     },
@@ -44,6 +45,35 @@ pub enum SemanticQuery {
     PackageCallables { project: String, package: String },
     PackageCallableBindings { project: String, package: String },
     GeneratorMaterialization { root: SemanticExecutionAddress, ordinal: usize },
+}
+
+impl SemanticQuery {
+    fn exact_module(&self) -> Option<&SemanticModuleId> {
+        use SemanticQuery as Q;
+        let root = match self {
+            Q::Operation { root, .. } | Q::OccurrenceLocation { root, .. } | Q::Invocation { root, .. }
+            | Q::SelectedIntegerMode { root, .. } | Q::SelectedCompoundIntegerMode { root, .. }
+            | Q::Projection { root, .. } | Q::ValueProjection { root, .. } | Q::LiteralField { root, .. }
+            | Q::VariantConstructor { root, .. } | Q::MatchPayload { root, .. } | Q::Storage { root, .. }
+            | Q::Operands { root, .. } | Q::Flow(root) | Q::Capture { root, .. }
+            | Q::LocalClosureBinding { root, .. } | Q::AssignmentGroup { root, .. } | Q::ExpressionAssignment { root, .. }
+            | Q::BindingInstall { root, .. } | Q::PublishedOutputs { root, .. } | Q::AnalysisContainer { root, .. }
+            | Q::GeneratorMaterialization { root, .. } => root,
+            Q::OrdinaryBody(body) | Q::CallableTemplates(body) => return Some(&body.module),
+            Q::ModuleMember { module, .. } | Q::ModuleInitialization(module) | Q::InitializationSteps(module)
+            | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
+            | Q::InitializationDispatch { module, .. } => return Some(module),
+            Q::AllocatorProtocol(id) | Q::NominalDefinition(id) | Q::NominalLayout(id) => return Some(&id.module),
+            Q::PackageCallables { .. } | Q::PackageCallableBindings { .. } | Q::EffectiveIntegerPolicySource => return None,
+        };
+        Some(match root {
+            SemanticExecutionAddress::Callable(template) |
+            SemanticExecutionAddress::Closure { root: SemanticLexicalRoot::Callable(template), .. } => &template.function.module,
+            SemanticExecutionAddress::ModuleInitialization(module) |
+            SemanticExecutionAddress::Closure { root: SemanticLexicalRoot::ModuleInitialization(module), .. } => module,
+            SemanticExecutionAddress::External(symbol) => &symbol.module,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -99,6 +129,7 @@ pub enum SemanticFact {
     Operation { operation: SemanticOperation, ty: SemanticType, constant: Option<SemanticConstant> },
     Invocation(SemanticInvocation),
     SelectedIntegerMode(SemanticInstanceId),
+    EffectiveIntegerPolicySource(wosy_syntax::SourceIdentity),
     Projection(SemanticProjection),
     Storage(SemanticStorageFact),
     Operands(Vec<SemanticOperand>),
@@ -166,6 +197,7 @@ pub struct SemanticReceipt {
 pub struct SemanticQuerySession<'a> {
     prepared: &'a PreparedScalarProject,
     receipts: SemanticReads,
+    check_only: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -175,14 +207,46 @@ pub struct SemanticReads {
 
 impl<'a> SemanticQuerySession<'a> {
     pub(in crate::scalar) fn new(prepared: &'a PreparedScalarProject) -> Self {
-        Self { prepared, receipts: SemanticReads::default() }
+        Self { prepared, receipts: SemanticReads::default(), check_only: false }
+    }
+
+    pub(in crate::scalar) fn begin_check(&mut self) -> bool {
+        !std::mem::replace(&mut self.check_only, true)
+    }
+
+    pub(in crate::scalar) fn is_check_only(&self) -> bool { self.check_only }
+
+    pub(in crate::scalar) fn drain(&mut self) -> SemanticReads { std::mem::take(&mut self.receipts) }
+
+    fn query_in_scope(&self, query: &SemanticQuery) -> SemanticLookup<SemanticFact> {
+        let check = self.check_only.then(|| self.prepared.check_integer_policies()).flatten();
+        let extension = check.and_then(|policies| query.exact_module().and_then(|module| policies.lookup(module)));
+        let prepared = extension.as_deref().unwrap_or(self.prepared);
+        if matches!(query, SemanticQuery::SelectedIntegerMode { .. } | SemanticQuery::SelectedCompoundIntegerMode { .. }) {
+            if let Some(policies) = check {
+                return integer_policy_request(prepared, query).bind(|mode| {
+                    self.prepared.integer_mode_binding(&mode).map(|binding| binding.instance.clone())
+                        .or_else(|| policies.resolve(&mode))
+                        .map_or(SemanticLookup::Unavailable, |instance|
+                            SemanticLookup::Found(SemanticFact::SelectedIntegerMode(instance)))
+                });
+            }
+        }
+        compare_query(prepared, query)
     }
 
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
         if let Some(previous) = self.receipts.rows.get(&query) {
             return previous.clone();
         }
-        let fact = compare_query(self.prepared, &query);
+        let fact = self.query_in_scope(&query);
+        if self.check_only && matches!(query, SemanticQuery::SelectedIntegerMode { .. } | SemanticQuery::SelectedCompoundIntegerMode { .. }) {
+            if let SemanticLookup::Found(SemanticFact::SelectedIntegerMode(instance)) = &fact {
+                if self.prepared.check_integer_policies().is_some_and(|scope| scope.lookup(&instance.template.function.module).is_some()) {
+                    self.read(SemanticQuery::EffectiveIntegerPolicySource);
+                }
+            }
+        }
         self.receipts.rows.insert(query, fact.clone());
         if let SemanticLookup::Found(SemanticFact::Invocation(row)) = &fact {
             if let Some(owner) = invocation_candidates(row) {
@@ -667,10 +731,60 @@ fn normalized_type_layout(
     })
 }
 
+/// Request resolved in the exact caller, independent of how the selected
+/// authored mode is materialized. Both Build-common and check-only lookups
+/// must use this same typed authority.
+pub(in crate::scalar) fn integer_policy_request(
+    prepared: &PreparedScalarProject, query: &SemanticQuery,
+) -> SemanticLookup<super::super::integer_mode_policy::ModeHelper> {
+    match query {
+        SemanticQuery::SelectedIntegerMode { root, ordinal, type_arguments } => execution(prepared, root)
+            .bind(|body| {
+                let (_, occurrences) = body.structure();
+                let Some(row) = occurrences.get(*ordinal) else { return SemanticLookup::Absent; };
+                let SemanticOperation::Binary(super::super::BinaryOperator::IntegerMode(kind, mode)) = row.operation
+                    else { return SemanticLookup::Absent; };
+                let Some(SemanticType::Primitive(operand)) = body.ty(*ordinal)
+                    .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
+                let Some(request) = super::super::integer_mode_policy::ModeHelper::prepared(operand, kind, mode)
+                    else { return SemanticLookup::Unavailable; };
+                SemanticLookup::Found(request)
+            }),
+        SemanticQuery::SelectedCompoundIntegerMode { root, site, lane, type_arguments } => execution(prepared, root)
+            .bind(|body| {
+                use super::SemanticAssignmentSite;
+                use super::super::{BinaryOperator, integer_mode_policy::ModeHelper};
+                let (operator, destination) = match *site {
+                    SemanticAssignmentSite::Expression { occurrence } => {
+                        let Some(assignment) = body.structure().0.expression_assignments.get(&reference::OccurrenceOrdinal(occurrence))
+                            else { return SemanticLookup::Absent; };
+                        (assignment.compound, assignment.destinations.get(*lane).copied())
+                    }
+                    SemanticAssignmentSite::Block { block, item } => match body.assignment_group(block, item) {
+                        SemanticLookup::Found(assignment) => (assignment.compound, assignment.destinations.get(*lane).copied()),
+                        SemanticLookup::Absent => return SemanticLookup::Absent,
+                        SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+                        SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+                    },
+                };
+                let (Some(BinaryOperator::IntegerMode(kind, mode)), Some(destination)) = (operator, destination)
+                    else { return SemanticLookup::Absent; };
+                let Some(SemanticType::Primitive(operand)) = body.ty(destination)
+                    .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
+                let Some(request) = ModeHelper::prepared(operand, kind, mode) else { return SemanticLookup::Unavailable; };
+                SemanticLookup::Found(request)
+            }),
+        _ => SemanticLookup::Absent,
+    }
+}
+
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
     match query {
+        SemanticQuery::EffectiveIntegerPolicySource => prepared.check_integer_policies()
+            .map_or(SemanticLookup::Absent, |scope|
+                SemanticLookup::Found(SemanticFact::EffectiveIntegerPolicySource(scope.source().clone()))),
         SemanticQuery::PackageCallables { project, package } => {
             let modules = prepared.project().modules.iter().filter(|module|
                 module.source.project == *project && module.source.package == *package);
@@ -724,44 +838,10 @@ fn compare_query(
                 let constant = structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
                 SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
             }),
-        SemanticQuery::SelectedIntegerMode { root, ordinal, type_arguments } => execution(prepared, root)
-            .bind(|body| {
-                let (_, occurrences) = body.structure();
-                let Some(row) = occurrences.get(*ordinal) else { return SemanticLookup::Absent; };
-                let SemanticOperation::Binary(super::super::BinaryOperator::IntegerMode(kind, mode)) = row.operation
-                    else { return SemanticLookup::Absent; };
-                let Some(SemanticType::Primitive(operand)) = body.ty(*ordinal)
-                    .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
-                let Some(request) = super::super::integer_mode_policy::ModeHelper::prepared(operand, kind, mode)
-                    else { return SemanticLookup::Unavailable; };
+        SemanticQuery::SelectedIntegerMode { .. } | SemanticQuery::SelectedCompoundIntegerMode { .. } =>
+            integer_policy_request(prepared, query).bind(|request|
                 prepared.integer_mode_binding(&request).map_or(SemanticLookup::Unavailable, |binding|
-                    SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))
-            }),
-        SemanticQuery::SelectedCompoundIntegerMode { root, site, lane, type_arguments } => execution(prepared, root)
-            .bind(|body| {
-                use super::SemanticAssignmentSite;
-                use super::super::{BinaryOperator, integer_mode_policy::ModeHelper};
-                let (operator, destination) = match *site {
-                    SemanticAssignmentSite::Expression { occurrence } => {
-                        let Some(assignment) = body.structure().0.expression_assignments.get(&reference::OccurrenceOrdinal(occurrence))
-                            else { return SemanticLookup::Absent; };
-                        (assignment.compound, assignment.destinations.get(*lane).copied())
-                    }
-                    SemanticAssignmentSite::Block { block, item } => match body.assignment_group(block, item) {
-                        SemanticLookup::Found(assignment) => (assignment.compound, assignment.destinations.get(*lane).copied()),
-                        SemanticLookup::Absent => return SemanticLookup::Absent,
-                        SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
-                        SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
-                    },
-                };
-                let (Some(BinaryOperator::IntegerMode(kind, mode)), Some(destination)) = (operator, destination)
-                    else { return SemanticLookup::Absent; };
-                let Some(SemanticType::Primitive(operand)) = body.ty(destination)
-                    .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
-                let Some(request) = ModeHelper::prepared(operand, kind, mode) else { return SemanticLookup::Unavailable; };
-                prepared.integer_mode_binding(&request).map_or(SemanticLookup::Unavailable, |binding|
-                    SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))
-            }),
+                    SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))),
         SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
         SemanticQuery::OccurrenceLocation { root, ordinal } => execution(prepared, root)
