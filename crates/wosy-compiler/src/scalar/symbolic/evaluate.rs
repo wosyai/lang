@@ -4309,8 +4309,10 @@ impl PreparedExecution<'_> {
         let (root, occurrence, activation) = scope;
         let Some(call) = execution.root_call.as_ref() else { return false; };
         if call.activation.target.root() != *root || activation.as_ref() != Some(call.activation.id())
-            || !execution.calls.is_empty() || !execution.deferred_cycles.is_empty()
+            || !execution.deferred_cycles.is_empty()
             || execution.pending.iter().any(|pending| pending.root != *root)
+            || execution.calls.iter().enumerate().any(|(observation, child)|
+                !execution.completed_call(observation, child.activation.id()).is_some_and(|completion| !completion.open))
         { return false; }
         let SemanticLookup::Found(graph) = self.graph(root) else { return false; };
         let mut work = execution.pending.iter().map(|pending| pending.point).collect::<Vec<_>>();

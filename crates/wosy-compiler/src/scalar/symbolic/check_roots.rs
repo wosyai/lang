@@ -4,7 +4,7 @@
 use super::{AuthoredCheckOutput, AuthoredOutputError, ContractFailure, EvaluationIds,
     ClosedReturn, ExecutionPartition, PreparedExecution, RegionInputs};
 use super::super::{
-    CoreOperationId, SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
+    SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
     SemanticNode, SemanticOperation, SemanticStorageFact, SemanticSymbolKind,
     SemanticLookup, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType,
 };

@@ -3287,8 +3287,10 @@ fn an_exact_integer_float_image_keeps_the_full_integer_domain_and_real_zero_bits
 fn only_pending_corridors_that_can_reach_the_same_narrow_gate_delay_its_failure() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "narrow-and-pending.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
+        unit() ran_before_branch = fn {};
         generic T;
         bool(T, bool) disjoint = fn(ignored, chose_gate) {
+            ran_before_branch();
             if (chose_gate) {
                 core.narrow(false, {.stdout = ""; .stderr = "empty reachable gate"; .code = 1; .files = [];});
                 true
@@ -3316,6 +3318,7 @@ fn only_pending_corridors_that_can_reach_the_same_narrow_gate_delay_its_failure(
     let SemanticLookup::Found(disjoint) = evaluator.partition_symbolic_callable(&extract("disjoint".into()))
         else { panic!("root with the disjoint corridor"); };
     assert!(!disjoint.pending.is_empty());
+    assert!(matches!(&disjoint.call_completions[..], [closed] if !closed.open));
     assert!(matches!(&disjoint.contract_failures[..], [failure] if failure.kind == wosy_compiler::symbolic::Contract::Narrow));
     let SemanticLookup::Found(alternative) = evaluator.partition_symbolic_callable(&extract("alternative".into()))
         else { panic!("root with the still-open input to the same gate"); };
