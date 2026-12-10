@@ -21,8 +21,8 @@ pub enum SemanticFlowPoint {
     AnalysisGate { occurrence: usize, condition: usize },
     AnalysisReport { occurrence: usize, output: usize },
     Terminal,
-    /// Qualified contextual generated storage is acquired after the
-    /// evaluated factory and extent, before the first element invocation.
+    /// Qualified contextual array storage is acquired before literal
+    /// elements, or after the evaluated factory and extent for a generator.
     MaterializeQualifiedArray { value: usize },
 }
 
@@ -189,6 +189,23 @@ pub(super) fn graph(
                     previous = Point::Leave(argument.child);
                 }
                 push(previous, eval, Guard::Next);
+            }
+            SemanticOperation::ConstructArray if qualified_array_fields(structure).contains_key(&ordinal) => {
+                let acquire = Point::MaterializeQualifiedArray { value: ordinal };
+                push(begin, acquire, Guard::Next);
+                push(acquire, Point::Terminal, Guard::Materialized { success: false });
+                let mut ordered = children().filter_map(|row| match row.role {
+                    Role::AggregateElement(slot) => Some((slot, row.child)), _ => None,
+                }).collect::<Vec<_>>();
+                ordered.sort_unstable_by_key(|(slot, _)| *slot);
+                let mut previous = acquire;
+                let mut guard = Guard::Materialized { success: true };
+                for (_, child) in ordered {
+                    push(previous, Point::Enter(child), guard);
+                    previous = Point::Leave(child);
+                    guard = Guard::Next;
+                }
+                push(previous, eval, guard);
             }
             SemanticOperation::GenerateArray => {
                 let factory = find(Role::GeneratedArrayFactory).expect("prepared factory");

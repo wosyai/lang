@@ -767,7 +767,7 @@ impl<'a> Execution<'a> {
         }
         if let Some(value) = super::qualified_array_allocators(structure).get(&ordinal) {
             let Some(value) = *value else { return SemanticLookup::Unavailable; };
-            if !occurrences.get(value).is_some_and(|row| row.operation == Op::GenerateArray) {
+            if !occurrences.get(value).is_some_and(|row| matches!(row.operation, Op::GenerateArray | Op::ConstructArray)) {
                 return SemanticLookup::Unavailable;
             }
             return self.qualified_array_field(prepared, value, arguments).bind(|field| match field.allocator_type {

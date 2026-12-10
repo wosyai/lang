@@ -613,7 +613,7 @@ fn no_contract_failure_is_invented_after_an_unclassified_field_acquisition() {
         };
         bool() probe = fn {
             Allocator heap = {.alloc = fn(size, alignment) { size; alignment; null }; .free_all = fn {};};
-            Packet packet = {$heap .body = [late()];};
+            Packet packet = {$heap .body = if (true) { [late()] } else { [7] };};
             packet.body[0] == 7
         };
         probe();

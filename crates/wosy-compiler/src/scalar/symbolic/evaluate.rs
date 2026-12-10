@@ -2844,7 +2844,7 @@ impl PreparedExecution<'_> {
                 if let Point::Enter(Node::Expression(value)) = point {
                     let is_qualified = self.is_qualified_array_field_value(root, value);
                     if is_qualified == Some(true) && matches!(self.operation(root, value),
-                        SemanticLookup::Found(operation) if operation.operation == Op::GenerateArray)
+                        SemanticLookup::Found(operation) if matches!(operation.operation, Op::GenerateArray | Op::ConstructArray))
                     {
                         frame.qualified_array_commits.remove(&value);
                     } else if is_qualified != Some(false) {
@@ -3175,18 +3175,48 @@ impl PreparedExecution<'_> {
                         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         let SemanticLookup::Found(field) = self.qualified_array_field(root, value, arguments) else { return None; };
                         let Node::Expression(operand) = field.allocator else { return None; };
-                        let input = self.generation_inputs(root, value, frame, &state.path)?;
-                        if input.element != field.element { return None; }
-                        let SemanticLookup::Found(layout) = self.type_layout(root, &input.element) else { return None; };
+                        let SemanticLookup::Found(operation) = self.operation(root, value) else { return None; };
+                        let value_node = Node::Expression(value);
+                        let (extent, payload, enter) = match operation.operation {
+                            Op::GenerateArray => {
+                                let input = self.generation_inputs(root, value, frame, &state.path)?;
+                                if input.element != field.element { return None; }
+                                (input.extent, RawArrayPayload::Generated, Point::Iterate { generator: value })
+                            }
+                            Op::ConstructArray => {
+                                let SemanticLookup::Found(operands) = self.operands(root, value_node) else { return None; };
+                                let mut elements = operands.iter().map(|row| match row.role {
+                                    Role::AggregateElement(slot) => Some((slot, row.child)), _ => None,
+                                }).collect::<Option<Vec<_>>>()?;
+                                elements.sort_unstable_by_key(|(slot, _)| *slot);
+                                if elements.iter().enumerate().any(|(position, (slot, _))| position != *slot) { return None; }
+                                let length = u64::try_from(elements.len()).ok()?;
+                                match operation.ty.substitute_arguments(arguments)? {
+                                    SemanticType::Array { element, length: typed_length }
+                                        if *element == field.element && typed_length == length => (),
+                                    SemanticType::RuntimeArray { element } if *element == field.element => (),
+                                    _ => return None,
+                                }
+                                let ty = SemanticType::Array { element: Box::new(field.element.clone()), length };
+                                let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
+                                let next = elements.first().map_or(Point::Execute(value_node), |(_, child)| Point::Enter(*child));
+                                (ArrayIndex::from(Term::constant(length)), RawArrayPayload::Literal { ty, layout }, next)
+                            }
+                            _ => return None,
+                        };
+                        let mut leaf = &field.element;
+                        while let SemanticType::Array { element, .. } = leaf { leaf = element; }
+                        if leaf == &SemanticType::Primitive(SemanticPrimitive::Unit) { return None; }
+                        let SemanticLookup::Found(layout) = self.type_layout(root, &field.element) else { return None; };
                         let edges = graph.successors(point);
                         if edges.len() != 2 { return None; }
                         let success = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: true })?;
                         let failure = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: false })?;
-                        if success.to != (Point::Iterate { generator: value }) || failure.to != Point::Terminal { return None; }
+                        if success.to != enter || failure.to != Point::Terminal { return None; }
                         let slot = AllocatorSlot::Field { value, literal: field.literal, position: field.position, operand };
-                        Some((slot, field, operand, input, layout, success, failure))
+                        Some((slot, field, operand, extent, payload, layout, success, failure))
                     })();
-                    let Some((slot, field, operand, input, layout, success, failure)) = selected else {
+                    let Some((slot, field, operand, extent, payload, layout, success, failure)) = selected else {
                         result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                         break 'step;
                     };
@@ -3196,13 +3226,13 @@ impl PreparedExecution<'_> {
                             Value::Null => failure,
                             Value::Place(SymbolicPlace::Raw { allocation, offset })
                                 if matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
-                                    if data.backing_range_for_value(&state.path, &offset, &input.extent.value(), &layout)
+                                    if data.backing_range_for_value(&state.path, &offset, &extent.value(), &layout)
                                         .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue)) =>
                             {
                                 frame.qualified_array_backings.insert(value, RawArrayInitialization {
-                                    view: ReboundArray { generation: ids.array_instance(), extent: input.extent,
-                                        element: input.element, layout, allocation, address: offset, release },
-                                    payload: RawArrayPayload::Generated,
+                                    view: ReboundArray { generation: ids.array_instance(), extent,
+                                        element: field.element, layout, allocation, address: offset, release },
+                                    payload,
                                 });
                                 success
                             }
@@ -3216,7 +3246,7 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                     let maximum = u64::MAX.checked_div(layout.size).unwrap_or(u64::MAX);
-                    let Some(valid) = input.extent.bounded_by(&state.path, &maximum.into()) else {
+                    let Some(valid) = extent.bounded_by(&state.path, &maximum.into()) else {
                         result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                         break 'step;
                     };
@@ -3258,7 +3288,7 @@ impl PreparedExecution<'_> {
                         let callee = self.allocator_callback(&ty, instance, AllocatorField::Allocate)?;
                         let release = self.allocator_callback(&ty, instance, AllocatorField::Free);
                         let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
-                        let bytes = input.extent.byte_extent(layout.size)?;
+                        let bytes = extent.byte_extent(layout.size)?;
                         let alignment = Value::Integer(Term::constant(layout.alignment));
                         Some((callee, release, graph, bytes, alignment))
                     })();
@@ -6444,7 +6474,17 @@ impl PreparedExecution<'_> {
                 }
             }
             Op::ConstructArray => {
-                let SemanticType::Array { length, .. } = op.ty else { return None; };
+                let length = match &op.ty {
+                    SemanticType::Array { length, .. } => *length,
+                    SemanticType::RuntimeArray { element } => {
+                        let Node::Expression(value) = node else { return None; };
+                        let RawArrayPayload::Literal { ty: SemanticType::Array { element: expected, length }, .. } =
+                            &state.qualified_array_backings.get(&value)?.payload else { return None; };
+                        if element != expected { return None; }
+                        *length
+                    }
+                    _ => return None,
+                };
                 let mut elements = operands.iter().filter_map(|operand| match operand.role {
                     Role::AggregateElement(position) => Some((position, operand.child)), _ => None,
                 }).collect::<Vec<_>>();
