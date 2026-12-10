@@ -11,7 +11,7 @@ use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
     ScalarAssignment, ScalarBinding, ScalarBindingOutput, ScalarBindingOutputOrigin, ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability, ScalarOverloadSelection,
     is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
-    ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarFieldReference, ScalarPlace, ScalarStructFieldId, scalar_place_target_span, span_of,
+    ScalarGenericParameter, ScalarInferenceBuilder, ScalarItem, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarFieldReference, ScalarPlace, ScalarStructFieldId, scalar_place_target_span, span_of,
 };
 use super::super::inference::PreparationOccurrenceTyping;
 use super::super::typecheck::{match_enum_access, match_payload_type};
@@ -44,7 +44,14 @@ impl Scope {
     }
 }
 
-type ProofNamespace = HashMap<(SourceIdentity, String), (usize, usize, Vec<Vec<ScalarType>>)>;
+struct LogicalProofAbi {
+    declaration: usize,
+    arity: usize,
+    prepared: Vec<Vec<ScalarType>>,
+    generic: Vec<(Vec<ScalarGenericParameter>, Vec<ScalarType>)>,
+}
+
+type ProofNamespace = HashMap<(SourceIdentity, String), LogicalProofAbi>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedProofUse {
@@ -532,7 +539,7 @@ pub(super) fn check(
 ) -> (Vec<Diagnostic>, ProofRegionSeeds) {
     if proofs.is_empty() { return (Vec::new(), Vec::new()); }
     let modules = modules(project);
-    let proof_signatures = namespace(proofs, |ordinal, signature| {
+    let proof_signatures = namespace(project, proofs, |ordinal, signature| {
         signature.extend(bindings[ordinal].iter().map(|plan| plan.inputs.clone()));
     });
     let mut diagnostics = Vec::new();
@@ -556,7 +563,7 @@ pub(super) fn check_instance(
 ) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
     let project = prepared.project();
     let proofs = prepared.proof_declarations();
-    let proof_signatures = namespace(proofs, |index, signature| {
+    let proof_signatures = namespace(project, proofs, |index, signature| {
         signature.extend(prepared.proof_plans(index).iter().map(|plan| plan.inputs.clone()));
         if ordinal == index { signature.push(binding.inputs.clone()); }
     });
@@ -577,12 +584,32 @@ fn modules(project: &ScalarProject) -> Vec<ScalarModuleTyping<'_>> {
 }
 
 fn namespace(
-    proofs: &[ProofDeclaration], mut collect: impl FnMut(usize, &mut Vec<Vec<ScalarType>>),
+    project: &ScalarProject, proofs: &[ProofDeclaration], mut collect: impl FnMut(usize, &mut Vec<Vec<ScalarType>>),
 ) -> ProofNamespace {
+    let owners: HashMap<_, _> = project.modules.iter().map(|module| (&module.source, module)).collect();
     proofs.iter().enumerate().map(|(ordinal, proof)| {
-        let mut signatures = Vec::new();
-        collect(ordinal, &mut signatures);
-        ((proof.source.clone(), proof.name.clone()), (ordinal, proof.inputs.len(), signatures))
+        let mut prepared = Vec::new();
+        collect(ordinal, &mut prepared);
+        let family = owners.get(&proof.source).and_then(|owner| super::signature(project, owner, &proof.target))
+            .filter(|(_, external, _)| external.is_none())
+            .and_then(|(source, _, _)| owners.get(source))
+            .and_then(|owner| owner.items.iter().find_map(|item| match item {
+                ScalarItem::Function(function) if function.name == proof.target.member => Some(function),
+                _ => None,
+            }));
+        let mut generic = Vec::new();
+        if let Some(family) = family {
+            let arms = if family.overload_arms.is_empty() { std::slice::from_ref(family) } else { &family.overload_arms };
+            for arm in arms {
+                if arm.generic_parameters.is_empty() { continue; }
+                if let ScalarType::Callable { parameters, outputs } = &arm.signature {
+                    if parameters.len() == proof.inputs.len() && super::proof_output_types(outputs).len() == proof.outputs.len() {
+                        generic.push((arm.generic_parameters.clone(), parameters.clone()));
+                    }
+                }
+            }
+        }
+        ((proof.source.clone(), proof.name.clone()), LogicalProofAbi { declaration: ordinal, arity: proof.inputs.len(), prepared, generic })
     }).collect()
 }
 
@@ -900,29 +927,32 @@ impl Checker<'_> {
             self.reject(invocation.span(), "cannot resolve proof name in core.use");
             return None;
         };
-        let Some((declaration_ordinal, arity, variants)) = self.proof_signatures.get(&(source.clone(), proof_name.clone())) else {
+        let Some(abi) = self.proof_signatures.get(&(source.clone(), proof_name.clone())) else {
             self.reject(invocation.span(), "core.use needs a declared proof");
             return None;
         };
         let args: Vec<_> = call.children().filter(|node| node.kind() == SyntaxKind::Expression).collect();
         let generic = call.children().any(|node| node.kind() == SyntaxKind::GenericTypeArguments);
-        if args.len() != *arity || generic {
+        if args.len() != abi.arity || generic {
             self.reject(invocation.span(), "core.use arguments must match the proof's input positions");
             return None;
         }
-        let declaration_ordinal = *declaration_ordinal;
+        let declaration_ordinal = abi.declaration;
         // An authored citation has no expected callee result. Agreeing
         // parameter positions can guide ordinary typing; remaining positions
         // are inferred without borrowing a type from whichever arm came first.
         let exact = |left: &ScalarType, right: &ScalarType|
             super::super::scalar_type_equal_with_array_widening(left, right, false);
-        let expected: Vec<_> = (0..*arity).map(|position| {
-            let first = variants.first()?.get(position)?;
-            variants.iter().all(|signature| signature.get(position).is_some_and(|ty| exact(ty, first)))
+        let expected: Vec<_> = (0..abi.arity).map(|position| {
+            // A realized ABI is contextual only when it describes every
+            // member of a closed family, not merely every one used so far.
+            if !abi.generic.is_empty() { return None; }
+            let first = abi.prepared.first()?.get(position)?;
+            abi.prepared.iter().all(|signature| signature.get(position).is_some_and(|ty| exact(ty, first)))
                 .then(|| first.clone())
         }).collect();
-        let mut arguments = Vec::with_capacity(*arity);
-        let mut argument_types = Vec::with_capacity(*arity);
+        let mut arguments = Vec::with_capacity(abi.arity);
+        let mut argument_types = Vec::with_capacity(abi.arity);
         let diagnostics_before = self.diagnostics.len();
         for (arg, expected) in args.iter().zip(&expected) {
             argument_types.push(self.expression_cursor(arg, invocation.span().start, scope, entry, expected.as_ref()));
@@ -931,8 +961,15 @@ impl Checker<'_> {
         // One whole ABI must match, not independent positions from different
         // signatures. Preserve the declaration's family when no instance is
         // known; the runtime must still obtain an exact verified activation.
-        if self.diagnostics.len() == diagnostics_before && !variants.is_empty()
-            && !variants.iter().any(|inputs| inputs.iter().zip(&argument_types).all(|(input, actual)| exact(input, actual)))
+        let succeeds = abi.prepared.iter().any(|inputs|
+            inputs.iter().zip(&argument_types).all(|(input, actual)| exact(input, actual)))
+            || abi.generic.iter().any(|(binders, inputs)| {
+                let mut substitutions = BTreeMap::new();
+                inputs.iter().zip(&argument_types).all(|(pattern, actual)|
+                    super::super::infer_overload_substitutions(pattern, actual, binders, &mut substitutions))
+            });
+        if self.diagnostics.len() == diagnostics_before && !succeeds
+            && (!abi.prepared.is_empty() || !abi.generic.is_empty())
         {
             self.reject(invocation.span(), "core.use arguments do not match any prepared proof signature");
             return None;

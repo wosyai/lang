@@ -159,12 +159,12 @@ pub(in crate::scalar) fn logical_candidates(
         // An output-only binder can affect which candidate was intended.
         // Do not pick a different arm just because this one needs evidence.
         let Some(arguments) = arm.generic_parameters.iter().map(|parameter|
-            symbols.resolved_type(project, bindings.get(&parameter.name)?))
+            symbols.resolve_bound_type(project, bindings.get(&parameter.name)?, &[]))
             .collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
         let Some(template) = symbols.template_id(project, &id, arm) else { return SemanticLookup::Unavailable; };
         let Some(instance) = template.instance(arguments) else { return SemanticLookup::Unavailable; };
-        let Some(SemanticType::Callable { parameters, .. }) =
-            instance.template.signature.substitute_arguments(&instance.type_arguments)
+        let substituted = substitute_type(&arm.signature, &bindings);
+        let Some(SemanticType::Callable { parameters, .. }) = symbols.resolve_bound_type(project, &substituted, &[])
             else { return SemanticLookup::Unavailable; };
         if parameters.as_slice() == actual { candidates.push(instance); }
     }
