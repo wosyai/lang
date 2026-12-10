@@ -7,7 +7,7 @@ use super::ownership_closures::CellPlacement;
 use super::ownership_environment::{refine_cell_placement, EnvironmentBoundary, EnvironmentPlacementProof};
 use super::ownership_flow::LocalOriginFacts;
 use super::ownership_prepare::AllocatorSelection;
-use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
+use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticType};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
