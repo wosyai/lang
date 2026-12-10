@@ -972,7 +972,7 @@ fn refine_conflicts(
             // A producer occurrence in a loop may denote a previous
             // iteration's frozen index. A fact at the current access
             // cannot substitute for that older value.
-            let reissued = solver.can_reissue(site.creation);
+            let reissued = solver.can_reissue(site.creation) || solver.can_reissue(probe.point);
             ownership_prepare::relate_direct_places(probe.place, &site.place, |left, right|
                 if reissued { IndexRelation::Unknown } else { compare_indexes(IndexComparison {
                     at: probe.point, left: (probe.point, left), right: (site.creation, right),
@@ -1107,10 +1107,19 @@ fn captured_call_values(
     captures
 }
 
+/// This is the author's requested transition, not proof it has checked
+/// authority or that the raw backend effect meets the allocator contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BackingChange {
+    End,
+    Replace { backing: SemanticNode, length: SemanticNode },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ResourceContinuation {
     pub(super) operation: usize,
     pub(super) edge: usize,
+    pub(super) change: BackingChange,
     /// Possible affected binding identities; a region selector's storage
     /// still needs version/lifetime proof before it identifies an instance.
     pub(super) bindings: BTreeSet<usize>,
@@ -1118,6 +1127,10 @@ pub(super) struct ResourceContinuation {
     /// Loans actually live past this transition. The operand's final use
     /// at the resource operation itself does not create a continuation.
     pub(super) live_after: BTreeSet<Loan>,
+    /// Loans associated with this logical owner or a subplace thereof;
+    /// the concrete version and effect still require proof.
+    pub(super) candidates_for_changed_owner: BTreeSet<Loan>,
+    pub(super) unknown_live_origins: BTreeSet<Loan>,
 }
 
 fn resource_continuations(
@@ -1133,8 +1146,15 @@ fn resource_continuations(
         endpoints.entry(edge.from).or_default().push((index, edge.to));
     }
     let mut result = Vec::new();
+    let roots = binding_root_index(facts);
+    let mut resolved = BTreeMap::new();
     for (operation, (event, trace)) in resources.iter().enumerate() {
         let mut bindings = BTreeSet::new();
+        let change = match event.intent {
+            ResourceIntent::AllocateRaw { .. } => continue,
+            ResourceIntent::Rebind { backing, length, .. } => BackingChange::Replace { backing, length },
+            _ => BackingChange::End,
+        };
         match event.intent {
             ResourceIntent::AllocateRaw { .. } => continue,
             ResourceIntent::ReleaseAll { .. } => {
@@ -1162,8 +1182,21 @@ fn resource_continuations(
         for &(edge, successor) in endpoints.get(&event.point).into_iter().flatten() {
             let reachable = solver.candidates_at(successor).collect::<Vec<_>>();
             let live_after = reachable.into_iter().filter_map(|(loan, origin)|
-                solver.reaches_via(edge, origin, loan).then_some(loan)).collect();
-            result.push(ResourceContinuation { operation, edge, bindings: bindings.clone(), projected: projected.clone(), live_after });
+                solver.reaches_via(edge, origin, loan).then_some(loan)).collect::<BTreeSet<_>>();
+            let mut candidates_for_changed_owner = BTreeSet::new();
+            let mut unknown_live_origins = BTreeSet::new();
+            for &loan in &live_after {
+                let known = resolved.entry(loan).or_insert_with(|| resolved_loan_place(facts, solver, loan));
+                match known.as_ref().map(|place| &place.root) {
+                    Some(PlaceRoot::Storage(storage)) if roots.get(storage).copied().flatten()
+                        .is_some_and(|binding| bindings.contains(&binding))
+                        => { candidates_for_changed_owner.insert(loan); }
+                    Some(PlaceRoot::Storage(storage)) if roots.get(storage).copied().flatten().is_some() => (),
+                    _ => { unknown_live_origins.insert(loan); }
+                }
+            }
+            result.push(ResourceContinuation { operation, edge, change, bindings: bindings.clone(),
+                projected: projected.clone(), live_after, candidates_for_changed_owner, unknown_live_origins });
         }
     }
     result
