@@ -3109,7 +3109,8 @@ fn parametric_caller_and_callee_observe_the_same_layout_without_guessing_its_siz
         bool(T) inspected = fn(value) {
             u64 observed = measure<T>(value);
             u64 same = core.add_wrapping<u64>(observed, 0);
-            core.align_of<T>() > 0 && core.size_of<T>() == same
+            core.align_of<T>() > 0 && core.align_of<T[5]>() == core.align_of<T>()
+                && core.size_of<T[1]>() == same && core.size_of<T>() == same
                 && core.sub_wrapping<u64>(observed, same) == 0
         };
     %%end"#.into(), &[]);

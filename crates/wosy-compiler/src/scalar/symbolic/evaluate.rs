@@ -3219,19 +3219,21 @@ impl PreparedExecution<'_> {
                                 }
                                 if matches!(operation, CoreOperationId::SizeOf | CoreOperationId::AlignOf) {
                                     let observed = match type_arguments.as_slice() {
-                                        [requested] if args.is_empty() => match self.type_layout(root, requested) {
-                                            SemanticLookup::Found(layout) => Some(Value::Integer(Term::constant(match operation {
-                                                CoreOperationId::SizeOf => layout.size, _ => layout.alignment,
-                                            }))),
-                                            SemanticLookup::Unavailable => (|| {
-                                                let SemanticType::TypeParameter(parameter) = requested else { return None; };
-                                                let scope = state.layout_scope.as_ref()?.clone();
-                                                let SemanticLookup::Found(target) = self.target_layout(root) else { return None; };
-                                                Some(Value::DependentLayout(DependentLayout {
-                                                    scope, target, parameter: *parameter, operation,
-                                                }))
-                                            })(),
-                                            _ => None,
+                                        [requested] if args.is_empty() => {
+                                            match self.type_layout(root, requested) {
+                                                SemanticLookup::Found(layout) => Some(Value::Integer(Term::constant(match operation {
+                                                    CoreOperationId::SizeOf => layout.size, _ => layout.alignment,
+                                                }))),
+                                                SemanticLookup::Unavailable => (|| {
+                                                    let SemanticType::TypeParameter(parameter) = requested.layout_measure_operand(operation) else { return None; };
+                                                    let scope = state.layout_scope.as_ref()?.clone();
+                                                    let SemanticLookup::Found(target) = self.target_layout(root) else { return None; };
+                                                    Some(Value::DependentLayout(DependentLayout {
+                                                        scope, target, parameter: *parameter, operation,
+                                                    }))
+                                                })(),
+                                                _ => None,
+                                            }
                                         },
                                         _ => None,
                                     };

@@ -85,6 +85,23 @@ impl SemanticType {
         }
     }
 
+    /// A fixed array has its element's alignment, and exactly one
+    /// element also has its size. These identities are independent of
+    /// the element layout; they do not normalize other size requests.
+    pub(in crate::scalar) fn layout_measure_operand(&self, measure: CoreOperationId) -> &Self {
+        let mut ty = self;
+        while let Self::Array { element, length } = ty {
+            if matches!(measure, CoreOperationId::AlignOf)
+                || (matches!(measure, CoreOperationId::SizeOf) && *length == 1)
+            {
+                ty = element;
+            } else {
+                break;
+            }
+        }
+        ty
+    }
+
     /// Substitute the scoped binders recorded by Prepare; no inference or
     /// name lookup takes place when a prepared template is instantiated.
     pub fn substitute_arguments(&self, arguments: &[Self]) -> Option<Self> {
