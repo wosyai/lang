@@ -3289,7 +3289,7 @@ fn only_pending_corridors_that_can_reach_the_same_narrow_gate_delay_its_failure(
     let parsed = parse_source(source.clone(), r#"%%start
         unit() ran_before_branch = fn {};
         generic T;
-        bool(T, bool) disjoint = fn(ignored, chose_gate) {
+        bool(T, bool) disjoint = fn(_, chose_gate) {
             ran_before_branch();
             if (chose_gate) {
                 core.narrow(false, {.stdout = ""; .stderr = "empty reachable gate"; .code = 1; .files = [];});
@@ -3297,7 +3297,7 @@ fn only_pending_corridors_that_can_reach_the_same_narrow_gate_delay_its_failure(
             } else { core.size_of<T>() == 1 }
         };
         generic T;
-        bool(T, bool) alternative = fn(ignored, already_false) {
+        bool(T, bool) alternative = fn(_, already_false) {
             core.narrow(if (already_false) { false } else { core.size_of<T>() == 1 },
                 {.stdout = ""; .stderr = "arrival still open"; .code = 1; .files = [];});
             true
