@@ -42,9 +42,8 @@ pub(in crate::scalar) fn standard_discarded_previous(
     {
         return Err(PendingRoute::UnresolvedTransport);
     }
-    let family = region_loan_family(facts.sites.iter()
-        .filter(|borrow| matches_storage(&borrow.place.root)).map(|site| site.loan),
-        &observed.reborrow_grants);
+    let family = input.loan_family(facts.sites.iter()
+        .filter(|borrow| matches_storage(&borrow.place.root)).map(|site| site.loan));
     if observed.returns.values().flatten().any(|loan| family.contains(loan))
         || observed.call_ports.projected_outputs.iter().flat_map(|(_, loans)| loans).any(|loan| family.contains(loan))
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).any(|loan| family.contains(loan))

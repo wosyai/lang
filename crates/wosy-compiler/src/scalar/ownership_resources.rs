@@ -5,7 +5,7 @@
 pub(super) mod previous;
 
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, OriginKey, TransferTarget};
-use super::ownership_origins::{Graph, Origins, Point};
+use super::ownership_origins::{Graph, Loan, Origins, Point};
 use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent, ValueSource};
 use super::ownership_subplaces::{place_path, FieldDestination, Path};
 use super::{ScalarReferenceMutability, SemanticExecutionAddress, SemanticFlowPoint, SemanticLocalSlot, SemanticNode, SemanticStorageFact, SemanticType};
@@ -983,20 +983,34 @@ pub(super) fn region_loan_family(
     issued: impl IntoIterator<Item = super::ownership_origins::Loan>,
     parents: &BTreeMap<super::ownership_origins::Loan, Vec<super::ownership_origins::Loan>>,
 ) -> BTreeSet<super::ownership_origins::Loan> {
-    let mut family = issued.into_iter().collect::<BTreeSet<_>>();
-    let mut pending = VecDeque::from_iter(family.iter().copied());
-    let mut children = BTreeMap::<_, Vec<_>>::new();
-    for (&child, grants) in parents {
-        for &parent in grants {
-            children.entry(parent).or_default().push(child);
+    ReborrowIndex::new(parents).family(issued)
+}
+
+struct ReborrowIndex {
+    children: BTreeMap<Loan, Vec<Loan>>,
+}
+
+impl ReborrowIndex {
+    fn new(parents: &BTreeMap<Loan, Vec<Loan>>) -> Self {
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        for (&child, grants) in parents {
+            for &parent in grants {
+                children.entry(parent).or_default().push(child);
+            }
         }
+        Self { children }
     }
-    while let Some(parent) = pending.pop_front() {
-        for &child in children.get(&parent).into_iter().flatten() {
-            if family.insert(child) { pending.push_back(child); }
+
+    fn family(&self, issued: impl IntoIterator<Item = Loan>) -> BTreeSet<Loan> {
+        let mut family = issued.into_iter().collect::<BTreeSet<_>>();
+        let mut pending = VecDeque::from_iter(family.iter().copied());
+        while let Some(parent) = pending.pop_front() {
+            for &child in self.children.get(&parent).into_iter().flatten() {
+                if family.insert(child) { pending.push_back(child); }
+            }
         }
+        family
     }
-    family
 }
 
 pub(super) fn local_region_lifetime(
@@ -1246,6 +1260,7 @@ pub(super) struct ReleaseInputs<'a> {
     formals: Vec<SemanticStorageFact>,
     by_source: HashMap<&'a SemanticStorageFact, Vec<usize>>,
     uncertain_moves: BTreeSet<usize>,
+    reborrows: std::cell::OnceCell<ReborrowIndex>,
     solver: Origins<'a>,
 }
 
@@ -1273,7 +1288,11 @@ impl<'a> ReleaseInputs<'a> {
             _ => Vec::new(),
         };
         Self { facts, observed, topology: Topology::prepared(&facts.graph), bindings, by_source, formals,
-            uncertain_moves: observed.moved_uses.iter().map(|row| row.moved).collect(), solver }
+            uncertain_moves: observed.moved_uses.iter().map(|row| row.moved).collect(),
+            reborrows: std::cell::OnceCell::new(), solver }
+    }
+    fn loan_family(&self, issued: impl IntoIterator<Item = Loan>) -> BTreeSet<Loan> {
+        self.reborrows.get_or_init(|| ReborrowIndex::new(&self.observed.reborrow_grants)).family(issued)
     }
 }
 
@@ -1332,8 +1351,8 @@ pub(super) fn local_qualified_field_release(
         }
         _ => false,
     };
-    let dependent = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0)
-        .is_some_and(|borrow| overlaps(&borrow.place));
+    let family = input.loan_family(facts.sites.iter().filter(|borrow| overlaps(&borrow.place)).map(|borrow| borrow.loan));
+    let dependent = |loan| family.contains(&loan);
     // Only a statically matched whole projection may release the saved
     // field receipt. An overlapping parent or unknown index does not
     // identify the backing the assignment actually replaced.
@@ -1576,7 +1595,7 @@ pub(super) fn local_discarded_reference_release(
     let loan = facts.call_loans.iter().find(|row|
         row.invocation == invocation && row.output == output && row.projection.is_none())
         .ok_or(PendingRoute::UnresolvedTransport)?.loan;
-    let family = region_loan_family([loan], &input.observed.reborrow_grants);
+    let family = input.loan_family([loan]);
     if input.observed.resources.iter().any(|(event, _)| input.solver.is_reachable(event.point)
         && !matches!(event.intent, ResourceIntent::AllocateRaw { .. }))
     {
