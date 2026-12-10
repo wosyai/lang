@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub(super) enum OriginKey {
     Slot(SemanticStorageFact),
     Value { occurrence: usize, output: usize },
+    Subplace(super::ownership_subplaces::Path),
 }
 
 #[derive(Debug)]
@@ -562,6 +563,13 @@ pub(super) fn lower_local_origins(
         }
     }
 
+    let transports = transfer_uses(session, root, &access, &points)?;
+    let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &ordered_points, &points)?;
+    for (point, destination, source) in subplaces.transfers {
+        let value = lower.origin(source);
+        lower.assignment(point, destination, vec![value])?;
+    }
+    lower.unresolved.extend(subplaces.missing);
     let mut incoming_loans = BTreeMap::new();
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
@@ -570,6 +578,12 @@ pub(super) fn lower_local_origins(
             continue;
         }
         let destination = OriginKey::Value { occurrence: ordinal, output: 0 };
+        if let Some(source) = subplaces.reads.get(&ordinal) {
+            let source = lower.origin(source.clone());
+            lower.uses.insert((point, source));
+            lower.assignment(point, destination, vec![source])?;
+            continue;
+        }
         match tag {
             SemanticOperation::CheckedAddress(_) | SemanticOperation::InvokeName | SemanticOperation::InvokePlace => (),
             SemanticOperation::SelectValue | SemanticOperation::Block | SemanticOperation::Match =>
@@ -682,7 +696,6 @@ pub(super) fn lower_local_origins(
         Ok(ClosureConnection { at, construction: closure.clone() })
     }).collect::<Result<_, LoweringError>>()?;
     let bindings = lower_binding_sites(&access, &points)?;
-    let transfers = transfer_uses(session, root, &access, &points)?;
     let completion = points.get(&access.flow.completion).copied().ok_or(LoweringError::InvalidPoint)?;
     let region_selectors = access.region_releases.iter().enumerate()
         .map(|(index, (point, _))| (*point, index)).collect::<HashMap<_, _>>();
@@ -746,7 +759,7 @@ pub(super) fn lower_local_origins(
         root: root.clone(), graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         checked_returns, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, bindings, value_sources: access.value_sources, transfers, closures,
+        completion, bindings, value_sources: access.value_sources, transfers: transports, closures,
     })
 }
 
@@ -1380,6 +1393,27 @@ u8() inspect = fn {
         let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
         assert_eq!(observed.moved_storage, moves);
         assert!(observed.moved_uses.is_empty());
+    }
+
+    #[test]
+    fn a_reference_in_a_record_flows_through_its_selected_field_only() {
+        let (facts, point, origin) = borrow_probe(r#"
+struct Pair {
+    *u8 left;
+    *u8 right;
+}
+u8() inspect = fn {
+    u8 first = 4;
+    u8 second = 5;
+    Pair pair = {.left = &first, .right = &second};
+    *u8 selected = pair.left;
+    *selected
+};
+"#);
+        let [left, right] = facts.sites.as_slice() else { panic!("expected two independent loans"); };
+        let mut solver = Origins::new(&facts.graph);
+        assert_eq!(solver.resolve_live(Candidate { point, origin, loan: left.loan }), OriginVerdict::ReachesPoint);
+        assert_ne!(solver.resolve_live(Candidate { point, origin, loan: right.loan }), OriginVerdict::ReachesPoint);
     }
 
     #[test]

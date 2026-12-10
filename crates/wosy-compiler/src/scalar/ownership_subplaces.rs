@@ -1,0 +1,189 @@
+//! Projected reference transport. Expand only paths demanded by an actual
+//! use, not every array element or every field of each aggregate version.
+
+use super::ownership_flow::{LoweringError, OriginKey, TransferTarget, TransferUse};
+use super::ownership_origins::Point;
+use super::ownership_prepare::{self, PlaceRoot, PlaceStep, PreparedAccesses, PreparedPlace, ValueSource};
+use super::{SemanticConstant, SemanticExecutionAddress, SemanticFact, SemanticFlowPoint, SemanticLookup,
+    SemanticNode, SemanticNominalId, SemanticOperandRole, SemanticOperation, SemanticProjection,
+    SemanticQuery, SemanticQuerySession, SemanticStorageFact, SemanticType};
+use num_bigint::BigInt;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum PathRoot {
+    Storage(SemanticStorageFact),
+    Value { occurrence: usize, output: usize },
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Segment {
+    Field { owner: SemanticNominalId, name: String },
+    Index(BigInt),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Path {
+    root: PathRoot,
+    segments: Vec<Segment>,
+}
+
+impl Path {
+    fn value(occurrence: usize, output: usize) -> Self {
+        Self { root: PathRoot::Value { occurrence, output }, segments: Vec::new() }
+    }
+
+    fn stored(storage: &SemanticStorageFact) -> Self {
+        Self { root: PathRoot::Storage(storage.clone()), segments: Vec::new() }
+    }
+
+    fn origin(&self) -> OriginKey {
+        if self.segments.is_empty() {
+            match &self.root {
+                PathRoot::Storage(storage) => OriginKey::Slot(storage.clone()),
+                PathRoot::Value { occurrence, output } => OriginKey::Value { occurrence: *occurrence, output: *output },
+            }
+        } else {
+            OriginKey::Subplace(self.clone())
+        }
+    }
+}
+
+fn segment(field: &SemanticProjection) -> Option<Segment> {
+    match field {
+        SemanticProjection::Field { owner, name, raw_receiver: false, .. } =>
+            Some(Segment::Field { owner: owner.clone(), name: name.clone() }),
+        _ => None,
+    }
+}
+
+pub(super) fn place_path(place: &PreparedPlace) -> Option<Path> {
+    let PlaceRoot::Storage(storage) = &place.root else { return None; };
+    let mut path = Path::stored(storage);
+    for step in &place.steps {
+        path.segments.push(match step {
+            PlaceStep::Field(field) => segment(field)?,
+            PlaceStep::Index { constant: Some(SemanticConstant::Integer(index)), .. } =>
+                Segment::Index(index.clone()),
+            _ => return None,
+        });
+    }
+    Some(path)
+}
+
+fn source_path(source: &ValueSource) -> Option<Path> {
+    match source {
+        ValueSource::Named(PlaceRoot::Storage(storage)) => Some(Path::stored(storage)),
+        ValueSource::Place(place) => place_path(place),
+        ValueSource::Projection { receiver: SemanticNode::Expression(ordinal), projection } => {
+            let mut path = Path::value(*ordinal, 0);
+            path.segments.push(segment(projection)?);
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+struct Rule {
+    at: SemanticFlowPoint,
+    target: Path,
+    source: Path,
+}
+
+type Rules = HashMap<PathRoot, Vec<Rule>>;
+
+fn observe(rule: Rule, rules: &mut Rules) {
+    rules.entry(rule.target.root.clone()).or_default().push(rule);
+}
+
+pub(super) struct SubplacePlan {
+    pub(super) reads: BTreeMap<usize, OriginKey>,
+    pub(super) transfers: Vec<(SemanticFlowPoint, OriginKey, OriginKey)>,
+    pub(super) missing: Vec<OriginKey>,
+}
+
+pub(super) fn plan(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    accesses: &PreparedAccesses,
+    transports: &[TransferUse],
+    points: &[SemanticFlowPoint],
+    coordinates: &HashMap<SemanticFlowPoint, Point>,
+) -> Result<SubplacePlan, LoweringError> {
+    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new() };
+    let mut demand = VecDeque::new();
+    let mut rules = Rules::new();
+    for value in &accesses.value_sources {
+        let Some(source) = source_path(&value.source) else { continue; };
+        if !source.segments.is_empty() && matches!(value.ty, SemanticType::CheckedReference { .. }) {
+            plan.reads.insert(value.occurrence, source.origin());
+            demand.push_back(source.clone());
+        }
+        observe(Rule { at: value.point, target: Path::value(value.occurrence, 0), source }, &mut rules);
+    }
+    if demand.is_empty() {
+        return Ok(plan);
+    }
+
+    for transport in transports {
+        let Some(at) = points.get(transport.commit.0).copied() else {
+            return Err(LoweringError::InvalidPoint);
+        };
+        let source = Path::value(transport.producer, transport.projection);
+        let target = match &transport.target {
+            TransferTarget::Binding(storage) => Some(Path::stored(storage)),
+            TransferTarget::Assignment { destination, .. } => place_path(destination),
+            TransferTarget::Aggregate { occurrence, member } => {
+                let mut target = Path::value(*occurrence, 0);
+                let selected = match member {
+                    SemanticOperandRole::AggregateField(_) => {
+                        match session.read(SemanticQuery::LiteralField { root: root.clone(), ordinal: transport.producer }) {
+                            SemanticLookup::Found(SemanticFact::Projection(field)) => segment(&field),
+                            _ => None,
+                        }
+                    }
+                    SemanticOperandRole::AggregateElement(index) => {
+                        let (tag, _, _) = ownership_prepare::operation(session, root, *occurrence)?;
+                        (tag == SemanticOperation::ConstructArray).then(|| Segment::Index(BigInt::from(*index)))
+                    }
+                    _ => None,
+                };
+                selected.map(|selected| { target.segments.push(selected); target })
+            }
+            _ => None,
+        };
+        if let Some(target) = target {
+            observe(Rule { at, target, source }, &mut rules);
+        }
+    }
+    for group in &accesses.expression_assignments {
+        if !coordinates.contains_key(&group.previous) {
+            return Err(LoweringError::InvalidPoint);
+        }
+        for (output, destination) in group.destinations.iter().enumerate() {
+            if let Some(source) = place_path(destination) {
+                observe(Rule { at: group.previous, target: Path::value(group.occurrence, output), source }, &mut rules);
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    while let Some(target) = demand.pop_front() {
+        if target.segments.is_empty() || !seen.insert(target.clone()) {
+            continue;
+        }
+        let mut defined = false;
+        for rule in rules.get(&target.root).into_iter().flatten() {
+            let Some(suffix) = target.segments.strip_prefix(rule.target.segments.as_slice()) else { continue; };
+            let mut source = rule.source.clone();
+            source.segments.extend_from_slice(suffix);
+            defined = true;
+            plan.transfers.push((rule.at, target.origin(), source.origin()));
+            demand.push_back(source);
+        }
+        if !defined {
+            plan.missing.push(target.origin());
+        }
+    }
+    Ok(plan)
+}
