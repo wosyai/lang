@@ -578,7 +578,7 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
-fn prepared_value_only_confined_loan_uses_the_local_fixed_array_slot() {
+fn prepared_projected_confined_loan_uses_the_local_fixed_array_slot() {
     let source = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
 u8() inspect = fn {

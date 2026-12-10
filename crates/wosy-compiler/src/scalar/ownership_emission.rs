@@ -1040,14 +1040,16 @@ pub(super) struct ProjectedTransportInventory<'p> {
     pub(super) opaque_providers: HashSet<(Context, SemanticFlowPoint)>,
 }
 
-/// Owns the resolved observations; the backend borrows rows only from
-/// this live Prepare. A missing provider is never a legacy ABI choice.
+/// Distinguish no observable backing from an address confined to
+/// non-allocating frame storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PreparedLocalBacking {
     ValueOnly,
     FrameSlot,
 }
 
+/// Owns the resolved observations; the backend borrows rows only from
+/// this live Prepare. A missing provider is never a legacy ABI choice.
 pub(crate) struct PreparedProjectedTransport<'p> {
     prepared: &'p PreparedScalarProject,
     inventory: ProjectedTransportInventory<'p>,
