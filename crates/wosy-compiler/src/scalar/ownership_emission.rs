@@ -2,7 +2,7 @@
 //! emitter. No AST inspection, source-span lookup, analyzer fallback,
 //! or authored release replay belongs here.
 use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRegionProof, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
-    OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
+    OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, PlannedArgumentHandoff, ResourcePort, ReturnedReferenceBoundary};
 use super::ownership_flow::LocalOriginFacts;
 use super::ownership_prepare::AllocatorSelection;
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
@@ -55,27 +55,32 @@ pub(super) struct LocalStoragePlan {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct DiscardedResultPlacement {
+pub(super) struct CallResultPlacement {
     pub(super) selected: SemanticFlowPoint,
     pub(super) output: usize,
     pub(super) allocation_in_callee: LocalStoragePlan,
 }
 
-/// Presence of a returned backing belongs to the actual producing
-/// specialization. A discard request cannot use a similarly shaped
-/// resource from another body or falling-through call occurrence.
-pub(super) struct DiscardEmissionPlan<'p> {
+/// An ownership boundary is valid only in its selected caller and the
+/// immutable Prepare whose edge/operand facts produced it. This is not
+/// a cross-revision identity for persistence.
+pub(super) struct InvocationEmission<'p, Effects> {
     prepared: &'p PreparedScalarProject,
     caller: Context,
-    boundary: DiscardedReferenceBoundary,
+    effects: Effects,
 }
 
-impl DiscardEmissionPlan<'_> {
-    pub(super) fn bind(&self, prepared: &PreparedScalarProject, caller: &Context)
-        -> Option<&DiscardedReferenceBoundary>
-    {
-        (std::ptr::eq(self.prepared, prepared) && &self.caller == caller).then_some(&self.boundary)
+impl<Effects> InvocationEmission<'_, Effects> {
+    pub(super) fn bind(&self, prepared: &PreparedScalarProject, caller: &Context) -> Option<&Effects> {
+        (std::ptr::eq(self.prepared, prepared) && &self.caller == caller).then_some(&self.effects)
     }
+}
+
+pub(super) struct OwnedArgumentPlacement {
+    pub(super) selected: SemanticFlowPoint,
+    pub(super) formal: usize,
+    pub(super) caller_allocation: LocalStoragePlan,
+    pub(super) returned_owner: Option<usize>,
 }
 
 /// The saved backing and physical placement must both originate in this
@@ -167,6 +172,15 @@ fn unique_port(ports: &[ResourcePort], requested: &ResourcePort) -> Result<usize
     Ok(index)
 }
 
+fn placement_for_binding(
+    local: &LocalOriginFacts, plan: &LocalStoragePlan,
+) -> Result<Placement, OpenReleaseSchedule> {
+    let LocalPlacement::Owned(edge) = plan.placement else { return Err(OpenReleaseSchedule::MissingAnchor); };
+    let receiver = unique_port(&local.resource_ports().bindings, &plan.receiver)?;
+    let materialization = local.find_emission_edge(edge)?;
+    Ok(Placement { receiver, materialization })
+}
+
 /// Keep each proven schedule and its precise control partition. Order
 /// between independent resources is not re-derived by this projection.
 pub(super) struct LocalEmissionPlan<'p> {
@@ -213,11 +227,11 @@ impl BoundLocalEmission<'_, '_> {
 }
 
 impl<'p> OwnershipDerivation<'p> {
-    pub(super) fn discard_emission_plan(
+    fn callee_birth(
         &self,
         caller: &Context,
-        request: &DiscardedResultPlacement,
-    ) -> Result<DiscardEmissionPlan<'p>, OpenArgumentHandoff> {
+        request: &CallResultPlacement,
+    ) -> Result<Placement, OpenArgumentHandoff> {
         use OpenArgumentHandoff as Open;
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
             else { return Err(Open::OpaqueCall); };
@@ -232,18 +246,34 @@ impl<'p> OwnershipDerivation<'p> {
             (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
         let Some(BodyDerivation::Observed { local: body, .. }) = self.bodies.get(&callee)
             else { return Err(Open::OpaqueCall); };
-        let unavailable = || Open::Callee(OpenReleaseSchedule::MissingAnchor);
-        let LocalPlacement::Owned(edge) = request.allocation_in_callee.placement else { return Err(unavailable()); };
-        let mut bindings = body.resource_ports().bindings.iter().enumerate().filter_map(|(index, port)|
-            (port == &request.allocation_in_callee.receiver).then_some(index));
-        let receiver = bindings.next().ok_or_else(unavailable)?;
-        if bindings.next().is_some() { return Err(unavailable()); }
-        let materialized = body.find_emission_edge(edge).map_err(Open::Callee)?;
-        let boundary = self.standard_discarded_returned_reference(caller, request.selected, request.output,
-            Placement { receiver, materialization: materialized })?;
-        Ok(DiscardEmissionPlan { prepared: self.prepared, caller: caller.clone(), boundary })
+        placement_for_binding(body, &request.allocation_in_callee).map_err(Open::Callee)
     }
 
+    pub(super) fn discard_emission_plan(
+        &self, caller: &Context, request: &CallResultPlacement,
+    ) -> Result<InvocationEmission<'p, DiscardedReferenceBoundary>, OpenArgumentHandoff> {
+        let placement = self.callee_birth(caller, request)?;
+        let effects = self.standard_discarded_returned_reference(caller, request.selected, request.output, placement)?;
+        Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects })
+    }
+
+    pub(super) fn returned_reference_emission_plan(
+        &self, caller: &Context, request: &CallResultPlacement,
+    ) -> Result<InvocationEmission<'p, ReturnedReferenceBoundary>, OpenArgumentHandoff> {
+        let placement = self.callee_birth(caller, request)?;
+        let effects = self.standard_returned_reference_boundary(caller, request.selected, request.output, placement)?;
+        Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects })
+    }
+
+    pub(super) fn standard_argument_emission_plan(
+        &self, caller: &Context, request: &OwnedArgumentPlacement,
+    ) -> Result<InvocationEmission<'p, PlannedArgumentHandoff>, OpenArgumentHandoff> {
+        let Some(BodyDerivation::Observed { local, .. }) = self.bodies.get(caller)
+            else { return Err(OpenArgumentHandoff::OpaqueCall); };
+        let placement = placement_for_binding(local, &request.caller_allocation).map_err(OpenArgumentHandoff::Caller)?;
+        let effects = self.standard_call_handoff(caller, request.selected, request.formal, placement, request.returned_owner)?;
+        Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects })
+    }
 
     pub(super) fn previous_emission_plan(
         &self,
