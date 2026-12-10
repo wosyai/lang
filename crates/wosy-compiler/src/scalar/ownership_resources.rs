@@ -1876,11 +1876,16 @@ fn route_owner(
         {
             return Err(PendingRoute::Escape);
         }
-        // A fallible binding can intentionally return null on a failure
-        // continuation. It requires a branch-correlated publication
-        // instead of the strict unconditional transfer below.
-        if facts.bindings.get(receiver).is_some_and(|site| site.success_edge.is_some()) {
-            return Err(PendingRoute::Escape);
+        // A fallible binding can return a different result on failure.
+        // Only accept the unconditional handoff when the real successful
+        // materialization edge is necessary to reach this reference.
+        if let Some(success) = facts.bindings.get(receiver).and_then(|site| site.success_edge) {
+            let materialized = input.topology.destinations[success];
+            if input.topology.only_reachable_incoming(materialized) != Some(success)
+                || input.topology.reachable_avoiding(facts.graph.entry, *creation, &[materialized])
+            {
+                return Err(PendingRoute::Escape);
+            }
         }
         Some((*loan, origin, holder))
     } else { None };
