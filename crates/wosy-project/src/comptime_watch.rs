@@ -239,16 +239,20 @@ mod tests {
         fs::create_dir_all(root.join("tests")).unwrap();
         fs::write(root.join("data/input.json"), b"watch content").unwrap();
         fs::write(root.join("tests/smoke.w"), b"%%start\n%%end").unwrap();
-        let manifest = format!("{}\n[limits]\nmax_lowered_statements_per_file = 10000\n[comptime.schemas]\nwatch = ['data/input.json']\n",
+        let manifest = format!("{}\ncomptime_builder = 'llvm_wasm'\ncomptime_runner = 'wasmtime'\nbuild_permissions = []\nbuild_mounts = []\n[limits]\nmax_lowered_statements_per_file = 10000\n[comptime.schemas]\nwatch = ['data/input.json']\n",
             include_str!("../../../stdlib/wosy.toml"));
         fs::write(root.join("wosy.toml"), &manifest).unwrap();
         let selected = crate::compilation_selection::Selection::load(root, None, None, &BTreeMap::new()).unwrap();
+        let commands = selected.comptime_commands().unwrap();
+        assert_eq!(commands.builder.toolchain_identity, "llvm-18.1.x");
+        assert!(commands.permissions.is_empty() && commands.mounts.is_empty());
         let watch = selected.comptime_watches(None, "schemas").unwrap();
         let observed = watch.observe().unwrap();
         assert_eq!(observed.owner["data/input.json"], *blake3::hash(b"watch content").as_bytes());
         assert!(observed.consumer.is_empty());
         fs::write(root.join("wosy.toml"), format!("{manifest}# changed after selection\n")).unwrap();
         assert!(selected.comptime_watches(None, "schemas").is_err());
+        assert!(selected.comptime_commands().is_err());
     }
 
     #[test]

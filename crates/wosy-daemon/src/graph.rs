@@ -117,6 +117,8 @@ pub enum NodeKind {
     ComptimeDraft,
     ComptimeTyping,
     ComptimeLexicalAst,
+    ComptimeWatchPolicy,
+    ComptimeWatchedFile,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

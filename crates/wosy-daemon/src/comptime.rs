@@ -125,6 +125,50 @@ pub fn package_fragments(
     Ok(selected)
 }
 
+#[cfg(feature = "compiler-kernel")]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
+enum WatchSide { Owner, Consumer }
+
+/// Content identities observed by the client for an authenticated package
+/// and identifier. This does not create mounts, copy watched files into the
+/// daemon, or grant authority to re-read them.
+#[cfg(feature = "compiler-kernel")]
+pub struct WatchEvidence {
+    pub rules: NodeId,
+    pub files: BTreeMap<String, NodeId>,
+    pub nodes: Vec<Node>,
+}
+
+#[cfg(feature = "compiler-kernel")]
+pub fn watch_evidence(
+    anchor: &FragmentAnchor, consumer: wosy_protocol::Identity,
+    rules: &wosy_project::comptime_watch::WatchRules,
+    observed: &wosy_project::comptime_watch::WatchObservation,
+) -> Result<WatchEvidence, Error> {
+    let authored = anchor.authored();
+    let policy = Node::new(NodeKind::ComptimeWatchPolicy,
+        serde_json::to_vec(&("comptime-watch-policy-v1", authored.package, consumer, &authored.identifier, rules))?,
+        vec![])?;
+    let rules = policy.id()?;
+    let mut nodes = vec![policy];
+    let mut files = BTreeMap::new();
+    for (prefix, side, package, entries) in [
+        ("owner", WatchSide::Owner, authored.package, &observed.owner),
+        ("consumer", WatchSide::Consumer, consumer, &observed.consumer),
+    ] {
+        for (path, identity) in entries {
+            if path.is_empty() || path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+                return Err(Error::Invalid("observed comptime watch path is not canonical"));
+            }
+            let node = Node::new(NodeKind::ComptimeWatchedFile,
+                serde_json::to_vec(&("comptime-watch-content-v1", side, package, path, identity))?, vec![])?;
+            files.insert(format!("{prefix}/{path}"), node.id()?);
+            nodes.push(node);
+        }
+    }
+    Ok(WatchEvidence { rules, files, nodes })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComptimeInputs {
     /// Stable package identity; changing an unrelated file should not
@@ -311,6 +355,31 @@ mod tests {
     /// producer. The live callback belongs to the real compiler.
     fn one_byte(_: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error> {
         if value.value.len() == 1 { Ok(()) } else { Err(Error::Invalid("expected one-byte fixture value")) }
+    }
+
+    #[cfg(feature = "compiler-kernel")]
+    #[test]
+    fn resolved_watch_inputs_do_not_mix_ownership_or_invalidate_other_files() {
+        use wosy_project::comptime_watch::{WatchObservation, WatchRules};
+        let authored = AuthoredFragment {
+            package: Identity([1; 32]), identifier: "table".into(),
+            source: wosy_syntax::SourceIdentity::new("repo".into(), "dep".into(), "a.w".into(), "rev".into()),
+            selector: vec![3], span: wosy_syntax::ByteSpan::new(40, 65),
+        };
+        let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&authored).unwrap(), vec![]).unwrap();
+        let fragment = FragmentAnchor { authored, node };
+        let rules = WatchRules { owner: vec!["table.bin".into()], consumer: vec!["table.bin".into()] };
+        let mut observed = WatchObservation {
+            owner: [("table.bin".into(), [3; 32])].into(),
+            consumer: [("table.bin".into(), [3; 32])].into(),
+        };
+        let first = watch_evidence(&fragment, Identity([2; 32]), &rules, &observed).unwrap();
+        assert_ne!(first.files["owner/table.bin"], first.files["consumer/table.bin"]);
+        observed.owner.insert("table.bin".into(), [5; 32]);
+        let second = watch_evidence(&fragment, Identity([2; 32]), &rules, &observed).unwrap();
+        assert_eq!(first.rules, second.rules);
+        assert_eq!(first.files["consumer/table.bin"], second.files["consumer/table.bin"]);
+        assert_ne!(first.files["owner/table.bin"], second.files["owner/table.bin"]);
     }
 
     #[test]

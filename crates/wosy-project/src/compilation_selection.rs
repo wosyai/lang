@@ -82,12 +82,7 @@ impl Selection {
     ) -> Result<crate::comptime_watch::SelectedWatches, String> {
         use crate::comptime_watch::{SelectedWatches, WatchRules};
         let root = &self.project.root;
-        let snapshot = crate::packages::ProjectSnapshot::reader(root)?;
-        let consumer = snapshot.manifest()?;
-        if *blake3::hash(consumer.as_bytes()).as_bytes() != self.manifest_digest {
-            return Err("consuming manifest changed during comptime watch selection".into());
-        }
-        let consumer = toml_edit::ImDocument::parse(consumer).map_err(|error| error.to_string())?;
+        let consumer = self.reopen_selected_manifest()?;
         let (owner, rules) = if let Some(binding) = binding {
             let package = self.configuration.resolved_packages.get(binding)
                 .ok_or_else(|| format!("comptime watch owner {binding:?} is not resolved"))?;
@@ -98,6 +93,24 @@ impl Selection {
             (root.clone(), WatchRules::selected(consumer.as_table(), consumer.as_table(), None, identifier)?)
         };
         Ok(SelectedWatches::new(owner, root.clone(), rules))
+    }
+
+    /// The profile selected by the consuming command supplies builder,
+    /// runner, and build capabilities. Even dependency evaluation cannot
+    /// pick a command from its own manifest or from the daemon payload.
+    pub fn comptime_commands(&self) -> Result<comptime_config::ComptimeCommands<'_>, String> {
+        let manifest = self.reopen_selected_manifest()?;
+        comptime_config::selected(&self.project.root, &self.configuration, manifest.as_table(),
+            &self.target, &self.profile).map(comptime_config::ComptimeProfile::commands)
+    }
+
+    fn reopen_selected_manifest(&self) -> Result<toml_edit::ImDocument<String>, String> {
+        let snapshot = crate::packages::ProjectSnapshot::reader(&self.project.root)?;
+        let manifest = snapshot.manifest()?;
+        if *blake3::hash(manifest.as_bytes()).as_bytes() != self.manifest_digest {
+            return Err("consuming manifest changed during comptime selection".into());
+        }
+        toml_edit::ImDocument::parse(manifest).map_err(|error| error.to_string())
     }
 
     /// Compare the exact manifest of the independent dependency selected by

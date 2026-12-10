@@ -16,23 +16,36 @@ pub struct ComptimeMount {
     pub access: MountAccess,
 }
 
-pub struct ComptimeProfile<'a> {
-    pub builder: &'a BuilderConfig,
-    pub runner: &'a RunnerConfig,
+pub struct ComptimeProfile<'config, 'manifest> {
+    pub builder: &'config BuilderConfig,
+    pub runner: &'config RunnerConfig,
     pub permissions: Vec<String>,
     pub mounts: Vec<ComptimeMount>,
     /// Resolved compile-time parameters still add source defaults, package
     /// namespaces and CLI overrides. This is the target-specific table only.
-    pub params: Option<&'a Table>,
+    pub params: Option<&'manifest Table>,
 }
 
-pub fn selected<'a>(
+pub struct ComptimeCommands<'config> {
+    pub builder: &'config BuilderConfig,
+    pub runner: &'config RunnerConfig,
+    pub permissions: Vec<String>,
+    pub mounts: Vec<ComptimeMount>,
+}
+
+impl<'config> ComptimeProfile<'config, '_> {
+    pub fn commands(self) -> ComptimeCommands<'config> {
+        ComptimeCommands { builder: self.builder, runner: self.runner, permissions: self.permissions, mounts: self.mounts }
+    }
+}
+
+pub fn selected<'config, 'manifest>(
     root: &Path,
-    configuration: &'a ProjectConfiguration,
-    manifest: &'a Table,
+    configuration: &'config ProjectConfiguration,
+    manifest: &'manifest Table,
     target: &str,
     profile: &str,
-) -> Result<ComptimeProfile<'a>, String> {
+) -> Result<ComptimeProfile<'config, 'manifest>, String> {
     let chosen = table(table(table(table(manifest, "targets")?, target)?, "profiles")?, profile)?;
     let builder = required(chosen, "comptime_builder")?;
     let runner = required(chosen, "comptime_runner")?;
