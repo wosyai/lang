@@ -97,6 +97,22 @@ pub struct ProjectionResult {
     pub witness: Option<wosy_protocol::Identity>,
 }
 
+pub struct ComptimeDraft {
+    pub snapshot: SnapshotId,
+    pub planning: Box<wosy_compiler::ScalarComptimePreparation>,
+}
+
+enum PreparationStage {
+    Ready(PreparedRevision),
+    Draft(ComptimeDraft),
+}
+
+impl PreparationStage {
+    fn snapshot(&self) -> SnapshotId {
+        match self { Self::Ready(ready) => ready.snapshot, Self::Draft(draft) => draft.snapshot }
+    }
+}
+
 pub struct DeriveAttempt {
     pub retention: LeaseGrant,
     pub claim: JobClaim,
@@ -108,6 +124,17 @@ pub trait CompilerProducers {
     fn route(&mut self, accepted: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError>;
 
     fn select_comptime(&mut self, store: &GraphStore, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
+
+    /// The same compiler owns demand discovery and emits the reached
+    /// evaluator fragments from its typed draft. No separate analyzer.
+    fn select_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft) -> Result<SelectedComptime, Error>;
+
+    fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,
+        requested: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error>;
+
+    fn finish_draft(
+        &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant,
+    ) -> impl std::future::Future<Output = Result<PreparedRevision, Error>>;
 
     fn admit_watches<'a>(
         &self, selected: impl IntoIterator<Item = &'a FragmentAnchor>,
@@ -136,7 +163,7 @@ pub trait CompilerProducers {
 }
 
 struct Pending {
-    prepared: PreparedRevision,
+    prepared: PreparationStage,
     invocations: Vec<ExpectedInvocation>,
     evidence: Vec<Node>,
     sources: BTreeMap<[u8; 32], crate::graph::NodeId>,
@@ -144,7 +171,7 @@ struct Pending {
 }
 
 struct PendingWatches {
-    prepared: PreparedRevision,
+    prepared: PreparationStage,
     selected: SelectedComptime,
     prior: Option<wosy_protocol::Identity>,
     challenge: wosy_protocol::comptime_key::WatchChallenge,
@@ -275,25 +302,14 @@ impl<P: CompilerProducers> Session<P> {
                     Ok(PreparationResponse::Rejected { source_snapshot, diagnostics, .. }) => {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
                     }
-                    Ok(PreparationResponse::ComptimePending { .. }) => {
-                        Err(Error::Invalid("typed comptime preparation has not been connected to evaluator scheduling"))
+                    Ok(PreparationResponse::ComptimePending { draft, planning, .. }) => {
+                        let draft = ComptimeDraft { snapshot: draft, planning };
+                        let selected = self.producers.select_draft_comptime(&self.store, &draft)?;
+                        self.start_watches(PreparationStage::Draft(draft), selected, base, now, prepared_lease, projection).await
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
                         let selected = self.producers.select_comptime(&self.store, &prepared)?;
-                        if selected.invocations.is_empty() {
-                            return self.begin_evaluation(prepared, selected, base, now, prepared_lease, projection).await;
-                        }
-                        let challenge = wosy_protocol::comptime_key::WatchChallenge {
-                            preparation: prepared.snapshot.wire(),
-                            declarations: selected.invocations.iter().map(|row| row.inputs.declaration())
-                                .collect::<BTreeSet<_>>().into_iter().collect(),
-                        };
-                        challenge.validate()?;
-                        self.pending_watches = Some(PendingWatches {
-                            prepared, selected, prior: base, challenge: challenge.clone(),
-                            lease: prepared_lease, projection,
-                        });
-                        Ok(Response::ComptimeWatchesNeeded { challenge, lease: prepared_lease })
+                        self.start_watches(PreparationStage::Ready(prepared), selected, base, now, prepared_lease, projection).await
                     }
                     Err(crate::prepare::PrepareError::Graph(Error::ObservationChanged)) => Ok(Response::ObservationChanged),
                     Err(crate::prepare::PrepareError::Graph(error)) => Err(error),
@@ -331,7 +347,7 @@ impl<P: CompilerProducers> Session<P> {
                     return Err(Error::Invalid("Parse does not consume Comptime or a typed Prepare"));
                 }
                 let Some(pending) = self.pending.take() else { return Ok(Response::MissingPreparation); };
-                if pending.prepared.snapshot.wire() != preparation || pending.projection != projection {
+                if pending.prepared.snapshot().wire() != preparation || pending.projection != projection {
                     self.pending = Some(pending);
                     return Err(Error::Invalid("derivation does not name the selected preparation"));
                 }
@@ -342,17 +358,53 @@ impl<P: CompilerProducers> Session<P> {
                     authorized.selected_snapshot()?
                 };
                 let (root, mut nodes) = accept_with_source(preparation, pending.invocations, comptime, &pending.sources,
-                    |requested, value| self.producers.validate_comptime(&self.store, &pending.prepared, requested, value))?;
+                    |requested, value| match &pending.prepared {
+                        PreparationStage::Ready(prepared) =>
+                            self.producers.validate_comptime(&self.store, prepared, requested, value),
+                        PreparationStage::Draft(draft) =>
+                            self.producers.validate_draft_comptime(&self.store, draft, requested, value),
+                    })?;
                 let root_id = root.id()?;
                 nodes.push(root);
                 nodes.extend(pending.evidence);
+                let (prepared, prepared_snapshot, nodes) = match pending.prepared {
+                    PreparationStage::Ready(prepared) => (prepared, prepared_snapshot, nodes),
+                    PreparationStage::Draft(draft) => {
+                        if !prepared_snapshot.roots.contains_key(&RootKind::ComptimeDraft)
+                            || prepared_snapshot.roots.contains_key(&RootKind::Comptime)
+                        {
+                            return Err(Error::Invalid("compiler draft was already finalized or evaluated"));
+                        }
+                        let mut draft_with_values = prepared_snapshot.clone();
+                        draft_with_values.roots.insert(RootKind::Comptime, root_id);
+                        let accepted = self.store.publish_with_lease(&draft_with_values, nodes, Some(scope.source)).await?;
+                        let prepared = self.producers.finish_draft(&self.store, draft, accepted, scope.prepared).await?;
+                        let Some((_, authorized)) = self.store.read_authorized(
+                            prepared.snapshot.wire(), self.principal, scope.now_unix_millis,
+                        ).await? else { return Err(Error::Invalid("completed draft was not retained")); };
+                        if !authorized.matches_grant(scope.prepared, scope.now_unix_millis)? {
+                            return Err(Error::Invalid("completed draft lacks its granted preparation lease"));
+                        }
+                        let finalized = authorized.selected_snapshot()?;
+                        if finalized.event != prepared_snapshot.event || finalized.roots.contains_key(&RootKind::ComptimeDraft)
+                            || !finalized.roots.contains_key(&RootKind::Preparation)
+                            || finalized.roots.get(&RootKind::Comptime) != Some(&root_id)
+                            || [RootKind::ProjectConfig, RootKind::ExecutableSource, RootKind::Annotations,
+                                RootKind::Dependencies, RootKind::Provenance].into_iter()
+                                .any(|role| finalized.roots.get(&role) != prepared_snapshot.roots.get(&role))
+                        {
+                            return Err(Error::Invalid("completed draft does not belong to its admitted facts and source"));
+                        }
+                        (prepared, finalized, Vec::new())
+                    }
+                };
                 let metadata = match projection {
-                    Projection::Check(coverage) => self.producers.observes_authored_source(&self.store, &pending.prepared, coverage)?,
+                    Projection::Check(coverage) => self.producers.observes_authored_source(&self.store, &prepared, coverage)?,
                     _ => false,
                 };
                 let ready = admit_projection(
                     &self.store, prepared_snapshot.clone(), scope.derive_inputs, projection,
-                    self.producers.projection_version(projection), pending.prepared.occurrence_context, root_id, nodes, metadata,
+                    self.producers.projection_version(projection), prepared.occurrence_context, root_id, nodes, metadata,
                 ).await?;
                 let result = match restore_projection(
                     &self.store, &ready, scope.result, scope.now_unix_millis,
@@ -376,7 +428,7 @@ impl<P: CompilerProducers> Session<P> {
                             return Ok(Response::Busy);
                         }
                         let attempt = DeriveAttempt { retention: scope.result, claim };
-                        let result = self.producers.derive(&self.store, attempt, pending.prepared, &ready).await;
+                        let result = self.producers.derive(&self.store, attempt, prepared, &ready).await;
                         match result {
                             Ok(value) => {
                                 if self.store.abandon_job(job, claim).await? {
@@ -456,8 +508,27 @@ impl<P: CompilerProducers> Session<P> {
             _ => Err(Error::Invalid("retention requires the host's authenticated retention dispatcher")),
         }
     }
+    async fn start_watches(
+        &mut self, prepared: PreparationStage, selected: SelectedComptime,
+        prior: Option<wosy_protocol::Identity>, now: u64, lease: RootLease, projection: Projection,
+    ) -> Result<Response, Error> {
+        if selected.invocations.is_empty() {
+            return self.begin_evaluation(prepared, selected, prior, now, lease, projection).await;
+        }
+        let challenge = wosy_protocol::comptime_key::WatchChallenge {
+            preparation: prepared.snapshot().wire(),
+            declarations: selected.invocations.iter().map(|row| row.inputs.declaration())
+                .collect::<BTreeSet<_>>().into_iter().collect(),
+        };
+        challenge.validate()?;
+        self.pending_watches = Some(PendingWatches {
+            prepared, selected, prior, challenge: challenge.clone(), lease, projection,
+        });
+        Ok(Response::ComptimeWatchesNeeded { challenge, lease })
+    }
+
     async fn begin_evaluation(
-        &mut self, prepared: PreparedRevision, selected: SelectedComptime,
+        &mut self, prepared: PreparationStage, selected: SelectedComptime,
         base: Option<wosy_protocol::Identity>, now: u64, lease: RootLease, projection: Projection,
     ) -> Result<Response, Error> {
         let prior = if let Some(previous) = base.filter(|_| !selected.invocations.is_empty()) {
@@ -470,7 +541,7 @@ impl<P: CompilerProducers> Session<P> {
         if expected.iter().any(|row| !sources.contains_key(&row.fragment.0)) {
             return Err(Error::Invalid("comptime invocation lacks a selected authored source node"));
         }
-        let preparation = prepared.snapshot.wire();
+        let preparation = prepared.snapshot().wire();
         self.pending = Some(Pending { prepared, invocations: expected, evidence, sources, projection });
         Ok(Response::Prepared { preparation, lease, fragments: missing })
     }
