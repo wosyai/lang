@@ -65,6 +65,13 @@ fn preparation_publishes_neutral_assignment_stages_consumed_by_the_existing_quer
                     expression_span(&assignment.values[position])
                 );
             }
+            let produced = group.produced_outputs().map(|lane| (lane.producer.position, lane.output))
+                .collect::<Vec<_>>();
+            if inspected == 0 {
+                assert_eq!(produced, [(0, 0), (0, 1), (0, 2)]);
+            } else {
+                assert_eq!(produced, [(0, 0), (1, 0)]);
+            }
             let projections = group.projected_outputs().collect::<Vec<_>>();
             assert_eq!(
                 projections
