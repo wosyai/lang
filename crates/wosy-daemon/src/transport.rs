@@ -18,6 +18,16 @@ pub(crate) fn frames(stream: UnixStream, max_payload_bytes: usize) -> LocalFrame
     Framed::new(stream, codec)
 }
 
+/// A client that quits reading must not hold a connection slot forever.
+/// This deadline is for frame I/O only, not for compiler work.
+pub(crate) async fn send_frame(
+    stream: &mut LocalFrames, limit: Duration, response: &Envelope<Response>,
+) -> io::Result<()> {
+    let bytes = Bytes::from(encode(response)?);
+    tokio::time::timeout(limit, stream.send(bytes)).await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "incremental client did not read response"))?
+}
+
 pub async fn serve_connection<C>(
     stream: UnixStream, max_payload_bytes: usize, max_idle: Duration, request: C,
 ) -> io::Result<()>
@@ -44,7 +54,7 @@ where
             request: envelope.request,
             body,
         };
-        stream.send(Bytes::from(encode(&response)?)).await?;
+        send_frame(&mut stream, max_idle, &response).await?;
     }
     Ok(())
 }

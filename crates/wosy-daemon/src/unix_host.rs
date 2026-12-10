@@ -97,9 +97,8 @@ impl LocalPeer {
     ) -> io::Result<()>
     where P: crate::session::CompilerProducers + Send + 'static,
     {
-        use bytes::Bytes;
-        use futures_util::{SinkExt, StreamExt};
-        use wosy_protocol::{decode, encode, Envelope, Request, Response, PROTOCOL_VERSION};
+        use futures_util::StreamExt;
+        use wosy_protocol::{decode, Envelope, Request, Response, PROTOCOL_VERSION};
         let LocalPeer { stream, uid, connection_budget: _connection } = self;
         let mut stream = crate::transport::frames(stream, max_payload);
         let Some(initial) = tokio::time::timeout(idle, stream.next()).await
@@ -112,7 +111,7 @@ impl LocalPeer {
         let registration = authorize(uid, workspace)?;
         let body = if registration.is_some() { Response::WorkspaceAccepted { workspace } }
             else { Response::Failed { message: "workspace is not registered for this daemon".into() } };
-        stream.send(Bytes::from(encode(&Envelope { version: PROTOCOL_VERSION, request: initial.request, body })?)).await?;
+        crate::transport::send_frame(&mut stream, idle, &Envelope { version: PROTOCOL_VERSION, request: initial.request, body }).await?;
         let Some(registered) = registration else { return Ok(()); };
         let session = crate::session::Session::new(
             Arc::clone(&cache.graph), registered.grants.workspace, registered.producers,
