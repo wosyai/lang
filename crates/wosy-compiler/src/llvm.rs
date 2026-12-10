@@ -7527,7 +7527,16 @@ fn emit_project_block_item<'ctx, 'module>(
             emit_project_expression(context, state, expression, module, modules)
         }
         ScalarBlockItem::Assignment(assignment) => {
-            emit_project_assignment(context, state, assignment, module, modules, 0)
+            let result = emit_project_assignment(context, state, assignment, module, modules, 0)?;
+            #[cfg(test)]
+            if let Some((install, site)) = state.body_call_nodes.and_then(|nodes| {
+                let install = nodes.semantic_assignment_install(assignment)?;
+                Some((install, state.projected_callers.installed_at(install)?))
+            }) {
+                let caller = state.projected_callers.call_mut(site).ok_or("missing anchored projected assignment")?;
+                caller.finish_binding(context, state.builder, install, assignment.targets.len())?;
+            }
+            Ok(result)
         }
     }
 }

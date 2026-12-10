@@ -209,6 +209,7 @@ pub(super) enum OriginPort {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ResourcePort {
     Binding { installed: SemanticFlowPoint, receiver: usize, storage: SemanticStorageFact },
+    Replacement { installed: SemanticFlowPoint, previous: SemanticFlowPoint, storage: SemanticStorageFact },
     Formal { position: usize },
     ReturnedBacking { executed: SemanticFlowPoint, output: usize },
     PreviousBacking { snapshot: SemanticFlowPoint, storage: SemanticStorageFact },
@@ -996,23 +997,56 @@ impl OwnershipDerivation<'_> {
             else { return Err(Open::OpaqueCall); };
         let mut receivers = local.transfers.iter().filter(|row| row.producer == producer && row.projection == position);
         let transfer = receivers.next().ok_or(Open::OpaqueCall)?;
-        let TransferTarget::Binding(storage) = &transfer.target else { return Err(Open::OpaqueCall); };
         if receivers.next().is_some() { return Err(Open::OpaqueCall); }
-        let receiving = local.bindings.iter().position(|site| site.install == transfer.commit
-            && &site.storage == storage).ok_or(Open::OpaqueCall)?;
-        let receiving_binding = local.resource_ports().bindings.get(receiving).cloned()
-            .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+        let (receiving, replacement) = match &transfer.target {
+            TransferTarget::Binding(storage) => {
+                let receiver = local.bindings.iter().position(|site| site.install == transfer.commit
+                    && &site.storage == storage).ok_or(Open::OpaqueCall)?;
+                (receiver, None)
+            }
+            TransferTarget::Assignment { previous, destination } => {
+                let PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_)) = &destination.root else {
+                    return Err(Open::OpaqueCall);
+                };
+                let site = *local.point_anchors.get(transfer.commit.0)
+                    .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+                if !destination.steps.is_empty()
+                    || !matches!(destination.ty, SemanticType::CheckedReference { .. })
+                    || !matches!(site, SemanticFlowPoint::Install { .. })
+                    || matches!(caller.scope, super::SemanticExecutionAddress::ModuleInitialization(_))
+                { return Err(Open::OpaqueCall); }
+                let mut bindings = local.bindings.iter().enumerate().filter(|(_, row)| &row.storage == storage);
+                let (index, original) = bindings.next().ok_or(Open::OpaqueCall)?;
+                if bindings.next().is_some() || original.ty != destination.ty {
+                    return Err(Open::OpaqueCall);
+                }
+                (index, Some((*previous, transfer.commit)))
+            }
+            _ => return Err(Open::OpaqueCall),
+        };
+        let receiving_binding = if let Some((previous, installed)) = replacement {
+            ResourcePort::Replacement {
+                installed: local.point_anchors[installed.0], previous: local.point_anchors[previous.0],
+                storage: local.bindings[receiving].storage.clone(),
+            }
+        } else {
+            local.resource_ports().bindings.get(receiving).cloned()
+                .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?
+        };
         let loan = local.call_loans.iter().find(|loan|
             loan.invocation == index && loan.output == position && loan.projection.is_none())
             .ok_or(Open::OpaqueCall)?;
         let reference = local.origin_ports().get(&loan.loan).cloned()
             .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
         let owner_handoff = self.prepared_callee_handoff(&callee, position, handoff)?;
+        if replacement.is_some() && owner_handoff.returned_alias_outputs.as_slice() != [position] {
+            return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
+        }
         let receivers = owner_handoff.receiving_aliases(local, producer, (position, receiving))
             .map_err(Open::Caller)?;
         let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut input = ReleaseInputs::new(local, receives);
-        let route = ownership_resources::local_imported_reference_release(&mut input, index, &receivers, optional)
+        let route = ownership_resources::local_imported_reference_release(&mut input, index, &receivers, optional, replacement)
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
         let owner_output = *owner_handoff.returned_alias_outputs.first().ok_or(Open::OpaqueCall)?;
         let receiving_backing = ResourcePort::ReturnedBacking { executed, output: owner_output };
@@ -1038,8 +1072,11 @@ impl OwnershipDerivation<'_> {
                 None => false,
             }
         } else { false };
-        let retained_aliases = receivers.into_iter().map(|(output, receiver)|
-            (output, local.resource_ports().bindings[receiver].clone())).collect();
+        let retained_aliases = receivers.into_iter().map(|(output, receiver)| {
+            let port = if replacement.is_some() { receiving_binding.clone() }
+                else { local.resource_ports().bindings[receiver].clone() };
+            (output, port)
+        }).collect();
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
             reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, authored_edges, single_normal_scope_ingress })
     }

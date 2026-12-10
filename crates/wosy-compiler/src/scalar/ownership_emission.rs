@@ -867,8 +867,12 @@ impl ProjectedRetainedReceivers<'_> {
             return None;
         }
         let mut matched = self.use_site.effects.retained_aliases.iter().filter_map(|(lane, target)| {
-            let ResourcePort::Binding { installed: expected, receiver: position, .. } = target else { return None; };
-            (*expected == installed && *position == receiver).then_some(*lane)
+            let (expected, position) = match target {
+                ResourcePort::Binding { installed, receiver, .. } => (*installed, *receiver),
+                ResourcePort::Replacement { installed, .. } => (*installed, 0),
+                _ => return None,
+            };
+            (expected == installed && position == receiver).then_some(*lane)
         });
         let exported_lane = matched.next()?;
         matched.next().is_none().then_some((exported_lane, self.use_site.owner_lane, self.use_site.presence))
@@ -899,7 +903,10 @@ impl ProjectedRetainedReceivers<'_> {
         }
         let mut install = None;
         for (_, receiver) in &read.retained_aliases {
-            let ResourcePort::Binding { installed, .. } = receiver else { return None; };
+            let installed = match receiver {
+                ResourcePort::Binding { installed, .. } | ResourcePort::Replacement { installed, .. } => installed,
+                _ => return None,
+            };
             if install.replace(*installed).is_some_and(|prior| prior != *installed) { return None; }
         }
         let retirement = self.lexical_only()?;
@@ -2050,7 +2057,7 @@ impl<'p> OwnershipDerivation<'p> {
             }
             match use_site.target {
                 TransferTarget::DiscardedOutput { .. } => {}
-                TransferTarget::Binding(_) =>
+                TransferTarget::Binding(_) | TransferTarget::Assignment { .. } =>
                     retained = Some(retained.map_or(use_site.projection, |prior| prior.min(use_site.projection))),
                 TransferTarget::Published { .. } => returned += 1,
                 _ => return Err(Open::Caller(OpenReleaseSchedule::Route(PendingRoute::UnresolvedTransport))),

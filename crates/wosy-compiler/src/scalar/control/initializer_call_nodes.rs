@@ -465,6 +465,8 @@ struct CallableProofNodes<'a> {
     expressions: HashMap<*const ScalarExpression, OccurrenceOrdinal>,
     places: HashMap<*const ScalarPlace, OccurrenceOrdinal>,
     bindings: HashMap<*const ScalarBinding, BlockPosition>,
+    #[cfg(test)]
+    assignments: HashMap<*const crate::ScalarAssignment, BlockPosition>,
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
@@ -1000,6 +1002,12 @@ impl<'a> CallableBodyCallNodes<'a> {
     pub(crate) fn semantic_binding_install(&self, binding: &ScalarBinding) -> Option<super::super::SemanticFlowPoint> {
         let (block, item) = self.binding_position(binding)?;
         Some(super::super::SemanticFlowPoint::Install { block, item })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_assignment_install(&self, assignment: &crate::ScalarAssignment) -> Option<super::super::SemanticFlowPoint> {
+        let position = self.proof_nodes.assignments.get(&std::ptr::from_ref(assignment))?;
+        Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
     }
 
     pub(crate) fn semantic_scope_exit(&self, block: &ScalarBlock) -> Option<super::super::SemanticFlowPoint> {
@@ -1636,6 +1644,12 @@ impl<'a> Binder<'a, '_> {
                 self.expression(parent, edge, expression)
             }
             ScalarBlockItem::Assignment(assignment) => {
+                #[cfg(test)]
+                if let (Some(nodes), Parent::Block(block)) = (&mut self.proof_nodes, parent) {
+                    if nodes.calls.is_some() {
+                        nodes.assignments.insert(std::ptr::from_ref(assignment), BlockPosition { block, item });
+                    }
+                }
                 for (output, value) in assignment.rhs().evaluations() {
                     self.expression(parent, Edge::AssignmentRhs { item, output }, value)?;
                 }

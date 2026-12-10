@@ -1706,6 +1706,7 @@ pub(super) fn local_imported_reference_release(
     invocation: usize,
     receivers: &[(usize, usize)],
     optional_owner: bool,
+    replacement: Option<(Point, Point)>,
 ) -> Result<ImportedReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
@@ -1716,6 +1717,19 @@ pub(super) fn local_imported_reference_release(
     let SemanticFlowPoint::Execute(node @ SemanticNode::Expression(_)) = call.invocation.execution
         else { return Err(PendingRoute::UnresolvedTransport); };
     let normal = *facts.points.get(&SemanticFlowPoint::Leave(node)).ok_or(PendingRoute::UnresolvedTransport)?;
+    let installed = if let Some((previous, installed)) = replacement {
+        if receivers.len() != 1 || !input.solver.is_reachable(previous)
+            || input.topology.reachable_avoiding(facts.graph.entry, installed, &[previous])
+            || input.topology.reachable_avoiding(facts.graph.entry, installed, &[normal])
+        { return Err(PendingRoute::UnknownPlacement); }
+        let origin = *facts.keys.get(&super::ownership_flow::OriginKey::Slot(first.storage.clone()))
+            .ok_or(PendingRoute::UnknownPlacement)?;
+        if !input.solver.always_resolved_by(previous, origin, &HashSet::new(), Some(&facts.authored_null_values)) {
+            return Err(PendingRoute::UnknownPlacement);
+        }
+        installed
+    } else { first.install };
+
     let mut roots = Vec::new();
     let mut slots = HashSet::new();
     for &(output, receiver) in receivers {
@@ -1796,7 +1810,8 @@ pub(super) fn local_imported_reference_release(
         || facts.places.iter().any(|row| matches!(&row.place.root,
             PlaceRoot::Storage(storage) if slots.contains(storage))
             && matches!(row.intent, AccessIntent::Write | AccessIntent::ExposeRawAddress | AccessIntent::Borrow(_))
-            && input.solver.is_reachable(facts.points[&row.point]))
+            && input.solver.is_reachable(facts.points[&row.point])
+            && !(replacement.is_some() && row.intent == AccessIntent::Write && facts.points[&row.point] == installed))
         || observed.referent_uses.iter().any(|row| row.mode == super::ownership_flow::ReferentIntent::RawAddress
             && reaching_loans(&mut input.solver, row.at, row.origin).iter().any(tracks))
     {
@@ -1814,7 +1829,7 @@ pub(super) fn local_imported_reference_release(
         } else { Effect::AcquireTransferred(temporary) });
     }
     if !has_normal_return { return Err(PendingRoute::UnresolvedTransport); }
-    for &edge in input.topology.outgoing(first.install) {
+    for &edge in input.topology.outgoing(installed) {
         overlay.entry(edge).or_default().push(if optional_owner {
             Effect::ProjectMove { from: temporary, to: owner }
         } else { Effect::Move { from: temporary, to: owner } });
