@@ -73,6 +73,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
     pub(super) point_anchors: Vec<SemanticFlowPoint>,
+    pub(super) edge_guards: Vec<SemanticFlowGuard>,
     pub(super) sites: Vec<BorrowSite>,
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) incoming_loans: Vec<IncomingLoan>,
@@ -678,6 +679,7 @@ pub(super) fn lower_origins_with_demand(
     }
     let mut uses = lower.uses.into_iter().map(|(point, origin)| (points[&point], origin)).collect::<Vec<_>>();
     uses.sort_unstable();
+    let edge_guards = access.flow.edges.iter().map(|edge| edge.guard).collect();
     let graph = Graph {
         points: points.len(),
         origins: lower.keys.len(),
@@ -704,7 +706,7 @@ pub(super) fn lower_origins_with_demand(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     let points_at_terminal = points.get(&SemanticFlowPoint::Terminal).copied();
     Ok(LocalOriginFacts {
-        root: root.clone(), context, graph, keys: lower.keys, points, point_anchors: ordered_points, sites, places: access.places, incoming_loans, call_loans, calls,
+        root: root.clone(), context, graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, descriptor_subplaces, transfers: transports, closures,
@@ -1572,7 +1574,11 @@ i32() inspect = fn {
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
         assert_eq!(result.at[&end], BTreeSet::from([State::Unmaterialized, State::Discharged]));
         assert!(!result.release.is_empty());
-
+        let planned = super::super::ownership_analysis::local_release_schedule(&facts, &observed,
+            Placement { receiver: 0, materialization: success }).expect("closed local release schedule");
+        let [release] = planned.as_slice() else { panic!("one release at the authored owner exit"); };
+        assert_eq!(release.edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(window.block)));
+        assert_eq!(release.allocation, release.holder);
     }
 
     #[test]

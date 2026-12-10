@@ -8,10 +8,10 @@ use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginF
     ProjectedArgumentDemand, ProjectedReturnDemand};
 use super::ownership_origins::Loan;
 use super::ownership_prepare::{IndexComparison, IndexRelation, ResourceIntent};
-use super::ownership_resources::{self, MatchingRegionOwner, ScalarPlacement};
+use super::ownership_resources::{self, MatchingRegionOwner, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
-use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) enum BodyDerivation {
@@ -62,6 +62,61 @@ pub(super) struct ResourcePorts {
     pub(super) bindings: Vec<ResourcePort>,
     pub(super) fields: Vec<ResourcePort>,
     pub(super) explicit: Vec<ResourcePort>,
+}
+
+/// Backend-neutral schedule for one unescaped local allocation. This
+/// deliberately does not certify unsupported bodies or decide if any
+/// allocation is necessary. The same rows can drive Native64 and WASI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredRelease {
+    pub(super) edge: SemanticFlowEdge,
+    pub(super) order: usize,
+    pub(super) predecessor_partition: Option<Vec<SemanticFlowEdge>>,
+    pub(super) allocation: ResourcePort,
+    pub(super) holder: ResourcePort,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OpenReleaseSchedule {
+    Route(PendingRoute),
+    InvalidObligations,
+    LiveTerminalOwner,
+    NoBranchPartition,
+    MissingAnchor,
+}
+
+pub(super) fn local_release_schedule(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    placement: Placement,
+) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
+    let route = ownership_resources::local_release_route(local, observed, placement)
+        .map_err(OpenReleaseSchedule::Route)?;
+    let rows = &route.obligations;
+    if !rows.edge_issues.is_empty() || !rows.exit_issues.is_empty() {
+        return Err(OpenReleaseSchedule::InvalidObligations);
+    }
+    if route.terminal_states.iter().any(|state|
+        matches!(state, ownership_resources::State::Owned(_) | ownership_resources::State::Rebound { .. }))
+    {
+        return Err(OpenReleaseSchedule::LiveTerminalOwner);
+    }
+    let ports = local.resource_ports();
+    let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let anchor = |index: usize| {
+        let edge = local.graph.edges.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        Ok(SemanticFlowEdge { from: local.point_anchors[edge.from.0], to: local.point_anchors[edge.to.0],
+            guard: *local.edge_guards.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)? })
+    };
+    rows.release.iter().map(|row| {
+        let holder = ports.bindings.get(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let predecessor_partition = if rows.conditional_release.contains(row) {
+            let required = rows.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
+            Some(required.iter().map(|&edge| anchor(edge)).collect::<Result<Vec<_>, _>>()?)
+        } else { None };
+        Ok(AnchoredRelease { edge: anchor(row.edge)?, order: row.action, predecessor_partition,
+            allocation: allocation.clone(), holder: holder.clone() })
+    }).collect()
 }
 
 impl LocalOriginFacts {
