@@ -804,7 +804,7 @@ mod tests {
         let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
         let a = file("a.w", "f", 42);
         let b = file("b.w", "g", 17);
-        let edited = file("b.w", "g", 18);
+        let edited = file("b.w", "g", 118);
         let package = Identity([4; 32]);
         let schema = ProducerSchema { grammar: Identity([5; 32]), lowering: Identity([6; 32]) };
         let principal = Retainer::from_authenticated([3; 32]);
@@ -857,6 +857,17 @@ mod tests {
                 .find(|edge| edge.kind == EdgeKind::Contains && edge.slot == slot).unwrap().to;
             assert_ne!(fragment(&old_file, 0), fragment(&new_file, 0));
             assert_eq!(fragment(&old_file, 1), fragment(&new_file, 1));
+            let before: FileAst = serde_json::from_slice(old_file.data()).unwrap();
+            let after: FileAst = serde_json::from_slice(new_file.data()).unwrap();
+            assert_eq!(before.item_offsets[&1] + 1, after.item_offsets[&1]);
+
+            let known = current.selected_file(package, "b.w").unwrap().unwrap();
+            let source = known.canonical_cst(after.source.clone(), false).unwrap();
+            let fresh = wosy_compiler::derive_scalar_declarations_from_cst(&source);
+            let loaded = reassemble(after, &current.ast_fragments(&new_file).unwrap()).unwrap();
+            assert_eq!(serde_json::to_vec(&loaded).unwrap(), serde_json::to_vec(&fresh).unwrap(),
+                "reused structure must restore all fresh source spans");
+
         }
 
         let PreparationResponse::Prepared(same_inputs) = prepare_revision(&store, scope(3), PreparationRequest {
