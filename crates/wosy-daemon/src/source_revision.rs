@@ -31,8 +31,15 @@ pub(crate) fn recorded_schema(node: &Node) -> Result<ProducerSchema, Error> {
 #[derive(Deserialize, Serialize)]
 struct Provenance {
     occurrence_context: RevisionEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_epoch: Option<RevisionEvent>,
     effective_inputs: Identity,
     git: Option<GitPackageKey>,
+}
+
+pub(crate) fn selected_file_epoch(read: &GraphRead<'_>) -> Result<Option<RevisionEvent>, Error> {
+    let Some(node) = read.component(RootKind::Provenance)? else { return Ok(None); };
+    Ok(serde_json::from_slice::<Provenance>(node.data())?.file_epoch)
 }
 
 pub struct SourcePublication {
@@ -56,9 +63,23 @@ impl SourcePublication {
         if revision.grammar != producer.grammar || revision.lowering != producer.lowering {
             return Err(Error::Invalid("incompatible grammar or lowering producer"));
         }
+        let event = RevisionEvent::from_producer_event(revision.event.0);
+        let mut adjacent_epoch = None;
+        let mut prior_event_source = None;
+        if let Some(read) = base {
+            let prior = read.selected_snapshot()?;
+            if prior.event == event { prior_event_source = prior.roots.get(&RootKind::ExecutableSource).copied(); }
+            if prior.event == event || Some(prior.event.wire()) == revision.previous_observation {
+                adjacent_epoch = selected_file_epoch(read)?;
+            }
+        }
         let mut forest = SourceForest::rooted(base)?;
+        forest.track_lineage(event, adjacent_epoch)?;
         for delta in deltas { forest.apply(delta)?; }
         let source = forest.finish()?;
+        if prior_event_source.is_some_and(|previous| previous != source.executable) {
+            return Err(Error::Invalid("one exact revision event cannot have two executable source roots"));
+        }
         let mut nodes = source.nodes;
         nodes.extend(dependency_nodes);
 
@@ -79,7 +100,6 @@ impl SourcePublication {
         let dep_root = dependencies.id()?;
         nodes.push(dependencies);
 
-        let event = RevisionEvent::from_producer_event(revision.event.0);
         let occurrence_context = if let Some(base) = base {
             let prior = base.selected_snapshot()?;
             if (prior.event == event || Some(prior.event.wire()) == revision.previous_observation)
@@ -96,16 +116,18 @@ impl SourcePublication {
         } else {
             event
         };
+        let mut provenance_edges = vec![
+            Edge { kind: EdgeKind::About, slot: 0, to: source.executable },
+            Edge { kind: EdgeKind::About, slot: 1, to: source.annotations },
+        ];
+        provenance_edges.extend(source.lineage.map(|to| Edge { kind: EdgeKind::About, slot: 2, to }));
         let provenance = Node::new(NodeKind::Provenance, serde_json::to_vec(&Provenance {
-            occurrence_context,
+            occurrence_context, file_epoch: Some(adjacent_epoch.unwrap_or(event)),
             effective_inputs: revision.executable_inputs,
             git: revision.git.as_ref().map(|git|
                 GitPackageKey::from_canonical_origin(&git.origin, &git.revision, &git.tree))
                 .transpose()?,
-        })?, vec![
-            Edge { kind: EdgeKind::About, slot: 0, to: source.executable },
-            Edge { kind: EdgeKind::About, slot: 1, to: source.annotations },
-        ])?;
+        })?, provenance_edges)?;
         let provenance_id = provenance.id()?;
         nodes.push(provenance);
 

@@ -1,13 +1,30 @@
 //! Immutable directory index. A source edit only rewrites its path in the
 //! executable or annotation forest; unchanged sibling nodes are reused.
 
-use super::{load, Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind, SourceDeltaPlan};
+use super::{load, Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind, RevisionEvent, RootKind, SourceDeltaPlan};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use wosy_protocol::{CstReference, Identity};
 
 const EXECUTABLE_SLOT: u32 = 1;
 const ANNOTATIONS_SLOT: u32 = 2;
 const FILE: u32 = 16;
+const LINEAGE_SLOT: u32 = 2;
+
+#[derive(Clone, Copy)]
+struct Lineage {
+    epoch: RevisionEvent,
+    event: RevisionEvent,
+    sparse: Option<NodeId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Incarnation {
+    package: Identity,
+    path: String,
+    executable: NodeId,
+    birth: RevisionEvent,
+}
 
 pub struct SourceForest<'a, 'g> {
     base: Option<&'a GraphRead<'g>>,
@@ -15,11 +32,13 @@ pub struct SourceForest<'a, 'g> {
     annotations: Option<NodeId>,
     pending: BTreeMap<NodeId, Node>,
     edited: BTreeSet<[u8; 32]>,
+    lineage: Option<Lineage>,
 }
 
 pub struct SourceForestDelta {
     pub executable: NodeId,
     pub annotations: NodeId,
+    pub lineage: Option<NodeId>,
     pub nodes: Vec<Node>,
 }
 
@@ -37,6 +56,33 @@ impl GraphRead<'_> {
         let chain = std::iter::once(EXECUTABLE_SLOT).chain(slots).chain([FILE])
             .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>();
         self.source_header(&chain, package, path, project_name, package_name)
+    }
+
+    fn lineage_prefix() -> [(EdgeKind, u32); 2] {
+        [(EdgeKind::Contains, RootKind::Provenance as u32), (EdgeKind::About, LINEAGE_SLOT)]
+    }
+
+    /// Birth of the selected file occurrence, independent of unchanged bytes
+    /// occurring in another package, after a deletion, or across an unseen edit.
+    pub fn selected_file_birth(&self, package: Identity, path: &str) -> Result<Option<RevisionEvent>, Error> {
+        let Some(epoch) = crate::source_revision::selected_file_epoch(self)? else { return Ok(None); };
+        let slots = file_slots(file_key(package, path));
+        let file_path = std::iter::once(EXECUTABLE_SLOT).chain(slots.iter().copied()).chain([FILE])
+            .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>();
+        let Some(file) = self.follow(&file_path)? else { return Ok(None); };
+        if file.kind() != NodeKind::File { return Err(Error::Invalid("lineage reference is not a selected file")); }
+        let birth_path = Self::lineage_prefix().into_iter()
+            .chain(slots.into_iter().chain([FILE]).map(|slot| (EdgeKind::Contains, slot)))
+            .collect::<Vec<_>>();
+        let Some(birth) = self.follow(&birth_path)? else { return Ok(Some(epoch)); };
+        if birth.kind() != NodeKind::FileIncarnation {
+            return Err(Error::Invalid("lineage records the wrong node kind"));
+        }
+        let record: Incarnation = serde_json::from_slice(birth.data())?;
+        if record.package != package || record.path != path || record.executable != file.id()? {
+            return Err(Error::Invalid("file lineage does not belong to the selected executable source"));
+        }
+        Ok(Some(record.birth))
     }
 
     /// Locate one file from this capability, without accepting arbitrary
@@ -64,7 +110,22 @@ impl<'a, 'g> SourceForest<'a, 'g> {
             ),
             None => (None, None),
         };
-        Ok(Self { base, executable, annotations, pending: BTreeMap::new(), edited: BTreeSet::new() })
+        Ok(Self { base, executable, annotations, pending: BTreeMap::new(), edited: BTreeSet::new(), lineage: None })
+    }
+
+    /// Reuse the sparse birth index only along an authenticated adjacent
+    /// observation. Otherwise the current event is the default birth and
+    /// no file records need to be copied or traversed.
+    pub(crate) fn track_lineage(
+        &mut self, event: RevisionEvent, adjacent: Option<RevisionEvent>,
+    ) -> Result<(), Error> {
+        let sparse = match (self.base, adjacent) {
+            (Some(base), Some(_)) => base.follow(&GraphRead::lineage_prefix())?
+                .map(|node| node.id()).transpose()?,
+            _ => None,
+        };
+        self.lineage = Some(Lineage { epoch: adjacent.unwrap_or(event), event, sparse });
+        Ok(())
     }
 
     pub fn apply(&mut self, delta: &wosy_protocol::CstDelta) -> Result<(), Error> {
@@ -85,6 +146,20 @@ impl<'a, 'g> SourceForest<'a, 'g> {
                 (Some(executable), Some(annotations))
             }
         };
+        if let Some(mut lineage) = self.lineage {
+            if executable != prior.as_ref().map(super::KnownFile::executable_file) {
+                let changed = if let Some(executable) = executable.filter(|_| lineage.event != lineage.epoch) {
+                    let data = serde_json::to_vec(&Incarnation { package: delta.package, path: delta.path.clone(),
+                        executable, birth: lineage.event })?;
+                    let node = Node::new(NodeKind::FileIncarnation, data, vec![])?;
+                    let id = node.id()?;
+                    self.pending.insert(id, node);
+                    Some(id)
+                } else { None };
+                lineage.sparse = self.edit(lineage.sparse, &slots, changed, NodeKind::FileLineageIndex)?;
+                self.lineage = Some(lineage);
+            }
+        }
         self.executable = self.edit(self.executable, &slots, executable, NodeKind::SourceTree)?;
         self.annotations = self.edit(self.annotations, &slots, annotations, NodeKind::AnnotationTree)?;
         Ok(())
@@ -160,7 +235,9 @@ impl<'a, 'g> SourceForest<'a, 'g> {
             return Err(Error::Invalid("source and annotations forest disagree"));
         };
         let mut nodes = Vec::new();
+        let lineage = self.lineage.and_then(|lineage| lineage.sparse);
         let mut roots = vec![executable, annotations];
+        roots.extend(lineage);
         while let Some(id) = roots.pop() {
             // Only new, still reachable records. Older nodes are already
             // closed and do not require traversing the old source tree.
@@ -169,7 +246,7 @@ impl<'a, 'g> SourceForest<'a, 'g> {
                 nodes.push(node);
             }
         }
-        Ok(SourceForestDelta { executable, annotations, nodes })
+        Ok(SourceForestDelta { executable, annotations, lineage, nodes })
     }
 }
 
