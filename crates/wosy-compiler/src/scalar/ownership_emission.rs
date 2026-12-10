@@ -99,13 +99,19 @@ pub(crate) struct ProjectedOwnerSite<'a> {
 }
 
 impl ProjectedOwnerSite<'_> {
+    pub(crate) fn producer_install(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>,
+    ) -> Option<(SemanticFlowPoint, usize)> {
+        (std::ptr::eq(self.prepared, prepared) && &self.callee.scope == scope
+            && self.callee.instance.as_ref() == instance).then_some((self.installed, self.receiver))
+    }
+
     pub(crate) fn matches(
         &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
         instance: Option<&super::SemanticInstanceId>, installed: SemanticFlowPoint, receiver: usize,
     ) -> bool {
-        std::ptr::eq(self.prepared, prepared)
-            && &self.callee.scope == scope && self.callee.instance.as_ref() == instance
-            && self.installed == installed && self.receiver == receiver
+        self.producer_install(prepared, scope, instance) == Some((installed, receiver))
     }
 }
 

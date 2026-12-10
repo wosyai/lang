@@ -328,6 +328,8 @@ struct EmitState<'ctx, 'module> {
     call_owner_receipts: BTreeMap<usize, owner_receipt::CallOwnerReceipt<'ctx>>,
     return_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     return_owner_slots: BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>,
+    #[cfg(test)]
+    projected_producer: Option<owner_receipt::ProjectedProducer<'ctx, 'module>>,
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
@@ -3592,6 +3594,8 @@ fn emit_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        #[cfg(test)]
+        projected_producer: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -3818,6 +3822,8 @@ fn emit_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        #[cfg(test)]
+        projected_producer: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4023,6 +4029,8 @@ fn emit_project_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        #[cfg(test)]
+        projected_producer: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -4277,6 +4285,8 @@ fn emit_project_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        #[cfg(test)]
+        projected_producer: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -7243,11 +7253,27 @@ fn emit_project_block_item<'ctx, 'module>(
                 return Ok(EmitValue::Unit);
             }
             if let [receiver] = binding.receivers.as_slice() {
-                if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some())
+                #[cfg(test)]
+                let explicit_projection = state.projected_producer.as_ref().zip(state.body_call_nodes)
+                    .and_then(|(producer, nodes)| producer.request(nodes, binding, 0));
+                #[cfg(not(test))]
+                let force_typed_materialization = false;
+                #[cfg(test)]
+                let force_typed_materialization = explicit_projection.is_some();
+                if force_typed_materialization ||
+                    (matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some()))
                 {
-                    ownership::install_materialized_binding(context, state, receiver, &binding.value,
+                    let materialized = ownership::install_materialized_binding(context, state, receiver, &binding.value,
                         expression::ExpressionPath::Project { module, modules }, binding.fallible_allocation_span.is_some())?;
+                    #[cfg(test)]
+                    if let Some(selected) = explicit_projection {
+                        let nodes = state.body_call_nodes.ok_or("projected return lost its prepared binding nodes")?;
+                        let producer = state.projected_producer.as_mut().ok_or("projected return lost its producer")?;
+                        producer.install(nodes, binding, 0, selected, materialized)?;
+                    }
+                    #[cfg(not(test))]
+                    let _ = materialized;
                     return Ok(EmitValue::Unit);
                 }
             }

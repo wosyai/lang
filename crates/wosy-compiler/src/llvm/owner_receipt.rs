@@ -476,17 +476,17 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
 }
 
 #[cfg(test)]
-pub(super) struct BoundProjectedMaterialization<'ctx, 'scope> {
+pub(super) struct BoundProjectedMaterialization<'ctx> {
     output: usize,
     allocated: ownership::MaterializedNamedBinding<'ctx>,
-    allocation_type: &'scope ScalarType,
+    allocation_type: ScalarType,
     captured_allocator: bool,
 }
 
 #[cfg(test)]
-impl<'ctx, 'scope> BoundProjectedMaterialization<'ctx, 'scope> {
+impl<'ctx> BoundProjectedMaterialization<'ctx> {
     pub(super) fn capture(
-        nodes: &CallableBodyCallNodes<'scope>, binding: &'scope crate::ScalarBinding,
+        nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
         prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
         instance: Option<&crate::SemanticInstanceId>, receiver: usize,
         selected: crate::scalar::ProjectedOwnerSite<'_>, actual: ownership::MaterializedNamedBinding<'ctx>,
@@ -501,9 +501,67 @@ impl<'ctx, 'scope> BoundProjectedMaterialization<'ctx, 'scope> {
             return Err("materialized owner and typed return disagree on the allocator".into());
         }
         Ok(Self {
-            output: selected.output, allocated: actual, allocation_type: &slot.ty,
+            output: selected.output, allocated: actual, allocation_type: slot.ty.clone(),
             captured_allocator: selected.captured_allocator,
         })
+    }
+}
+
+/// Producer bindings are sparse: there is one entry per transported
+/// original backing, not per checked reference or projection.
+#[cfg(test)]
+pub(super) struct ProjectedProducer<'ctx, 'module> {
+    prepared: &'module crate::PreparedScalarProject,
+    scope: &'module crate::SemanticExecutionAddress,
+    instance: Option<&'module crate::SemanticInstanceId>,
+    sites: HashMap<(crate::SemanticFlowPoint, usize), crate::scalar::ProjectedOwnerSite<'module>>,
+    selected: BTreeSet<usize>,
+    installed: BTreeMap<usize, BoundProjectedMaterialization<'ctx>>,
+}
+
+#[cfg(test)]
+impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
+    pub(super) fn new(
+        prepared: &'module crate::PreparedScalarProject, scope: &'module crate::SemanticExecutionAddress,
+        instance: Option<&'module crate::SemanticInstanceId>,
+        requested: impl IntoIterator<Item = crate::scalar::ProjectedOwnerSite<'module>>,
+    ) -> Result<Self, String> {
+        let mut sites = HashMap::new();
+        let mut selected = BTreeSet::new();
+        for site in requested {
+            let anchor = site.producer_install(prepared, scope, instance)
+                .ok_or("projected producer does not belong to this exact Prepare body")?;
+            if !selected.insert(site.output) || sites.insert(anchor, site).is_some() {
+                return Err("one original materialization can publish only one receipt".into());
+            }
+        }
+        Ok(Self { prepared, scope, instance, sites, selected, installed: BTreeMap::new() })
+    }
+
+    pub(super) fn request(
+        &self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding, receiver: usize,
+    ) -> Option<crate::scalar::ProjectedOwnerSite<'module>> {
+        self.sites.get(&(nodes.semantic_binding_install(binding)?, receiver)).copied()
+    }
+
+    pub(super) fn install(
+        &mut self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding, receiver: usize,
+        selected: crate::scalar::ProjectedOwnerSite<'module>, materialized: ownership::MaterializedNamedBinding<'ctx>,
+    ) -> Result<(), String> {
+        let installed = BoundProjectedMaterialization::capture(nodes, binding, self.prepared,
+            self.scope, self.instance, receiver, selected, materialized)?;
+        // A duplicate static emission is not proof that one backing
+        // dominates the result. It needs edge-specific transfer data.
+        if self.installed.insert(installed.output, installed).is_some() {
+            return Err("projected result needs an edge-specific materialization".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn take(&mut self, output: usize) -> Result<Option<BoundProjectedMaterialization<'ctx>>, String> {
+        if !self.selected.contains(&output) { return Ok(None); }
+        self.installed.remove(&output).map(Some)
+            .ok_or("selected original backing does not reach this emitted result".into())
     }
 }
 
@@ -514,7 +572,7 @@ impl<'ctx, 'scope> BoundProjectedMaterialization<'ctx, 'scope> {
 pub(super) fn publish_projected_owner<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    original: BoundProjectedMaterialization<'ctx, '_>,
+    original: BoundProjectedMaterialization<'ctx>,
 ) -> Result<(), String> {
     let BoundProjectedMaterialization {
         output, allocated: materialized, allocation_type, captured_allocator,
@@ -532,7 +590,7 @@ pub(super) fn publish_projected_owner<'ctx, 'module>(
     let done = context.append_basic_block(function, "published_original_backing");
     state.builder.build_conditional_branch(presence, transfer, done).map_err(builder_error)?;
     state.builder.position_at_end(transfer);
-    let typed_retirement = projected_backing_retirement(context, state, allocation_type, captured_allocator)?;
+    let typed_retirement = projected_backing_retirement(context, state, &allocation_type, captured_allocator)?;
     projected.write_live_backing(context, state.builder, materialized.storage.pointer, typed_retirement)?;
     OwnerReceipt::write_release(context, state.builder, receipt, materialized.storage.release)?;
     state.builder.build_store(materialized.live, context.bool_type().const_zero()).map_err(builder_error)?;

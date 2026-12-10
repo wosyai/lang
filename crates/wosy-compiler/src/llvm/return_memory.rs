@@ -131,6 +131,13 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
     if state.scalar_value_entry {
         return Ok(value);
     }
+    #[cfg(test)]
+    if let (Some(output), Some(producer)) = (output, state.projected_producer.as_mut()) {
+        if let Some(materialization) = producer.take(output)? {
+            owner_receipt::publish_projected_owner(context, state, materialization)?;
+            return Ok(value);
+        }
+    }
     let address = value.into_pointer_value();
     if let Some((output, (object, live))) = output.zip(state.storage.named_object_owners.get(&address).copied()) {
         let receipt = state.return_owner_slots.get(&output)
