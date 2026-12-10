@@ -202,6 +202,8 @@ impl Topology {
     }
 
     pub(super) fn only_reachable_incoming(&self, to: Point) -> Option<usize> {
+        // Entering the root does not traverse any of its explicit incoming edges.
+        if to == self.entry { return None; }
         let reaches = self.reachable_points();
         let mut incoming = self.incoming().at(to).iter().filter(|(_, source)| reaches[source.0]);
         let &(edge, _) = incoming.next()?;
@@ -2084,6 +2086,16 @@ mod tests {
 
     fn edge(from: usize, to: usize, effects: Vec<Effect>) -> Edge {
         Edge { from: Point(from), to: Point(to), effects }
+    }
+
+    #[test]
+    fn initial_entry_is_not_an_incoming_loop_edge() {
+        let topology = Topology::from_edges(3, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(0)), (Point(1), Point(2)),
+        ].into_iter());
+        assert_eq!(topology.only_reachable_incoming(Point(0)), None);
+        assert_eq!(topology.only_reachable_incoming(Point(1)), Some(0));
+        assert_eq!(topology.only_reachable_incoming(Point(2)), Some(2));
     }
 
     #[test]
