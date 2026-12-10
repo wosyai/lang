@@ -148,10 +148,10 @@ pub(super) fn register(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<
             return Err(Error::Invalid("patch overlay disagrees with its exact pristine source or graph type"));
         }
         let index = overlay_index(base.to, change.to);
-        match tx.get_for_update(index)? {
+        match tx.get_for_update(index.as_slice())? {
             Some(prior) if prior.as_slice() == id.0 => {}
             Some(_) => return Err(Error::Invalid("one exact package patch selected two effective roots")),
-            None => tx.set(index, id.0.to_vec())?,
+            None => tx.set(index.as_slice(), id.0.to_vec())?,
         }
     }
     Ok(())
@@ -167,7 +167,7 @@ pub(super) fn remove(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
         let (Some(base), Some(change)) = (node.edge(EdgeKind::DerivedFrom, 0), node.edge(EdgeKind::DerivedFrom, 1))
             else { return Err(Error::Invalid("retired package overlay lacks its original index key")); };
         let index = overlay_index(base.to, change.to);
-        if tx.get_for_update(index)?.is_some_and(|current| current.as_slice() == id.0) { tx.delete(index)?; }
+        if tx.get_for_update(index.as_slice())?.is_some_and(|current| current.as_slice() == id.0) { tx.delete(index.as_slice())?; }
     }
     Ok(())
 }
@@ -181,7 +181,7 @@ impl GraphStore {
     {
         let change = patch_record(identity, stack)?.id()?;
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
-        let Some(bytes) = tx.get(overlay_index(base, change))? else { return Ok(None); };
+        let Some(bytes) = tx.get(overlay_index(base, change).as_slice())? else { return Ok(None); };
         let id = NodeId(bytes.try_into().map_err(|_| Error::Invalid("invalid package overlay index identity"))?);
         let node = load(&tx, id)?;
         if node.kind() != NodeKind::PackagePatch
