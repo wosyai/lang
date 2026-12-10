@@ -1,0 +1,28 @@
+use wosy_compiler::{analyze_scalar_build, derive_scalar_declarations_from_cst, parse_source,
+    prepare_scalar_project, ScalarPreparationInputs, ScalarTargetLayout};
+use wosy_compiler::emit_scalar_build_project_llvm_text;
+use wosy_syntax::SourceIdentity;
+
+#[test]
+fn fallible_named_storage_reuses_the_allocator_outcome_in_native_and_wasi_ir() {
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("fixture".into(), "app".into(), "app.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+struct Packet { u8 value; }
+unit() inspect = fn {
+    Packet packet =? { .value = 7; };
+};
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source], ScalarPreparationInputs { target_layout: layout },
+        ).unwrap_or_else(|err| panic!("{:?}", err.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm_text(&build).expect("compiled fixture LLVM");
+        assert!(llvm.contains("allocation_failed") && llvm.contains("allocation_present"));
+        assert!(!llvm.contains("object_materialized"));
+        assert!(!llvm.contains("object_constructor_destination"));
+    }
+}

@@ -1575,8 +1575,6 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
             .ok_or("record initializer outside a function")?;
         let write = context.append_basic_block(function, "object_initialize");
         let resume = context.append_basic_block(function, "object_attempt_done");
-        let present = state.builder.build_load(context.bool_type(), live, "object_constructor_destination")
-            .map_err(builder_error)?.into_int_value();
         state.builder.build_conditional_branch(present, write, resume).map_err(builder_error)?;
         state.builder.position_at_end(write);
         initialize(state)?;
