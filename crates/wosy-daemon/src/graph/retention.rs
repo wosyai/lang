@@ -153,12 +153,17 @@ impl CasStore {
             output.flush()?;
             let id = BlobId(*output.hash.finalize().as_bytes());
             let total_bytes = output.total;
+            // SurrealKV may make a graph root durable independently of
+            // the blob filesystem. Never let that root precede the bytes
+            // and directory entry it claims to retain.
+            file.sync_all()?;
             let mut uploads = self.uploads.lock().map_err(|_| io::Error::other("CAS retention lock poisoned"))?;
             match fs::hard_link(&temp, self.path(id)) {
                 Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => self.verify(id, false)?,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => self.verify(id, true)?,
                 Err(err) => return Err(err),
             }
+            self.sync_directory()?;
             *uploads.entry(id).or_default() += 1;
             Ok(UploadedBlob { cas: self, id, total_bytes })
         })();
