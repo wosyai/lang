@@ -444,6 +444,55 @@ if (inspect<u8>(0) != 7 || inspect<i8>(0) != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_generic_lexical_field_keeps_allocations_per_instance() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8[] body; u8[] sibling; }
+u8 retired = 0;
+generic Z;
+u8(Z) inspect = fn(tag) {
+    tag;
+    *u8() make = fn {
+        Heap heap = {
+            .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+            .free = fn(address) {
+                retired = core.add_wrapping<u8>(retired, 1);
+                unsafe { core.free(address, core.global_region()); };
+            };
+        };
+        Packet packet = { $heap .body = [7, 9]; .sibling = [1, 2]; };
+        &packet.body[0]
+    };
+    *u8 item = make();
+    if (item != null) { *item } else { 0 }
+};
+if (inspect<u8>(0) != 7 || retired != 1) { core.system_panic(); };
+if (inspect<i8>(0) != 7 || retired != 2) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 2, "{target:?}");
+        assert_eq!(rows.iter().filter_map(|row| row.instance).collect::<std::collections::BTreeSet<_>>().len(), 2);
+        for row in &rows {
+            assert!(matches!(row.scope, crate::SemanticExecutionAddress::Closure { .. }));
+            assert_eq!(row.layout.projected_fields.len(), 1);
+            assert!(matches!(row.calls.as_slice(), [(crate::scalar::PreparedTransportCaller::Specialized(..),
+                crate::scalar::PreparedTransportUse::Retain(_))]));
+        }
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        run_linked_ownership_fixture("specialized-lexical-allocated-field", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_lexical_descriptor_stays_in_the_authored_overload_arm() {
     let source = r#"%%start
 struct Packet { u8 pad; u8 value; }
