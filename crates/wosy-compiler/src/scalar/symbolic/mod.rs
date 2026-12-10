@@ -44,8 +44,10 @@ mod parameter;
 pub use parameter::{CompileParameterInput, CompileParameterSelection, CompileParameterSite, CompileParameterValue, PreparedCompileParameter, SelectedCompileParameter};
 
 mod scalar_order;
+mod integer_float;
 mod machine_scalar;
-pub use scalar_order::{FiniteOrder, IntegerFloat, RoundedIntegerFloat};
+pub use scalar_order::FiniteOrder;
+pub use integer_float::{IntegerFloat, RoundedIntegerFloat};
 
 mod pure;
 

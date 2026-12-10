@@ -3367,6 +3367,11 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
                 && (observed < 16777216.0) == (input < 16777216)
                 && (16777216.0 < observed) == (input > 16777217)
         };
+        bool(u32, u32) monotone = fn(left, right) {
+            if (left <= right) {
+                widened(left) <= widened(right) && !(widened(left) > widened(right))
+            } else { true }
+        };
         bool(i32) signed_cut = fn(input) {
             f32 observed = core.sint_to_float<f32>(input);
             (observed == -16777216.0) == (input >= -16777217 && input <= -16777216)
@@ -3386,7 +3391,7 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
         body.template_id().unwrap().clone()
     };
     let mut evaluator = PreparedExecution::new(&prepared);
-    for name in ["unsigned_cut", "signed_cut"] {
+    for name in ["unsigned_cut", "signed_cut", "monotone"] {
         let SemanticLookup::Found(checked) = evaluator.partition_symbolic_callable(&extract(name.into()))
             else { panic!("actual prepared root {name}"); };
         assert!(checked.pending.is_empty(), "{name}: {:?}", checked.pending.iter().map(|row| row.point).collect::<Vec<_>>());

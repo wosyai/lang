@@ -322,7 +322,7 @@ fn transfer_singleton(
                 SintToFloat => { i128::try_from(&integer).ok()?; }
                 _ => unreachable!("integer-to-float operation"),
             }
-            super::scalar_order::float_from_integer(float_order(*output_primitive)?, &integer)
+            super::integer_float::float_from_integer(float_order(*output_primitive)?, &integer)
         }
         FloatToSintTrunc | FloatToUintTrunc => {
             let (number, _) = exact_float(path, value)?;

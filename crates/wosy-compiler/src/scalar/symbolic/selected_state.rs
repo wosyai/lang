@@ -363,8 +363,8 @@ fn project_dense_rounded_image(
     let mut ranked = Vec::new();
     let mut append_ranked = |lo: BigInt, hi: BigInt| {
         if lo > hi { return Some(()); }
-        let (_, low) = FiniteOrder::observe(&super::scalar_order::float_from_integer(order, &lo)?)?;
-        let (_, high) = FiniteOrder::observe(&super::scalar_order::float_from_integer(order, &hi)?)?;
+        let (_, low) = FiniteOrder::observe(&super::integer_float::float_from_integer(order, &lo)?)?;
+        let (_, high) = FiniteOrder::observe(&super::integer_float::float_from_integer(order, &hi)?)?;
         ranked.push(IntegerInterval { low: low.exact_constant()?.clone(), high: high.exact_constant()?.clone() });
         Some(())
     };
