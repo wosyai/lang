@@ -1727,3 +1727,38 @@ fn explicit_invalidation_keeps_only_the_binding_needed_for_fresh_rebind() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn runtime_exact_index_observes_only_the_frozen_operand_on_every_arrival() {
+    use wosy_compiler::{SemanticConstant, SemanticOperation};
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) choose = fn(i) { if (i == 7) { 99 } else { 11 } };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "choose".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let root = Root::from(body.template_id().expect("template").clone());
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("typed flow"); };
+    let mut captured = None;
+    let mut exact = None;
+    let mut broad = None;
+    for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to]) {
+        let SemanticFlowPoint::Leave(node @ SemanticNode::Expression(ordinal)) = point else { continue; };
+        let SemanticLookup::Found(op) = engine.operation(&root, ordinal) else { continue; };
+        match (op.operation, op.constant) {
+            (SemanticOperation::ReadName, _) => captured = Some((point, node)),
+            (_, Some(SemanticConstant::Integer(value))) if value == 99.into() => exact = Some(point),
+            (_, Some(SemanticConstant::Integer(value))) if value == 11.into() => broad = Some(point),
+            _ => (),
+        }
+    }
+    let captured = captured.expect("evaluated read");
+    assert_eq!(engine.runtime_exact_index(&root, None, exact.expect("true return"), captured), Some(7.into()));
+    assert_eq!(engine.runtime_exact_index(&root, None, broad.expect("false return"), captured), None);
+}

@@ -793,6 +793,7 @@ struct IndexRequest {
 
 enum RuntimeProbe<'p> {
     Index(IndexRequest, &'p mut Option<RuntimeIndexRelation>),
+    SingletonIndex { at: Point, captured: (Point, Node), observed: &'p mut SingletonIndex },
     CallContinuations { desired: &'p HashSet<Point>, reached: &'p mut HashSet<Point> },
     Corridor { start: Point, edges: &'p [SemanticFlowEdge], reached: &'p mut bool },
 }
@@ -808,6 +809,38 @@ enum FrozenIndex {
     NotReached,
     Captured(Value),
     Ambiguous,
+}
+
+impl FrozenIndex {
+    fn record(&mut self, value: Option<&Value>) {
+        *self = match (&*self, value) {
+            (Self::NotReached, Some(value @ (Value::Integer(_) | Value::IntegerDifference(_)))) =>
+                Self::Captured(value.clone()),
+            _ => Self::Ambiguous,
+        };
+    }
+
+    fn value(&self) -> Option<&Value> {
+        match self { Self::Captured(value) => Some(value), _ => None }
+    }
+}
+
+#[derive(Default)]
+enum SingletonIndex {
+    #[default]
+    NoArrival,
+    Exact(num_bigint::BigInt),
+    Unknown,
+}
+
+impl SingletonIndex {
+    fn observe(&mut self, current: Option<num_bigint::BigInt>) {
+        match (&*self, current) {
+            (Self::NoArrival, Some(value)) => *self = Self::Exact(value),
+            (Self::Exact(before), Some(value)) if before == &value => (),
+            _ => *self = Self::Unknown,
+        }
+    }
 }
 
 struct GenerationInputs {
@@ -1555,6 +1588,31 @@ impl PreparedExecution<'_> {
         })
     }
 
+    /// One exact frozen index at every actual arrival at this point.
+    /// This is a Build-only read, not a retained Check or ownership verdict.
+    pub fn runtime_exact_index(
+        &mut self, root: &Root, instance: Option<&SemanticInstanceId>, at: Point,
+        captured: (Point, Node),
+    ) -> Option<num_bigint::BigInt> {
+        if !matches!(captured.1, Node::Expression(_)) || captured.0 != Point::Leave(captured.1) {
+            return None;
+        }
+        let SemanticLookup::Found(flow) = self.flow(root) else { return None; };
+        let in_flow = |point| flow.edges.iter().any(|edge| edge.from == point || edge.to == point);
+        if !in_flow(at) || !in_flow(captured.0) { return None; }
+        let parameters = concrete_root_parameters(root, instance)?;
+        let mut ids = EvaluationIds::default();
+        let (path, values) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)?;
+        let mut observed = SingletonIndex::default();
+        let SemanticLookup::Found(execution) = self.evaluate_core(
+            EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, None, Arc::from([]),
+            Some(RuntimeProbe::SingletonIndex { at, captured, observed: &mut observed }),
+        ) else { return None; };
+        if !execution.pending.is_empty() || !execution.represented_generators.is_empty() { return None; }
+        match observed { SingletonIndex::Exact(value) => Some(value), _ => None }
+    }
+
     fn compare_runtime_index_observation(
         &mut self, root: &Root, instance: Option<&SemanticInstanceId>, request: IndexRequest,
     ) -> RuntimeIndexRelation {
@@ -1698,6 +1756,16 @@ impl PreparedExecution<'_> {
                     match runtime_probe.as_mut() {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
+                        Some(RuntimeProbe::SingletonIndex { at, captured, observed }) => {
+                            let frozen = &mut frame.frozen_indices[0];
+                            if captured.0 == point {
+                                frozen.record(one(&frame.values, captured.1));
+                            }
+                            if *at == point {
+                                observed.observe(frozen.value().and_then(|value|
+                                    super::pure::exact_integer_value(&state.path, value)));
+                            }
+                        }
                         Some(RuntimeProbe::CallContinuations { desired, reached }) if desired.contains(&point) => {
                             reached.insert(point);
                         },
@@ -4234,19 +4302,13 @@ fn observe_runtime_indices(
     for (operand, frozen) in request.operands.iter().zip(&mut frame.frozen_indices) {
         let IndexOperand::Capture(capture, node) = operand else { continue; };
         if *capture != point { continue; }
-        *frozen = match (&*frozen, one(&frame.values, *node)) {
-            (FrozenIndex::NotReached, Some(value @ (Value::Integer(_) | Value::IntegerDifference(_)))) =>
-                FrozenIndex::Captured(value.clone()),
-            _ => FrozenIndex::Ambiguous,
-        };
+        frozen.record(one(&frame.values, *node));
     }
     if request.at != point { return; }
     use RuntimeIndexRelation::*;
     let observed = request.operands.iter().zip(&frame.frozen_indices).map(|(operand, frozen)| match operand {
         IndexOperand::Literal(term) => Some(Value::Integer(term.clone())),
-        IndexOperand::Capture(_, _) => match frozen {
-            FrozenIndex::Captured(value) => Some(value.clone()), _ => None,
-        },
+        IndexOperand::Capture(_, _) => frozen.value().cloned(),
     }).collect::<Option<Vec<_>>>().and_then(|operands| PureOp::CompareIntegers(Relation::Eq).transfer(path, &operands))
         .and_then(|partition| match partition.values.as_slice() {
             [(observed, Value::Bool(condition))] => Some(match observed.fact(condition) {
