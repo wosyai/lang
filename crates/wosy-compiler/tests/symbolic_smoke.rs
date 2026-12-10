@@ -1972,13 +1972,21 @@ fn an_observed_remainder_keeps_its_actual_divisor_and_dividend_relations() {
         bool(u64, u64) positive = fn(numerator, divisor) {
             if (divisor > 0) {
                 u64 remainder = core.rem<u64>(numerator, divisor);
+                u64 quotient = core.div_trunc<u64>(numerator, divisor);
+                u64 multiple = core.mul_wrapping<u64>(quotient, divisor);
                 remainder < divisor && remainder <= numerator && ((remainder == numerator) == (numerator < divisor))
+                    && core.add_wrapping<u64>(multiple, remainder) == numerator
+                    && core.sub_wrapping<u64>(numerator, multiple) == remainder
             } else { true }
         };
         bool(i64, i64) negative = fn(numerator, divisor) {
             if (numerator >= -1024 && numerator < 0 && divisor < 0) {
                 i64 remainder = core.rem<i64>(numerator, divisor);
+                i64 quotient = core.div_trunc<i64>(numerator, divisor);
+                i64 multiple = core.mul_wrapping<i64>(quotient, divisor);
                 remainder > divisor && remainder >= numerator && ((remainder == numerator) == (numerator > divisor))
+                    && core.add_wrapping<i64>(multiple, remainder) == numerator
+                    && core.sub_wrapping<i64>(numerator, multiple) == remainder
             } else { true }
         };
     %%end"#.into(), &[]);

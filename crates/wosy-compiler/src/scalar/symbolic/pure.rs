@@ -192,6 +192,26 @@ impl PureOp {
             (AddChecked(ty) | SubChecked(ty) | AddWrapping(ty) | SubWrapping(ty), [left, right]) => {
                 let subtract = matches!(self, SubChecked(_) | SubWrapping(_));
                 let wraps = matches!(self, AddWrapping(_) | SubWrapping(_));
+                // The same observed division yields n = q*d + r.
+                // Require the real matching operands and the target ABI,
+                // not a summary inferred from unrelated numeric bounds.
+                match (left, right) {
+                    (Value::DivisorMultiple(qd), Value::DivisorRemainder(r))
+                    | (Value::DivisorRemainder(r), Value::DivisorMultiple(qd)) if !subtract && qd == r => {
+                        if let Some(value) = r.restored_numerator(ty, path) { return one(value); }
+                    }
+                    (numerator, Value::DivisorMultiple(qd)) if subtract => {
+                        if qd.restored_numerator(ty, path).is_some() && qd.matches_numerator(path, numerator) {
+                            return one(Value::DivisorRemainder(std::sync::Arc::clone(qd)));
+                        }
+                    }
+                    (numerator, Value::DivisorRemainder(r)) if subtract => {
+                        if r.restored_numerator(ty, path).is_some() && r.matches_numerator(path, numerator) {
+                            return one(Value::DivisorMultiple(std::sync::Arc::clone(r)));
+                        }
+                    }
+                    _ => {}
+                }
                 let is_layout_u64 = || ty.low() == &BigInt::ZERO && ty.high() == &BigInt::from(u64::MAX);
                 // Layout atoms cancel only when they observe the same
                 // formal type and target in this live execution scope.
@@ -339,6 +359,13 @@ impl PureOp {
                 let fixed = exact_integer_value(path, left).map(|factor| (factor, right))
                     .or_else(|| exact_integer_value(path, right).map(|factor| (factor, left)));
                 let Some((factor, other)) = fixed else {
+                    for (quotient, divisor) in [(left, right), (right, left)] {
+                        if let Value::ReciprocalQuotient(quotient) = quotient {
+                            if let Some(value) = super::DivisorRemainder::multiple_for(ty, path, quotient, divisor) {
+                                return one(Value::DivisorMultiple(std::sync::Arc::new(value)));
+                            }
+                        }
+                    }
                     if let Some(constant) = invariant_product_residue(ty, left, right) {
                         return one(Value::Integer(constant));
                     }
@@ -679,6 +706,16 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::DivisorMultiple(_)) || matches!(right, Value::DivisorMultiple(_)) {
+        if matches!((left, right), (Value::DivisorMultiple(a), Value::DivisorMultiple(b)) if a == b) {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        let (a, b) = (integer_bounds(path, left)?, integer_bounds(path, right)?);
+        return super::IntegerBounds {
+            low: a.low.zip(b.high).map(|(x, y)| x - y),
+            high: a.high.zip(b.low).map(|(x, y)| x - y),
+        }.decide_zero(relation).map(Condition::Constant);
+    }
     if matches!(left, Value::DivisorRemainder(_)) || matches!(right, Value::DivisorRemainder(_)) {
         if matches!((left, right), (Value::DivisorRemainder(a), Value::DivisorRemainder(b)) if a == b) {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
@@ -1031,6 +1068,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
         Value::IntegerProduct(value) => value.bounds(path),
         Value::ReciprocalQuotient(value) => value.bounds(path),
         Value::DivisorRemainder(value) => value.bounds(path),
+        Value::DivisorMultiple(value) => value.multiple_bounds(path),
         Value::MachineResidue(value) => Some(value.bounds(path)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
         Value::FloatIntegerProjection(value) => value.bounds(path),

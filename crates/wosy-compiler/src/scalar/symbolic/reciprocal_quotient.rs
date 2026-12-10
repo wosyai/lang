@@ -294,20 +294,69 @@ impl DivisorRemainder {
         }
     }
 
-    pub(super) fn against(&self, path: &PathCondition, other: &Value, relation: Relation) -> Option<Condition> {
-        if matches!(other, Value::DivisorRemainder(_)) { return None; }
-        self.bounds(path)?;
-        let numerator = match &self.quotient.numerator {
+    fn numerator_value(&self) -> Value {
+        match &self.quotient.numerator {
             Numerator::Fixed(value) => Value::Integer(super::Term::constant(
                 if self.numerator_negative { -value } else { value.clone() })),
             Numerator::Affine(value) => Value::ScaledInteger(
                 if self.numerator_negative { value.negated() } else { value.clone() }),
-        };
-        let divisor = if self.divisor_negative { self.quotient.denominator.negated() }
-            else { self.quotient.denominator.clone() };
+        }
+    }
+
+    fn divisor_value(&self) -> Value {
+        Value::ScaledInteger(if self.divisor_negative { self.quotient.denominator.negated() }
+            else { self.quotient.denominator.clone() })
+    }
+
+    fn source_bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
+        let value = self.quotient.numerator.bounds(path);
+        if value.low.as_ref()? < &BigInt::ZERO { return None; }
+        if self.numerator_negative {
+            Some(IntegerBounds { low: value.high.map(|n| -n), high: value.low.map(|n| -n) })
+        } else { Some(value) }
+    }
+
+    pub(super) fn restored_numerator(&self, ty: &IntegerType, path: &PathCondition) -> Option<Value> {
+        let original = self.source_bounds(path)?;
+        (original.low.as_ref()? >= ty.low() && original.high.as_ref()? <= ty.high())
+            .then(|| self.numerator_value())
+    }
+
+    pub(super) fn matches_numerator(&self, path: &PathCondition, value: &Value) -> bool {
+        super::pure::integer_comparison(path, &self.numerator_value(), value, Relation::Eq)
+            .is_some_and(|condition| path.fact(&condition) == ConditionFact::AlwaysTrue)
+    }
+
+    pub(super) fn multiple_for(ty: &IntegerType, path: &PathCondition, quotient: &ReciprocalQuotient, divisor: &Value)
+        -> Option<Self>
+    {
+        if !quotient.is_basis() { return None; }
+        let bounds = super::pure::integer_bounds(path, divisor)?;
+        let divisor_negative = if bounds.low? > BigInt::ZERO { false }
+            else if bounds.high? < BigInt::ZERO { true }
+            else { return None; };
+        let observation = Self { quotient: quotient.clone(), numerator_negative: quotient.negative != divisor_negative,
+            divisor_negative };
+        observation.restored_numerator(ty, path)?;
+        let same = super::pure::integer_comparison(path, divisor, &observation.divisor_value(), Relation::Eq)?;
+        (path.fact(&same) == ConditionFact::AlwaysTrue).then_some(observation)
+    }
+
+    pub(super) fn multiple_bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
+        let original = self.source_bounds(path)?;
+        // The mathematical quotient times the divisor has the sign of
+        // its numerator and cannot exceed that numerator in magnitude.
+        Some(if self.numerator_negative { IntegerBounds { low: original.low, high: Some(BigInt::ZERO) } }
+            else { IntegerBounds { low: Some(BigInt::ZERO), high: original.high } })
+    }
+
+    pub(super) fn against(&self, path: &PathCondition, other: &Value, relation: Relation) -> Option<Condition> {
+        if matches!(other, Value::DivisorRemainder(_)) { return None; }
+        self.bounds(path)?;
+        let numerator = self.numerator_value();
         let same_as = |input: &Value| super::pure::integer_comparison(path, other, input, Relation::Eq)
             .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue);
-        if same_as(&Value::ScaledInteger(divisor)) {
+        if same_as(&self.divisor_value()) {
             // Every defined remainder lies strictly inside (-|d|, |d|).
             let sign = if self.divisor_negative { 1_i8 } else { -1_i8 };
             let delta = IntegerBounds { low: Some(sign.into()), high: Some(sign.into()) };
