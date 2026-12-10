@@ -32,42 +32,57 @@ fn exact_float(path: &PathCondition, value: &Value) -> Option<(f64, bool)> {
     }
 }
 
+pub(super) fn byte_width(ty: &SemanticType) -> Option<usize> {
+    let SemanticType::Primitive(primitive) = ty else { return None; };
+    usize::try_from(bits(*primitive)?.div_ceil(8)).ok()
+}
+
+pub(super) fn observed_bits(path: &PathCondition, ty: &SemanticType, value: &Value) -> Option<u128> {
+    let SemanticType::Primitive(primitive) = ty else { return None; };
+    if let Some(integer_type) = IntegerType::from_primitive(*primitive) {
+        let integer = super::pure::exact_integer_value(path, value)?;
+        if &integer < integer_type.low() || &integer > integer_type.high() { return None; }
+        let modulus = BigInt::from(1) << bits(*primitive)?;
+        return u128::try_from(if integer < BigInt::ZERO { integer + modulus } else { integer }).ok();
+    }
+    Some(match (*primitive, exact_scalar(path, value)?) {
+        (P::F32, Value::Float32(bits)) => bits.into(),
+        (P::F64, Value::Float64(bits)) => bits.into(),
+        (P::Char, Value::Char(ch)) => u32::from(ch).into(),
+        _ => return None,
+    })
+}
+
+pub(super) fn value_from_bits(ty: &SemanticType, representation: u128) -> Option<Value> {
+    let SemanticType::Primitive(primitive) = ty else { return None; };
+    let width = bits(*primitive)?;
+    if width < 128 && representation >= (1_u128 << width) { return None; }
+    if let Some(ty) = IntegerType::from_primitive(*primitive) {
+        let bits = BigInt::from(representation);
+        let integer = if &bits > ty.high() { bits - (BigInt::from(1) << width) } else { bits };
+        return Some(Value::Integer(Term::constant(integer)));
+    }
+    match primitive {
+        P::F32 => {
+            let raw = u32::try_from(representation).ok()?;
+            f32::from_bits(raw).is_finite().then_some(Value::Float32(raw))
+        }
+        P::F64 => {
+            let raw = u64::try_from(representation).ok()?;
+            f64::from_bits(raw).is_finite().then_some(Value::Float64(raw))
+        }
+        P::Char => Some(Value::Char(char::from_u32(u32::try_from(representation).ok()?)?)),
+        _ => None,
+    }
+}
+
 pub(super) fn bitcast_numeric(
     path: &PathCondition, input: &SemanticType, output: &SemanticType, value: &Value,
 ) -> Option<Value> {
     let (SemanticType::Primitive(source), SemanticType::Primitive(destination)) = (input, output)
         else { return None; };
-    let width = bits(*source)?;
-    if bits(*destination)? != width { return None; }
-    let modulus = BigInt::from(1) << width;
-    let repr = if let Some(ty) = IntegerType::from_primitive(*source) {
-        let integer = super::pure::exact_integer_value(path, value)?;
-        if &integer < ty.low() || &integer > ty.high() { return None; }
-        if integer < 0.into() { integer + &modulus } else { integer }
-    } else {
-        match (*source, exact_scalar(path, value)?) {
-            (P::F32, Value::Float32(bits)) => bits.into(),
-            (P::F64, Value::Float64(bits)) => bits.into(),
-            (P::Char, Value::Char(ch)) => u32::from(ch).into(),
-            _ => return None,
-        }
-    };
-    if let Some(ty) = IntegerType::from_primitive(*destination) {
-        let integer = if &repr > ty.high() { repr - modulus } else { repr };
-        return Some(Value::Integer(Term::constant(integer)));
-    }
-    match destination {
-        P::F32 => {
-            let raw = u32::try_from(repr).ok()?;
-            f32::from_bits(raw).is_finite().then_some(Value::Float32(raw))
-        }
-        P::F64 => {
-            let raw = u64::try_from(repr).ok()?;
-            f64::from_bits(raw).is_finite().then_some(Value::Float64(raw))
-        }
-        P::Char => Some(Value::Char(char::from_u32(u32::try_from(repr).ok()?)?)),
-        _ => None,
-    }
+    if bits(*source)? != bits(*destination)? { return None; }
+    value_from_bits(output, observed_bits(path, input, value)?)
 }
 
 fn trunc_integer(value: f64) -> BigInt {
@@ -162,6 +177,42 @@ pub(super) fn bitcast_partition(
         }
         return Some(rows);
     }
+    if *source == P::Char && matches!(target, P::U32 | P::I32) {
+        let (order, rank) = FiniteOrder::observe(value)?;
+        if order != FiniteOrder::Char { return None; }
+        let later = Condition::Compare(Difference::new(rank.clone(), Term::constant(0xd800)), Relation::Ge);
+        let mut rows = Vec::new();
+        for (past, offset) in [(false, 0), (true, 0x800)] {
+            rows.extend(path.refine(&later, past).into_iter().map(|lane|
+                (lane, Value::Integer(rank.translate(offset)))));
+        }
+        return Some(rows);
+    }
+    if *target == P::Char && matches!(source, P::U32 | P::I32) {
+        let code = super::pure::as_difference(value)?;
+        let bound = |limit: i32, relation| Condition::Compare(code.translate(-limit), relation);
+        let valid = Condition::Or(
+            Box::new(Condition::And(
+                Box::new(bound(0, Relation::Ge)), Box::new(bound(0xd7ff, Relation::Le)),
+            )),
+            Box::new(Condition::And(
+                Box::new(bound(0xe000, Relation::Ge)), Box::new(bound(0x10_ffff, Relation::Le)),
+            )),
+        );
+        if path.fact(&valid) != ConditionFact::AlwaysTrue {
+            return None; // The conversion may observe a surrogate or non-code point.
+        }
+        let later = bound(0xe000, Relation::Ge);
+        let mut rows = Vec::new();
+        for (past, offset) in [(false, 0), (true, -0x800)] {
+            for lane in path.refine(&later, past) {
+                let Value::Integer(rank) = super::pure::difference_value(&lane, &code.translate(offset))
+                    else { return None; };
+                rows.push((lane, Value::OrderedScalar { order: FiniteOrder::Char, rank }));
+            }
+        }
+        return Some(rows);
+    }
     None
 }
 
@@ -170,7 +221,7 @@ fn float_order(primitive: P) -> Option<FiniteOrder> {
 }
 
 pub(super) fn transfer(
-    operation: CoreOperationId, path: &PathCondition, input: &SemanticType, output: &SemanticType, value: &Value,
+    operation: CoreOperationId, path: &PathCondition, output: &SemanticType, value: &Value,
 ) -> Option<Value> {
     use CoreOperationId::*;
     let SemanticType::Primitive(output_primitive) = output else { return None; };

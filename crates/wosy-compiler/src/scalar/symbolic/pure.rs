@@ -153,7 +153,7 @@ impl PureOp {
                         // range of one actual allocation, including its
                         // one-past address. Do not infer inequality between
                         // different allocations or typed zero-sized fields.
-                        Condition::Compare(Difference::new(p.clone(), q.clone()), Relation::Eq)
+                        p.compare(q, path, Relation::Eq)?
                     }
                     _ => return None,
                 };
@@ -220,9 +220,18 @@ impl PureOp {
                     }
                     return one(if remainder { zero } else { difference_value(path, &as_difference(left)?.negate()) });
                 }
-                let left = exact_integer_value(path, left)?;
-                let result = if remainder { left % right } else { left / right };
-                one(Value::Integer(Term::constant(result)))
+                let limits = integer_bounds(path, left)?;
+                let first = limits.low? / &right;
+                let last = limits.high? / &right;
+                if first != last { return None; }
+                if remainder {
+                    // Every arriving value has that same quotient, so the
+                    // residual is an exact translation of the original value.
+                    let residual = as_difference(left)?.translate(-(first * right));
+                    one(difference_value(path, &residual))
+                } else {
+                    one(Value::Integer(Term::constant(first)))
+                }
             }
             (IntExtend(ty) | IntTrunc(ty), [input]) => {
                 let bounds = integer_bounds(path, input)?;

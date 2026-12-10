@@ -24,6 +24,17 @@ pub struct PreparedExecution<'p> {
     pub(super) prepared: &'p PreparedScalarProject,
 }
 
+fn module_of(root: &SemanticExecutionAddress) -> Option<&SemanticModuleId> {
+    use SemanticExecutionAddress as Root;
+    match root {
+        Root::Callable(template) => Some(&template.function.module),
+        Root::ModuleInitialization(module) => Some(module),
+        Root::Closure { root: SemanticLexicalRoot::Callable(template), .. } => Some(&template.function.module),
+        Root::Closure { root: SemanticLexicalRoot::ModuleInitialization(module), .. } => Some(module),
+        _ => None,
+    }
+}
+
 impl<'p> PreparedExecution<'p> {
     pub fn new(project: &'p PreparedScalarProject) -> Self {
         Self { reads: project.semantic_queries(), prepared: project }
@@ -33,18 +44,19 @@ impl<'p> PreparedExecution<'p> {
         std::mem::replace(&mut self.reads, self.prepared.semantic_queries()).finish()
     }
 
+    pub(super) fn target_layout(&mut self, root: &SemanticExecutionAddress)
+        -> SemanticLookup<crate::ScalarTargetLayout>
+    {
+        let Some(module) = module_of(root) else { return SemanticLookup::Unavailable; };
+        only(self.reads.read(SemanticQuery::TargetLayout(module.clone())), |fact| match fact {
+            SemanticFact::TargetLayout(layout) => Some(layout), _ => None,
+        })
+    }
+
     pub(super) fn type_layout(&mut self, root: &SemanticExecutionAddress, ty: &SemanticType)
         -> SemanticLookup<ScalarLayout>
     {
-        use SemanticExecutionAddress as Root;
-        let module = match root {
-            Root::Callable(template) => &template.function.module,
-            Root::ModuleInitialization(module) => module,
-            Root::Closure { root: SemanticLexicalRoot::Callable(template), .. } => &template.function.module,
-            Root::Closure { root: SemanticLexicalRoot::ModuleInitialization(module), .. } => module,
-            #[allow(unreachable_patterns)]
-            _ => return SemanticLookup::Unavailable,
-        };
+        let Some(module) = module_of(root) else { return SemanticLookup::Unavailable; };
         only(self.reads.read(SemanticQuery::TypeLayout { module: module.clone(), ty: ty.clone() }), |fact| match fact {
             SemanticFact::TypeLayout(layout) => Some(layout), _ => None,
         })

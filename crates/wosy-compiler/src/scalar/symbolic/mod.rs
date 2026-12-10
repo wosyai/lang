@@ -51,6 +51,8 @@ mod pure;
 
 pub use pure::{PureOp, PurePartition};
 
+mod raw_affine;
+pub use raw_affine::RawByteAddress;
 mod raw;
 pub use raw::RawAllocation;
 

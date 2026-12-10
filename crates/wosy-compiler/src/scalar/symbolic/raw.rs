@@ -2,8 +2,8 @@
 //! occur in the uninterrupted interpreter, not in proof observations.
 
 use super::{CellState, Condition, Difference, EvaluationIds, IntegerType, Memory,
-    PathCondition, PreparedExecution, Relation, SymbolicPlace, Term, Value};
-use super::super::{CoreOperationId as Core, ScalarLayout, SemanticExecutionAddress as Root,
+    PathCondition, PreparedExecution, RawByteAddress, Relation, SymbolicPlace, Term, Value};
+use super::super::{CoreOperationId as Core, ScalarByteOrder, ScalarLayout, SemanticExecutionAddress as Root,
     SemanticLookup, SemanticPrimitive, SemanticType};
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub struct RawAllocation {
     pub(super) extent: Term,
     alignment: u64,
+    byte_order: ScalarByteOrder,
     history: RawHistory,
 }
 
@@ -19,7 +20,7 @@ struct RawHistory(Option<Arc<RawWrite>>);
 
 #[derive(Debug)]
 struct RawWrite {
-    offset: Term,
+    offset: RawByteAddress,
     ty: SemanticType,
     width: u64,
     value: Value,
@@ -36,29 +37,25 @@ impl Drop for RawHistory {
 }
 
 impl RawAllocation {
-    pub(super) fn allocate(extent: Term, alignment: u64) -> Self {
-        Self { extent, alignment, history: RawHistory::default() }
+    pub(super) fn allocate(extent: Term, alignment: u64, byte_order: ScalarByteOrder) -> Self {
+        Self { extent, alignment, byte_order, history: RawHistory::default() }
     }
 
-    fn span(&self, path: &PathCondition, offset: &Term, layout: &ScalarLayout) -> Option<Condition> {
-        if layout.alignment == 0 || self.alignment < layout.alignment { return None; }
-        let bounds = path.integers().bounds(offset);
-        let low = bounds.low?;
-        if layout.alignment > 1 && (bounds.high? != low || (&low % layout.alignment) != 0.into()) {
-            return None;
-        }
+    fn span(&self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout) -> Option<Condition> {
+        if self.alignment < layout.alignment || !offset.aligned(path, layout.alignment) { return None; }
         Some(Condition::And(
-            Box::new(compare(offset.clone(), Term::constant(0), Relation::Ge)),
-            Box::new(compare(offset.translate(layout.size), self.extent.clone(), Relation::Le)),
+            Box::new(offset.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
+            Box::new(offset.translated(layout.size).compare(
+                &RawByteAddress::at(self.extent.clone()), path, Relation::Le)?),
         ))
     }
 
     pub(super) fn written(
-        &self, path: &PathCondition, offset: &Term, ty: &SemanticType, layout: &ScalarLayout, value: &Value,
+        &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout, value: &Value,
     ) -> Option<(Vec<(PathCondition, Self)>, Vec<PathCondition>)> {
         let inside = self.span(path, offset, layout)?;
         let store = Self {
-            extent: self.extent.clone(), alignment: self.alignment,
+            extent: self.extent.clone(), alignment: self.alignment, byte_order: self.byte_order,
             history: RawHistory(Some(Arc::new(RawWrite {
                 offset: offset.clone(), ty: ty.clone(), width: layout.size,
                 value: value.clone(), prior: self.history.0.clone(),
@@ -69,23 +66,20 @@ impl RawAllocation {
     }
 
     pub(super) fn read(
-        &self, path: &PathCondition, offset: &Term, ty: &SemanticType, layout: &ScalarLayout,
+        &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
         let inside = self.span(path, offset, layout)?;
         let mut remaining = path.refine(&inside, true);
         let mut open = path.refine(&inside, false);
+        let mut partial = Vec::new();
         let mut exact = Vec::new();
         let mut node = self.history.0.as_deref();
         while let Some(write) = node {
             if remaining.is_empty() { break; }
-            let same = compare(offset.clone(), write.offset.clone(), Relation::Eq);
-            let disjoint = Condition::Or(
-                Box::new(compare(offset.translate(layout.size), write.offset.clone(), Relation::Le)),
-                Box::new(compare(write.offset.translate(write.width), offset.clone(), Relation::Le)),
-            );
             let mut older = Vec::new();
             for state in remaining {
-                let unknown = if write.width == layout.size {
+                let same = offset.compare(&write.offset, &state, Relation::Eq);
+                let unknown = if let Some(same) = same.filter(|_| write.width == layout.size) {
                     for path in state.refine(&same, true) {
                         if &write.ty == ty {
                             exact.push((path, write.value.clone()));
@@ -100,17 +94,80 @@ impl RawAllocation {
                     state.refine(&same, false)
                 } else { vec![state] };
                 for state in unknown {
-                    older.extend(state.refine(&disjoint, true));
-                    open.extend(state.refine(&disjoint, false));
+                    let before = offset.translated(layout.size).compare(&write.offset, &state, Relation::Le);
+                    let after = write.offset.translated(write.width).compare(offset, &state, Relation::Le);
+                    if let (Some(before), Some(after)) = (before, after) {
+                        let disjoint = Condition::Or(Box::new(before), Box::new(after));
+                        older.extend(state.refine(&disjoint, true));
+                        partial.extend(state.refine(&disjoint, false));
+                    } else {
+                        partial.push(state);
+                    }
                 }
             }
             remaining = older;
             node = write.prior.as_deref();
         }
-        // Uninitialized bytes or a partially overwritten representation are
-        // not a guessed value or a new implicit requirement.
         open.extend(remaining);
+        for path in partial {
+            if let Some(value) = self.compose_observed_bytes(&path, offset, ty, layout) {
+                exact.push((path, value));
+            } else {
+                // An unwritten, ambiguous or invalid byte stays unresolved.
+                open.push(path);
+            }
+        }
         Some((exact, open))
+    }
+
+    /// Reconstitute one scalar from the newest write to each byte. This
+    /// bounded scratch is the largest scalar storage representation, not a
+    /// cap on allocation length, history, or analysis paths.
+    fn compose_observed_bytes(
+        &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
+    ) -> Option<Value> {
+        let width = super::machine_scalar::byte_width(ty)?;
+        if u64::try_from(width).ok()? != layout.size { return None; }
+        let mut bytes = [0_u8; 16];
+        let mut seen = [false; 16];
+        let mut remaining = width;
+        let mut history = self.history.0.as_deref();
+        while let Some(write) = history {
+            history = write.prior.as_deref();
+            let bounds = write.offset.difference_bounds(offset, path);
+            let (first, last) = (bounds.low?, bounds.high?);
+            if first >= width.into() || last <= -num_bigint::BigInt::from(write.width) { continue; }
+            if first != last { return None; }
+            let start = i128::try_from(first).ok()?;
+            let left = usize::try_from(start.max(0)).ok()?;
+            let right = usize::try_from((start + i128::from(write.width)).min(width as i128)).ok()?;
+            if seen[left..right].iter().all(|covered| *covered) { continue; }
+            let writer_width = super::machine_scalar::byte_width(&write.ty)?;
+            if u64::try_from(writer_width).ok()? != write.width { return None; }
+            let bits = super::machine_scalar::observed_bits(path, &write.ty, &write.value)?;
+            for target in left..right {
+                if seen[target] { continue; }
+                let writer = usize::try_from(target as i128 - start).ok()?;
+                let shift = match self.byte_order {
+                    ScalarByteOrder::Little => writer,
+                    ScalarByteOrder::Big => writer_width - writer - 1,
+                };
+                bytes[target] = (bits >> (shift * 8)) as u8;
+                seen[target] = true;
+                remaining -= 1;
+            }
+            if remaining == 0 {
+                let bits = bytes[..width].iter().enumerate().fold(0_u128, |bits, (position, byte)| {
+                    let shift = match self.byte_order {
+                        ScalarByteOrder::Little => position,
+                        ScalarByteOrder::Big => width - position - 1,
+                    };
+                    bits | (u128::from(*byte) << (shift * 8))
+                });
+                return super::machine_scalar::value_from_bits(ty, bits);
+            }
+        }
+        None
     }
 }
 
@@ -134,6 +191,7 @@ pub(super) fn transfer(
     };
     Some(match (operation, arguments) {
         (Core::Alloc, [Value::Integer(extent), align, Value::GlobalRegion]) => {
+            let SemanticLookup::Found(target) = evaluator.target_layout(root) else { return Some(open()); };
             let Some(requests) = allocation_requests(path, extent, align) else { return Some(open()); };
             let mut result = RawTransfer::default();
             // Capacity failure is a possible actual result even for a
@@ -142,10 +200,10 @@ pub(super) fn transfer(
             for (path, alignment) in requests {
                 let mut next = memory.clone();
                 let allocation = next.reserve(ids);
-                let data = Value::RawAllocation(RawAllocation::allocate(extent.clone(), alignment));
+                let data = Value::RawAllocation(RawAllocation::allocate(extent.clone(), alignment, target.byte_order));
                 if next.write(ids, &allocation, data) {
                     result.values.push((path, Value::Place(SymbolicPlace::Raw {
-                        allocation, offset: Term::constant(0),
+                        allocation, offset: RawByteAddress::zero(),
                     }), next));
                 } else {
                     result.open.push(path);
@@ -179,7 +237,7 @@ pub(super) fn transfer(
             RawTransfer { values: vec![(path.clone(), Value::Unit, memory.clone())], open: vec![] },
         (Core::Free, [Value::Place(SymbolicPlace::Raw { allocation, offset }), Value::GlobalRegion]) => {
             if current(allocation).is_none() { return Some(open()); }
-            let valid = compare(offset.clone(), Term::constant(0), Relation::Eq);
+            let Some(valid) = offset.compare(&RawByteAddress::zero(), path, Relation::Eq) else { return Some(open()); };
             let mut result = RawTransfer { open: path.refine(&valid, false), ..RawTransfer::default() };
             for path in path.refine(&valid, true) {
                 let mut next = memory.clone();
@@ -191,11 +249,12 @@ pub(super) fn transfer(
         (Core::Offset, [Value::Place(SymbolicPlace::Raw { allocation, offset }), index]) => {
             let (Some(data), [element]) = (current(allocation), type_arguments) else { return Some(open()); };
             let SemanticLookup::Found(layout) = evaluator.type_layout(root, element) else { return Some(open()); };
-            let Some(offset) = relative_offset(path, offset, index, layout.size) else { return Some(open()); };
-            let valid = Condition::And(
-                Box::new(compare(offset.clone(), Term::constant(0), Relation::Ge)),
-                Box::new(compare(offset.clone(), data.extent.clone(), Relation::Le)),
-            );
+            let Some(offset) = offset.index(path, index, layout.size) else { return Some(open()); };
+            let (Some(nonnegative), Some(within_extent)) = (
+                offset.compare(&RawByteAddress::zero(), path, Relation::Ge),
+                offset.compare(&RawByteAddress::at(data.extent.clone()), path, Relation::Le),
+            ) else { return Some(open()); };
+            let valid = Condition::And(Box::new(nonnegative), Box::new(within_extent));
             let pointer = Value::Place(SymbolicPlace::Raw { allocation: allocation.clone(), offset });
             RawTransfer {
                 values: path.refine(&valid, true).into_iter().map(|path| (path, pointer.clone(), memory.clone())).collect(),
@@ -232,21 +291,6 @@ pub(super) fn allocation_requests(path: &PathCondition, extent: &Term, align: &V
     Some(outcomes)
 }
 
-pub(super) fn relative_offset(
-    path: &PathCondition, base: &Term, index: &Value, width: u64,
-) -> Option<Term> {
-    if width == 0 { return Some(base.clone()); }
-    if let Some(count) = super::pure::exact_integer_value(path, index) {
-        return Some(base.translate(count * width));
-    }
-    if let Value::Integer(index) = index {
-        if width == 1 {
-            return Some(index.translate(super::pure::exact_integer_value(path, &Value::Integer(base.clone()))?));
-        }
-    }
-    None
-}
-
 pub(super) fn compare(left: Term, right: Term, relation: Relation) -> Condition {
     Condition::Compare(Difference::new(left, right), relation)
 }
@@ -258,12 +302,12 @@ mod tests {
     #[test]
     fn raw_byte_store_keeps_exact_typed_reads_separate_from_unknown_data() {
         let path = PathCondition::default();
-        let root = RawAllocation::allocate(Term::constant(16), 4);
+        let root = RawAllocation::allocate(Term::constant(16), 4, ScalarByteOrder::Little);
         let word = ScalarLayout { size: 4, alignment: 4 };
         let byte = ScalarLayout { size: 1, alignment: 1 };
         let u32_ty = SemanticType::Primitive(SemanticPrimitive::U32);
         let u8_ty = SemanticType::Primitive(SemanticPrimitive::U8);
-        let at = Term::constant(0);
+        let at = RawByteAddress::zero();
         let answer = Value::Integer(Term::constant(257));
         let (mut stored, outside) = root.written(&path, &at, &u32_ty, &word, &answer).unwrap();
         assert!(outside.is_empty());
@@ -271,12 +315,13 @@ mod tests {
         let (read, outside) = stored.read(&path, &at, &u32_ty, &word).unwrap();
         assert!(outside.is_empty());
         assert!(matches!(&read[..], [(_, Value::Integer(n))] if n == &Term::constant(257)));
-        let (mut overlay, outside) = stored.written(&path, &Term::constant(1), &u8_ty, &byte,
+        let (mut overlay, outside) = stored.written(&path, &RawByteAddress::at(Term::constant(1)), &u8_ty, &byte,
             &Value::Integer(Term::constant(0))).unwrap();
         assert!(outside.is_empty());
         let (path, overlay) = overlay.remove(0);
         let (read, outside) = overlay.read(&path, &at, &u32_ty, &word).unwrap();
-        assert!(read.is_empty() && !outside.is_empty(), "unmodeled byte composition cannot invent a value");
+        assert!(outside.is_empty());
+        assert!(matches!(&read[..], [(_, Value::Integer(n))] if n == &Term::constant(1)));
     }
 
     #[test]

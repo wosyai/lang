@@ -979,20 +979,26 @@ pub enum ScalarFieldReference {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ScalarByteOrder { Little, Big }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScalarTargetLayout {
     pub pointer_size: u64,
     pub pointer_alignment: u64,
+    pub byte_order: ScalarByteOrder,
 }
 
 impl ScalarTargetLayout {
     pub const WASM32: Self = Self {
         pointer_size: 4,
         pointer_alignment: 4,
+        byte_order: ScalarByteOrder::Little,
     };
 
     pub const NATIVE64: Self = Self {
         pointer_size: 8,
         pointer_alignment: 8,
+        byte_order: if cfg!(target_endian = "little") { ScalarByteOrder::Little } else { ScalarByteOrder::Big },
     };
 }
 

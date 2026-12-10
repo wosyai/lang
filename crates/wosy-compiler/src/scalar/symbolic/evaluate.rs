@@ -204,7 +204,7 @@ type ContractScope = (Root, usize, Option<ActivationId>);
 #[derive(Clone, Debug)]
 pub enum SymbolicPlace {
     Cell(CellId),
-    Raw { allocation: CellId, offset: Term },
+    Raw { allocation: CellId, offset: super::RawByteAddress },
     Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
     Index { source: Box<SymbolicPlace>, index: Term },
@@ -641,6 +641,11 @@ pub enum RuntimeIndexRelation { Same, Distinct, Unknown }
 struct IndexRequest {
     at: Point,
     operands: [IndexOperand; 2],
+}
+
+enum RuntimeProbe<'p> {
+    Index(IndexRequest, &'p mut Option<RuntimeIndexRelation>),
+    CallContinuation { at: Point, reached: &'p mut bool },
 }
 
 enum IndexOperand {
@@ -1174,7 +1179,8 @@ impl PreparedExecution<'_> {
             observations.clone(), resolver)
     }
 
-    /// Build may ask independently about a real guarded edge. Authored
+    /// Build may ask independently about a real guarded edge or an exact
+    /// ordinary call continuation. Authored
     /// analysis contracts are erased here: no assumed requirement, proof
     /// refinement, or previously saved Check result is used as evidence.
     pub fn prove_runtime_edge_dead(&mut self, template: &SemanticTemplateId, edge: SemanticFlowEdge) -> bool {
@@ -1184,23 +1190,36 @@ impl PreparedExecution<'_> {
     pub fn prove_runtime_edge_dead_at(
         &mut self, root: &Root, instance: Option<&SemanticInstanceId>, edge: SemanticFlowEdge,
     ) -> bool {
-        if !matches!(edge.guard, Guard::Boolean { .. } | Guard::Match { .. }) { return false; }
         let Some(parameters) = concrete_root_parameters(root, instance) else { return false; };
         let SemanticLookup::Found(flow) = self.flow(root) else { return false; };
         if !flow.edges.contains(&edge) { return false; }
+        let observe_continuation = match (edge.guard, edge.from, edge.to) {
+            (Guard::Boolean { .. } | Guard::Match { .. }, _, _) => false,
+            (Guard::Next, Point::Execute(Node::Expression(occurrence)), Point::Leave(Node::Expression(same)))
+                if occurrence == same
+                    && flow.edges.iter().filter(|incoming| incoming.to == edge.to).count() == 1
+                    && matches!(self.operation(root, occurrence), SemanticLookup::Found(
+                        ObservedOperation { operation: Op::InvokeName | Op::InvokePlace, .. }))
+                    && matches!(self.invocation(root, occurrence), SemanticLookup::Found(_)) => true,
+            _ => return false,
+        };
+        let mut reached = false;
+        let probe = observe_continuation.then_some(RuntimeProbe::CallContinuation { at: edge.to, reached: &mut reached });
         let mut ids = EvaluationIds::default();
         let Some((path, values)) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)
             else { return false; };
         let SemanticLookup::Found(execution) = self.evaluate_core(
             EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
-            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Arc::from([]), None,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Arc::from([]), probe,
         ) else { return false; };
+        if !execution.pending.is_empty() || (execution.returns.is_empty() && execution.terminal_paths.is_empty()) {
+            return false;
+        }
+        if observe_continuation { return !reached; }
         let visited = |trace: &PathTrace| trace.steps().into_iter().any(|step| matches!(
             step, TraceStep::Branch { root: body, edge: taken } if body == root && *taken == edge
         ));
-        execution.pending.is_empty()
-            && (!execution.returns.is_empty() || !execution.terminal_paths.is_empty())
-            && !execution.returns.iter().any(|ret| visited(&ret.trace))
+        !execution.returns.iter().any(|ret| visited(&ret.trace))
             && !execution.terminal_paths.iter().any(|(_, trace)| visited(trace))
     }
 
@@ -1236,7 +1255,7 @@ impl PreparedExecution<'_> {
         let mut observed = None;
         let SemanticLookup::Found(execution) = self.evaluate_core(
             EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
-            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Arc::from([]), Some((request, &mut observed)),
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Arc::from([]), Some(RuntimeProbe::Index(request, &mut observed)),
         ) else { return Unknown; };
         if execution.pending.is_empty() { observed.unwrap_or(Unknown) } else { Unknown }
     }
@@ -1262,7 +1281,7 @@ impl PreparedExecution<'_> {
         observations: PlaceObservations, resolver: &mut dyn RegionInputs,
         explicit_instance: Option<&SemanticInstanceId>,
         root_captures: Arc<[CapturedCell]>,
-        mut index_probe: Option<(IndexRequest, &mut Option<RuntimeIndexRelation>)>,
+        mut runtime_probe: Option<RuntimeProbe<'_>>,
     ) -> SemanticLookup<ExecutionPartition> {
         let graph = match self.graph(root) {
             SemanticLookup::Found(graph) => graph,
@@ -1356,9 +1375,12 @@ impl PreparedExecution<'_> {
                     }
                     *verified = state.memory.clone();
                 }
-                if let Some((request, result)) = index_probe.as_mut() {
-                    if frame.returns_to.is_none() {
-                        observe_runtime_indices(frame, &state.path, point, request, result);
+                if frame.returns_to.is_none() {
+                    match runtime_probe.as_mut() {
+                        Some(RuntimeProbe::Index(request, result)) =>
+                            observe_runtime_indices(frame, &state.path, point, request, result),
+                        Some(RuntimeProbe::CallContinuation { at, reached }) if *at == point => **reached = true,
+                        _ => (),
                     }
                 }
                 let graph = Arc::clone(&frame.graph);
@@ -2623,7 +2645,7 @@ impl PreparedExecution<'_> {
             let ty = op.ty.substitute_arguments(frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))?;
             let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
             let offset = match index {
-                Some(index) => super::raw::relative_offset(path, offset, &Value::Integer(index.clone()), layout.size)?,
+                Some(index) => offset.index(path, &Value::Integer(index.clone()), layout.size)?,
                 None => offset.clone(),
             };
             let (observed, outside) = allocation.read(path, &offset, &ty, &layout)?;
@@ -3384,7 +3406,7 @@ fn mechanical_core(
         if operation == CoreOperationId::Bitcast {
             return super::machine_scalar::bitcast_partition(path, input, ty, argument);
         }
-        if let Some(value) = super::machine_scalar::transfer(operation, path, input, ty, argument) {
+        if let Some(value) = super::machine_scalar::transfer(operation, path, ty, argument) {
             return Some(vec![(path.clone(), value)]);
         }
     }
