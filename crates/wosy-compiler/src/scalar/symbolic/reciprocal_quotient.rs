@@ -1,6 +1,6 @@
 //! A monotonically projected truncating quotient with fixed numerator
 //! and an actual affine divisor whose sign is known on the current path.
-use super::{Condition, InputBoundary, IntegerBounds, IntegerType, PathCondition, Relation, ScaledInteger, Value};
+use super::{Condition, ConditionFact, InputBoundary, IntegerBounds, IntegerType, PathCondition, Relation, ScaledInteger, Value};
 use num_bigint::BigInt;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -38,6 +38,31 @@ impl ReciprocalQuotient {
         let (a, b) = (&self.numerator / high, &self.numerator / low);
         let (a, b) = if self.negative { (-b, -a) } else { (a, b) };
         Some(IntegerBounds { low: Some(a), high: Some(b) })
+    }
+
+    pub(super) fn compare_related(&self, path: &PathCondition, other: &Self, relation: Relation) -> Option<Condition> {
+        if self.numerator != other.numerator || self.negative != other.negative { return None; }
+        if self.denominator.bounds(path).low? <= BigInt::ZERO
+            || other.denominator.bounds(path).low? <= BigInt::ZERO
+        { return None; }
+        let compare_divisors = |relation| {
+            super::pure::integer_comparison(path, &Value::ScaledInteger(self.denominator.clone()),
+                &Value::ScaledInteger(other.denominator.clone()), relation)
+                .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue)
+        };
+        if compare_divisors(Relation::Eq) {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        // Positive reciprocal quotients reverse nonstrict denominator
+        // order. A negative quotient reverses it once more. A strict
+        // divisor relation cannot rule out an integer-quotient plateau.
+        let denominator = match relation {
+            Relation::Le | Relation::Gt => Relation::Ge,
+            Relation::Ge | Relation::Lt => Relation::Le,
+            Relation::Eq | Relation::Ne => return None,
+        };
+        let denominator = if self.negative { super::scalar_order::reverse_relation(denominator) } else { denominator };
+        compare_divisors(denominator).then_some(Condition::Constant(matches!(relation, Relation::Le | Relation::Ge)))
     }
 
     pub(super) fn uses_preexisting_inputs(&self, boundary: &InputBoundary) -> bool {

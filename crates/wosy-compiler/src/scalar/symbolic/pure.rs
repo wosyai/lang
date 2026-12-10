@@ -631,8 +631,9 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
     -> Option<Condition>
 {
     if matches!(left, Value::ReciprocalQuotient(_)) || matches!(right, Value::ReciprocalQuotient(_)) {
-        if matches!((left, right), (Value::ReciprocalQuotient(a), Value::ReciprocalQuotient(b)) if a == b) {
-            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        if let (Value::ReciprocalQuotient(a), Value::ReciprocalQuotient(b)) = (left, right) {
+            if a == b { return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge))); }
+            if let Some(test) = a.compare_related(path, b, relation) { return Some(test); }
         }
         if let Value::ReciprocalQuotient(quotient) = left {
             if let Some(point) = exact_integer_value(path, right) {
