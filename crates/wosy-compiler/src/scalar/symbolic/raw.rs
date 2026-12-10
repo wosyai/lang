@@ -260,7 +260,7 @@ impl RawAllocation {
                                 for (condition, content) in array.cells.read(&admissible, &index) {
                                     match content {
                                         super::CellContent::Known(value) => exact.push((condition, value)),
-                                        super::CellContent::Unwritten { .. } => open.push(condition),
+                                        super::CellContent::Unwritten { .. } | super::CellContent::Unresolved => open.push(condition),
                                     }
                                 }
                             }

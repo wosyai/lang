@@ -65,6 +65,8 @@ mod raw;
 pub use raw::RawAllocation;
 
 mod array;
+mod array_index;
+pub use array_index::ArrayIndex;
 
 pub use array::{ArrayProjection, InitializedArray, SparseArray};
 

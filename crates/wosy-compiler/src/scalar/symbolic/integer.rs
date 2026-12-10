@@ -63,7 +63,7 @@ impl Term {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Difference {
     pub left: Term,
     pub right: Term,

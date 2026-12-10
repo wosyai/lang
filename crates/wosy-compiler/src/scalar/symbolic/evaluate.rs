@@ -3,7 +3,7 @@
 use super::super::semantic::AnalysisContainer;
 use super::cells::ArrayInitial;
 use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue, SelectedCompileParameter};
-use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, Difference, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, Difference, ArrayIndex, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
@@ -257,7 +257,7 @@ pub enum SymbolicPlace {
     StaticUtf8 { text: Arc<str>, offset: super::RawByteAddress },
     Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
-    Index { source: Box<SymbolicPlace>, index: Term },
+    Index { source: Box<SymbolicPlace>, index: ArrayIndex },
     Payload { source: Box<SymbolicPlace>, owner: SemanticNominalId, tag: u32, position: usize },
 }
 
@@ -574,7 +574,7 @@ impl SymbolicPlace {
                  Self::Payload { source: b, owner: b_owner, tag: b_tag, position: b_slot })
                     if a_owner == b_owner && a_tag == b_tag && a_slot == b_slot => compared = Some((a, b)),
                 (Self::Index { source: a, index: i }, Self::Index { source: b, index: j }) => {
-                    if i != j { record(Condition::Compare(Difference::new(i.clone(), j.clone()), Relation::Eq)); }
+                    if i != j { record(i.condition(path, j, Relation::Eq)?); }
                     compared = Some((a, b));
                 }
                 _ => return None,
@@ -4209,7 +4209,7 @@ impl PreparedExecution<'_> {
             let ty = op.ty.substitute_arguments(frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))?;
             let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
             let offset = match index {
-                Some(index) => offset.index(path, &Value::Integer(index.clone()), layout.size)?,
+                Some(index) => offset.index(path, &index.value(), layout.size)?,
                 None => offset.clone(),
             };
             let (observed, outside) = allocation.read_in_context(self, path, &offset, &ty, &layout)?;
@@ -5105,7 +5105,7 @@ impl PreparedExecution<'_> {
                 let Value::Place(base) = one(&state.values, child(Role::PlaceBase)?)?
                     else { return None; };
                 let value = one(&state.values, child(Role::PlaceIndex)?)?;
-                let index = super::pure::coordinate_term(path, value)?;
+                let index = ArrayIndex::observed(path, value)?;
                 Some(vec![Value::Place(SymbolicPlace::Index { source: Box::new(base.clone()), index })])
             }
             Op::IndirectPlace { .. } => {
@@ -5385,11 +5385,11 @@ fn backed_place_geometry(
             }
             SymbolicPlace::Index { index, .. } => {
                 let SemanticType::Array { element, length } = ty else { return None; };
-                let inside = super::array::within_length(index, Term::constant(length));
+                let inside = index.within(path, &Term::constant(length))?;
                 if path.fact(&inside) != ConditionFact::AlwaysTrue { return None; }
                 let SemanticLookup::Found(element_layout) = evaluator.type_layout(root, &element)
                     else { return None; };
-                address = address.index(path, &Value::Integer(index.clone()), element_layout.size)?;
+                address = address.index(path, &index.value(), element_layout.size)?;
                 ty = *element;
                 layout = element_layout;
             }
@@ -5433,22 +5433,22 @@ fn update_place(
         let Some(before) = observe_place(source, memory) else { return false; };
         let updated = match before {
             Value::Array(array) => {
-                let inside = super::array::within_length(index, array.length());
+                let Some(inside) = index.within(path, &array.length()) else { return false; };
                 if path.fact(&inside) != ConditionFact::AlwaysTrue { return false; }
                 Value::Array(array.written(index.clone(), value))
             }
             Value::SparseArray(array) => {
-                let inside = super::array::within_length(index, array.extent.clone());
+                let Some(inside) = index.within(path, &array.extent) else { return false; };
                 if path.fact(&inside) != ConditionFact::AlwaysTrue { return false; }
                 Value::SparseArray(SparseArray {
                     extent: array.extent.clone(), cells: array.cells.written(index.clone(), value),
                 })
             }
             Value::ReboundArray(array) => {
-                let inside = super::array::within_length(index, array.extent.clone());
+                let Some(inside) = index.within(path, &array.extent) else { return false; };
                 if path.fact(&inside) != ConditionFact::AlwaysTrue { return false; }
                 let Some(Value::RawAllocation(data)) = initialized_cell(&array.allocation, memory) else { return false; };
-                let Some(offset) = array.address.index(path, &Value::Integer(index.clone()), array.layout.size)
+                let Some(offset) = array.address.index(path, &index.value(), array.layout.size)
                     else { return false; };
                 let Some((mut exact, open)) = data.written(path, &offset, &array.element, &array.layout, &value)
                     else { return false; };
@@ -5600,7 +5600,7 @@ fn contains_array_view(place: &SymbolicPlace) -> bool {
 
 fn rebound_storage<'a>(
     place: &'a SymbolicPlace, memory: &'a Memory<Value>,
-) -> Option<(&'a ReboundArray, Option<&'a Term>)> {
+) -> Option<(&'a ReboundArray, Option<&'a ArrayIndex>)> {
     let (storage, index) = match place {
         SymbolicPlace::Index { source, index } => (source.as_ref(), Some(index)),
         _ => (place, None),
@@ -5612,10 +5612,10 @@ fn rebound_storage<'a>(
 fn rebound_raw_address(place: &SymbolicPlace, memory: &Memory<Value>, path: &PathCondition) -> Option<SymbolicPlace> {
     let (array, index) = rebound_storage(place, memory)?;
     let offset = if let Some(index) = index {
-        if path.fact(&super::array::within_length(index, array.extent.clone())) != ConditionFact::AlwaysTrue {
+        if path.fact(&index.within(path, &array.extent)?) != ConditionFact::AlwaysTrue {
             return None;
         }
-        array.address.index(path, &Value::Integer(index.clone()), array.layout.size)?
+        array.address.index(path, &index.value(), array.layout.size)?
     } else { array.address.clone() };
     Some(SymbolicPlace::Raw { allocation: array.allocation.clone(), offset })
 }
@@ -5926,18 +5926,19 @@ fn read_place(
         for (path, value, initial) in base.values {
             match value {
                 Value::Array(initialized) => {
-                    let element = initialized.project(&path, index);
+                    let element = initialized.project_index(&path, index);
                     projected.values.extend(element.values.into_iter().map(
                         |(path, value)| (path, value, initial.clone())));
                     projected.outside.extend(element.outside);
+                    projected.outside.extend(element.unresolved);
                 }
                 Value::ReboundArray(array) => {
-                    let inside = super::array::within_length(index, array.extent.clone());
+                    let Some(inside) = index.within(&path, &array.extent) else { projected.outside.push(path); continue; };
                     projected.outside.extend(path.refine(&inside, false));
                     for path in path.refine(&inside, true) {
                         let read = match initialized_cell(&array.allocation, memory) {
                             Some(Value::RawAllocation(data)) => array.address.index(
-                                &path, &Value::Integer(index.clone()), array.layout.size,
+                                &path, &index.value(), array.layout.size,
                             ).and_then(|offset| match evaluator.as_deref_mut() {
                                 Some(prepared) => data.read_in_context(prepared, &path, &offset, &array.element, &array.layout),
                                 None => data.read(&path, &offset, &array.element, &array.layout),
@@ -5951,11 +5952,12 @@ fn read_place(
                     }
                 }
                 Value::SparseArray(array) => {
-                    let inside = super::array::within_length(index, array.extent.clone());
+                    let Some(inside) = index.within(&path, &array.extent) else { projected.outside.push(path); continue; };
                     projected.outside.extend(path.refine(&inside, false));
                     for path in path.refine(&inside, true) {
-                        for (path, cell) in array.cells.read(&path, index) {
+                        for (path, cell) in array.cells.read_index(&path, index) {
                             match cell {
+                                CellContent::Unresolved => projected.outside.push(path),
                                 CellContent::Known(value) => projected.values.push((path, value, initial.clone())),
                                 CellContent::Unwritten { instance, element, index } => {
                                     let load = initial.get(&instance).cloned().unwrap_or_else(
@@ -5967,7 +5969,9 @@ fn read_place(
                                             Some(prepared) => prepared.value_in_domain(ty, path, ids, domain),
                                             None => Some(vec![fresh_typed(ty, path, ids)?]),
                                         };
-                                    for chosen in load.observe_with(ids, &path, &index, observe)? {
+                                    let (observed, unresolved) = load.observe_index_with(ids, &path, &index, observe);
+                                    projected.outside.extend(unresolved);
+                                    for chosen in observed {
                                         let mut updated = Arc::clone(&initial);
                                         if !initial.get(&instance).is_some_and(|prior| prior.same_snapshot(&chosen.state)) {
                                             Arc::make_mut(&mut updated).insert(instance.clone(), chosen.state);

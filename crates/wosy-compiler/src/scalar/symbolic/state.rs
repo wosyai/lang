@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 use num_bigint::BigUint;
 
 use super::super::{SemanticExecutionAddress, SemanticExternLink, SemanticInstanceId, SemanticSymbolId, SemanticType, SemanticPrimitive};
-use super::{ArrayInstance, PathCondition, Term};
+use super::{ArrayIndex, ArrayInstance, PathCondition};
 
 // Not serialized: the live execution authority is never a cross-process key.
 #[derive(Clone, Debug)]
@@ -79,7 +79,7 @@ enum InitialLeaf {
 pub struct EvaluationIds {
     scope: EvaluationScope,
     sequence: EvaluationSequence,
-    initial_symbols: Arc<Mutex<BTreeMap<(ArrayInstance, Term, InitialLeaf), GeneratedSymbol>>>,
+    initial_symbols: Arc<Mutex<BTreeMap<(ArrayInstance, ArrayIndex, InitialLeaf), GeneratedSymbol>>>,
 }
 
 #[derive(Debug)]
@@ -143,21 +143,21 @@ impl EvaluationIds {
     /// Structurally identical reads of the initial cell use the same
     /// identity across forks. This is not a distinctness test: each caller
     /// must still partition against possibly equal indices in its memo.
-    pub(super) fn initial_scalar_symbol(&mut self, array: &ArrayInstance, index: &Term,
+    pub(super) fn initial_scalar_symbol(&mut self, array: &ArrayInstance, index: &ArrayIndex,
         primitive: SemanticPrimitive) -> GeneratedSymbol
     {
         self.initial_leaf_symbol(array, index, InitialLeaf::Primitive(primitive))
     }
 
-    pub(super) fn initial_checked_symbol(&mut self, array: &ArrayInstance, index: &Term) -> GeneratedSymbol {
+    pub(super) fn initial_checked_symbol(&mut self, array: &ArrayInstance, index: &ArrayIndex) -> GeneratedSymbol {
         self.initial_leaf_symbol(array, index, InitialLeaf::CheckedReference)
     }
 
-    pub(super) fn initial_raw_pointer_symbol(&mut self, array: &ArrayInstance, index: &Term) -> GeneratedSymbol {
+    pub(super) fn initial_raw_pointer_symbol(&mut self, array: &ArrayInstance, index: &ArrayIndex) -> GeneratedSymbol {
         self.initial_leaf_symbol(array, index, InitialLeaf::RawPointer)
     }
 
-    fn initial_leaf_symbol(&mut self, array: &ArrayInstance, index: &Term, domain: InitialLeaf) -> GeneratedSymbol {
+    fn initial_leaf_symbol(&mut self, array: &ArrayInstance, index: &ArrayIndex, domain: InitialLeaf) -> GeneratedSymbol {
         let key = (array.clone(), index.clone(), domain);
         if let Some(symbol) = self.initial_symbols.lock().expect("live identity source").get(&key) {
             return symbol.clone();

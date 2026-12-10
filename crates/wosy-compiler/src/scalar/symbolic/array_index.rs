@@ -1,0 +1,83 @@
+//! A typed, already evaluated integer coordinate. Structural equality is
+//! useful for keys; alias decisions instead use the exact comparison below.
+
+use num_bigint::BigInt;
+use super::{Condition, Difference, InputBoundary, IntegerBounds, PathCondition, Relation, ScaledInteger, Term, Value};
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum ArrayIndex {
+    Direct(Term),
+    Relative(Difference),
+    Strided(ScaledInteger),
+}
+
+impl From<Term> for ArrayIndex {
+    fn from(term: Term) -> Self { Self::Direct(term) }
+}
+
+impl ArrayIndex {
+    pub(super) fn observed(path: &PathCondition, value: &Value) -> Option<Self> {
+        if let Some(term) = super::pure::coordinate_term(path, value) { return Some(Self::Direct(term)); }
+        match value {
+            Value::IntegerDifference(difference) => Some(Self::Relative(difference.clone())),
+            Value::ScaledInteger(strided) => Some(Self::Strided(strided.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn as_term(&self) -> Option<&Term> {
+        match self { Self::Direct(term) => Some(term), _ => None }
+    }
+
+    pub fn value(&self) -> Value {
+        match self {
+            Self::Direct(term) => Value::Integer(term.clone()),
+            Self::Relative(difference) => Value::IntegerDifference(difference.clone()),
+            Self::Strided(strided) => Value::ScaledInteger(strided.clone()),
+        }
+    }
+
+    pub fn bounds(&self, path: &PathCondition) -> IntegerBounds {
+        match self {
+            Self::Direct(term) => path.integers().bounds(term),
+            Self::Relative(difference) => path.integers().difference_bounds(difference),
+            Self::Strided(strided) => strided.bounds(path),
+        }
+    }
+
+    pub(super) fn condition(&self, path: &PathCondition, rhs: &Self, relation: Relation) -> Option<Condition> {
+        if self == rhs {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        if let Some(point) = rhs.as_term().and_then(Term::exact_constant) {
+            return Some(self.against_constant(point, relation));
+        }
+        super::pure::integer_comparison(path, &self.value(), &rhs.value(), relation)
+    }
+
+    pub(super) fn against_constant(&self, point: &BigInt, relation: Relation) -> Condition {
+        match self {
+            Self::Direct(term) => Condition::Compare(
+                Difference::new(term.clone(), Term::constant(point.clone())), relation),
+            Self::Relative(difference) => Condition::Compare(difference.translate(-point), relation),
+            Self::Strided(strided) => strided.compare_to(point, relation),
+        }
+    }
+
+    pub(super) fn within(&self, path: &PathCondition, extent: &Term) -> Option<Condition> {
+        Some(Condition::And(
+            Box::new(self.condition(path, &Term::constant(0).into(), Relation::Ge)?),
+            Box::new(self.condition(path, &extent.clone().into(), Relation::Lt)?),
+        ))
+    }
+
+    pub(super) fn uses_preexisting_inputs(&self, boundary: &InputBoundary) -> bool {
+        let difference = match self {
+            Self::Direct(term) => return term.uses_preexisting_inputs(boundary),
+            Self::Relative(difference) => difference,
+            Self::Strided(strided) => &strided.term,
+        };
+        difference.left.uses_preexisting_inputs(boundary) &&
+            difference.right.uses_preexisting_inputs(boundary)
+    }
+}

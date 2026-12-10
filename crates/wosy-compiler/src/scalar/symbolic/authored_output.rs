@@ -164,7 +164,7 @@ fn list_item(values: &Values, index: usize) -> Result<Values, AuthoredOutputErro
             }
             Value::SparseArray(array) => array.cells.read(path, &index).into_iter().map(|(path, cell)| match cell {
                 CellContent::Known(value) => Ok((path, value)),
-                CellContent::Unwritten { .. } => Err(Error::NonConcrete("files")),
+                CellContent::Unwritten { .. } | CellContent::Unresolved => Err(Error::NonConcrete("files")),
             }).collect::<Result<Vec<_>, _>>()?,
             _ => return Err(Error::InvalidShape),
         };

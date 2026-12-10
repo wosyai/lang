@@ -4138,3 +4138,36 @@ fn refined_projected_integer_supplies_the_same_exact_index_and_runtime_extent() 
     assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn affine_array_index_reads_and_writes_use_exact_stride_and_alias_relations() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "affine-index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) observe = fn(i) {
+            if (i < 2) {
+                u64 at = core.mul_wrapping<u64>(i, 2);
+                u64 next = core.add_wrapping<u64>(at, 1);
+                u8[4] values = [1, 2, 3, 4];
+                values[at] = 7;
+                u8 observed = values[at];
+                u8 neighbor = values[next];
+                (if (i == 0) { neighbor == 2 } else { neighbor == 4 }) && observed == 7
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed source with fixed, initialized storage"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(execution) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("typed prepared flow"); };
+    assert!(execution.pending.is_empty(), "{:?}", execution.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!execution.returns.is_empty() && execution.contract_failures.is_empty());
+    assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

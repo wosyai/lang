@@ -1,7 +1,7 @@
 //! Read-over-write partitions for typed array instances. Unwritten is a
 //! value-domain request, distinct from an out-of-extent access.
 
-use super::{ArrayInstance, Condition, EvaluationIds, Difference, PathCondition, Relation, Term, Value};
+use super::{ArrayIndex, ArrayInstance, EvaluationIds, PathCondition, Relation, Term, Value};
 use super::super::SemanticType;
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ impl Drop for WriteHistory {
 
 #[derive(Debug)]
 struct Write {
-    index: Term,
+    index: ArrayIndex,
     value: Value,
     before: Option<Arc<Write>>,
 }
@@ -58,10 +58,11 @@ struct Write {
 #[derive(Clone, Debug)]
 pub enum CellContent {
     Known(Value),
+    Unresolved,
     /// Query the initial symbolic cell of this instance/index. The caller
     /// must preserve identical unwritten cells, rather than assume zero or
     /// create unrelated fresh variables on each read.
-    Unwritten { instance: ArrayInstance, element: SemanticType, index: Term },
+    Unwritten { instance: ArrayInstance, element: SemanticType, index: ArrayIndex },
 }
 
 impl ArrayCells {
@@ -82,7 +83,7 @@ impl ArrayCells {
 
     /// The caller establishes the range on the same prepared extent before
     /// recording a write. ArrayCells does not define an unchecked policy.
-    pub fn written(&self, index: Term, value: Value) -> Self {
+    pub fn written(&self, index: impl Into<ArrayIndex>, value: Value) -> Self {
         Self {
             instance: self.instance.clone(),
             element: self.element.clone(),
@@ -95,17 +96,28 @@ impl ArrayCells {
     /// syntactic SSA name. Reads use the nearest write on every surviving
     /// path, without enumerating the array or numeric domain.
     pub fn read(&self, path: &PathCondition, index: &Term) -> Vec<(PathCondition, CellContent)> {
-        let (results, remaining) = self.history.read(path, index);
+        self.read_index(path, &index.clone().into())
+    }
+
+    pub(super) fn read_index(&self, path: &PathCondition, index: &ArrayIndex) -> Vec<(PathCondition, CellContent)> {
+        let HistoryRead { values: results, remaining, unresolved } = self.history.read(path, index);
         let mut contents: Vec<_> = results.into_iter().map(|(path, value)| (path, CellContent::Known(value))).collect();
         contents.extend(remaining.into_iter().map(|path| (path, match &self.initial {
             ArrayInitial::Arbitrary | ArrayInitial::CompleteInput => CellContent::Unwritten {
                 instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
             },
             ArrayInitial::Constant(value) => CellContent::Known(value.as_ref().clone()),
-            ArrayInitial::Index => CellContent::Known(Value::Integer(index.clone())),
+            ArrayInitial::Index => CellContent::Known(index.value()),
         })));
+        contents.extend(unresolved.into_iter().map(|path| (path, CellContent::Unresolved)));
         contents
     }
+}
+
+pub(super) struct HistoryRead {
+    pub values: Vec<(PathCondition, Value)>,
+    pub remaining: Vec<PathCondition>,
+    pub unresolved: Vec<PathCondition>,
 }
 
 impl WriteHistory {
@@ -117,8 +129,8 @@ impl WriteHistory {
         }
     }
 
-    pub(crate) fn written(&self, index: Term, value: Value) -> Self {
-        Self(Some(Arc::new(Write { index, value, before: self.0.clone() })))
+    pub(crate) fn written(&self, index: impl Into<ArrayIndex>, value: Value) -> Self {
+        Self(Some(Arc::new(Write { index: index.into(), value, before: self.0.clone() })))
     }
 
     fn descended_from(&self, entry: &Self) -> bool {
@@ -133,25 +145,28 @@ impl WriteHistory {
         }
     }
 
-    pub(crate) fn read(&self, path: &PathCondition, index: &Term)
-        -> (Vec<(PathCondition, Value)>, Vec<PathCondition>)
+    pub(super) fn read(&self, path: &PathCondition, index: &ArrayIndex) -> HistoryRead
     {
         let mut remaining = vec![path.clone()];
         let mut writing = self.0.as_deref();
         let mut results = Vec::new();
+        let mut unresolved = Vec::new();
         while let Some(write) = writing {
-            let equals = Condition::Compare(Difference::new(index.clone(), write.index.clone()), Relation::Eq);
             let mut negative = Vec::new();
             for state in remaining {
+                let Some(equals) = index.condition(&state, &write.index, Relation::Eq) else {
+                    unresolved.push(state);
+                    continue;
+                };
                 results.extend(state.refine(&equals, true).into_iter().map(
                     |path| (path, write.value.clone())));
                 negative.extend(state.refine(&equals, false));
             }
-            if negative.is_empty() { return (results, negative); }
+            if negative.is_empty() { return HistoryRead { values: results, remaining: negative, unresolved }; }
             remaining = negative;
             writing = write.before.as_deref();
         }
-        (results, remaining)
+        HistoryRead { values: results, remaining, unresolved }
     }
 }
 
@@ -166,7 +181,7 @@ pub struct InitialCells { memo: ArrayCells, entries: usize }
 pub struct InitialRead<'a> {
     pub instance: &'a ArrayInstance,
     pub element: &'a SemanticType,
-    pub index: &'a Term,
+    pub index: &'a ArrayIndex,
     pub value: &'a Value,
 }
 
@@ -262,28 +277,38 @@ impl InitialCells {
 
     pub(super) fn observe_with(
         &self, ids: &mut EvaluationIds, path: &PathCondition, index: &Term,
-        mut complete: impl FnMut(&SemanticType, &PathCondition, &mut EvaluationIds) -> Option<Vec<(PathCondition, Value)>>,
+        complete: impl FnMut(&SemanticType, &PathCondition, &mut EvaluationIds) -> Option<Vec<(PathCondition, Value)>>,
     ) -> Option<Vec<InitialCellOutcome>> {
+        let (values, unresolved) = self.observe_index_with(ids, path, &index.clone().into(), complete);
+        unresolved.is_empty().then_some(values)
+    }
+
+    pub(super) fn observe_index_with(
+        &self, ids: &mut EvaluationIds, path: &PathCondition, index: &ArrayIndex,
+        mut complete: impl FnMut(&SemanticType, &PathCondition, &mut EvaluationIds) -> Option<Vec<(PathCondition, Value)>>,
+    ) -> (Vec<InitialCellOutcome>, Vec<PathCondition>) {
         let mut outcomes = Vec::new();
+        let mut unresolved = Vec::new();
         // A constrained symbolic spelling can be the exact same known
         // address as a literal from another path. Use the proven singleton,
         // never a preferred representative of a non-singleton domain.
         let fixed;
-        let key = if index.exact_constant().is_some() { index } else {
-            let bounds = path.integers().bounds(index);
+        let key = if index.as_term().and_then(Term::exact_constant).is_some() { index } else {
+            let bounds = index.bounds(path);
             match (bounds.low, bounds.high) {
                 (Some(low), Some(high)) if low == high => {
-                    fixed = Term::constant(low);
+                    fixed = ArrayIndex::Direct(Term::constant(low));
                     &fixed
                 }
                 _ => index,
             }
         };
-        for (path, read) in self.memo.read(path, key) {
+        for (path, read) in self.memo.read_index(path, key) {
             match read {
+                CellContent::Unresolved => unresolved.push(path),
                 CellContent::Known(value) => outcomes.push(InitialCellOutcome { state: self.clone(), path, value }),
                 CellContent::Unwritten { instance, element, index } => {
-                    let values = match &element {
+                    let values = (|| Some(match &element {
                         SemanticType::Primitive(primitive) => vec![super::evaluate::bind_scalar(
                             *primitive, &path, || ids.initial_scalar_symbol(&instance, &index, *primitive),
                         )?],
@@ -293,7 +318,8 @@ impl InitialCells {
                         SemanticType::RawPointer(_) => vec![(path.clone(),
                             Value::OpaqueRawPointer(ids.initial_raw_pointer_symbol(&instance, &index)))],
                         _ => complete(&element, &path, ids)?,
-                    };
+                    }))();
+                    let Some(values) = values else { unresolved.push(path); continue; };
                     for (path, value) in values {
                         let state = Self { memo: self.memo.written(index.clone(), value.clone()), entries: self.entries + 1 };
                         outcomes.push(InitialCellOutcome { state, path, value });
@@ -301,14 +327,14 @@ impl InitialCells {
                 }
             }
         }
-        Some(outcomes)
+        (outcomes, unresolved)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SemanticPrimitive, symbolic::Variable};
+    use crate::{SemanticPrimitive, symbolic::{Condition, Difference, Variable}};
 
     #[test]
     fn sibling_reads_rejoin_the_same_initial_scalar_cell() {

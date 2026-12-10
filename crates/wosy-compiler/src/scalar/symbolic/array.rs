@@ -1,8 +1,8 @@
 //! Pure value projection of a fully initialized array literal. General array
 //! storage is separate from this immutable authored input.
 
-use super::{ArrayCells, ArrayInstance, Condition, Difference, PathCondition, Relation, Term, Value};
-use super::cells::{ArrayInitial, WriteHistory};
+use super::{ArrayCells, ArrayIndex, ArrayInstance, Condition, Difference, PathCondition, Relation, Term, Value};
+use super::cells::{ArrayInitial, HistoryRead, WriteHistory};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -43,6 +43,8 @@ pub struct ArrayProjection {
     /// The actual checked stdlib operation/requirement owns the policy on
     /// these states. Projection itself does not synthesize a user verdict.
     pub outside: Vec<PathCondition>,
+    /// Exact states on which a required comparison did not close.
+    pub unresolved: Vec<PathCondition>,
 }
 
 impl InitializedArray {
@@ -54,25 +56,33 @@ impl InitializedArray {
         Arc::ptr_eq(&self.elements, &other.elements) && self.writes.same_snapshot(&other.writes)
     }
 
-    pub(crate) fn written(&self, index: Term, value: Value) -> Self {
+    pub(crate) fn written(&self, index: impl Into<ArrayIndex>, value: Value) -> Self {
         Self { elements: Arc::clone(&self.elements), writes: self.writes.written(index, value) }
     }
 
     /// Split a symbolic index on the authored, initialized positions. This
     /// examines the extent of actual input data, not the integer type domain.
     pub fn project(&self, path: &PathCondition, index: &Term) -> ArrayProjection {
-        let inside = within_length(index, self.length());
+        self.project_index(path, &index.clone().into())
+    }
+
+    pub(super) fn project_index(&self, path: &PathCondition, index: &ArrayIndex) -> ArrayProjection {
+        let Some(inside) = index.within(path, &self.length()) else {
+            return ArrayProjection { unresolved: vec![path.clone()], ..ArrayProjection::default() };
+        };
         let mut result = ArrayProjection {
             values: Vec::new(),
             outside: path.refine(&inside, false),
+            unresolved: Vec::new(),
         };
         for within in path.refine(&inside, true) {
-            let (written, initial) = self.writes.read(&within, index);
-            result.values.extend(written);
-            for path in initial {
+            let HistoryRead { values, remaining, unresolved } = self.writes.read(&within, index);
+            result.values.extend(values);
+            result.unresolved.extend(unresolved);
+            for path in remaining {
                 // Inspect only authored positions inside the proved arrival
                 // interval. Narrowed selectors do not scan unrelated lanes.
-                let bounds = path.integers().bounds(index);
+                let bounds = index.bounds(&path);
                 let extent = self.elements.len();
                 let first = bounds.low.as_ref().and_then(|bound| usize::try_from(bound).ok())
                     .unwrap_or(0).min(extent);
@@ -84,9 +94,7 @@ impl InitializedArray {
                     continue;
                 }
                 for (position, value) in (first..limit).zip(candidates) {
-                    let equals = Condition::Compare(
-                        Difference::new(index.clone(), Term::constant(position)), Relation::Eq,
-                    );
+                    let equals = index.against_constant(&position.into(), Relation::Eq);
                     result.values.extend(path.refine(&equals, true).into_iter().map(|path| (path, value.clone())));
                 }
             }

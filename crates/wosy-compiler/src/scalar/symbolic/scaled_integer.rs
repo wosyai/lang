@@ -3,7 +3,7 @@
 use num_bigint::BigInt;
 use super::{Condition, Difference, IntegerBounds, PathCondition, Relation};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ScaledInteger {
     pub(super) term: Difference,
     pub(super) scale: BigInt,
