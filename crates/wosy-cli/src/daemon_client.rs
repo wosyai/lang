@@ -21,6 +21,15 @@ impl DaemonClient {
         Ok(Self { stream: Framed::new(socket, codec), next_request: 0 })
     }
 
+    pub async fn connect_workspace(path: &Path, max_payload_bytes: usize, workspace: Identity) -> io::Result<Self> {
+        let mut daemon = Self::connect(path, max_payload_bytes).await?;
+        match daemon.request(Request::OpenWorkspace { workspace }).await? {
+            Response::WorkspaceAccepted { workspace: accepted } if accepted == workspace => Ok(daemon),
+            Response::Failed { message } => Err(io::Error::new(io::ErrorKind::PermissionDenied, message)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not select the requested workspace")),
+        }
+    }
+
     pub async fn request(&mut self, body: Request) -> io::Result<Response> {
         self.request_ref(&body).await
     }

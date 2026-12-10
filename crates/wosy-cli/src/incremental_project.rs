@@ -15,6 +15,7 @@ use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity, Projection};
 pub struct ProjectCommand<'a> {
     pub project: &'a Path,
     pub socket: &'a Path,
+    pub workspace: Identity,
     pub worktree: &'a str,
     pub projection: Projection,
     pub max_payload_bytes: usize,
@@ -105,7 +106,7 @@ where
         let revision = observation.request.local.clone();
         parsed_files = parsed_files.saturating_add(observation.parsed);
         reused_files = reused_files.saturating_add(observation.reused);
-        let mut daemon = match DaemonClient::connect(command.socket, command.max_payload_bytes).await {
+        let mut daemon = match DaemonClient::connect_workspace(command.socket, command.max_payload_bytes, command.workspace).await {
             Ok(daemon) => daemon,
             Err(error) if incremental_session::transient_connection_error(&error) => {
                 last_retry = error;

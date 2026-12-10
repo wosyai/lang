@@ -29,6 +29,50 @@ pub struct LocalPeer {
     pub connection_budget: OwnedSemaphorePermit,
 }
 
+pub struct RegisteredWorkspace<P> {
+    pub grants: WorkspaceGrants,
+    pub producers: P,
+}
+
+impl LocalPeer {
+    pub async fn serve<P>(
+        self,
+        cache: &crate::local::LocalCache,
+        max_payload: usize,
+        idle: Duration,
+        authorize: impl FnOnce(u32, wosy_protocol::Identity) -> io::Result<Option<RegisteredWorkspace<P>>>,
+        working_bytes: impl FnMut(&wosy_protocol::Request, usize) -> Option<usize>,
+        record_error: impl FnMut(&crate::graph::Error),
+    ) -> io::Result<()>
+    where P: crate::session::CompilerProducers + Send + 'static,
+    {
+        use bytes::Bytes;
+        use futures_util::{SinkExt, StreamExt};
+        use wosy_protocol::{decode, encode, Envelope, Request, Response, PROTOCOL_VERSION};
+        let LocalPeer { stream, uid, connection_budget: _connection } = self;
+        let mut stream = crate::transport::frames(stream, max_payload);
+        let Some(initial) = tokio::time::timeout(idle, stream.next()).await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "workspace negotiation expired"))?
+        else { return Ok(()); };
+        let initial = decode::<Request>(&initial?)?;
+        let Request::OpenWorkspace { workspace } = initial.body else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "first daemon message must select a registered workspace"));
+        };
+        let registration = authorize(uid, workspace)?;
+        let body = if registration.is_some() { Response::WorkspaceAccepted { workspace } }
+            else { Response::Failed { message: "workspace is not registered for this daemon".into() } };
+        stream.send(Bytes::from(encode(&Envelope { version: PROTOCOL_VERSION, request: initial.request, body })?)).await?;
+        let Some(registered) = registration else { return Ok(()); };
+        let session = crate::session::Session::new(
+            Arc::clone(&cache.graph), registered.grants.workspace, registered.producers,
+        );
+        crate::transport::serve_registered(
+            stream, max_payload, idle, session, Arc::clone(&cache.cas), &cache.storage,
+            working_bytes, || registered.grants.scope(), record_error,
+        ).await
+    }
+}
+
 impl UnixHost {
     /// Bind only the host's private cache directory. An existing endpoint
     /// is reported, not silently overwritten or removed.

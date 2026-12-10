@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Wire identities are opaque. A daemon resolves them only in the supplied
 /// snapshot/workspace context, not as permission for global graph traversal.
@@ -111,6 +111,8 @@ pub enum Projection {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Request {
+    /// An opaque, host-registered workspace capability, never a path.
+    OpenWorkspace { workspace: Identity },
     Prepare {
         base: Option<Identity>,
         revision: WorkspaceRevision,
@@ -166,6 +168,7 @@ pub struct RootLease {
 /// Responses return command data, never a connection to the compiler graph.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Response {
+    WorkspaceAccepted { workspace: Identity },
     Prepared {
         preparation: Identity,
         lease: RootLease,
