@@ -46,13 +46,19 @@ fn prepare_initializer_test(
 fn render_prepared_projected_case(
     prepared: &crate::PreparedScalarProject, plan: &super::owner_receipt::ProjectedProducerDefinition<'_>,
 ) -> Result<String, String> {
+    render_prepared_partition(prepared, &[plan])
+}
+
+fn render_prepared_partition(
+    prepared: &crate::PreparedScalarProject, plans: &[&super::owner_receipt::ProjectedProducerDefinition<'_>],
+) -> Result<String, String> {
     let build = analyze_scalar_build(prepared);
     let partition = super::emit_project_llvm_inner(
         prepared.project(), &|module| prepared.initialization_region(module),
         super::GenericInitializerInput::PreparedRows(prepared, &build),
         &|reservations| build.aggregate(reservations),
         &|module, item, arm, _| build.reference_cfg(module, item, arm),
-        Some(&build), super::PartitionMetadata::ExternsOnly, &[], &[plan],
+        Some(&build), super::PartitionMetadata::ExternsOnly, &[], plans,
     )?;
     Ok(partition.into_text())
 }
@@ -509,6 +515,55 @@ u8() inspect = fn {
             else { None }
         }).collect();
         assert_eq!(steps, ["call", "drop", "call", "drop"], "{target:?}: {ir}");
+    }
+}
+
+#[test]
+fn prepared_projected_two_concrete_producers_share_a_caller_not_a_backing() {
+    let text = r#"%%start
+struct SmallPacket { u8 first; u32 payload; }
+struct LargePacket { u16 first; u64 payload; }
+(u8, *u32)() small = fn {
+    SmallPacket packet = { .first = 3; .payload = 7; };
+    1, &packet.payload
+};
+(u8, *u64)() large = fn {
+    LargePacket packet = { .first = 9; .payload = 12; };
+    2, &packet.payload
+};
+u8() inspect = fn {
+    u8 first = small();
+    u8 second = large();
+    first + second
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let producers = [definition("small"), definition("large")];
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedIndependentProducersFixture::derive(&prepared, producers, inspect).unwrap();
+        let plans = [0, 1].map(|position| {
+            let layout = fixture.layout(position).unwrap();
+            super::owner_receipt::ProjectedProducerDefinition {
+                prepared: &prepared, definition: producers[position], scope: fixture.scope(position),
+                lanes: layout.lanes, sites: layout.projected_sites,
+                ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                    super::owner_receipt::ProjectedCallUse::Discard(fixture.discard(position).unwrap()))],
+            }
+        });
+        let ir = render_prepared_partition(&prepared, &[&plans[1], &plans[0]]).unwrap();
+        let source = &prepared.project().modules[0].source;
+        let (small, large) = (project_function_name(source, "small"), project_function_name(source, "large"));
+        let steps: Vec<_> = ir.lines().filter_map(|line| {
+            if line.contains("call ") && line.contains(&small) { Some("small") }
+            else if line.contains("call ") && line.contains(&large) { Some("large") }
+            else if line.contains("call void %returned_backing_drop") { Some("drop") }
+            else { None }
+        }).collect();
+        assert_eq!(steps, ["small", "drop", "large", "drop"], "{target:?}: {ir}");
     }
 }
 

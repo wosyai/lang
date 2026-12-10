@@ -332,6 +332,52 @@ impl<'p> ProjectedRepeatedCallFixture<'p> {
     }
 }
 
+pub(crate) struct ProjectedIndependentProducersFixture<'p> {
+    prepared: &'p PreparedScalarProject,
+    producers: [Context; 2],
+    caller: Context,
+    inventory: ProjectedTransportInventory<'p>,
+}
+
+impl<'p> ProjectedIndependentProducersFixture<'p> {
+    pub(crate) fn derive(
+        prepared: &'p PreparedScalarProject, producers: [(usize, usize); 2], caller: (usize, usize),
+    ) -> Result<Self, String> {
+        let [first, second] = producers;
+        let producers = [fixture_context(prepared, first)?, fixture_context(prepared, second)?];
+        let caller = fixture_context(prepared, caller)?;
+        let roots = ownership_analysis::derive_from_roots(prepared, [caller.clone()],
+            |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None)
+            .map_err(|why| format!("{why:?}"))?;
+        let inventory = roots.analysis.projected_transport_inventory();
+        if !inventory.opaque_providers.is_empty() || inventory.producers.len() != 2 || inventory.invocations.len() != 2 {
+            return Err("expected two distinct resolved providers in one prepared body".into());
+        }
+        Ok(Self { prepared, producers, caller, inventory })
+    }
+
+    pub(crate) fn scope(&self, position: usize) -> &super::SemanticExecutionAddress {
+        &self.producers[position].scope
+    }
+
+    pub(crate) fn layout(&self, position: usize) -> Result<OwnerResultTransport<'_>, String> {
+        let context = &self.producers[position];
+        let producer = self.inventory.producers.get(context).ok_or("missing prepared producer")?
+            .as_ref().map_err(|why| format!("{why:?}"))?;
+        producer.transport(self.prepared, context).map_err(|why| format!("{why:?}"))
+    }
+
+    pub(crate) fn discard(&self, position: usize) -> Result<ProjectedDiscardEdge<'_>, String> {
+        for ((context, _, _), event) in &self.inventory.invocations {
+            let Ok(ProjectedInvocationUse::Discard(row)) = event else { continue; };
+            if *context == self.caller && row.effects.effects.callee == self.producers[position] {
+                return row.single_release_edge().map_err(|why| format!("{why:?}"));
+            }
+        }
+        Err("prepared producer did not own this discard".into())
+    }
+}
+
 pub(crate) struct ProjectedSharedProducerFixture<'p> {
     prepared: &'p PreparedScalarProject,
     producer: Context,
