@@ -313,6 +313,40 @@ impl PreparedScalarProject {
                         right.site.span.start, right.site.span.end))
             });
         }
+        let mut declared = std::collections::BTreeMap::<_, &ComptimeTypeObservation>::new();
+        let mut duplicate_identifiers = Vec::new();
+        for observation in &comptime_types {
+            let key = (&observation.source.project, &observation.source.package, &observation.site.identifier);
+            match declared.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(observation); }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    let original = slot.get();
+                    // The same authored site can have several type
+                    // observations without declaring a second identifier.
+                    if original.source == observation.source && original.site.span == observation.site.span {
+                        continue;
+                    }
+                    duplicate_identifiers.push(Diagnostic {
+                        code: "B0191".into(), severity: DiagnosticSeverity::Error,
+                        message: format!("duplicate comptime identifier {:?} in this package", observation.site.identifier),
+                        labels: vec![
+                            DiagnosticLabel { kind: DiagnosticLabelKind::Primary,
+                                span: SourceSpan::new(observation.source.clone(), observation.site.identifier_span),
+                                message: "repeated identifier".into() },
+                            DiagnosticLabel { kind: DiagnosticLabelKind::Secondary,
+                                span: SourceSpan::new(original.source.clone(), original.site.identifier_span),
+                                message: "first declaration".into() },
+                        ],
+                        notes: Vec::new(),
+                    });
+                }
+            }
+        }
+        if !duplicate_identifiers.is_empty() {
+            return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+                project: validation.project, diagnostics: duplicate_identifiers,
+            }));
+        }
         let project = validation.project;
         let calls = reference::resolve_project_call_sites_with_occurrences(&project.modules, occurrence_typing);
         let diagnostics = calls.lookup_errors().map(ReferenceAnalysisError::diagnostic).collect::<Vec<_>>();
