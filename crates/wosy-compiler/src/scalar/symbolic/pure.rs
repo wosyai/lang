@@ -2,7 +2,7 @@
 //! Callers supply already resolved operation semantics, not surface tokens.
 
 use num_bigint::BigInt;
-use super::{Condition, Difference, IntegerType, PathCondition, Relation, Term, Value};
+use super::{Condition, Difference, IntegerType, PathCondition, Relation, SymbolicPlace, Term, Value};
 
 #[derive(Clone, Debug)]
 pub enum PureOp {
@@ -57,12 +57,21 @@ impl PureOp {
             },
             (ComparePointers(op @ (Relation::Eq | Relation::Ne)), [left, right]) => {
                 let same = match (left, right) {
-                    (Value::Null, Value::Null) => true,
-                    (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() => false,
-                    (Value::Place(a), Value::Place(b)) if a.same_address(b) => true,
+                    (Value::Null, Value::Null) => Condition::Constant(true),
+                    (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() =>
+                        Condition::Constant(false),
+                    (Value::Place(a), Value::Place(b)) if a.same_address(b) => Condition::Constant(true),
+                    (Value::Place(SymbolicPlace::Raw { allocation: a, offset: p }),
+                     Value::Place(SymbolicPlace::Raw { allocation: b, offset: q })) if a == b => {
+                        // These pointers were both derived on the legal
+                        // range of one actual allocation, including its
+                        // one-past address. Do not infer inequality between
+                        // different allocations or typed zero-sized fields.
+                        Condition::Compare(Difference::new(p.clone(), q.clone()), Relation::Eq)
+                    }
                     _ => return None,
                 };
-                one(Value::Bool(Condition::Constant(if *op == Relation::Eq { same } else { !same })))
+                one(Value::Bool(if *op == Relation::Eq { same } else { Condition::Not(Box::new(same)) }))
             }
             (AddChecked(ty), [Value::Integer(left), Value::Integer(right)]) => {
                 if let Some(displacement) = exact(path, right) {

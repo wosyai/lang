@@ -956,6 +956,27 @@ impl PreparedExecution<'_> {
             memory.clone(), observations.clone(), resolver)
     }
 
+    /// Observe an independently resolved concrete callable using the
+    /// captured entry memory. The template's generic slots are replaced
+    /// only by this real Prepare specialization, not by a family name or
+    /// an arity guess. Hypothetical work never publishes ordinary summaries.
+    pub fn partition_snapshot_instance(
+        &mut self, execution: &ExecutionPartition, instance: &SemanticInstanceId, path: PathCondition,
+        inputs: Arc<[RegionInput]>, memory: &Memory<Value>, observations: &PlaceObservations,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        if !execution.matches_prepared(self.prepared) { return SemanticLookup::Unavailable; }
+        let root = Root::Callable(instance.template.clone());
+        let Some(parameters) = concrete_root_parameters(&root, Some(instance)) else {
+            return SemanticLookup::Unavailable;
+        };
+        if inputs.len() != parameters.len() || inputs.iter().any(|input| input.ready().is_none()) {
+            return SemanticLookup::Unavailable;
+        }
+        self.evaluate_core(EvalPurpose::SnapshotObservation, &root, path, inputs, ids,
+            memory.clone(), observations.clone(), resolver, Some(instance), Arc::from([]), None)
+    }
+
     /// Analyze a derivation under returning-only induction hypotheses.
     /// This cannot produce a language Check verdict or ordinary summaries.
     pub fn partition_proof_context(
@@ -979,7 +1000,7 @@ impl PreparedExecution<'_> {
         &mut self, root: &Root, instance: Option<&SemanticInstanceId>, edge: SemanticFlowEdge,
     ) -> bool {
         if !matches!(edge.guard, Guard::Boolean { .. } | Guard::Match { .. }) { return false; }
-        let Some(parameters) = runtime_root_parameters(root, instance) else { return false; };
+        let Some(parameters) = concrete_root_parameters(root, instance) else { return false; };
         let SemanticLookup::Found(flow) = self.flow(root) else { return false; };
         if !flow.edges.contains(&edge) { return false; }
         let mut ids = EvaluationIds::default();
@@ -1023,7 +1044,7 @@ impl PreparedExecution<'_> {
         &mut self, root: &Root, instance: Option<&SemanticInstanceId>, request: IndexRequest,
     ) -> RuntimeIndexRelation {
         use RuntimeIndexRelation::Unknown;
-        let Some(parameters) = runtime_root_parameters(root, instance) else { return Unknown; };
+        let Some(parameters) = concrete_root_parameters(root, instance) else { return Unknown; };
         let mut ids = EvaluationIds::default();
         let Some((path, values)) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)
             else { return Unknown; };
@@ -2007,7 +2028,11 @@ impl PreparedExecution<'_> {
                 result.call_completions.push(group.completion);
                 let completion = &result.call_completions[placement];
                 let boundary = ids.input_boundary();
-                let refinements = resolver.call_completed(self, &result, completion, ids);
+                let refinements = if matches!(purpose, EvalPurpose::Check | EvalPurpose::ProofConditioned) {
+                    resolver.call_completed(self, &result, completion, ids)
+                } else {
+                    Vec::new()
+                };
                 // Discard the whole request on a wrong row ID or duplicate;
                 // partial work must not remove a continuation by accident.
                 let mut by_row = HashMap::new();
@@ -2901,7 +2926,7 @@ fn update_place(
     memory.write(ids, &cell, value)
 }
 
-fn runtime_root_parameters(root: &Root, instance: Option<&SemanticInstanceId>) -> Option<Vec<SemanticType>> {
+fn concrete_root_parameters(root: &Root, instance: Option<&SemanticInstanceId>) -> Option<Vec<SemanticType>> {
     match (root, instance) {
         (Root::Callable(template), concrete) => {
             let arguments = match concrete {
