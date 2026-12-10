@@ -230,7 +230,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
             emit_indexed_callable(context, state, expression, place, arguments, *span, ExpressionPath::Single),
-        ScalarExpression::IndexedRead { place, .. } => emit_place_value(context, state, place),
+        ScalarExpression::IndexedRead { place, .. } => memory::emit_indexed_place_value(context, state, place, None),
         ScalarExpression::Integer { value, .. } => Ok(EmitValue::Basic(
             context
                 .i32_type()
@@ -738,7 +738,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
             emit_indexed_callable(context, state, expression, place, arguments, *span, ExpressionPath::Project { module, modules }),
-        ScalarExpression::IndexedRead { place, .. } => emit_place_value_in_project(
+        ScalarExpression::IndexedRead { place, .. } => memory::emit_indexed_place_value(
             context,
             state,
             place,

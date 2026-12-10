@@ -481,6 +481,16 @@ pub(super) fn place_pointer<'ctx, 'module>(
     place: &crate::ScalarPlace,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
+    place_pointer_with_fixed_policy(context, state, place, project, false)
+}
+
+fn place_pointer_with_fixed_policy<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    place: &crate::ScalarPlace,
+    project: Option<ProjectCallScope<'_>>,
+    checked_fixed: bool,
+) -> Result<PointerValue<'ctx>, String> {
     if let Some(storage) = namespace_place_storage(state, place, project) {
         let global = storage?.0.ok_or("qualified module place has no LLVM storage")?;
         return global_object_address(state, global.as_pointer_value());
@@ -520,14 +530,14 @@ pub(super) fn place_pointer<'ctx, 'module>(
             Ok(pointer_value)
         }
         crate::ScalarPlace::Field { base, field, .. } => {
-            let base = place_pointer(context, state, base, project)?;
+            let base = place_pointer_with_fixed_policy(context, state, base, project, checked_fixed)?;
             let ScalarFieldReference::Resolved(field) = field else {
                 return Err("unresolved LLVM struct field".to_owned());
             };
             resolved_field_pointer(context, state, base, field)
         }
         crate::ScalarPlace::Index { base, index, .. } => {
-            let base_pointer = place_pointer(context, state, base, project)?;
+            let base_pointer = place_pointer_with_fixed_policy(context, state, base, project, checked_fixed)?;
             let base_type = qualified_projected_place_type(state, base, project)?
                 .ok_or_else(|| "unknown LLVM indexed place type".to_owned())?;
             if let ScalarType::RawPointer(element) = base_type {
@@ -572,6 +582,9 @@ pub(super) fn place_pointer<'ctx, 'module>(
                     )
                 }
                 .map_err(builder_error);
+            }
+            if checked_fixed {
+                emit_fixed_array_policy(context, state, &base_type, index)?;
             }
             fixed_array_element_pointer(context, state, &base_type, base_pointer, index)
         }
@@ -643,7 +656,7 @@ pub(super) fn checked_fixed_assignment_element_pointer<'ctx>(
     let Some(ty @ ScalarType::Array { .. }) = qualified_projected_place_type(state, base, project)? else {
         return Err("checked fixed assignment requires a fixed array extent".to_owned());
     };
-    let pointer = place_pointer(context, state, base, project)?;
+    let pointer = place_pointer_with_fixed_policy(context, state, base, project, true)?;
     checked_fixed_element_pointer(context, state, &ty, pointer, index, project)
 }
 
@@ -655,17 +668,26 @@ pub(super) fn checked_fixed_element_pointer<'ctx>(
     index: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
+    let index = emit_place_index(context, state, index, project)?;
+    emit_fixed_array_policy(context, state, ty, index)?;
+    fixed_array_element_pointer(context, state, ty, pointer, index)
+}
+
+fn emit_fixed_array_policy<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    ty: &ScalarType,
+    index: inkwell::values::IntValue<'ctx>,
+) -> Result<(), String> {
     let ScalarType::Array { length, .. } = ty else {
         return Err("checked fixed address requires a fixed array extent".to_owned());
     };
-    let index = emit_place_index(context, state, index, project)?;
     let word = context.i64_type();
     // Preserve the authored policy, including project patches. The
     // selected helper sees the actual extent and the full logical index
     // before any pointer-width truncation. LLVM may inline its body.
     emit_checked_access_call(state, CHECKED_IN_EXTENT,
-        &[index.into(), word.const_int(*length, false).into()], &[word.into(), word.into()])?;
-    fixed_array_element_pointer(context, state, ty, pointer, index)
+        &[index.into(), word.const_int(*length, false).into()], &[word.into(), word.into()])
 }
 
 pub(super) fn byte_layout_field_pointer<'ctx>(
@@ -724,6 +746,25 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
     place: &crate::ScalarPlace,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_place_value_with_fixed_policy(context, state, place, project, false)
+}
+
+pub(super) fn emit_indexed_place_value<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    place: &crate::ScalarPlace,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<EmitValue<'ctx>, String> {
+    emit_place_value_with_fixed_policy(context, state, place, project, true)
+}
+
+fn emit_place_value_with_fixed_policy<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    place: &crate::ScalarPlace,
+    project: Option<ProjectCallScope<'_>>,
+    checked_fixed: bool,
+) -> Result<EmitValue<'ctx>, String> {
     if let Some(storage) = namespace_place_storage(state, place, project) {
         let (global, ty) = storage?;
         if ty == ScalarType::Unit {
@@ -732,7 +773,7 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
         let pointer = global.ok_or_else(|| "qualified module place has no LLVM storage".to_owned())?.as_pointer_value();
         return load_place_value(context, state, pointer, &ty);
     }
-    let pointer = place_pointer(context, state, place, project)?;
+    let pointer = place_pointer_with_fixed_policy(context, state, place, project, checked_fixed)?;
     if let Some(field) = super::packed_bits::PackedField::of_place(state, place) {
         return field.load(context, state, pointer);
     }
