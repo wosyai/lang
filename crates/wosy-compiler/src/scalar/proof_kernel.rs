@@ -307,6 +307,7 @@ pub fn verify_returning_states<E: ProofEngine>(
 ) -> Result<Option<VerifiedDerivation<E::SummaryDependency>>, ProofFailure<E::Failure>> {
     let mut dependencies = BTreeSet::new();
     let mut applicable = false;
+    let mut pending_refutation = None;
     for (state, goal) in returning_states {
         let unresolved = engine.unresolved_refutation(&state);
         let check = (|| {
@@ -332,11 +333,18 @@ pub fn verify_returning_states<E: ProofEngine>(
             }
             Ok(())
         })();
-        check.map_err(|failure: ProofFailure<E::Failure>| match unresolved {
-            Some(reason) => ProofFailure { span: failure.span, reason: ProofFailureKind::Goal(reason) },
-            None => failure,
-        })?;
+        if let Err(failure) = check {
+            let Some(reason) = unresolved else { return Err(failure); };
+            pending_refutation.get_or_insert(ProofFailure {
+                span: failure.span,
+                reason: ProofFailureKind::Goal(reason),
+            });
+            // A different real returning partition can still carry an
+            // exact counterexample. Do not publish a derived certificate
+            // while one partition remains open.
+        }
     }
+    if let Some(failure) = pending_refutation { return Err(failure); }
     Ok(applicable.then_some(VerifiedDerivation { dependencies }))
 }
 
@@ -359,6 +367,10 @@ mod tests {
             &self, state: &Self::State, dependencies: &mut BTreeSet<Self::SummaryDependency>,
         ) {
             if state.contains("automatic") { dependencies.insert("automatic"); }
+        }
+
+        fn unresolved_refutation(&self, state: &Self::State) -> Option<Self::Failure> {
+            state.contains("no inhabited witness").then_some("unclosed")
         }
 
         fn establish(&mut self, state: &Self::State, proposition: &Self::Goal) -> Result<(), Self::Failure> {
@@ -408,6 +420,18 @@ mod tests {
 
     const GOAL: ByteSpan = ByteSpan { start: 10, end: 20 };
     const STEP: ByteSpan = ByteSpan { start: 25, end: 30 };
+
+    #[test]
+    fn a_hypothetical_negative_does_not_hide_a_real_refutation_or_publish_success() {
+        let hypothetical = BTreeSet::from(["no inhabited witness"]);
+        let goal_span = ByteSpan::new(0, 1);
+        assert!(matches!(verify_returning_states(&mut Facts,
+            [(hypothetical.clone(), "first"), (BTreeSet::new(), "real")], goal_span, &[]),
+            Err(ProofFailure { reason: ProofFailureKind::Goal("real"), .. })));
+        assert!(matches!(verify_returning_states(&mut Facts,
+            [(hypothetical, "first"), (BTreeSet::from(["real"]), "real")], goal_span, &[]),
+            Err(ProofFailure { reason: ProofFailureKind::Goal("unclosed"), .. })));
+    }
 
     #[test]
     fn an_empty_body_requires_every_returning_state_to_establish_the_goal() {
