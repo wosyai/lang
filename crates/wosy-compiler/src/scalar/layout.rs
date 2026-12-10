@@ -453,6 +453,27 @@ pub(super) fn typed_stride_is_alignment_multiple(target: ScalarTargetLayout) -> 
     target == ScalarTargetLayout::NATIVE64 || target == ScalarTargetLayout::WASM32
 }
 
+/// Every aggregate preserves the greatest alignment of its leaves
+/// (tagged values also include the U32 tag). Derive the bound and the
+/// power-of-two invariant from this target's actual leaf/descriptor ABI.
+pub(super) fn ordinary_abi_alignment_limit(target: ScalarTargetLayout) -> Option<u64> {
+    if !typed_stride_is_alignment_multiple(target) { return None; }
+    let fixed = [
+        ScalarType::Bool, ScalarType::U8, ScalarType::U16, ScalarType::U32, ScalarType::U64,
+        ScalarType::U128, ScalarType::Char, ScalarType::F32, ScalarType::F64,
+        ScalarType::ArtifactId, ScalarType::StorageRegion,
+    ];
+    let mut limit = 1;
+    for observed in fixed.iter().map(|ty| super::primitive_layout_for_query(ty, target))
+        .chain([Some(super::callable_descriptor_layout(target)), Some(super::runtime_array_descriptor_layout(target))])
+    {
+        let alignment = observed?.alignment;
+        if !alignment.is_power_of_two() { return None; }
+        limit = limit.max(alignment);
+    }
+    Some(limit)
+}
+
 fn compute_struct_layout(
     structure: &ScalarStruct,
     results: &BTreeMap<ScalarStructId, ScalarAggregateLayout>,

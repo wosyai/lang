@@ -686,12 +686,24 @@ impl DependentLayout {
             .then(|| self.wrapping_offset.wrapping_sub(other.wrapping_offset))
     }
 
-    /// The ABI query returns U64; an unshifted actual alignment is nonzero. These
-    /// are universal decision bounds, never a chosen or published layout.
+    pub(super) fn clears_its_alignment_bit_with(&self, previous: &Self) -> bool {
+        self.shares_observation(previous) && self.operation == CoreOperationId::AlignOf
+            && self.wrapping_offset == 0 && previous.wrapping_offset == u64::MAX
+            && super::super::layout::ordinary_abi_alignment_limit(self.target).is_some()
+    }
+
+    /// Universal bounds of the live layout query, never a chosen
+    /// concrete size or a guessed alignment for the type parameter.
     pub(super) fn comparison_bounds(&self) -> super::IntegerBounds {
+        let original_alignment = self.operation == CoreOperationId::AlignOf && self.wrapping_offset == 0;
+        let high = if original_alignment {
+            super::super::layout::ordinary_abi_alignment_limit(self.target).unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        };
         super::IntegerBounds {
-            low: Some(num_bigint::BigInt::from(u64::from(self.operation == CoreOperationId::AlignOf && self.wrapping_offset == 0))),
-            high: Some(num_bigint::BigInt::from(u64::MAX)),
+            low: Some(num_bigint::BigInt::from(u64::from(original_alignment))),
+            high: Some(num_bigint::BigInt::from(high)),
         }
     }
 }

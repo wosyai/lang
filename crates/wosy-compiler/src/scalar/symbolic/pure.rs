@@ -68,6 +68,13 @@ impl PureOp {
                     return shifts(path, *operator, ty, left, right);
                 }
                 let zero = BigInt::ZERO;
+                if *operator == BitAnd && ty.low() == &zero && ty.high() == &BigInt::from(u64::MAX) {
+                    if matches!((left, right), (Value::DependentLayout(left), Value::DependentLayout(right))
+                        if left.clears_its_alignment_bit_with(right) || right.clears_its_alignment_bit_with(left))
+                    {
+                        return one(Value::Integer(Term::constant(0)));
+                    }
+                }
                 let all = ty.high() + ty.low();
                 let a = exact_integer_value(path, left);
                 let b = exact_integer_value(path, right);
