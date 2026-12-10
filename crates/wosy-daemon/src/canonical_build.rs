@@ -117,7 +117,7 @@ pub async fn complete(
     let root = publication.complete(store, attempt.ready, attempt.grant, attempt.claim, attempt.now_unix_millis).await?;
     drop(leases);
     Ok(ProjectionResult {
-        root, outcome, diagnostics: record.diagnostics,
+        root, outcome, diagnostics: record.diagnostics, witness: None,
         artifacts: record.artifacts.into_iter().map(|selection| Artifact {
             variant: selection.variant, key: selection.key, codegen: selection.codegen,
             partition: selection.partition, build_ir: None,

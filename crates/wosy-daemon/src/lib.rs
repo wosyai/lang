@@ -34,3 +34,5 @@ pub mod canonical_build;
 
 #[cfg(feature = "compiler-kernel")]
 pub mod project_route;
+
+pub mod witness;

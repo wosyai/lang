@@ -60,10 +60,10 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
     let mut parked = None;
     serve_connection(stream, max_payload_bytes, max_idle, async |request, frame_bytes| {
         let transfer_bytes = match &request {
-            Request::ReadPartition { maximum_bytes, .. } => {
+            Request::ReadPartition { maximum_bytes, .. } | Request::ReadWitness { maximum_bytes, .. } => {
                 let size = *maximum_bytes as usize;
                 if size == 0 || size > max_payload_bytes.saturating_sub(256) {
-                    return Ok(Response::Failed { message: "requested partition chunk exceeds frame capacity".into() });
+                    return Ok(Response::Failed { message: "requested graph payload chunk exceeds frame capacity".into() });
                 }
                 size
             }
@@ -91,6 +91,10 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
                 Request::ReadPartition { root, artifact, partition, offset, maximum_bytes: _ } =>
                     session.read_partition(&cas, scope.now_unix_millis, crate::partition::Selection {
                         root, artifact, partition, offset, bytes: transfer_bytes,
+                    }).await,
+                Request::ReadWitness { root, witness, offset, maximum_bytes: _ } =>
+                    session.read_witness(&cas, scope.now_unix_millis, crate::witness::Selection {
+                        root, witness, offset, bytes: transfer_bytes,
                     }).await,
                 request @ (Request::Renew { .. } | Request::Pin { .. } | Request::Unpin { .. } | Request::ListPins) =>
                     session.retain(request, &cas, scope.now_unix_millis, scope.result.expires_unix_millis).await,

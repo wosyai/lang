@@ -14,6 +14,7 @@ pub struct Published {
     pub outcome: Outcome,
     pub diagnostics: Vec<Diagnostic>,
     pub artifacts: Vec<Artifact>,
+    pub witness: Option<Identity>,
 }
 
 pub enum Attempt {
@@ -73,13 +74,13 @@ where
         return match daemon_response!(daemon.request(Request::PublishSyntax {
             base: source.base, revision: wire, lowered: source.deltas,
         })) {
-            Response::Published { snapshot, lease, projection: Projection::Parse, outcome, diagnostics, artifacts }
-                if artifacts.is_empty() =>
+            Response::Published { snapshot, lease, projection: Projection::Parse, outcome, diagnostics, artifacts, witness }
+                if artifacts.is_empty() && witness.is_none() =>
             {
                 if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease)? {
                     return Ok(Attempt::Superseded);
                 }
-                Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }))
+                Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts, witness }))
             }
             Response::MissingBase => {
                 if let Some(base) = source.base {
@@ -104,7 +105,8 @@ where
                     return Ok(Attempt::Superseded);
                 }
                 return Ok(Attempt::PreparationRejected(Published {
-                    snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics, artifacts: Vec::new(),
+                    snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics,
+                    artifacts: Vec::new(), witness: None,
                 }));
             }
             Response::MissingBase => {
@@ -126,15 +128,19 @@ where
             comptime.push(value);
         }
         match daemon_response!(daemon.request(Request::Derive { preparation, comptime, projection })) {
-            Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts }
-                if served == projection =>
+            Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts, witness }
+                if served == projection && match projection {
+                    Projection::Check(_) => witness.is_some() && artifacts.is_empty(),
+                    Projection::Build => witness.is_none(),
+                    Projection::Parse => false,
+                } =>
             {
                 // Even rejected commands can have an accepted source snapshot.
                 // Source retention is not the command's semantic verdict.
                 if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease)? {
                     return Ok(Attempt::Superseded);
                 }
-                return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }));
+                return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts, witness }));
             }
             Response::MissingPreparation => continue,
             Response::Failed { message } => return Err(io::Error::other(message)),

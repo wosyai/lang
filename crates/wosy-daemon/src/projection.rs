@@ -14,6 +14,7 @@ pub enum Producer {
 
 #[derive(Serialize, Deserialize)]
 pub struct CheckRecord {
+    pub witness: NodeId,
     pub outcome: wosy_protocol::Outcome,
     pub diagnostics: Vec<wosy_protocol::Diagnostic>,
 }
@@ -78,6 +79,14 @@ impl ProjectionPublication {
         snapshot: Snapshot, version: [u8; 32], comptime: NodeId, result: &CheckRecord,
         evidence: impl IntoIterator<Item = NodeId>, nodes: Vec<Node>,
     ) -> Result<Self, Error> {
+        let evidence: Vec<_> = evidence.into_iter().collect();
+        let witness = nodes.iter().filter(|node| node.kind() == NodeKind::Witness)
+            .find(|node| node.id().is_ok_and(|id| id == result.witness))
+            .ok_or(Error::Invalid("Check did not produce its one selected witness node"))?;
+        if !evidence.contains(&result.witness) {
+            return Err(Error::Invalid("the Check witness is not rooted in the selected result"));
+        }
+        crate::witness::verify_node(witness, version)?;
         Self::new(snapshot, Producer::Check { version }, comptime, result, evidence, nodes)
     }
 

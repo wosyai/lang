@@ -22,6 +22,7 @@ pub struct ProjectionResult {
     pub outcome: Outcome,
     pub diagnostics: Vec<Diagnostic>,
     pub artifacts: Vec<Artifact>,
+    pub witness: Option<wosy_protocol::Identity>,
 }
 
 pub struct DeriveAttempt {
@@ -75,6 +76,12 @@ impl<P: CompilerProducers> Session<P> {
         crate::partition::read(&self.store, cas, self.principal, now, selected).await
     }
 
+
+    pub(crate) async fn read_witness(
+        &self, cas: &crate::graph::CasStore, now: u64, selected: crate::witness::Selection,
+    ) -> Result<Response, Error> {
+        crate::witness::read(&self.store, cas, self.principal, now, selected).await
+    }
 
     pub async fn retain(
         &self,
@@ -133,7 +140,7 @@ impl<P: CompilerProducers> Session<P> {
                 Ok(Response::Published {
                     snapshot: snapshot.wire(), lease: wire_lease(scope.result),
                     projection: Projection::Parse, outcome: Outcome::Accepted,
-                    diagnostics: Vec::new(), artifacts: Vec::new(),
+                    diagnostics: Vec::new(), artifacts: Vec::new(), witness: None,
                 })
             }
             Request::Prepare { base, revision, lowered, projection } => {
@@ -192,10 +199,10 @@ impl<P: CompilerProducers> Session<P> {
                 ).await? {
                     Some(RestoredProjection::Check(root, retained)) =>
                         ProjectionResult { root, outcome: retained.outcome,
-                            diagnostics: retained.diagnostics, artifacts: Vec::new() },
+                            diagnostics: retained.diagnostics, artifacts: Vec::new(), witness: Some(retained.witness.wire()) },
                     Some(RestoredProjection::Build(root, retained)) =>
                         ProjectionResult { root, outcome: retained.outcome, diagnostics: retained.diagnostics,
-                            artifacts: retained.artifacts.into_iter().map(|artifact| Artifact {
+                            witness: None, artifacts: retained.artifacts.into_iter().map(|artifact| Artifact {
                                 variant: artifact.variant, key: artifact.key, codegen: artifact.codegen,
                                 partition: artifact.partition, build_ir: None,
                             }).collect() },
@@ -246,7 +253,7 @@ impl<P: CompilerProducers> Session<P> {
                             return Err(Error::Invalid("producer did not publish Build"));
                         };
                         let (_, record): (Producer, BuildRecord) = serde_json::from_slice(component.data())?;
-                        if record.outcome != result.outcome || record.diagnostics != result.diagnostics
+                        if result.witness.is_some() || record.outcome != result.outcome || record.diagnostics != result.diagnostics
                             || record.artifacts.len() != result.artifacts.len()
                             || record.artifacts.iter().zip(&result.artifacts).any(|(stored, reply)|
                                 stored.variant != reply.variant || stored.partition != reply.partition
@@ -261,7 +268,8 @@ impl<P: CompilerProducers> Session<P> {
                             return Err(Error::Invalid("producer did not publish Check"));
                         };
                         let (_, record): (Producer, CheckRecord) = serde_json::from_slice(component.data())?;
-                        if !result.artifacts.is_empty() || record.outcome != result.outcome
+                        if !result.artifacts.is_empty() || result.witness != Some(record.witness.wire())
+                            || record.outcome != result.outcome
                             || record.diagnostics != result.diagnostics
                         {
                             return Err(Error::Invalid("Check reply does not match the retained answer"));
@@ -282,6 +290,7 @@ impl<P: CompilerProducers> Session<P> {
                     outcome: result.outcome,
                     diagnostics: result.diagnostics,
                     artifacts: result.artifacts,
+                    witness: result.witness,
                 })
             }
             _ => Err(Error::Invalid("retention requires the host's authenticated retention dispatcher")),

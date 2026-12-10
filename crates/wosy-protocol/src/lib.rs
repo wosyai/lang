@@ -140,6 +140,7 @@ pub enum Request {
         offset: u64,
         maximum_bytes: u32,
     },
+    ReadWitness { root: Identity, witness: Identity, offset: u64, maximum_bytes: u32 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -177,6 +178,7 @@ pub enum Response {
         outcome: Outcome,
         diagnostics: Vec<Diagnostic>,
         artifacts: Vec<Artifact>,
+        witness: Option<Identity>,
     },
     MissingBase,
     MissingPreparation,
@@ -191,6 +193,9 @@ pub enum Response {
         offset: u64,
         total_bytes: u64,
         bytes: Vec<u8>,
+    },
+    WitnessChunk {
+        witness: Identity, digest: Identity, offset: u64, total_bytes: u64, bytes: Vec<u8>,
     },
 }
 

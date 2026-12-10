@@ -26,7 +26,7 @@ pub use retention::{BlobId, CasStore, UploadedBlob, LeaseId, LeaseGrant, Retaine
 
 const FORMAT: u32 = 1;
 const STORE_HEADER: &[u8] = &[0];
-const STORE_SCHEMA: u32 = 8;
+const STORE_SCHEMA: u32 = 9;
 const NODE: u8 = 1;
 const INTERN: u8 = 2;
 const OUT: u8 = 3;
@@ -715,17 +715,24 @@ mod tests {
         let job = ready.job.unwrap();
         let claim = JobClaim { worker_event: [4; 32], expires_unix_millis: 700 };
         assert!(graph.claim_job(job, claim, 500).await.unwrap());
-        let publication = |version, outcome| ProjectionPublication::check(
-            first.clone(), [version; 32], comptime_id, &CheckRecord {
-                outcome, diagnostics: vec![],
-            }, [], vec![],
+        let cas = CasStore::open(&dir.0.join("cas"), &graph).unwrap();
+        let (witness, upload) = crate::witness::stage(
+            &cas, [3; 32], 4096, [first.roots[&RootKind::Preparation]],
+            |output| output.write_all(b"{\"fixture\":\"atomic-publication\"}"),
         ).unwrap();
-        assert!(publication(9, Outcome::Accepted).complete(&graph, &ready, grant(11), claim, 510).await.is_err());
+        let witness_id = witness.id().unwrap();
+        let publication = |version, outcome| ProjectionPublication::check(
+            first.clone(), version, comptime_id, &CheckRecord {
+                witness: witness_id, outcome, diagnostics: vec![],
+            }, [witness_id], vec![witness.clone()],
+        );
+        assert!(publication([9; 32], Outcome::Accepted).is_err());
         assert_eq!(graph.job_status(job).unwrap(), Some(JobStatus::Running(claim)));
-        let completed = publication(3, Outcome::Accepted)
+        let completed = publication([3; 32], Outcome::Accepted).unwrap()
             .complete(&graph, &ready, grant(11), claim, 511).await.unwrap();
-        assert!(publication(3, Outcome::Rejected).complete(&graph, &ready, grant(12), claim, 511).await.is_err());
+        assert!(publication([3; 32], Outcome::Rejected).unwrap().complete(&graph, &ready, grant(12), claim, 511).await.is_err());
         assert!(matches!(graph.job_status(job).unwrap(), Some(JobStatus::Complete(_))));
+        drop(upload);
         graph.close().await.unwrap();
         drop(graph);
         let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
