@@ -212,6 +212,51 @@ pub(super) fn local_release_schedules(
     }).collect()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredHandoff {
+    pub(super) edge: SemanticFlowEdge,
+    pub(super) order: usize,
+    pub(super) predecessor_partition: Option<Vec<SemanticFlowEdge>>,
+    pub(super) allocation: ResourcePort,
+    pub(super) output: usize,
+}
+
+pub(super) struct PlannedOwnerHandoff {
+    pub(super) local_releases: Vec<AnchoredRelease>,
+    pub(super) returned_owner: Vec<AnchoredHandoff>,
+}
+
+pub(super) fn local_owner_handoff(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    placement: Placement,
+    output: usize,
+) -> Result<PlannedOwnerHandoff, OpenReleaseSchedule> {
+    let mut inputs = ReleaseInputs::new(local, observed);
+    let route = ownership_resources::standard_owner_handoff(&mut inputs, placement, output)
+        .map_err(OpenReleaseSchedule::Route)?;
+    let ports = local.resource_ports();
+    let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let output = route.published.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let rows = &route.obligations;
+    let returned_owner = rows.handoffs.iter().map(|row| {
+        let predecessor_partition = if rows.conditional_handoffs.contains(row) {
+            let partition = rows.handoff_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
+            Some(partition.iter().map(|&index| edge_anchor(local, index)).collect::<Result<Vec<_>, _>>()?)
+        } else { None };
+        Ok(AnchoredHandoff { edge: edge_anchor(local, row.edge)?, order: row.action,
+            predecessor_partition, allocation: allocation.clone(), output })
+    }).collect::<Result<Vec<_>, _>>()?;
+    let local_releases = anchor_release_schedule(local, &ports, placement, route)?;
+    Ok(PlannedOwnerHandoff { local_releases, returned_owner })
+}
+
+fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdge, OpenReleaseSchedule> {
+    let edge = local.graph.edges.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    Ok(SemanticFlowEdge { from: local.point_anchors[edge.from.0], to: local.point_anchors[edge.to.0],
+        guard: *local.edge_guards.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)? })
+}
+
 fn anchor_release_schedule(
     local: &LocalOriginFacts,
     ports: &ResourcePorts,
@@ -228,18 +273,13 @@ fn anchor_release_schedule(
         return Err(OpenReleaseSchedule::LiveTerminalOwner);
     }
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    let anchor = |index: usize| {
-        let edge = local.graph.edges.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        Ok(SemanticFlowEdge { from: local.point_anchors[edge.from.0], to: local.point_anchors[edge.to.0],
-            guard: *local.edge_guards.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)? })
-    };
     rows.release.iter().map(|row| {
         let holder = ports.bindings.get(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let predecessor_partition = if rows.conditional_release.contains(row) {
             let required = rows.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
-            Some(required.iter().map(|&edge| anchor(edge)).collect::<Result<Vec<_>, _>>()?)
+            Some(required.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<Vec<_>, _>>()?)
         } else { None };
-        Ok(AnchoredRelease { edge: anchor(row.edge)?, order: row.action, predecessor_partition,
+        Ok(AnchoredRelease { edge: edge_anchor(local, row.edge)?, order: row.action, predecessor_partition,
             allocation: allocation.clone(), holder: holder.clone() })
     }).collect()
 }

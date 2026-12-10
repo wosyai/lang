@@ -215,6 +215,13 @@ pub(super) struct ScopedRelease {
     pub(super) holder: Holder,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct ScopedHandoff {
+    pub(super) edge: usize,
+    pub(super) action: usize,
+    pub(super) holder: Holder,
+}
+
 pub(super) struct Obligations {
     pub(super) at: BTreeMap<Point, BTreeSet<State>>,
     pub(super) release: BTreeSet<ScopedRelease>,
@@ -226,6 +233,9 @@ pub(super) struct Obligations {
     /// distinguish release vs no release. Missing keys still need a
     /// richer path proof before either optimizer or emitter may act.
     pub(super) release_predecessors: BTreeMap<ScopedRelease, BTreeSet<usize>>,
+    pub(super) handoffs: BTreeSet<ScopedHandoff>,
+    pub(super) conditional_handoffs: BTreeSet<ScopedHandoff>,
+    pub(super) handoff_predecessors: BTreeMap<ScopedHandoff, BTreeSet<usize>>,
     pub(super) edge_issues: BTreeSet<EdgeIssue>,
     pub(super) exit_issues: BTreeSet<(Point, Violation)>,
 }
@@ -350,11 +360,14 @@ fn validate_with<'a>(
         release: BTreeSet::new(),
         conditional_release: BTreeSet::new(),
         release_predecessors: BTreeMap::new(),
+        handoffs: BTreeSet::new(), conditional_handoffs: BTreeSet::new(),
+        handoff_predecessors: BTreeMap::new(),
         edge_issues: BTreeSet::new(),
         exit_issues: BTreeSet::new(),
     };
     facts.at.entry(topology.entry).or_default().insert(entry_state);
     let mut without_release = BTreeSet::new();
+    let mut without_handoff = BTreeSet::new();
     let mut queue = VecDeque::from([(topology.entry, entry_state)]);
     while let Some((point, state)) = queue.pop_front() {
         'edge: for &index in topology.outgoing(point) {
@@ -366,6 +379,14 @@ fn validate_with<'a>(
                             facts.release.insert(ScopedRelease { edge: index, action, holder });
                         } else if let Effect::EndScope(holder) = effect {
                             without_release.insert(ScopedRelease { edge: index, action, holder });
+                        }
+                        if let Effect::TransferToCaller(holder) | Effect::PublishIfOwned(holder) = effect {
+                            let action = ScopedHandoff { edge: index, action, holder };
+                            if advanced.owner() == Some(holder) && next == State::Transferred {
+                                facts.handoffs.insert(action);
+                            } else {
+                                without_handoff.insert(action);
+                            }
                         }
                         advanced = next;
                     }
@@ -396,8 +417,12 @@ fn validate_with<'a>(
         facts.release.clear();
     }
     facts.conditional_release = facts.release.intersection(&without_release).copied().collect();
-    if !facts.conditional_release.is_empty() {
-        let conditioned = facts.conditional_release.iter().map(|release| release.edge).collect::<BTreeSet<_>>();
+    facts.conditional_handoffs = facts.handoffs.intersection(&without_handoff).copied().collect();
+    let transitions = facts.conditional_release.iter().map(|row| (row.edge, row.action, row.holder, false))
+        .chain(facts.conditional_handoffs.iter().map(|row| (row.edge, row.action, row.holder, true)))
+        .collect::<Vec<_>>();
+    if !transitions.is_empty() {
+        let conditioned = transitions.iter().map(|row| row.0).collect::<BTreeSet<_>>();
         let mut inbound = BTreeMap::<Point, Vec<(usize, Point)>>::new();
         for source in (0..topology.offsets.len() - 1).map(Point) {
             if topology.outgoing(source).iter().any(|edge| conditioned.contains(edge)) && source != topology.entry {
@@ -414,24 +439,30 @@ fn validate_with<'a>(
         let advance = |state, effects: &[Effect]| effects.iter().try_fold(state, |state, &effect|
             step(policy, state, effect).map(|(next, _)| next).ok());
         for (source, incoming) in inbound {
-            for release in facts.conditional_release.iter().filter(|row| topology.outgoing(source).contains(&row.edge)) {
+            for &(edge, action, holder, publish) in transitions.iter()
+                .filter(|row| topology.outgoing(source).contains(&row.0))
+            {
                 let mut partition = BTreeSet::new();
                 let mut exact = true;
                 for &(predecessor, from) in &incoming {
                     let mut states = facts.at.get(&from).into_iter().flatten().copied().filter_map(|state| {
                         let entered = advance(state, actions(predecessor))?;
-                        let prior = advance(entered, &actions(release.edge)[..release.action])?;
-                        Some(prior.owner() == Some(release.holder))
+                        let prior = advance(entered, &actions(edge)[..action])?;
+                        Some(prior.owner() == Some(holder))
                     });
-                    let Some(releases) = states.next() else { continue; };
-                    if states.any(|row| row != releases) {
+                    let Some(performs) = states.next() else { continue; };
+                    if states.any(|row| row != performs) {
                         exact = false;
                         break;
                     }
-                    if releases { partition.insert(predecessor); }
+                    if performs { partition.insert(predecessor); }
                 }
                 if exact && !partition.is_empty() {
-                    facts.release_predecessors.insert(*release, partition);
+                    if publish {
+                        facts.handoff_predecessors.insert(ScopedHandoff { edge, action, holder }, partition);
+                    } else {
+                        facts.release_predecessors.insert(ScopedRelease { edge, action, holder }, partition);
+                    }
                 }
             }
         }
@@ -1090,6 +1121,7 @@ mod tests {
         let result = validate(&flow);
         assert_eq!(result.at[&Point(3)], BTreeSet::from([State::Transferred, State::Discharged]));
         assert_eq!(result.release, BTreeSet::from([ScopedRelease { edge: 2, action: 0, holder: Holder(0) }]));
+        assert_eq!(result.handoffs, BTreeSet::from([ScopedHandoff { edge: 3, action: 0, holder: Holder(1) }]));
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
     }
 
