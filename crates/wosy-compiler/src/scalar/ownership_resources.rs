@@ -5,7 +5,7 @@
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, TransferTarget};
 use super::ownership_origins::{Graph, Origins, Point};
 use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent};
-use super::{ScalarReferenceMutability, SemanticFlowPoint, SemanticStorageFact};
+use super::{ScalarReferenceMutability, SemanticExecutionAddress, SemanticFlowPoint, SemanticLocalSlot, SemanticStorageFact, SemanticType};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -784,6 +784,7 @@ pub(super) struct ReleaseInputs<'a> {
     observed: &'a BodyObservations,
     topology: Topology,
     bindings: HashMap<&'a SemanticStorageFact, Option<usize>>,
+    formals: Vec<SemanticStorageFact>,
     by_source: HashMap<&'a SemanticStorageFact, Vec<usize>>,
     uncertain_moves: BTreeSet<usize>,
     solver: Origins<'a>,
@@ -804,9 +805,23 @@ impl<'a> ReleaseInputs<'a> {
         let mut solver = Origins::new(&facts.graph);
         solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
         solver.demand(observed.captured_publications.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
-        Self { facts, observed, topology: Topology::prepared(&facts.graph), bindings, by_source,
+        let formals = match &facts.root {
+            SemanticExecutionAddress::Callable(row) => match &row.signature {
+                SemanticType::Callable { parameters, .. } => (0..parameters.len()).map(|position|
+                    SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position })).collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        Self { facts, observed, topology: Topology::prepared(&facts.graph), bindings, by_source, formals,
             uncertain_moves: observed.moved_uses.iter().map(|row| row.moved).collect(), solver }
     }
+}
+
+#[derive(Clone, Copy)]
+enum OwnerEntry {
+    Binding(Placement),
+    StandardFormal(usize),
 }
 
 pub(super) fn local_release_route(
@@ -821,7 +836,7 @@ pub(super) fn local_release_route_with(
     input: &mut ReleaseInputs<'_>,
     placement: Placement,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
-    route_owner(input, placement, None)
+    route_owner(input, OwnerEntry::Binding(placement), None)
 }
 
 /// Candidate standard-allocator handoff through a selected by-value
@@ -832,41 +847,71 @@ pub(super) fn standard_owner_handoff(
     placement: Placement,
     output: usize,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
-    route_owner(input, placement, Some(output))
+    route_owner(input, OwnerEntry::Binding(placement), Some(output))
+}
+
+/// The caller has already transferred this standard backing into the
+/// selected value parameter. The callee does not allocate it again.
+pub(super) fn standard_formal_route(
+    input: &mut ReleaseInputs<'_>,
+    position: usize,
+    publish: Option<usize>,
+) -> Result<LocalReleaseRoute, PendingRoute> {
+    route_owner(input, OwnerEntry::StandardFormal(position), publish)
 }
 
 fn route_owner(
     input: &mut ReleaseInputs<'_>,
-    placement: Placement,
+    entry: OwnerEntry,
     publish: Option<usize>,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
-    let binding = |storage: &SemanticStorageFact| input.bindings.get(storage).copied().flatten();
-    let birth = facts.bindings.get(placement.receiver).ok_or(PendingRoute::UnknownPlacement)?;
-    let birth_edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
-    if birth.success_edge.map_or(birth_edge.from != birth.install, |edge| edge != placement.materialization) {
-        return Err(PendingRoute::UnknownPlacement);
-    }
-    if publish.is_some() && birth.allocator.is_some() {
-        return Err(PendingRoute::Escape);
-    }
-    let policy = match birth.allocator.as_ref().map(|allocator| &allocator.protocol) {
-        None => ReleasePolicy::Individual,
-        Some(row) if row.free.is_some() && row.free_all.is_some() => ReleasePolicy::IndividualAndRegion,
-        Some(row) if row.free.is_some() => ReleasePolicy::Individual,
-        Some(_) => return Err(PendingRoute::UnresolvedRelease),
+    let local_count = facts.bindings.len();
+    let binding = |storage: &SemanticStorageFact| match storage {
+        SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position }) if *position < input.formals.len()
+            => Some(local_count + position),
+        _ => input.bindings.get(storage).copied().flatten(),
     };
+    let storage = |index: usize| {
+        if let Some(site) = facts.bindings.get(index) { return Some(&site.storage); }
+        input.formals.get(index.checked_sub(local_count)?)
+    };
+    let (receiver, birth_edge, initial, policy) = match entry {
+        OwnerEntry::Binding(placement) => {
+            let birth = facts.bindings.get(placement.receiver).ok_or(PendingRoute::UnknownPlacement)?;
+            let edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
+            if birth.success_edge.map_or(edge.from != birth.install, |edge| edge != placement.materialization) {
+                return Err(PendingRoute::UnknownPlacement);
+            }
+            if publish.is_some() && birth.allocator.is_some() {
+                return Err(PendingRoute::Escape);
+            }
+            let policy = match birth.allocator.as_ref().map(|allocator| &allocator.protocol) {
+                None => ReleasePolicy::Individual,
+                Some(row) if row.free.is_some() && row.free_all.is_some() => ReleasePolicy::IndividualAndRegion,
+                Some(row) if row.free.is_some() => ReleasePolicy::Individual,
+                Some(_) => return Err(PendingRoute::UnresolvedRelease),
+            };
+            (placement.receiver, Some(placement.materialization), State::Unmaterialized, policy)
+        }
+        OwnerEntry::StandardFormal(position) if position < input.formals.len() => {
+            let receiver = local_count + position;
+            (receiver, None, State::Owned(Holder(receiver)), ReleasePolicy::Individual)
+        }
+        OwnerEntry::StandardFormal(_) => return Err(PendingRoute::UnknownHolder),
+    };
+    let base = local_count + input.formals.len();
 
     let mut reached_holders = BTreeSet::new();
     let mut forwarded = Vec::new();
     let mut publications = Vec::new();
-    let mut work = vec![placement.receiver];
+    let mut work = vec![receiver];
     while let Some(index) = work.pop() {
         if !reached_holders.insert(index) {
             continue;
         }
-        for &moved in input.by_source.get(&facts.bindings[index].storage).into_iter().flatten() {
+        for &moved in input.by_source.get(storage(index).ok_or(PendingRoute::UnknownHolder)?).into_iter().flatten() {
             let entry = &observed.moved_storage[moved];
             let mut consumers = entry.destinations.iter();
             let output = consumers.next().copied().ok_or(PendingRoute::UnresolvedTransport)?;
@@ -922,12 +967,12 @@ fn route_owner(
     }
     let mut start_actions = BTreeMap::<_, Vec<_>>::new();
     for (transfer, (take, put, from, to)) in forwarded.into_iter().enumerate() {
-        let staged = Holder(facts.bindings.len() + transfer);
+        let staged = Holder(base + transfer);
         start_actions.entry(take).or_default().push(Effect::ProjectMove { from: Holder(from), to: staged });
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
     }
     let mut handoffs = Vec::new();
-    let publication_base = facts.bindings.len() + start_actions.values().map(Vec::len).sum::<usize>();
+    let publication_base = base + start_actions.values().map(Vec::len).sum::<usize>();
     for (index, (at, owner)) in publications.into_iter().enumerate() {
         let staged = Holder(publication_base + index);
         start_actions.entry(at).or_default().push(Effect::ProjectMove { from: Holder(owner), to: staged });
@@ -981,18 +1026,19 @@ fn route_owner(
     }
     let mut endpoints = BTreeMap::<Point, Vec<Holder>>::new();
     for &index in &reached_holders {
-        let site = &facts.bindings[index];
-        if !matches!(site.storage, SemanticStorageFact::Local(_)) {
+        if !matches!(storage(index), Some(SemanticStorageFact::Local(_))) {
             return Err(PendingRoute::UnknownHolder);
         }
-        endpoints.entry(site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?)
-            .or_default().push(Holder(index));
+        let end = if let Some(site) = facts.bindings.get(index) {
+            site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?
+        } else { facts.completion };
+        endpoints.entry(end).or_default().push(Holder(index));
     }
 
     let mut actions = BTreeMap::<_, Vec<_>>::new();
     for (index, edge) in facts.graph.edges.iter().enumerate() {
-        if index == placement.materialization {
-            actions.entry(index).or_default().push(Effect::Materialize(Holder(placement.receiver)));
+        if Some(index) == birth_edge {
+            actions.entry(index).or_default().push(Effect::Materialize(Holder(receiver)));
         }
         if let Some(row) = start_actions.get(&edge.from) {
             actions.entry(index).or_default().extend(row.iter().copied());
@@ -1011,7 +1057,7 @@ fn route_owner(
             actions.entry(index).or_default().extend(holders.iter().copied().map(Effect::EndScope));
         }
     }
-    let obligations = validate_anchored(&input.topology, State::Unmaterialized, policy, &[facts.completion], &actions);
+    let obligations = validate_anchored(&input.topology, initial, policy, &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
     let published = publish.filter(|_| obligations.at.get(&facts.completion)
