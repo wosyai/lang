@@ -5,15 +5,26 @@ use super::{ComptimeInputs, ComptimeValue};
 use crate::graph::{Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind, RootKind};
 
 const LEAF_ENTRIES: usize = 8;
-const VALUE_INDEX_SLOT: u32 = 0;
 
 pub(super) fn build(
-    entries: &std::collections::BTreeMap<[u8; 32], (NodeId, Node)>, nodes: &mut Vec<Node>,
+    entries: impl IntoIterator<Item = ([u8; 32], NodeId)>,
+    slot: Index,
+    nodes: &mut Vec<Node>,
 ) -> Result<Option<Edge>, Error> {
-    if entries.is_empty() { return Ok(None); }
-    let rows = entries.iter().map(|(key, (id, _))| (*key, *id)).collect::<Vec<_>>();
+    let rows = entries.into_iter().collect::<Vec<_>>();
+    if rows.is_empty() { return Ok(None); }
     let root = write_page(&rows, 0, nodes)?;
-    Ok(Some(Edge { kind: EdgeKind::About, slot: VALUE_INDEX_SLOT, to: root }))
+    Ok(Some(Edge { kind: EdgeKind::About, slot: slot as u32, to: root }))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Index { Value = 0, Invocation = 1 }
+
+pub(super) fn invocation_key(fragment: [u8; 32], specialization: [u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy comptime invocation index v1");
+    hash.update(&fragment);
+    hash.update(&specialization);
+    *hash.finalize().as_bytes()
 }
 
 fn write_page(rows: &[([u8; 32], NodeId)], depth: usize, nodes: &mut Vec<Node>) -> Result<NodeId, Error> {
@@ -50,10 +61,21 @@ fn write_page(rows: &[([u8; 32], NodeId)], depth: usize, nodes: &mut Vec<Node>) 
 pub(super) async fn read(
     graph: &GraphRead<'_>, expected: &ComptimeInputs,
 ) -> Result<Option<ComptimeValue>, Error> {
+    let key = expected.key()?;
+    let Some(node) = lookup(graph, Index::Value, key.0).await? else { return Ok(None); };
+    let (recorded, output) = ComptimeValue::read_graph_value(&node)?;
+    if output.evaluated_key != key || &recorded != expected {
+        return Err(Error::Invalid("indexed evaluator value has incompatible inputs"));
+    }
+    Ok(Some(output))
+}
+
+pub(super) async fn lookup(
+    graph: &GraphRead<'_>, index: Index, key: [u8; 32],
+) -> Result<Option<Node>, Error> {
     let Some(root) = graph.component_async(RootKind::Comptime).await? else { return Ok(None); };
     if !root.data().is_empty() { return Err(Error::Invalid("expected accepted comptime root")); }
-    let key = expected.key()?;
-    let Some(mut page) = graph.selected_relation_async(&root, EdgeKind::About, VALUE_INDEX_SLOT).await?
+    let Some(mut page) = graph.selected_relation_async(&root, EdgeKind::About, index as u32).await?
         else { return Ok(None); };
     let mut depth = 0usize;
     loop {
@@ -63,7 +85,7 @@ pub(super) async fn read(
         };
         match *kind {
             0 => {
-                let keys = data.chunks_exact(32);
+                let mut keys = data.chunks_exact(32);
                 if !keys.remainder().is_empty() || keys.len() != page.edges().len()
                     || keys.len() > LEAF_ENTRIES || keys.len() == 0
                     || !keys.clone().is_sorted_by(|a, b| a < b)
@@ -72,24 +94,19 @@ pub(super) async fn read(
                 {
                     return Err(Error::Invalid("invalid comptime value leaf"));
                 }
-                let Some(slot) = keys.clone().position(|candidate| candidate == key.0) else { return Ok(None); };
-                let Some(node) = graph.selected_relation_async(&page, EdgeKind::Uses, slot as u32).await?
-                    else { return Err(Error::Invalid("missing indexed evaluator value")); };
-                let (recorded, output) = ComptimeValue::read_graph_value(&node)?;
-                if output.evaluated_key != key || &recorded != expected {
-                    return Err(Error::Invalid("indexed evaluator value has incompatible inputs"));
-                }
-                return Ok(Some(output));
+                let Some(slot) = keys.position(|candidate| candidate == key) else { return Ok(None); };
+                return graph.selected_relation_async(&page, EdgeKind::Uses, slot as u32).await?
+                    .ok_or(Error::Invalid("missing indexed compile-time record")).map(Some);
             }
             1 => {
                 let split = depth + data.len();
-                if split >= key.0.len() || page.edges().len() < 2 || page.edges().iter().any(|edge|
+                if split >= key.len() || page.edges().len() < 2 || page.edges().iter().any(|edge|
                     edge.kind != EdgeKind::Contains || edge.slot > u32::from(u8::MAX))
                 {
                     return Err(Error::Invalid("invalid comptime radix branch"));
                 }
-                if key.0[depth..split] != *data { return Ok(None); }
-                let Some(next) = graph.selected_relation_async(&page, EdgeKind::Contains, u32::from(key.0[split])).await?
+                if key[depth..split] != *data { return Ok(None); }
+                let Some(next) = graph.selected_relation_async(&page, EdgeKind::Contains, u32::from(key[split])).await?
                     else { return Ok(None); };
                 page = next;
                 depth = split + 1;
@@ -97,4 +114,21 @@ pub(super) async fn read(
             _ => return Err(Error::Invalid("unknown comptime index format")),
         }
     }
+}
+
+/// Diagnostic/recovery enumeration is deliberately separate from point lookup.
+pub(super) async fn invocations(graph: &GraphRead<'_>, root: &Node) -> Result<Vec<Node>, Error> {
+    let Some(root) = graph.selected_relation_async(root, EdgeKind::About, Index::Invocation as u32).await?
+        else { return Err(Error::Invalid("missing compile-time invocation index")); };
+    let mut pending = vec![root];
+    let mut all = Vec::new();
+    while let Some(page) = pending.pop() {
+        if page.kind() != NodeKind::ComptimeLookup { return Err(Error::Invalid("invalid comptime index page")); }
+        match page.data().first() {
+            Some(0) => all.extend(graph.selected_children_async(&page, EdgeKind::Uses).await?),
+            Some(1) => pending.extend(graph.selected_children_async(&page, EdgeKind::Contains).await?),
+            _ => return Err(Error::Invalid("unknown comptime index format")),
+        }
+    }
+    Ok(all)
 }

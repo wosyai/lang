@@ -795,7 +795,8 @@ mod tests {
         let accepted = AcceptedComptime::read(&read).await.unwrap();
         let evaluation_root = read.component_async(RootKind::Comptime).await.unwrap().unwrap();
         let mut restored_sources = BTreeSet::new();
-        for binding in read.selected_children_async(&evaluation_root, EdgeKind::Contains).await.unwrap() {
+        assert_eq!(evaluation_root.edges().len(), 2, "root holds index roots, not one edge per invocation");
+        for binding in AcceptedComptime::binding_records(&read, &evaluation_root).await.unwrap() {
             if let Some(anchor) = read.selected_relation_async(&binding, EdgeKind::AppliesTo, 0).await.unwrap() {
                 assert_eq!(anchor.kind(), NodeKind::ComptimeSource);
                 restored_sources.insert(anchor.id().unwrap().wire());
@@ -808,6 +809,11 @@ mod tests {
         assert!(accepted.get(Identity([6; 32]), specialization, &input).is_none());
         assert_eq!(accepted.reusable_value(&input).unwrap(), Some(&value));
         assert_eq!(AcceptedComptime::rank(&read, &input).await.unwrap(), Some(value.clone()));
+        assert_eq!(AcceptedComptime::read_invocation(&read, invocations[0], &input).await.unwrap(), Some(value.clone()));
+        assert_eq!(AcceptedComptime::read_invocation(&read, invocations[1], &input).await.unwrap(), Some(value.clone()));
+        assert!(AcceptedComptime::read_invocation(&read, Identity([6; 32]), &input).await.unwrap().is_none());
+        let changed_input = ComptimeInputs { target_and_profile: NodeId([0; 32]), ..input.clone() };
+        assert!(AcceptedComptime::read_invocation(&read, invocations[0], &changed_input).await.unwrap().is_none());
         for id in 10..30 {
             let specialized = ComptimeInputs { specialize: [id; 32], ..input.clone() };
             let result = AcceptedComptime::rank(&read, &specialized).await.unwrap().unwrap();

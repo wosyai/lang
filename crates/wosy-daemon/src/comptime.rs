@@ -484,9 +484,11 @@ fn result_root(
 ) -> Result<(Node, Vec<Node>), Error> {
     let mut edges = Vec::new();
     let mut nodes = Vec::new();
-    edges.extend(rank::build(&values, &mut nodes)?);
+    edges.extend(rank::build(values.iter().map(|(key, (id, _))| (*key, *id)),
+        rank::Index::Value, &mut nodes)?);
     nodes.extend(values.into_values().map(|(_, value)| value));
-    for (slot, (invocation, (key, id))) in bindings.into_iter().enumerate() {
+    let mut by_invocation = BTreeMap::new();
+    for (invocation, (key, id)) in bindings {
         let mut relations = vec![Edge { kind: EdgeKind::Uses, slot: 0, to: id }];
         if let Some(&to) = source.get(&invocation.0) {
             relations.push(Edge { kind: EdgeKind::AppliesTo, slot: 0, to });
@@ -499,6 +501,7 @@ fn result_root(
         });
         nodes.push(binding);
     }
+    edges.extend(rank::build(by_invocation, rank::Index::Invocation, &mut nodes)?);
     Ok((Node::new(NodeKind::Comptime, Vec::new(), edges)?, nodes))
 }
 
@@ -519,6 +522,55 @@ impl AcceptedComptime {
         rank::read(graph, expected).await
     }
 
+    /// Read a single bound invocation without scanning every occurrence or
+    /// touching unrelated payloads. Unlike rank, this observes the actual
+    /// occurrence's own immutable relation, not a reusable equal recipe.
+    /// The caller must have independently reconstructed the current inputs.
+    pub async fn read_invocation(
+        graph: &crate::graph::GraphRead<'_>, fragment: wosy_protocol::Identity,
+        expected: &ComptimeInputs,
+    ) -> Result<Option<ComptimeValue>, Error> {
+        let invocation = (fragment.0, expected.specialize);
+        let Some(binding) = rank::lookup(graph, rank::Index::Invocation,
+            rank::invocation_key(invocation.0, invocation.1)).await? else { return Ok(None); };
+        if binding.kind() != NodeKind::ComptimeInvocation
+            || binding.edges().iter().any(|edge| !matches!((edge.kind, edge.slot), (EdgeKind::Uses, 0) | (EdgeKind::AppliesTo, 0)))
+        {
+            return Err(Error::Invalid("indexed compile-time invocation has the wrong shape"));
+        }
+        let (recorded, key): (Invocation, ComptimeKey) = serde_json::from_slice(binding.data())?;
+        if recorded != invocation {
+            return Err(Error::Invalid("indexed compile-time invocation has a different authored anchor"));
+        }
+        let Some(anchor) = graph.selected_relation_async(&binding, EdgeKind::AppliesTo, 0).await? else {
+            return Ok(None); // Older unauthored result evidence is not a current invocation.
+        };
+        if anchor.kind() != NodeKind::ComptimeSource || anchor.id()?.wire() != fragment {
+            return Err(Error::Invalid("indexed compile-time invocation has a different authored anchor"));
+        }
+        if key != expected.key()? { return Ok(None); }
+        let Some(node) = graph.selected_relation_async(&binding, EdgeKind::Uses, 0).await? else {
+            return Err(Error::Invalid("indexed compile-time invocation did not retain its evaluator value"));
+        };
+        let (inputs, output) = ComptimeValue::read_graph_value(&node)?;
+        if &inputs != expected || output.evaluated_key != key {
+            return Err(Error::Invalid("indexed compile-time invocation has different selected inputs"));
+        }
+        Ok(Some(output))
+    }
+
+    /// Explicit full listing for recovery tools. Point readers do not
+    /// allocate this list or read unrelated invocation values.
+    pub(crate) async fn binding_records(
+        graph: &crate::graph::GraphRead<'_>, root: &Node,
+    ) -> Result<Vec<Node>, Error> {
+        if root.edge(EdgeKind::About, rank::Index::Invocation as u32).is_some() {
+            rank::invocations(graph, root).await
+        } else {
+            graph.selected_children_async(root, EdgeKind::Contains).await
+        }
+    }
+
     pub async fn read(graph: &crate::graph::GraphRead<'_>) -> Result<Self, Error> {
         let root = graph.component_async(crate::graph::RootKind::Comptime).await?
             .ok_or(Error::Invalid("projection has no accepted comptime values"))?;
@@ -527,10 +579,10 @@ impl AcceptedComptime {
         }
         let mut values = BTreeMap::<ComptimeKey, (NodeId, ComptimeInputs, ComptimeValue)>::new();
         let mut bindings = BTreeMap::new();
-        if root.edges().iter().any(|edge| !matches!((edge.kind, edge.slot), (EdgeKind::Contains, _) | (EdgeKind::About, 0))) {
+        if root.edges().iter().any(|edge| !matches!((edge.kind, edge.slot), (EdgeKind::Contains, _) | (EdgeKind::About, 0 | 1))) {
             return Err(Error::Invalid("compile-time result root contains the wrong relation"));
         }
-        for binding in graph.selected_children_async(&root, EdgeKind::Contains).await? {
+        for binding in Self::binding_records(graph, &root).await? {
             if binding.kind() != NodeKind::ComptimeInvocation || binding.edges().iter()
                 .any(|edge| !matches!((edge.kind, edge.slot), (EdgeKind::Uses, 0) | (EdgeKind::AppliesTo, 0)))
             {
