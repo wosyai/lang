@@ -407,6 +407,36 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_can_select_one_branch_output_without_replacing_the_other() {
+        let prepared = prepare_text(r#"%%start
+u8(u8) echo = fn(v) { v };
+proof choose for echo(input) -> (out)
+ensures ((if (input == 0) { out } else { out }) == input)
+{
+    core.rewrite(out == input, (if (input == 0) { _ } else { out }) == input);
+}
+%%end"#).unwrap();
+        let binding = &prepared.typed_proof_bindings()[0];
+        let plan = binding.plan.as_ref().unwrap();
+        let [step] = plan.steps.as_slice() else { panic!("expected rewrite step"); };
+        let PreparedProofRule::Rewrite { equality, context } = step.rule
+            else { panic!("not a rewrite"); };
+        let (after, side) = select_prepared_rewrite(
+            &binding.terms[plan.conclusion].graph,
+            &binding.terms[equality].graph,
+            &binding.terms[context].graph,
+            &binding.terms,
+        ).unwrap();
+        assert_eq!(side, RewriteOperand::Right);
+        let ProofTypedForm::Apply { operands, .. } = after.form else { panic!("missing comparison"); };
+        let ProofTypedForm::Apply { operands: branches, .. } = &operands[0].form else { panic!("missing conditional"); };
+        let ProofTypedForm::ExpressionBlock { expressions: selected, .. } = &branches[1].form else { panic!("missing selected arm"); };
+        let ProofTypedForm::ExpressionBlock { expressions: untouched, .. } = &branches[2].form else { panic!("missing untouched arm"); };
+        assert!(matches!(selected[0].form, ProofTypedForm::Bound(PreparedProofInput::CallInput(0))));
+        assert!(matches!(untouched[0].form, ProofTypedForm::Bound(PreparedProofInput::CallOutput(0))));
+    }
+
+    #[test]
     fn declaration_rejects_wrong_positional_arity_without_a_check_verdict() {
         let text = "%%start\nu8(u8) echo = fn(value) { value };\nproof same for echo() -> () ensures (true) {}\n%%end";
         let result = prepare_text(text);
