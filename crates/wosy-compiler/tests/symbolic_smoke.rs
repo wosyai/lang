@@ -3158,9 +3158,9 @@ fn quantifier_projection_only_drops_the_local_opaque_type_origin() {
 fn a_callable_input_can_be_transported_without_supposing_its_body() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-callable.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
-        u8()(u8()) transport = fn(code) { code };
-        u8(u8()) invoke = fn(code) { code() };
-        u8()(u8()[1]) select_code = fn(codes) { codes[0] };
+        u8()((u8())) transport = fn(code) { code };
+        u8((u8())) invoke = fn(code) { code() };
+        u8()((u8())[1]) select_code = fn(codes) { codes[0] };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
