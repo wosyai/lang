@@ -566,12 +566,15 @@ fn a_known_bit_prefix_preserves_unknown_low_bits_without_enumeration() {
     assert!(matches!(&shifted.values[..], [(_, Value::Integer(result))] if *result == Term::constant(base >> 8)));
     let masked = op(BinaryOperator::BitAnd, 1).expect("contiguous low bit has an exact periodic value");
     let [(masked_path, bit)] = masked.values.as_slice() else { panic!("one periodic value"); };
-    let parity = PureOp::CompareIntegers(Relation::Eq)
-        .transfer(masked_path, &[bit.clone(), n(1)]).expect("parity remains observable");
-    let [(_, Value::Bool(is_odd))] = parity.values.as_slice() else { panic!("one parity predicate"); };
-    assert_eq!(masked_path.fact(is_odd), ConditionFact::BothPossible);
+    let bounded = PureOp::CompareIntegers(Relation::Le)
+        .transfer(masked_path, &[bit.clone(), n(1)]).expect("exact mask range");
+    assert!(matches!(bounded.values.as_slice(), [(_, Value::Bool(test))]
+        if masked_path.fact(test) == ConditionFact::AlwaysTrue));
     for offset in [0_u128, 1, 254, 255] {
         let exact = masked_path.constrain_integer(&term, base + offset, base + offset).unwrap();
+        let parity = PureOp::CompareIntegers(Relation::Eq)
+            .transfer(&exact, &[bit.clone(), n(1)]).expect("point parity remains observable");
+        let [(_, Value::Bool(is_odd))] = parity.values.as_slice() else { panic!("one parity predicate"); };
         assert_eq!(exact.fact(is_odd), if offset % 2 == 0 {
             ConditionFact::AlwaysFalse
         } else {
