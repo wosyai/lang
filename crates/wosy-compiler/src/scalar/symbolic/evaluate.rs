@@ -3309,45 +3309,70 @@ impl PreparedExecution<'_> {
                     if let Some(returned) = frame.allocator_returns.remove(&slot) {
                         let release = frame.allocator_release.remove(&slot);
                         let copy_entry = frame.qualified_widen_entries.remove(&value);
-                        let copy_value = if field.widened_length.is_none() { Some(None) } else {
-                            copy_entry.as_ref().and_then(|source| {
-                                if state.memory.preserves_entry_cells(&source.memory) { return Some(None); }
-                                let current = observe_place(source.place.as_ref()?, &state.memory)?;
-                                let valid = match (&payload, current) {
-                                    (RawArrayPayload::Literal { ty: SemanticType::Array { length, .. }, .. }, Value::Array(array)) =>
-                                        array.length() == Term::constant(*length),
-                                    (RawArrayPayload::Generated, Value::SparseArray(array)) => array.cells.element == field.element
-                                        && array.extent.condition(&state.path, &extent, Relation::Eq)
-                                            .is_some_and(|same| state.path.fact(&same) == ConditionFact::AlwaysTrue),
-                                    _ => false,
-                                };
-                                valid.then(|| Some(current.clone()))
-                            })
+                        if matches!(returned, Value::Null) {
+                            // No source payload is read after failed backing.
+                            state.trace.push(TraceStep::Branch { root: root.clone(), edge: failure });
+                            work.schedule((failure.to, state), current_activation.as_ref());
+                            break 'step;
+                        }
+                        let Value::Place(SymbolicPlace::Raw { allocation, offset }) = returned else {
+                            result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                            break 'step;
                         };
-                        let edge = match returned {
-                            Value::Null => failure,
-                            Value::Place(SymbolicPlace::Raw { allocation, offset })
-                                if copy_value.is_some() && matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
-                                        if data.backing_range_for_value(&state.path, &offset, &extent.value(), &layout)
-                                            .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue)) =>
-                            {
-                                if let Some(Some(updated)) = copy_value {
-                                    frame.values.insert(Node::Expression(value), vec![updated]);
-                                }
-                                frame.qualified_array_backings.insert(value, RawArrayInitialization {
-                                    view: ReboundArray { generation: ids.array_instance(), extent,
-                                        element: field.element, layout, allocation, address: offset, release },
-                                    payload,
-                                });
-                                success
-                            }
-                            _ => {
+                        let mut copies = Vec::new();
+                        if field.widened_length.is_none() || copy_entry.as_ref()
+                            .is_some_and(|source| state.memory.preserves_entry_cells(&source.memory))
+                        {
+                            copies.push((state.path.clone(), None, state.initial_arrays.clone()));
+                        } else {
+                            // The actual lowered copy reads its held place
+                            // after allocation. Reuse the normal typed
+                            // storage projection, not the earlier payload
+                            // or a second evaluation of the place expression.
+                            let read = copy_entry.as_ref().and_then(|source| self.read_place_from_prepare(
+                                source.place.as_ref()?, &state.path, &state.memory, &state.initial_arrays, ids,
+                            ));
+                            let Some(read) = read else {
                                 result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                 break 'step;
+                            };
+                            result.pending.extend(read.outside.into_iter().map(|path| PendingExecution {
+                                root: root.clone(), point, trace: state.trace.clone(), path,
+                            }));
+                            copies.extend(read.values.into_iter().map(|(path, value, observations)| (path, Some(value), observations)));
+                        }
+                        for (path, copied, observations) in copies {
+                            let valid_source = copied.as_ref().is_none_or(|source| match (&payload, source) {
+                                (RawArrayPayload::Literal { ty: SemanticType::Array { length, .. }, .. }, Value::Array(array)) =>
+                                    array.length() == Term::constant(*length),
+                                (RawArrayPayload::Generated, Value::SparseArray(array)) => array.cells.element == field.element
+                                    && array.extent.condition(&path, &extent, Relation::Eq)
+                                        .is_some_and(|same| path.fact(&same) == ConditionFact::AlwaysTrue),
+                                _ => false,
+                            });
+                            let valid_destination = matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
+                                if data.backing_range_for_value(&path, &offset, &extent.value(), &layout)
+                                    .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue));
+                            if !valid_source || !valid_destination {
+                                result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace.clone(), path });
+                                continue;
                             }
-                        };
-                        state.trace.push(TraceStep::Branch { root: root.clone(), edge });
-                        work.schedule((edge.to, state), current_activation.as_ref());
+                            let mut next = state.clone();
+                            next.path = path;
+                            next.initial_arrays = observations;
+                            let frame = next.frames.last_mut().expect("widened or generated field frame");
+                            if let Some(copied) = copied {
+                                frame.values.insert(Node::Expression(value), vec![copied]);
+                            }
+                            frame.qualified_array_backings.insert(value, RawArrayInitialization {
+                                view: ReboundArray { generation: ids.array_instance(), extent: extent.clone(),
+                                    element: field.element.clone(), layout: layout.clone(), allocation: allocation.clone(),
+                                    address: offset.clone(), release: release.clone() },
+                                payload: payload.clone(),
+                            });
+                            next.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                            work.schedule((success.to, next), current_activation.as_ref());
+                        }
                         break 'step;
                     }
                     let maximum = u64::MAX.checked_div(layout.size).unwrap_or(u64::MAX);
@@ -5723,7 +5748,10 @@ impl PreparedExecution<'_> {
             }
             _ => return None,
         };
-        matches!(observe_place(&place, memory), Some(Value::Array(_) | Value::SparseArray(_))).then_some(place)
+        let located = matches!(observe_place(&place, memory), Some(Value::Array(_) | Value::SparseArray(_)));
+        let actual_indexed_read = matches!(operation.operation, Op::LoadPlace | Op::LoadIndexedPlace)
+            && matches!(one(&frame.values, Node::Expression(value)), Some(Value::Array(_) | Value::SparseArray(_)));
+        (located || actual_indexed_read).then_some(place)
     }
 
     fn selected_allocator_value<'a>(
