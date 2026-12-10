@@ -245,6 +245,12 @@ impl PreparedRevision {
         Ok((declarations, record.order, options))
     }
 
+    /// Borrow an already typed kernel while an older graph read is open.
+    /// Never re-enter the graph's read barrier inside this method.
+    pub(crate) fn resident_typed(&self) -> Option<&PreparedScalarProject> {
+        self.prepared.get().and_then(|prepared| prepared.as_ref().ok())
+    }
+
     pub fn typed_is_resident(&self) -> bool { self.prepared.get().is_some() }
 }
 

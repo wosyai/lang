@@ -228,9 +228,10 @@ fn reusable_value<T: PersistedCompilerValue>(
 
 /// Select a prior result with its evidence from a retained snapshot. The
 /// producer owns the path and context; the transport cannot select query
-/// results or dictate that a stale result has been verified.
+/// results or dictate that a stale result has been verified. The caller
+/// materializes the current Prepare before opening a shared prior graph read.
+/// A cold kernel is a miss, not a reason to take a nested graph barrier.
 pub fn reuse_at<T: PersistedCompilerValue>(
-    store: &crate::graph::GraphStore,
     prior: &crate::graph::GraphRead<'_>,
     role: crate::graph::RootKind,
     path: &[(EdgeKind, u32)],
@@ -240,8 +241,8 @@ pub fn reuse_at<T: PersistedCompilerValue>(
     prepared: &crate::prepare::PreparedRevision,
     locate: impl FnMut(&SemanticQuery) -> Option<SemanticOccurrenceId>,
 ) -> Result<Option<T>, Error> {
+    let Some(typed) = prepared.resident_typed() else { return Ok(None); };
     let Some((candidate, receipts)) = prior.selected_evidence(role, path)? else { return Ok(None); };
-    let typed = prepared.typed(store).map_err(|_| Error::Invalid("current Prepare cannot validate prior receipts"))?;
     reusable_value(&candidate, &receipts, producer, subject, prepared.occurrence_context,
         context, typed, locate)
 }
