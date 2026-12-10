@@ -69,14 +69,15 @@ impl ModeHelper {
 
     /// Compiler-authored ABI adapter around the selected std template.
     /// The only policy is the caller-supplied authored WOSY function.
-    fn write_specialization(&self, output: &mut String, template: &CstNode) {
+    fn write_specialization(&self, output: &mut String, template: &CstNode) -> OriginPieces {
         let scalar = self.scalar;
         let symbol = self.symbol();
         let (name, arguments) = self.std_call();
         let implementation = format!("{symbol}_policy");
-        stringify_specialization(output, template, name, &implementation, scalar);
+        let pieces = stringify_specialization(output, template, name, &implementation, scalar);
         writeln!(output, "{scalar}({scalar}, {scalar}) {symbol} = fn(left, right) {{ {implementation}({arguments}) }};")
             .expect("string formatting");
+        pieces
     }
 
     fn std_call(&self) -> (&'static str, String) {
@@ -127,13 +128,46 @@ pub(crate) struct AuthoredIntegerPolicies {
 /// Generated wrapper coordinates are not original source coordinates.
 pub(crate) struct PreparedIntegerPolicies {
     pub(crate) prepared: crate::PreparedScalarProject,
-    pub(crate) origins: BTreeMap<String, SourceSpan>,
+    origins: BTreeMap<String, PolicyOrigin>,
 }
 
 #[derive(Clone)]
 pub(crate) struct PreparedIntegerMode {
     pub(crate) instance: crate::SemanticInstanceId,
     pub(crate) authored: SourceSpan,
+    pub(crate) generated: SourceIdentity,
+    pieces: OriginPieces,
+}
+
+#[derive(Clone)]
+struct PolicyOrigin {
+    body: SourceSpan,
+    generated: SourceIdentity,
+    pieces: OriginPieces,
+}
+
+type OriginPieces = std::sync::Arc<[OriginPiece]>;
+
+struct OriginPiece {
+    authored: ByteSpan,
+    expanded: ByteSpan,
+    retained: bool,
+}
+
+impl PreparedIntegerMode {
+    pub(super) fn occurrence(&self, span: ByteSpan) -> Option<SourceSpan> {
+        if span.start >= span.end { return None; }
+        let first = self.pieces.get(self.pieces.partition_point(|p| p.expanded.end <= span.start))?;
+        let last = self.pieces.get(self.pieces.partition_point(|p| p.expanded.end < span.end))?;
+        if span.start < first.expanded.start || span.end > last.expanded.end { return None; }
+        let start = if first.retained {
+            first.authored.start + (span.start - first.expanded.start)
+        } else { first.authored.start };
+        let end = if last.retained {
+            last.authored.start + (span.end - last.expanded.start)
+        } else { last.authored.end };
+        Some(SourceSpan::new(self.authored.source.clone(), ByteSpan::new(start, end)))
+    }
 }
 
 impl PreparedIntegerPolicies {
@@ -148,15 +182,15 @@ impl PreparedIntegerPolicies {
 }
 
 fn select_prepared_binding(
-    prepared: &crate::PreparedScalarProject, symbol: String, authored: SourceSpan,
+    prepared: &crate::PreparedScalarProject, symbol: String, authored: PolicyOrigin,
 ) -> Result<PreparedIntegerMode, String> {
-    let id = crate::SemanticBodyId { module: (&authored.source).into(), name: symbol };
+    let id = crate::SemanticBodyId { module: (&authored.generated).into(), name: symbol };
     let crate::SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else {
         return Err(format!("the prepared integer policy has no exact callable body: {}", id.name));
     };
     let instance = body.template_id().and_then(|template| template.instance(vec![])).ok_or_else(||
         format!("integer policy did not prepare one concrete callable: {}", id.name))?;
-    Ok(PreparedIntegerMode { instance, authored })
+    Ok(PreparedIntegerMode { instance, authored: authored.body, generated: authored.generated, pieces: authored.pieces })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,9 +222,10 @@ pub fn prepare_scalar_project_with_integer_policies(
         return Ok(prepared);
     }
     let reject = |detail| Error::SelectedPolicy { source: authored.identity.clone(), detail };
-    let source = super::SemanticModuleId::from(&authored.identity);
+    let generated_source = generated_policy_source(&authored.identity);
+    let source = super::SemanticModuleId::from(&generated_source);
     if declarations.iter().any(|(declaration, _)| super::SemanticModuleId::from(&declaration.source) == source) {
-        return Err(reject("the selected policy source already occupies a separate prepared module".into()));
+        return Err(reject("the compiler-generated policy identity already exists in this preparation".into()));
     }
     let modes = requests.iter().map(|request| ModeHelper::prepared(request.operand, request.kind, request.mode))
         .collect::<Option<Vec<_>>>().ok_or_else(|| reject("a selected mode has no concrete integer operand type".into()))?;
@@ -198,7 +233,7 @@ pub fn prepare_scalar_project_with_integer_policies(
         .map_err(reject)?;
     let (policy_decl, origins) = policy.lower_modes(&modes).map_err(reject)?;
     declarations.push((policy_decl, Vec::new()));
-    initialization_order.insert(0, authored.identity.clone());
+    initialization_order.insert(0, generated_source);
     let mut prepared = crate::prepare_scalar_project(declarations, initialization_order, inputs).map_err(Error::Program)?;
     let bindings = origins.into_iter().map(|(symbol, authored)| {
         let binding = select_prepared_binding(&prepared, symbol.clone(), authored).map_err(reject)?;
@@ -229,7 +264,7 @@ impl AuthoredIntegerPolicies {
         let (declarations, origins) = self.lower_modes(modes)?;
         let prepared = crate::prepare_scalar_project(
             vec![(declarations, vec![])],
-            vec![self.source.clone()], crate::ScalarPreparationInputs { target_layout },
+            vec![generated_policy_source(&self.source)], crate::ScalarPreparationInputs { target_layout },
         ).map_err(|error| {
             let mut result = format!("{}: selected integer policies did not prepare", self.source.path);
             for diagnostic in error.into_ordered_diagnostics() {
@@ -241,7 +276,7 @@ impl AuthoredIntegerPolicies {
     }
 
     fn lower_modes(&self, modes: &[ModeHelper])
-        -> Result<(crate::ScalarSourceDeclarations, BTreeMap<String, SourceSpan>), String>
+        -> Result<(crate::ScalarSourceDeclarations, BTreeMap<String, PolicyOrigin>), String>
     {
         let mut output = "%%start\n".to_owned();
         let mut origins = BTreeMap::new();
@@ -252,7 +287,7 @@ impl AuthoredIntegerPolicies {
             }
         }
         output.push_str("%%end\n");
-        let parsed = crate::parse_source(self.source.clone(), output, &self.comments);
+        let parsed = crate::parse_source(generated_policy_source(&self.source), output, &self.comments);
         if let Some(diagnostic) = parsed.diagnostics.first() {
             return Err(format!("{}: could not materialize selected integer policies ({})",
                 self.source.path, diagnostic.message));
@@ -260,14 +295,22 @@ impl AuthoredIntegerPolicies {
         Ok((crate::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), origins))
     }
 
-    pub(crate) fn specialize_into(&self, mode: &ModeHelper, out: &mut String) -> Result<SourceSpan, String> {
+    fn specialize_into(&self, mode: &ModeHelper, out: &mut String) -> Result<PolicyOrigin, String> {
         let (name, _) = mode.std_call();
         let body = self.templates.get(name).ok_or_else(||
             format!("{}: missing integer policy {name}", self.source.path))?;
-        mode.write_specialization(out, body);
+        let pieces = mode.write_specialization(out, body);
         let range = body.text_range();
-        Ok(SourceSpan::new(self.source.clone(), ByteSpan::new(range.start().into(), range.end().into())))
+        Ok(PolicyOrigin { body: SourceSpan::new(self.source.clone(), ByteSpan::new(range.start().into(), range.end().into())), generated: generated_policy_source(&self.source), pieces })
     }
+}
+
+/// File-backed inputs can never contain NUL in a path. This keeps the
+/// compiler-only companion distinct from a loaded module of the same file.
+pub(super) fn generated_policy_source(source: &SourceIdentity) -> SourceIdentity {
+    let mut generated = source.clone();
+    generated.path.insert_str(0, "\0wosy/integer-modes/");
+    generated
 }
 
 /// Index the original CST, not byte offsets in another tree. In particular,
@@ -289,16 +332,37 @@ fn authored_templates(parse: &ParseResult) -> Result<BTreeMap<String, CstNode>, 
 }
 
 // Specialize type tokens, not string/comment contents in the patched body.
-fn stringify_specialization(output: &mut String, source: &CstNode, from: &str, to: &str, ty: &str) {
+fn stringify_specialization(output: &mut String, source: &CstNode, from: &str, to: &str, ty: &str) -> OriginPieces {
+    let mut pieces: Vec<OriginPiece> = Vec::new();
     for token in source.descendants_with_tokens().filter_map(|element| element.into_token()) {
         let text = token.text();
-        output.push_str(match token.kind() {
+        let specialized = match token.kind() {
             SyntaxKind::TypeName if matches!(text, "i8" | "u8") => ty,
             SyntaxKind::Identifier if text == from => to,
             _ => text,
-        });
+        };
+        if specialized.is_empty() { continue; }
+        let start = output.len();
+        output.push_str(specialized);
+        let original = token.text_range();
+        let piece = OriginPiece {
+            authored: ByteSpan::new(original.start().into(), original.end().into()),
+            expanded: ByteSpan::new(start.try_into().expect("CST length"), output.len().try_into().expect("CST length")),
+            retained: text == specialized,
+        };
+        if let Some(last) = pieces.last_mut() {
+            if last.retained && piece.retained && last.authored.end == piece.authored.start
+                && last.expanded.end == piece.expanded.start
+            {
+                last.authored.end = piece.authored.end;
+                last.expanded.end = piece.expanded.end;
+                continue;
+            }
+        }
+        pieces.push(piece);
     }
     output.push('\n');
+    pieces.into()
 }
 
 #[cfg(test)]
@@ -318,8 +382,8 @@ u8(u8, u8) wrap_add = fn(left, right) {
         let mut output = "%%start\n".to_owned();
         let mode = ModeHelper::new(&ScalarType::U16, IntegerArithmeticKind::Add, IntegerArithmeticMode::Wrapping).unwrap();
         let source = policies.specialize_into(&mode, &mut output).unwrap();
-        assert_eq!(source.source, identity);
-        assert!(original[source.range.start as usize .. source.range.end as usize].contains("19"));
+        assert_eq!(source.body.source, identity);
+        assert!(original[source.body.range.start as usize .. source.body.range.end as usize].contains("19"));
         output.push_str("%%end\n");
         assert!(output.contains("u16(u16, u16) __wosy_std_integer_mode_wrap_add_u16_policy"));
         assert!(output.contains(r#""u8 wrap_add""#));

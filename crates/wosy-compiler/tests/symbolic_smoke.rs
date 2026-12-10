@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use wosy_compiler::{
     BinaryOperator, derive_scalar_declarations_from_cst, parse_source, prepare_scalar_project, ScalarPreparationInputs,
-    ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress as Root, SemanticInstanceId, SemanticInvocationTarget, SemanticLookup, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticPrimitive, SemanticQuery, SemanticType,
+    ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress as Root, SemanticInstanceId, SemanticInvocationTarget, SemanticLookup, SemanticFlowPoint, SemanticFact, SemanticNode, SemanticOperandRole, SemanticPrimitive, SemanticQuery, SemanticType,
 };
 use wosy_compiler::symbolic::{
     AuthoredFileContent, CheckRoots, ClosedContracts, CompileParameterInput, CompileParameterSelection, CompileParameterSite,
@@ -2174,7 +2174,22 @@ fn selected_std_integer_mode_runs_on_the_original_symbolic_call_stack() {
         let call = &run.calls[0];
         assert_eq!(&call.caller, &Root::Callable(body.template_id().unwrap().clone()));
         let target = call.activation.target.nominal().expect("prepared std target");
-        assert_eq!(target.template.function.module, (&policy.identity).into());
+        assert_ne!(target.template.function.module, (&policy.identity).into());
+        assert_eq!(target.template.function.module.package, policy.identity.package);
+        let implementation = run.calls[1].activation.target.nominal().expect("authored policy implementation");
+        let root = Root::Callable(implementation.template.clone());
+        let mut reader = prepared.semantic_queries();
+        let literal = policy.text.find("19").unwrap() as u32;
+        let mut ordinal = 0;
+        let mut anchored = false;
+        while let SemanticLookup::Found(SemanticFact::OccurrenceLocation(site)) =
+            reader.read(SemanticQuery::OccurrenceLocation { root: root.clone(), ordinal })
+        {
+            assert_eq!(site.source, policy.identity);
+            anchored |= site.range == wosy_syntax::ByteSpan::new(literal, literal + 2);
+            ordinal += 1;
+        }
+        assert!(anchored, "the remapped literal must point to the selected policy's original bytes");
         assert!(run.completed_call(0, call.activation.id()).is_some_and(|row| !row.open));
     }
 }

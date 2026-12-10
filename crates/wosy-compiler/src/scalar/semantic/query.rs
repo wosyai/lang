@@ -328,10 +328,10 @@ impl<'a> Execution<'a> {
                 _ => SemanticLookup::Absent,
             };
                 let SemanticLookup::Found(source) = source else { return None; };
-                return Some(wosy_syntax::SourceSpan { source, range: occurrence.span });
+                return prepared.authored_occurrence_location(&source, occurrence.span);
             }
         };
-        Some(wosy_syntax::SourceSpan { source: source.clone(), range: occurrence.span })
+        prepared.authored_occurrence_location(source, occurrence.span)
     }
 
     fn local_closure_binding(&self, block: usize, item: usize) -> SemanticLookup<SemanticFact> {

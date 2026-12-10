@@ -1782,7 +1782,7 @@ fn emit_project_llvm<'a>(
         .map(|bindings| {
             bindings.iter().map(|(request, binding)| {
                 let symbol = definitions.iter().find_map(|(_, module, function, _, symbol, _, arm)| {
-                    (module.source == binding.authored.source && function.name == binding.instance.template.function.name
+                    (module.source == binding.generated && function.name == binding.instance.template.function.name
                         && arm.is_none()).then_some(symbol.clone())
                 }).ok_or_else(|| format!("{}: a prepared integer policy has no compiled definition: {request}",
                     binding.authored.source.path))?;

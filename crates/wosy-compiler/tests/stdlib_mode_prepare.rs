@@ -22,9 +22,14 @@ fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
             comment_categories: vec![],
             used: AtomicBool::new(false),
         };
+        let std = parse_source(policy.identity.clone(), policy.text.clone(), &[]);
+        assert!(std.diagnostics.is_empty(), "{:?}", std.diagnostics);
         let prepared = prepare_scalar_project(
-            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
-            vec![source], ScalarPreparationInputs { target_layout: target },
+            vec![
+                (derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![]),
+                (derive_scalar_declarations_from_cst(std.result.canonical_cst()), vec![]),
+            ],
+            vec![policy.identity.clone(), source], ScalarPreparationInputs { target_layout: target },
         ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
         let prepared = prepared.with_effective_integer_policy(&policy).expect("use concrete requests from Prepare");
         assert!(policy.used.swap(false, Ordering::Relaxed));
@@ -45,6 +50,7 @@ fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
         assert!(function(&encoded("add")).contains(&format!("__{adapter}(")), "{ir}");
         assert!(function(&adapter).contains(&format!("__{implementation}(")), "{ir}");
         assert!(function(&implementation).contains("ret i16 19"), "{ir}");
+        assert!(function(&encoded("wrap_add")).contains("ret i8 19"), "{ir}");
 
         let unselected = prepare_scalar_project_with_integer_policies(
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],

@@ -304,7 +304,7 @@ impl PreparedScalarProject {
     /// Bind the project's already-resolved std source using the mode
     /// requests in this exact accepted Prepare. The caller isn't typed again.
     pub fn with_effective_integer_policy(mut self, source: &crate::StdlibPolicySource) -> Result<Self, String> {
-        use super::integer_mode_policy::AuthoredIntegerPolicies;
+        use super::integer_mode_policy::{AuthoredIntegerPolicies, generated_policy_source};
         if self.integer_mode_bindings.is_some() {
             return Err("effective integer policy already selected for this Prepare".into());
         }
@@ -314,9 +314,9 @@ impl PreparedScalarProject {
             self.live_snapshot = std::sync::Arc::new(());
             return Ok(self);
         }
-        let selected = SemanticModuleId::from(&source.identity);
+        let selected = SemanticModuleId::from(&generated_policy_source(&source.identity));
         if self.project.modules.iter().any(|module| SemanticModuleId::from(&module.source) == selected) {
-            return Err(format!("{}: the effective policy already occupies a prepared module", source.identity.path));
+            return Err(format!("{}: the compiler-generated policy identity already exists in this preparation", source.identity.path));
         }
         let target = self.project.modules.first().ok_or("no prepared program target")?.target_layout;
         if self.project.modules.iter().any(|module| module.target_layout != target) {
@@ -336,6 +336,19 @@ impl PreparedScalarProject {
         // Retention by the host must include the actual selected source.
         source.used.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(self)
+    }
+
+    /// Translates only CST-backed policy occurrences. The ABI adapters have
+    /// no authored node, so their generated positions must not leak to users.
+    pub(super) fn authored_occurrence_location(
+        &self, source: &SourceIdentity, range: wosy_syntax::ByteSpan,
+    ) -> Option<wosy_syntax::SourceSpan> {
+        let mut origins = self.integer_mode_bindings.as_ref().into_iter().flat_map(|modes| modes.values())
+            .filter(|mode| mode.generated == *source);
+        let Some(first) = origins.next() else {
+            return Some(wosy_syntax::SourceSpan::new(source.clone(), range));
+        };
+        std::iter::once(first).chain(origins).find_map(|mode| mode.occurrence(range))
     }
 
     pub(crate) fn prepared_integer_modes(&self)
