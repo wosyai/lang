@@ -887,7 +887,7 @@ pub(super) fn derive_with_runtime_facts(
     let returns = ownership_summaries::summarize_calls(&available, PortLens::Lifetime);
     let returned_grants = ownership_summaries::summarize_calls(&available, PortLens::Grant);
     let reached_descriptors = ownership_descriptor_summary::reached_providers(&available);
-    let referent_effects = ownership_effects::summarize(&available);
+    let referent_effects = ownership_effects::summarize(&available, &returned_grants);
     let runtime_evidence = runtime.bodies.into_iter().map(|(context, body)| (context, body.rows)).collect();
     OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected,
         reached_descriptors, returned_grants, referent_effects, runtime_evidence }

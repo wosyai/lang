@@ -1179,7 +1179,9 @@ pub(super) struct BodyObservations {
     pub(super) returns: BTreeMap<usize, Vec<Loan>>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
     pub(super) resource_continuations: Vec<ResourceContinuation>,
+    pub(super) reachable_calls: BTreeSet<usize>,
     pub(super) referent_uses: Vec<ReferentUse>,
+    pub(super) reborrow_grants: BTreeMap<Loan, Vec<Loan>>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
     pub(super) access_candidates: Vec<PotentialAccessConflict>,
     pub(super) stats: PrecisionStats,
@@ -1231,7 +1233,15 @@ pub(super) fn observe_body_anchored(
         }));
     }
     let returns = returned_loan_candidates(facts, &mut solver);
+    let reachable_calls = facts.calls.iter().enumerate().filter_map(|(index, row)|
+        solver.is_reachable(row.point).then_some(index)).collect();
     let referent_uses = referent_uses(facts, &mut solver);
+    let reborrow_grants = facts.sites.iter().filter_map(|site| {
+        let PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } = &site.place.root
+            else { return None; };
+        let origin = facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
+        Some((site.loan, reaching_grants(&mut solver, site.creation, *origin)))
+    }).collect();
     let resources = resource_provenance(facts, &mut solver);
     let resource_continuations = resource_continuations(facts, &resources, &mut solver);
     let grant_returns = facts.checked_returns.iter().map(|&(position, point, origin)|
@@ -1248,7 +1258,7 @@ pub(super) fn observe_body_anchored(
         .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, environment_cells, resource_continuations, referent_uses, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
+        captured_call_values, captured_publications, environment_cells, resource_continuations, reachable_calls, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]

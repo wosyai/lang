@@ -29,6 +29,7 @@ type Output = (Context, usize, Vec<Segment>);
 pub(super) struct SummaryReturns {
     pub(super) scalar: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
     pub(super) projected: BTreeMap<Output, BTreeSet<SummarySource>>,
+    pub(super) invoked: BTreeMap<(Context, Loan), BTreeSet<SummarySource>>,
 }
 
 struct CallRule {
@@ -282,7 +283,16 @@ pub(super) fn summarize_calls(
         }
     }
     let relation = state.finish();
-    let mut result = SummaryReturns { scalar: BTreeMap::new(), projected: BTreeMap::new() };
+    let mut result = SummaryReturns { scalar: BTreeMap::new(), projected: BTreeMap::new(), invoked: BTreeMap::new() };
+    // These are demanded call outputs already evaluated by the same
+    // transfer worklist. No second interprocedural provenance pass.
+    if matches!(lens, PortLens::Grant) {
+        for (body, (facts, _)) in bodies {
+            for row in &facts.call_loans {
+                result.invoked.insert((body.clone(), row.loan), relation[base[body] + row.loan.0].clone());
+            }
+        }
+    }
     for ((body, position, suffix), ports) in outputs {
         let sources = ports.into_iter().flat_map(|port| relation[port].iter().copied()).collect();
         if suffix.is_empty() {

@@ -3,11 +3,11 @@
 //! the backing, and an opaque target is never treated as transparent.
 
 use super::ownership_closures::DescriptorDemand;
-use super::ownership_flow::{BodyObservations, IncomingSource, LocalOriginFacts, ReferentIntent};
+use super::ownership_flow::{BodyObservations, IncomingLoan, IncomingSource, LocalOriginFacts, ReferentIntent};
 use super::ownership_origins::Loan;
 use super::ownership_specialization::Context;
 use super::ownership_subplaces::Segment;
-use super::ownership_summaries::invocation_targets;
+use super::ownership_summaries::{invocation_targets, SummaryReturns, SummarySource};
 use super::SemanticInvocationTarget;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -28,44 +28,102 @@ pub(super) struct Effect {
 pub(super) struct EffectSummaries {
     pub(super) bodies: BTreeMap<Context, BTreeSet<Effect>>,
     pub(super) opaque_calls: BTreeSet<(Context, usize)>,
+    /// Caller-local grants, applied after the authored argument evaluation.
+    /// This retains local objects as well as the exported effect summary.
+    pub(super) applied: BTreeMap<(Context, usize), BTreeSet<AppliedEffect>>,
 }
 
-fn source(facts: &LocalOriginFacts, loan: Loan) -> Option<EffectSource> {
-    if let Some(port) = facts.incoming_loans.iter().find(|row| row.loan == loan) {
-        return Some(match &port.source {
-            IncomingSource::Parameter { position, .. } =>
-                EffectSource::Formal { position: *position, suffix: Vec::new() },
-            IncomingSource::ProjectedParameter(input) =>
-                EffectSource::Formal { position: input.position, suffix: input.suffix.clone() },
-            IncomingSource::Capture(_) => EffectSource::Captured(port.loan),
-            IncomingSource::Module { .. } => EffectSource::Module(port.loan),
-        });
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct AppliedEffect {
+    pub(super) mode: ReferentIntent,
+    pub(super) grant: Option<Loan>,
+}
+
+/// Collapse demands to the entire underlying referent, not merely a
+/// projection of it. This conservative summary cannot prove that a
+/// particular subplace remains untouched; that needs an exact path.
+fn sources(
+    facts: &LocalOriginFacts,
+    observed: &BodyObservations,
+    invoked: &SummaryReturns,
+    first: Loan,
+) -> BTreeSet<EffectSource> {
+    let mut available = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = VecDeque::from([first]);
+    let mut reached_terminal = false;
+    while let Some(loan) = pending.pop_front() {
+        if !seen.insert(loan) { continue; }
+        if let Some(parents) = observed.reborrow_grants.get(&loan).filter(|parents| !parents.is_empty()) {
+            pending.extend(parents.iter().copied());
+            continue;
+        }
+        reached_terminal = true;
+        if let Some(port) = facts.incoming_loans.binary_search_by_key(&loan, |port| port.loan).ok()
+            .and_then(|i| facts.incoming_loans.get(i))
+        {
+            available.insert(incoming(port));
+            continue;
+        }
+        if let Some(rows) = invoked.invoked.get(&(facts.context.clone(), loan)).filter(|rows| !rows.is_empty()) {
+            for row in rows {
+                match *row {
+                    SummarySource::Formal(position) => {
+                        available.insert(EffectSource::Formal { position, suffix: Vec::new() });
+                    }
+                    SummarySource::ProjectedFormal(port) | SummarySource::Context(port) => {
+                        let source = facts.incoming_loans.binary_search_by_key(&port, |port| port.loan).ok()
+                            .and_then(|i| facts.incoming_loans.get(i)).map_or(EffectSource::Open, incoming);
+                        available.insert(source);
+                    }
+                    SummarySource::LocalBorrow(site) => pending.push_back(site),
+                    SummarySource::FromInvocation(_) | SummarySource::PendingInvocation(_) |
+                        SummarySource::UnresolvedSubplace(_) => { available.insert(EffectSource::Open); }
+                }
+            }
+            continue;
+        }
+        if !facts.sites.get(loan.0).is_some_and(|site| matches!(&site.place.root,
+            super::ownership_prepare::PlaceRoot::Storage(super::SemanticStorageFact::Local(_))))
+        {
+            available.insert(EffectSource::Open);
+        }
     }
-    if facts.sites.get(loan.0).is_some_and(|site|
-        matches!(site.place.root, super::ownership_prepare::PlaceRoot::Storage(_)))
-    {
-        return None;
+    if !reached_terminal { available.insert(EffectSource::Open); }
+    available
+}
+
+fn incoming(port: &IncomingLoan) -> EffectSource {
+    match &port.source {
+        IncomingSource::Parameter { position, .. } =>
+            EffectSource::Formal { position: *position, suffix: Vec::new() },
+        IncomingSource::ProjectedParameter(input) =>
+            EffectSource::Formal { position: input.position, suffix: input.suffix.clone() },
+        IncomingSource::Capture(_) => EffectSource::Captured(port.loan),
+        IncomingSource::Module { .. } => EffectSource::Module(port.loan),
     }
-    Some(EffectSource::Open)
 }
 
 type Bodies<'a> = BTreeMap<Context, (&'a LocalOriginFacts, &'a BodyObservations)>;
 
-pub(super) fn summarize(bodies: &Bodies<'_>) -> EffectSummaries {
-    let mut summaries = EffectSummaries { bodies: BTreeMap::new(), opaque_calls: BTreeSet::new() };
+pub(super) fn summarize(bodies: &Bodies<'_>, invoked: &SummaryReturns) -> EffectSummaries {
+    let mut summaries = EffectSummaries { bodies: BTreeMap::new(), opaque_calls: BTreeSet::new(), applied: BTreeMap::new() };
     let mut pending = VecDeque::new();
+    let mut source_cache = BTreeMap::new();
     let mut reverse = BTreeMap::<Context, BTreeSet<(Context, usize)>>::new();
     for (body, (facts, observed)) in bodies {
         let effects = summaries.bodies.entry(body.clone()).or_default();
         for demand in &observed.referent_uses {
-            let direct = demand.grants.iter().filter_map(|&loan| source(facts, loan))
+            let direct = demand.grants.iter().flat_map(|&loan| source_cache.entry((body.clone(), loan))
+                .or_insert_with(|| sources(facts, observed, invoked, loan)).clone())
                 .chain(demand.grants.is_empty().then_some(EffectSource::Open));
             for referent in direct {
                 let row = Effect { referent, mode: demand.mode };
                 if effects.insert(row.clone()) { pending.push_back((body.clone(), row)); }
             }
         }
-        for (index, invocation) in facts.calls.iter().enumerate() {
+        for &index in &observed.reachable_calls {
+            let invocation = &facts.calls[index];
             if matches!(invocation.invocation.call.target, SemanticInvocationTarget::Core(_)) {
                 // Core effects have their own typed resource/region
                 // contracts; they are not ordinary referent reads.
@@ -111,7 +169,13 @@ pub(super) fn summarize(bodies: &Bodies<'_>) -> EffectSummaries {
             if actuals.as_ref().is_some_and(Vec::is_empty) {
                 actuals = None;
             }
-            let effects = actuals.iter().flatten().filter_map(|&loan| source(facts, loan))
+            let applied = summaries.applied.entry((caller.clone(), *invocation)).or_default();
+            match &actuals {
+                Some(loans) => applied.extend(loans.iter().map(|&grant| AppliedEffect { mode: effect.mode, grant: Some(grant) })),
+                None => { applied.insert(AppliedEffect { mode: effect.mode, grant: None }); }
+            }
+            let effects = actuals.iter().flatten().flat_map(|&loan| source_cache.entry((caller.clone(), loan))
+                .or_insert_with(|| sources(facts, observed, invoked, loan)).clone())
                 .chain(actuals.is_none().then_some(EffectSource::Open));
             for referent in effects {
                 let row = Effect { referent, mode: effect.mode };
@@ -122,4 +186,47 @@ pub(super) fn summarize(bodies: &Bodies<'_>) -> EffectSummaries {
         }
     }
     summaries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::{derive_scalar_declarations_from_cst, prepare_scalar_project,
+        ScalarPreparationInputs, ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress, SemanticLookup};
+    use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn forwarding_is_not_an_access_but_reading_the_forwarded_reference_is() {
+        let source = SourceIdentity::new("project".into(), "pkg".into(), "main.w".into(), "r1".into());
+        let parsed = crate::parse_source(source.clone(), r#"%%start
+*u8(*u8) carry = fn(value) { value };
+u8(*u8) read = fn(value) { *value };
+u8(*u8) relay = fn(value) { read(carry(value)) };
+%%end"#.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let select = |name: &str| {
+            let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+            let SemanticLookup::Found(templates) = prepared.semantic_templates(&id).result else { panic!("missing template") };
+            let [template] = templates.as_slice() else { panic!("ambiguous template") };
+            Context::validated(&SemanticExecutionAddress::Callable(template.id.clone()), None).unwrap()
+        };
+        let (carry, read, relay) = (select("carry"), select("read"), select("relay"));
+        let result = crate::scalar::ownership_analysis::derive(
+            &prepared, [carry.clone(), read.clone(), relay.clone()],
+            |_, _| crate::scalar::ownership_prepare::IndexRelation::Unknown,
+        );
+        let effects = result.referent_effects;
+        assert!(effects.bodies[&carry].is_empty());
+        let exact = BTreeSet::from([Effect {
+            referent: EffectSource::Formal { position: 0, suffix: Vec::new() },
+            mode: ReferentIntent::Read,
+        }]);
+        assert_eq!(effects.bodies[&read], exact);
+        assert_eq!(effects.bodies[&relay], exact);
+        assert!(effects.applied.keys().any(|(context, _)| context == &relay));
+    }
 }
