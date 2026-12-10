@@ -2,7 +2,7 @@
 //! session capability and authenticates the requested snapshot.
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use std::io;
+use std::{io, time::Duration};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use wosy_protocol::{decode, encode, Envelope, Request, Response, PROTOCOL_VERSION};
@@ -10,6 +10,7 @@ use wosy_protocol::{decode, encode, Envelope, Request, Response, PROTOCOL_VERSIO
 pub async fn serve_connection<C>(
     stream: UnixStream,
     max_payload_bytes: usize,
+    max_idle: Duration,
     mut request: C,
 ) -> io::Result<()>
 where
@@ -21,7 +22,9 @@ where
         .max_frame_length(max_payload_bytes)
         .new_codec();
     let mut stream = Framed::new(stream, codec);
-    while let Some(frame) = stream.next().await {
+    while let Some(frame) = tokio::time::timeout(max_idle, stream.next()).await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "incremental client idle timeout"))?
+    {
         let frame = frame?;
         let envelope = decode::<Request>(&frame)?;
         let bytes = frame.len();
@@ -43,6 +46,7 @@ where
 pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static>(
     stream: UnixStream,
     max_payload_bytes: usize,
+    max_idle: Duration,
     session: crate::session::Session<P>,
     cas: std::sync::Arc<crate::graph::CasStore>,
     storage: &crate::resources::StoragePool,
@@ -52,7 +56,8 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
 ) -> io::Result<()> {
     use std::sync::Arc;
     let session = Arc::new(tokio::sync::Mutex::new(session));
-    serve_connection(stream, max_payload_bytes, async |request, frame_bytes| {
+    let mut parked = None;
+    serve_connection(stream, max_payload_bytes, max_idle, async |request, frame_bytes| {
         let Some(estimated) = working_bytes(&request, frame_bytes).map(|n| n.max(frame_bytes))
             .filter(|&n| storage.can_fit(n))
         else {
@@ -61,16 +66,22 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
         let scope = selected_scope()?;
         let session = Arc::clone(&session);
         let cas = Arc::clone(&cas);
-        let submitted = storage.submit(estimated, move || async move {
+        let compilation = matches!(request, Request::Prepare { .. } | Request::Derive { .. });
+        let mut retention_budget = None;
+        let previous = if compilation { &mut parked } else { &mut retention_budget };
+        let submitted = storage.submit(estimated, previous, move || async move {
             let mut session = session.lock().await;
-            match request {
+            let outcome = match request {
                 request @ (Request::Renew { .. } | Request::Pin { .. } | Request::Unpin { .. } | Request::ListPins) =>
                     session.retain(request, &cas, scope.now_unix_millis, scope.result.expires_unix_millis).await,
                 request => session.compile(scope, request).await,
-            }
+            };
+            (outcome, compilation && session.has_preparation())
         }).map_err(io::Error::other)?;
         let Some(completed) = submitted else { return Ok(Response::Busy); };
-        let result = completed.await;
+        let (result, previous_preparation) = completed.await;
+        if compilation { parked = previous_preparation; }
+
         match result {
             Ok(response) => Ok(response),
             Err(error) => {

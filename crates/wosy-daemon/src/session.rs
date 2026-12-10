@@ -59,6 +59,8 @@ impl<P: CompilerProducers> Session<P> {
         Self { store, principal, producers, pending: None }
     }
 
+    pub(crate) fn has_preparation(&self) -> bool { self.pending.is_some() }
+
     pub async fn retain(
         &self,
         request: Request,

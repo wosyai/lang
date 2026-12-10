@@ -30,6 +30,27 @@ struct Reservation {
     bytes: usize,
 }
 
+/// A prepared project waiting on its local evaluator does not hold a worker
+/// slot, but it still counts against the daemon's working set.
+pub struct Parked {
+    admitted: Arc<Mutex<Admitted>>,
+    bytes: usize,
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        if self.bytes == 0 { return; }
+        let mut state = self.admitted.lock().unwrap_or_else(|err| err.into_inner());
+        state.working_bytes -= self.bytes;
+    }
+}
+
+impl Reservation {
+    fn park(mut self) -> Parked {
+        Parked { admitted: self.admitted.clone(), bytes: std::mem::take(&mut self.bytes) }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self.admitted.lock().unwrap_or_else(|err| err.into_inner());
@@ -77,30 +98,38 @@ impl StoragePool {
     /// Backpressure is explicit to the scheduler. Cancelled waiters do not
     /// release resources still used by an in-flight transaction.
     pub fn submit<T, F, Job>(
-        &self, estimated_working_bytes: usize, work: F,
-    ) -> Result<Option<impl Future<Output = T> + Send + '_>, Error>
+        &self, estimated_working_bytes: usize, prior: &mut Option<Parked>, work: F,
+    ) -> Result<Option<impl Future<Output = (T, Option<Parked>)> + Send + '_>, Error>
     where
         T: Send + 'static,
         F: FnOnce() -> Job + Send + 'static,
-        Job: Future<Output = T> + 'static,
+        Job: Future<Output = (T, bool)> + 'static,
     {
         let reservation = {
             let mut state = self.admitted.lock()
                 .map_err(|_| Error::Invalid("storage admission lock poisoned"))?;
-            let total = state.working_bytes.checked_add(estimated_working_bytes)
+            let parked = match prior.as_ref() {
+                Some(token) if Arc::ptr_eq(&token.admitted, &self.admitted) => token.bytes,
+                Some(_) => return Err(Error::Invalid("pending budget belongs to another storage pool")),
+                None => 0,
+            };
+            let working = estimated_working_bytes.max(parked);
+            let total = state.working_bytes.checked_sub(parked)
+                .and_then(|bytes| bytes.checked_add(working))
                 .ok_or(Error::Invalid("storage admission byte count overflow"))?;
             if state.jobs >= self.limits.jobs.get() || total > self.limits.working_bytes.get() {
                 return Ok(None);
             }
+            if let Some(mut token) = prior.take() { token.bytes = 0; }
             state.jobs += 1;
             state.working_bytes = total;
-            Reservation { admitted: self.admitted.clone(), bytes: estimated_working_bytes }
+            Reservation { admitted: self.admitted.clone(), bytes: working }
         };
         let host = self.host.clone();
         Ok(Some(self.workers.spawn(move || {
-            let output = host.block_on(work());
-            drop(reservation);
-            output
+            let (output, still_prepared) = host.block_on(work());
+            let parked = still_prepared.then(|| reservation.park());
+            (output, parked)
         })))
     }
 }
