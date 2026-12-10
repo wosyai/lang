@@ -278,6 +278,38 @@ impl<'a> Origins<'a> {
         false
     }
 
+    /// Reachability from an executed change to a later use. Changes
+    /// occur on transitions leaving the anchored point, not before the
+    /// observation made at the same point.
+    pub(super) fn reaches_after_without(
+        &self,
+        change: Point,
+        observation: Point,
+        mut restored: impl FnMut(Point) -> bool,
+    ) -> bool {
+        if !self.reachable[observation.0] {
+            return false;
+        }
+        let mut visited = HashSet::new();
+        let mut work = vec![observation];
+        while let Some(point) = work.pop() {
+            if !visited.insert(point) {
+                continue;
+            }
+            for &index in &self.incoming[point.0] {
+                let prior = self.graph.edges[index].from;
+                if !self.reachable[prior.0] || restored(prior) {
+                    continue;
+                }
+                if prior == change {
+                    return true;
+                }
+                work.push(prior);
+            }
+        }
+        false
+    }
+
     pub(super) fn stats(&self) -> PrecisionStats {
         self.stats
     }
@@ -312,6 +344,22 @@ mod tests {
         assert_eq!(analysis.resolve_live(observe(3, 1, 1)), OriginVerdict::ReachesPoint);
         assert!(!analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(1), Loan(1))));
         assert!(analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(0), Loan(0))));
+    }
+
+    #[test]
+    fn restored_branch_cuts_only_its_own_change_history() {
+        let graph = Graph {
+            points: 6, origins: 0, entry: Point(0), incoming_loans: vec![],
+            edges: vec![
+                edge(0, 1, vec![], vec![]), edge(1, 2, vec![], vec![]), edge(1, 3, vec![], vec![]),
+                edge(2, 4, vec![], vec![]), edge(3, 5, vec![], vec![]), edge(4, 5, vec![], vec![]),
+            ],
+            uses: Vec::new(),
+        };
+        let analysis = Origins::new(&graph);
+        assert!(!analysis.reaches_after_without(Point(0), Point(4), |point| point == Point(2)));
+        assert!(analysis.reaches_after_without(Point(0), Point(5), |point| point == Point(2)));
+        assert!(!analysis.reaches_after_without(Point(0), Point(0), |_| false));
     }
 
     #[test]

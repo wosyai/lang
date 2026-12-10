@@ -59,6 +59,7 @@ pub(super) struct DeferredInvocation {
 /// These rows describe local flow. Interprocedural effects and memory
 /// materialization remain separate inputs, not guessed from a local shape.
 pub(super) struct LocalOriginFacts {
+    pub(super) root: SemanticExecutionAddress,
     pub(super) graph: Graph,
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
@@ -88,6 +89,7 @@ pub(super) struct BindingSite {
     pub(super) failure_edge: Option<usize>,
     pub(super) lexical_exit: Option<Point>,
     pub(super) allocator: Option<ownership_prepare::AllocatorSelection>,
+    pub(super) initializes_value: bool,
 }
 
 fn lower_binding_sites(
@@ -120,6 +122,7 @@ fn lower_binding_sites(
             storage: site.receiver.storage.clone(), ty: site.receiver.ty.clone(),
             position: site.receiver.position, install, success_edge, failure_edge, lexical_exit,
             allocator: site.allocator.cloned(),
+            initializes_value: !matches!(site.initialization, SemanticBindingStep::Uninitialized),
         })
     }).collect()
 }
@@ -224,39 +227,38 @@ pub(super) struct MoveCandidate {
 /// Return possible moves of existing storage and the unresolved consuming
 /// operations separately. No consumption is inferred for an arbitrary read,
 /// a taking-address instruction, or a value with an uninstantiated policy.
+fn value_place(
+    value: &ValueTransport,
+    root: &SemanticExecutionAddress,
+    rows: &HashMap<usize, &ValueTransport>,
+) -> Option<PreparedPlace> {
+    let mut source = value;
+    let mut fields = Vec::new();
+    let mut seen = HashSet::new();
+    let (base, mut steps) = loop {
+        if !seen.insert(source.occurrence) {
+            return None;
+        }
+        match &source.source {
+            ValueSource::Named(base) => break (base.clone(), Vec::new()),
+            ValueSource::Place(place) => break (place.root.clone(), place.steps.clone()),
+            ValueSource::Projection { receiver: SemanticNode::Expression(base), projection } => {
+                if !matches!(projection, super::SemanticProjection::Field { raw_receiver: false, .. }) {
+                    return None;
+                }
+                fields.push(PlaceStep::Field(projection.clone()));
+                source = rows.get(base)?;
+            }
+            _ => return None,
+        }
+    };
+    steps.extend(fields.into_iter().rev());
+    Some(PreparedPlace { owner: root.clone(), root: base, steps, ty: value.ty.clone() })
+}
+
 pub(super) fn move_candidates(
     facts: &LocalOriginFacts,
-    root: &SemanticExecutionAddress,
 ) -> (Vec<MoveCandidate>, Vec<usize>) {
-    fn place(
-        value: &ValueTransport,
-        root: &SemanticExecutionAddress,
-        rows: &HashMap<usize, &ValueTransport>,
-    ) -> Option<PreparedPlace> {
-        let mut source = value;
-        let mut fields = Vec::new();
-        let mut seen = HashSet::new();
-        let (base, mut steps) = loop {
-            if !seen.insert(source.occurrence) {
-                return None;
-            }
-            match &source.source {
-                ValueSource::Named(base) => break (base.clone(), Vec::new()),
-                ValueSource::Place(place) => break (place.root.clone(), place.steps.clone()),
-                ValueSource::Projection { receiver: SemanticNode::Expression(base), projection } => {
-                    if !matches!(projection, super::SemanticProjection::Field { raw_receiver: false, .. }) {
-                        return None;
-                    }
-                    fields.push(PlaceStep::Field(projection.clone()));
-                    source = rows.get(base)?;
-                }
-                _ => return None,
-            }
-        };
-        steps.extend(fields.into_iter().rev());
-        Some(PreparedPlace { owner: root.clone(), root: base, steps, ty: value.ty.clone() })
-    }
-
     let rows = facts.value_sources.iter().map(|row| (row.occurrence, row)).collect::<HashMap<_, _>>();
     let mut ledger = BTreeMap::<usize, MoveCandidate>::new();
     let mut unresolved = Vec::new();
@@ -273,7 +275,7 @@ pub(super) fn move_candidates(
             CopyPolicy::Move => {
                 if let Some(current) = ledger.get_mut(&value.occurrence) {
                     current.destinations.insert(index);
-                } else if let Some(place) = place(value, root, &rows) {
+                } else if let Some(place) = value_place(value, &facts.root, &rows) {
                     ledger.insert(value.occurrence, MoveCandidate { place,
                         at: facts.points[&value.point], destinations: BTreeSet::from([index]) });
                 } else {
@@ -672,7 +674,7 @@ pub(super) fn lower_local_origins(
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
-        graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
+        root: root.clone(), graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         checked_returns, resource_observations, completion, bindings, value_sources: access.value_sources, transfers,
     })
 }
@@ -911,8 +913,107 @@ fn coarse_call_ports(facts: &LocalOriginFacts, solver: &Origins<'_>) -> CallPort
     CallPorts { arguments, outputs }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PossibleMovedUse {
+    pub(super) moved: usize,
+    pub(super) observation: Point,
+    pub(super) access: PreparedPlace,
+    pub(super) overlap: PlaceRelation,
+}
+
+/// Movement changes a logical storage slot, not its backing address.
+/// A new owner can reuse the old allocation without becoming a use of a
+/// moved slot. Pointer-relative roots still need explicit origin resolution.
+fn logical_slot(place: &PreparedPlace) -> Option<(Option<&SemanticExecutionAddress>, &SemanticStorageFact)> {
+    if !place.steps.iter().all(|step| matches!(step,
+        PlaceStep::Field(super::SemanticProjection::Field { raw_receiver: false, .. })))
+    {
+        return None;
+    }
+    match &place.root {
+        PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_)) => Some((Some(&place.owner), storage)),
+        PlaceRoot::Storage(storage @ SemanticStorageFact::Module(_)) => Some((None, storage)),
+        _ => None,
+    }
+}
+
+/// Check earlier changes only for concrete consumed places, and remove a
+/// history only when an actual write covers the relevant moved subplace.
+/// Partial and dynamic cases can remain candidates for a later exact proof.
+fn moved_accesses(
+    facts: &LocalOriginFacts,
+    solver: &Origins<'_>,
+    moves: &[MoveCandidate],
+    compare: &mut impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+) -> Vec<PossibleMovedUse> {
+    let rows = facts.value_sources.iter().map(|row| (row.occurrence, row)).collect::<HashMap<_, _>>();
+    let mut observations = facts.places.iter().filter(|row| matches!(row.intent,
+        AccessIntent::Observe | AccessIntent::Borrow(_) | AccessIntent::CallThroughPlace | AccessIntent::ExposeRawAddress))
+        .map(|row| (facts.points[&row.point], row.place.clone())).collect::<Vec<_>>();
+    for row in &facts.value_sources {
+        if let Some(place) = value_place(row, &facts.root, &rows) {
+            observations.push((facts.points[&row.point], place));
+        }
+    }
+    let mut known = HashMap::<_, Vec<_>>::new();
+    let mut indirect = Vec::new();
+    for (index, (_, place)) in observations.iter().enumerate() {
+        if let Some(slot) = logical_slot(place) {
+            known.entry(slot).or_default().push(index);
+        } else {
+            indirect.push(index);
+        }
+    }
+    let installs = facts.bindings.iter().filter(|site| site.initializes_value && site.success_edge.is_none())
+        .map(|site| (site.install, PreparedPlace {
+            owner: facts.root.clone(), root: PlaceRoot::Storage(site.storage.clone()),
+            steps: Vec::new(), ty: site.ty.clone(),
+        })).collect::<Vec<_>>();
+    let mut writes = HashMap::<_, Vec<_>>::new();
+    for row in facts.places.iter().filter(|row| row.intent == AccessIntent::Write) {
+        writes.entry(facts.points[&row.point]).or_default().push(&row.place);
+    }
+    for (point, place) in &installs {
+        writes.entry(*point).or_default().push(place);
+    }
+    let mut result = Vec::new();
+    for (moved, event) in moves.iter().enumerate() {
+        let direct = logical_slot(&event.place);
+        let candidates = direct.is_none().then_some(0..observations.len()).into_iter().flatten().chain(
+            direct.into_iter().flat_map(|slot|
+                known.get(&slot).into_iter().flatten().chain(&indirect).copied()));
+        for index in candidates {
+            let (point, access) = &observations[index];
+            let overlap = ownership_prepare::relate_direct_places(&event.place, access,
+                |left, right| compare(*point, left, right));
+            let relevant = match overlap {
+                PlaceRelation::Disjoint => continue,
+                PlaceRelation::Unknown => None,
+                PlaceRelation::Equal => Some(access),
+                PlaceRelation::AncestorOverlap if event.place.steps.len() <= access.steps.len() => Some(access),
+                PlaceRelation::AncestorOverlap => Some(&event.place),
+            };
+            let reaches = solver.reaches_after_without(event.at, *point, |prior| relevant.is_some_and(|relevant| {
+                writes.get(&prior).into_iter().flatten().any(|write| {
+                    let relationship = ownership_prepare::relate_direct_places(write, relevant,
+                        |left, right| compare(prior, left, right));
+                    relationship == PlaceRelation::Equal
+                        || (relationship == PlaceRelation::AncestorOverlap && write.steps.len() < relevant.steps.len())
+                })
+            }));
+            if reaches {
+                result.push(PossibleMovedUse { moved, observation: *point, access: access.clone(), overlap });
+            }
+        }
+    }
+    result
+}
+
 pub(super) struct BodyObservations {
     pub(super) call_ports: CallPorts,
+    pub(super) moved_storage: Vec<MoveCandidate>,
+    pub(super) unresolved_transfers: Vec<usize>,
+    pub(super) moved_uses: Vec<PossibleMovedUse>,
     pub(super) returns: BTreeMap<usize, Vec<Loan>>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
@@ -956,7 +1057,10 @@ pub(super) fn observe_body(
     let returns = returned_loan_candidates(facts, &mut solver);
     let resources = resource_provenance(facts, &mut solver);
     let call_ports = coarse_call_ports(facts, &solver);
-    BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, stats: solver.stats() }
+    let (moved_storage, unresolved_transfers) = move_candidates(facts);
+    let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
+    BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates,
+        moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]
@@ -1015,7 +1119,7 @@ u8() inspect = fn {
 "#);
         let mut query = prepared.semantic_queries();
         let facts = lower_local_origins(&mut query, &root).expect("same prepared transfer channels");
-        let (moves, _) = move_candidates(&facts, &root);
+        let (moves, _) = move_candidates(&facts);
         let [moved] = moves.as_slice() else { panic!("expected one existing-source move"); };
         let PlaceRoot::Storage(from) = &moved.place.root else { panic!("expected direct source"); };
         assert!(moved.place.steps.is_empty());
@@ -1023,6 +1127,9 @@ u8() inspect = fn {
         let TransferTarget::Binding(to) = &facts.transfers[index].target else { panic!("expected binding"); };
         assert_ne!(from, to);
         assert_ne!(moved.at, facts.transfers[index].commit);
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert_eq!(observed.moved_storage, moves);
+        assert!(observed.moved_uses.is_empty());
     }
 
     #[test]

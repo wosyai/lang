@@ -543,6 +543,7 @@ pub(super) struct BindingWindow<'a> {
     pub(super) block: usize,
     pub(super) item: usize,
     pub(super) receiver: &'a super::SemanticBindingReceiver,
+    pub(super) initialization: &'a super::SemanticBindingStep,
     pub(super) install: SemanticFlowPoint,
     pub(super) scope_exit: Option<SemanticFlowPoint>,
     pub(super) attempt: Option<&'a FallibleMaterialization>,
@@ -579,7 +580,8 @@ impl PreparedAccesses {
                     return Err(MissingPlaceFact::InvalidShape);
                 }
                 windows.push(BindingWindow {
-                    block, item, receiver, install, scope_exit, attempt, allocator,
+                    block, item, receiver, initialization: &binding.initialization,
+                    install, scope_exit, attempt, allocator,
                 });
             }
         }
