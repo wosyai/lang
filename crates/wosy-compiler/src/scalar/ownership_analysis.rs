@@ -26,6 +26,7 @@ pub(super) enum BodyDerivation {
         regions: BTreeMap<AllocatorVersion, RegionDemand>,
         ownership_transfers: Vec<OwnerTransfer>,
         proof_requests: Vec<ProofRequest>,
+        satisfied_access_authority: Vec<SatisfiedAccessAuthority>,
     },
     Open {
         reads: SemanticReads,
@@ -162,16 +163,40 @@ impl<'a> OwnershipWitnesses<'a> {
     }
 }
 
+/// This satisfies one conflict with the particular grant. It neither
+/// dismisses other overlapping loans nor proves backing validity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SatisfiedAccessAuthority {
+    pub(super) request: ProofRequest,
+    pub(super) grant: OriginPort,
+    pub(super) retained_parent: bool,
+}
+
 fn proof_requests(
     local: &LocalOriginFacts,
     observed: &BodyObservations,
     regions: &BTreeMap<AllocatorVersion, RegionDemand>,
-) -> Vec<ProofRequest> {
+) -> (Vec<ProofRequest>, Vec<SatisfiedAccessAuthority>) {
     let mut rows = Vec::new();
-    rows.extend(observed.borrow_candidates.iter().enumerate().map(|(candidate, row)|
-        ProofRequest::BorrowConflict { at: local.point_anchors[row.location.0], candidate }));
-    rows.extend(observed.access_candidates.iter().enumerate().map(|(candidate, row)|
-        ProofRequest::AccessConflict { at: local.places[row.observation].point, candidate }));
+    let mut satisfied = Vec::new();
+    let mut ports = None;
+    let mut record = |request, checked: Option<&super::ownership_conflicts::CheckedCooccurrence>| {
+        let proof = checked.and_then(|checked| checked.direct_authority.map(|loan| (loan, false))
+            .or_else(|| checked.reborrow_authority.map(|loan| (loan, true))));
+        if let Some((loan, retained_parent)) = proof {
+            if let Some(grant) = ports.get_or_insert_with(|| local.origin_ports()).get(&loan) {
+                satisfied.push(SatisfiedAccessAuthority { request, grant: grant.clone(), retained_parent });
+                return;
+            }
+        }
+        rows.push(request);
+    };
+    for (candidate, row) in observed.borrow_candidates.iter().enumerate() {
+        record(ProofRequest::BorrowConflict { at: local.point_anchors[row.location.0], candidate }, row.checked.as_ref());
+    }
+    for (candidate, row) in observed.access_candidates.iter().enumerate() {
+        record(ProofRequest::AccessConflict { at: local.places[row.observation].point, candidate }, row.checked.as_ref());
+    }
     rows.extend(observed.moved_uses.iter().enumerate().map(|(candidate, row)|
         ProofRequest::MovedUse { at: local.point_anchors[row.observation.0], candidate }));
     rows.extend(observed.unresolved_transfers.iter().map(|&transport| ProofRequest::UnknownTransfer {
@@ -187,7 +212,7 @@ fn proof_requests(
     }).map(|(descriptor_use, row)| ProofRequest::CapturedEnvironment {
         at: local.point_anchors[row.point.0], descriptor_use,
     }));
-    rows
+    (rows, satisfied)
 }
 
 /// Authored consumption channels. These are typed logical transfers,
@@ -846,8 +871,8 @@ pub(super) fn derive_with_runtime_facts(
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
                 let regions = ownership_resources::region_demands(&local, &matching_regions);
                 let ownership_transfers = ownership_transfers(&local, &observed);
-                let proof_requests = proof_requests(&local, &observed, &regions);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, ownership_transfers, proof_requests }
+                let (proof_requests, satisfied_access_authority) = proof_requests(&local, &observed, &regions);
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, ownership_transfers, proof_requests, satisfied_access_authority }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
