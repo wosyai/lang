@@ -290,6 +290,14 @@ pub struct ResolvedRouting {
     pub target: ScalarPreparationInputs,
 }
 
+pub enum RoutingError {
+    Graph(Error),
+    Rejected(Vec<wosy_protocol::Diagnostic>),
+}
+impl From<Error> for RoutingError {
+    fn from(error: Error) -> Self { Self::Graph(error) }
+}
+
 pub enum PreparationResponse {
     Prepared(PreparedRevision),
     Rejected {
@@ -324,7 +332,7 @@ pub async fn prepare_revision(
     scope: PreparationScope,
     request: PreparationRequest,
     inputs: ResolvedConfiguration,
-    route: impl FnOnce(&mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, Error>,
+    route: impl FnOnce(&mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError>,
 ) -> Result<PreparationResponse, PrepareError> {
     use crate::source_revision::SourcePublication;
     let PreparationScope { source, prepared, now_unix_millis, schema, prepare_producer, .. } = scope;
@@ -361,7 +369,13 @@ pub async fn prepare_revision(
             else { return Ok(PreparationResponse::ReconcileBase); };
         let mut catalog = SourceCatalog { current: &read, producer: prepare_producer,
             files: std::collections::BTreeMap::new() };
-        let routing = route(&mut catalog)?;
+        let routing = match route(&mut catalog) {
+            Ok(routing) => routing,
+            Err(RoutingError::Graph(error)) => return Err(error.into()),
+            Err(RoutingError::Rejected(diagnostics)) => return Ok(PreparationResponse::Rejected {
+                source_snapshot: current, diagnostics,
+            }),
+        };
         let batch = PrepareBatch::from_source(catalog, validated_previous, routing.selected_files)?;
         (batch, (routing.initialization_order, routing.target))
     };

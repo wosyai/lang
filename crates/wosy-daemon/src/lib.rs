@@ -31,3 +31,6 @@ pub mod partition;
 
 #[cfg(feature = "compiler-kernel")]
 pub mod canonical_build;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod project_route;

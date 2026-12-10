@@ -5,7 +5,7 @@ use crate::{
     comptime::{accept_results, ExpectedInvocation},
     graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
-    prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, SourceCatalog},
+    prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
 };
 use std::collections::BTreeSet;
 use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response, RootLease};
@@ -32,7 +32,7 @@ pub struct DeriveAttempt {
 pub trait CompilerProducers {
     fn configuration(&mut self, request: &PreparationRequest) -> Result<ResolvedConfiguration, Error>;
 
-    fn route(&mut self, accepted: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, Error>;
+    fn route(&mut self, accepted: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError>;
 
     fn select_comptime(&mut self, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
 
