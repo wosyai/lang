@@ -108,21 +108,26 @@ pub(super) fn resolved_loan_place(
     mut loan: Loan,
 ) -> Option<PreparedPlace> {
     let mut visited = BTreeSet::new();
-    let mut suffixes = Vec::new();
+    let requested = &facts.sites.get(loan.0)?.place;
+    let mut suffixes = Vec::<&PreparedPlace>::new();
+    let mut suffix_len = 0;
     while visited.insert(loan) {
         let site = facts.sites.get(loan.0)?;
         match &site.place.root {
             PlaceRoot::Storage(_) => {
-                let mut place = site.place.clone();
-                for (steps, ty) in suffixes.into_iter().rev() {
-                    place.steps.extend(steps);
-                    place.ty = ty;
+                // Borrow all intermediate projections until the ancestry
+                // is actually known. Only the requested type survives.
+                let mut steps = Vec::with_capacity(site.place.steps.len() + suffix_len);
+                steps.extend_from_slice(&site.place.steps);
+                for suffix in suffixes.into_iter().rev() {
+                    steps.extend_from_slice(&suffix.steps);
                 }
-                return Some(place);
+                return Some(PreparedPlace { root: site.place.root.clone(), steps, ty: requested.ty.clone() });
             }
             PlaceRoot::CheckedReference { .. } => {
                 let parent = unique_grant_parent(facts, solver, loan)?;
-                suffixes.push((site.place.steps.clone(), site.place.ty.clone()));
+                suffix_len += site.place.steps.len();
+                suffixes.push(&site.place);
                 loan = parent;
             }
             _ => return None,
