@@ -35,12 +35,7 @@ pub async fn materialize(
     completed: &Completed,
     build: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<Materialized> {
-    let mut components = Path::new(selected.executable_name).components();
-    if !matches!(components.next(), Some(Component::Normal(part)) if part == selected.executable_name)
-        || components.next().is_some()
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected one executable filename"));
-    }
+    validate_name(selected.executable_name)?;
     if completed.preparation_rejected || completed.result.outcome != Outcome::Accepted
         || completed.result.witness.is_some()
     {
@@ -56,9 +51,7 @@ pub async fn materialize(
     let existing = state.artifact_selection(selected.worktree, selected.variant.0)
         .map_err(io::Error::other)?.map(LocalArtifact::from);
     let store = selected.project.join(".wosy/artifacts/content");
-    let executable_for = |digest: Identity| {
-        store.join(blake3::Hash::from_bytes(digest.0).to_hex().as_str()).join(selected.executable_name)
-    };
+    let executable_for = |digest| artifact_path(&store, selected.executable_name, digest);
     if let Some(old) = &existing {
         let executable = executable_for(old.binary);
         if let Selection::RetainLocal { binary, .. } = artifact_selection::select(artifact, Some(old), &executable)? {
@@ -98,6 +91,39 @@ pub async fn materialize(
     artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
         completed.result.snapshot, artifact, digest)?;
     Ok(Materialized { executable, digest, rebuilt: true })
+}
+
+fn validate_name(name: &OsStr) -> io::Result<()> {
+    let mut parts = Path::new(name).components();
+    if !matches!(parts.next(), Some(Component::Normal(part)) if part == name) || parts.next().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected one executable filename"));
+    }
+    Ok(())
+}
+
+fn artifact_path(store: &Path, name: &OsStr, digest: Identity) -> PathBuf {
+    store.join(blake3::Hash::from_bytes(digest.0).to_hex().as_str()).join(name)
+}
+
+/// Locate the exact binary already selected for the current observation.
+/// This is a Run precondition only: no compiler, Check, or builder is run.
+pub fn selected_executable(
+    project: &Path,
+    worktree: &str,
+    observed: &wosy_project::incremental_state::Revision,
+    variant: Identity,
+    name: &OsStr,
+) -> io::Result<PathBuf> {
+    validate_name(name)?;
+    let state = ClientState::open(project).map_err(io::Error::other)?;
+    let selected = state.runnable_artifact(worktree, observed, variant.0).map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no binary selected for the current target revision"))?;
+    let expected = Identity(selected.binary);
+    let path = artifact_path(&project.join(".wosy/artifacts/content"), name, expected);
+    if digest_file(&path)? != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "selected executable disagrees with its retained digest"));
+    }
+    Ok(path)
 }
 
 fn digest_file(path: &Path) -> io::Result<Identity> {

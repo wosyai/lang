@@ -60,9 +60,11 @@ CREATE TABLE IF NOT EXISTS incremental_observed_file_v1 (
     syntax_context BLOB NOT NULL,
     PRIMARY KEY(workspace,package,path)
 );
-CREATE TABLE IF NOT EXISTS incremental_artifact_v1 (
+CREATE TABLE IF NOT EXISTS incremental_artifact_v2 (
     worktree TEXT NOT NULL,
     variant BLOB NOT NULL,
+    lineage TEXT NOT NULL,
+    event INTEGER NOT NULL,
     graph_key BLOB NOT NULL,
     codegen BLOB NOT NULL,
     partition BLOB NOT NULL,
@@ -399,10 +401,26 @@ impl ClientState {
 
     pub fn artifact_selection(&self, worktree: &str, variant: Identity) -> Result<Option<ArtifactSelection>, Error> {
         Ok(self.db.query_row(
-            "SELECT graph_key,codegen,partition,binary FROM incremental_artifact_v1
+            "SELECT graph_key,codegen,partition,binary FROM incremental_artifact_v2
              WHERE worktree=?1 AND variant=?2", params![worktree, &variant], |row| Ok(ArtifactSelection {
                 variant, graph_key: row.get(0)?, codegen: row.get(1)?, partition: row.get(2)?, binary: row.get(3)?,
             })).optional()?)
+    }
+
+    /// Run never claims an old artifact slot merely because its declared
+    /// variant is the same. Different projections may publish during the
+    /// same source event without invalidating an already selected binary.
+    pub fn runnable_artifact(
+        &self, worktree: &str, observed: &Revision, variant: Identity,
+    ) -> Result<Option<ArtifactSelection>, Error> {
+        Ok(self.db.query_row(
+            "SELECT a.graph_key,a.codegen,a.partition,a.binary FROM incremental_artifact_v2 a
+             JOIN incremental_worktree_v1 w ON w.name=a.worktree AND w.lineage=a.lineage AND w.event=a.event
+             WHERE a.worktree=?1 AND a.variant=?2 AND w.lineage=?3 AND w.event=?4 AND w.input=?5",
+            params![worktree, &variant, &observed.lineage, observed.event, &observed.roots.input],
+            |row| Ok(ArtifactSelection { variant, graph_key: row.get(0)?,
+                codegen: row.get(1)?, partition: row.get(2)?, binary: row.get(3)? }),
+        ).optional()?)
     }
 
     /// The external builder may have run long enough for a different source
@@ -412,8 +430,8 @@ impl ClientState {
     ) -> Result<bool, Error> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "INSERT INTO incremental_artifact_v1 (worktree,variant,graph_key,codegen,partition,binary)
-             SELECT ?1,?2,?3,?4,?5,?6 FROM incremental_worktree_v1
+            "INSERT INTO incremental_artifact_v2 (worktree,variant,lineage,event,graph_key,codegen,partition,binary)
+             SELECT ?1,?2,lineage,event,?3,?4,?5,?6 FROM incremental_worktree_v1
              WHERE name=?1 AND lineage=?7 AND event=?8 AND daemon_root=?9
              ON CONFLICT(worktree,variant) DO UPDATE SET graph_key=excluded.graph_key,
              codegen=excluded.codegen, partition=excluded.partition,binary=excluded.binary",
