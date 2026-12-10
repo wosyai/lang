@@ -228,7 +228,15 @@ impl PrepareBatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolutionIdentity {
+    pub project_config: wosy_protocol::Identity,
+    pub dependencies: wosy_protocol::Identity,
+    pub profile: wosy_protocol::Identity,
+}
+
 pub struct ResolvedInputs {
+    pub identity: ResolutionIdentity,
     pub dependency_roots: Vec<crate::graph::NodeId>,
     pub selected_files: Vec<SelectedSource>,
     pub initialization_order: Vec<SourceIdentity>,
@@ -272,6 +280,14 @@ pub async fn prepare_revision(
 ) -> Result<PreparationResponse, PrepareError> {
     use crate::source_revision::SourcePublication;
     let PreparationScope { source, prepared, now_unix_millis, schema, prepare_producer, .. } = scope;
+    let requested = ResolutionIdentity {
+        project_config: request.revision.project_config,
+        dependencies: request.revision.dependencies,
+        profile: request.revision.profile,
+    };
+    if requested != inputs.identity {
+        return Err(Error::Invalid("client observation and resolved project, dependencies or profile disagree").into());
+    }
     if source.principal != prepared.principal || source.lease == prepared.lease {
         return Err(Error::Invalid("source and Prepare require distinct leases of the same workspace").into());
     }
@@ -343,6 +359,9 @@ mod tests {
 
     fn plan(files: &[(&str, &FileStructure)], package: Identity) -> ResolvedInputs {
         ResolvedInputs {
+            identity: ResolutionIdentity {
+                project_config: Identity([1; 32]), dependencies: Identity([2; 32]), profile: Identity([3; 32]),
+            },
             dependency_roots: vec![],
             selected_files: files.iter().map(|(path, _)| SelectedSource {
                 package, path: (*path).into(), project_name: "worktree".into(),
