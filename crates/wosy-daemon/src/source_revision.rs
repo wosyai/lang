@@ -154,3 +154,86 @@ impl SourcePublication {
         store.publish(&self.snapshot, self.nodes).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wosy_protocol::source::FileStructure;
+    use wosy_syntax::{CanonicalCstSnapshotElement as Element, CanonicalCstSnapshotNode, SyntaxKind};
+
+    fn file(name: &str, note: &str) -> FileStructure {
+        FileStructure::from_lowered(&CanonicalCstSnapshotNode {
+            kind: SyntaxKind::Root, text: "".into(),
+            children: vec![
+                Element::Token { kind: SyntaxKind::Identifier, text: name.into() },
+                Element::Token { kind: SyntaxKind::TypedComment, text: note.into() },
+            ],
+        }).unwrap()
+    }
+
+    fn revision(event: u8, prior: Option<u8>, config: u8) -> WorkspaceRevision {
+        WorkspaceRevision {
+            event: Identity([event; 32]), previous_observation: prior.map(|byte| Identity([byte; 32])),
+            executable_inputs: Identity([event; 32]), git: None,
+            project_config: Identity([config; 32]), dependencies: Identity([3; 32]),
+            grammar: Identity([4; 32]), lowering: Identity([5; 32]), profile: Identity([6; 32]),
+            target: None, parameter_overrides: BTreeMap::new(),
+        }
+    }
+
+    async fn publish(
+        store: &GraphStore, base: Option<SnapshotId>, next: WorkspaceRevision, deltas: Vec<CstDelta>,
+    ) -> SnapshotId {
+        let selected = match base { Some(base) => store.read(base).await.unwrap(), None => None };
+        let schema = ProducerSchema { grammar: next.grammar, lowering: next.lowering };
+        let publication = SourcePublication::prepare(selected.as_ref(), &next, &deltas, schema, [], []).unwrap();
+        drop(selected);
+        publication.publish(store).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn file_lineage_survives_sibling_edits_not_deletion_or_a_gap() {
+        let path = std::env::temp_dir().join(format!("wosy-file-lineage-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Remove(path.clone());
+        let store = GraphStore::open(&path, 1_048_576, 1_048_576).await.unwrap();
+        let package = Identity([12; 32]);
+        let a = file("old", "comment");
+        let b = file("unaffected", "comment");
+        let a_modified = file("changed", "comment");
+        let b_comment = file("unaffected", "new comment");
+        let first = publish(&store, None, revision(19, None, 1), vec![
+            a.delta(package, "a.w".into(), None).unwrap(),
+            b.delta(package, "b.w".into(), None).unwrap(),
+        ]).await;
+        let second = publish(&store, Some(first), revision(20, Some(19), 2), vec![
+            a_modified.delta(package, "a.w".into(), Some(&a)).unwrap(),
+            b_comment.delta(package, "b.w".into(), Some(&b)).unwrap(),
+        ]).await;
+        let absent = publish(&store, Some(second), revision(21, Some(20), 2), vec![CstDelta {
+            package, path: "a.w".into(), previous_file: Some(a_modified.executable), file: None,
+            annotations: None, additions: vec![], reused: vec![],
+        }]).await;
+        let restored = publish(&store, Some(absent), revision(22, Some(21), 2), vec![
+            a_modified.delta(package, "a.w".into(), None).unwrap(),
+        ]).await;
+        let gap = publish(&store, Some(restored), revision(23, Some(99), 2), vec![]).await;
+        let after_gap = publish(&store, Some(gap), revision(24, Some(23), 2), vec![]).await;
+        store.close().await.unwrap();
+        drop(store);
+        let store = GraphStore::open(&path, 1_048_576, 1_048_576).await.unwrap();
+        for (snapshot, expected_a, expected_b) in [
+            (first, Some(19), 19), (second, Some(20), 19), (absent, None, 19),
+            (restored, Some(22), 19), (gap, Some(23), 23), (after_gap, Some(23), 23),
+        ] {
+            let read = store.read(snapshot).await.unwrap().unwrap();
+            let token = |value| RevisionEvent::from_producer_event([value; 32]);
+            assert_eq!(read.selected_file_birth(package, "a.w").unwrap(), expected_a.map(token));
+            assert_eq!(read.selected_file_birth(package, "b.w").unwrap(), Some(token(expected_b)));
+            assert!(read.selected_file_birth(package, "missing.w").unwrap().is_none());
+        }
+        store.close().await.unwrap();
+    }
+}
