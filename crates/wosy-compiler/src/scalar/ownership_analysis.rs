@@ -219,7 +219,7 @@ impl OwnershipDerivation<'_> {
         -> impl Iterator<Item = (&Context, StructuralOwnershipFinding)>
     {
         use super::ownership_prepare::PlaceRelation;
-        self.outstanding_observations().filter_map(|(context, request, subject)| {
+        self.outstanding_observations().filter_map(move |(context, request, subject)| {
             let (kind, issue, primary, related) = match request {
                 ProofRequest::BorrowConflict { at, .. } | ProofRequest::AccessConflict { at, .. } => {
                     let overlap = subject.as_ref().map(|row| row.overlap);
@@ -255,7 +255,7 @@ impl OwnershipDerivation<'_> {
             };
             let related = related.filter(|span| Some(span) != primary.as_ref());
             Some((context, StructuralOwnershipFinding { kind, issue, primary, related }))
-        }).chain(self.bodies.iter().filter_map(|(context, body)| {
+        }).chain(self.bodies.iter().filter_map(move |(context, body)| {
             let BodyDerivation::Observed { direct_assignment_issues, .. } = body else { return None; };
             Some(direct_assignment_issues.iter().map(move |&(issue, kind)|
                 (context, StructuralOwnershipFinding {
