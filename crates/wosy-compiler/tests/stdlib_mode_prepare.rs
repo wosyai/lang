@@ -125,3 +125,50 @@ u8(u8, u8) wrap_add = fn(left, right) { left; right; 19 };
     assert_eq!(prepared.project().modules.len(), 1);
     assert_eq!(build(&prepared), baseline);
 }
+
+#[test]
+fn authored_regular_add_and_subtract_prove_contracts_without_runtime_guards() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let policies = include_str!("../../../stdlib/src/integer_modes.w");
+    let (definitions, _) = policies.rsplit_once("%%end").unwrap();
+    for (statements, expected) in [
+        ("u8 above = checked_add_unsigned(253, 2);\n\
+          u8 below = checked_sub_unsigned(2, 2);\n\
+          i8 higher = checked_add_signed(-127, 5);\n\
+          i8 lower = checked_sub_signed(-120, 8);", None),
+        ("i8 outside = checked_sub_signed(-120, 9);", Some("integer subtraction overflows")),
+        ("u8 outside = checked_add_unsigned(255, 1);", Some("integer addition overflows")),
+    ] {
+        let source = SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "regular".into());
+        let parsed = parse_source(source.clone(), format!("{definitions}{statements}\n%%end"), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(
+            &(&source).into(), RootCoverage::MainFlowOnly, &mut NoDemands,
+        ) else { panic!("typed std policy startup"); };
+        let result = engine.finish_closed_contracts(&roots).unwrap();
+        if let Some(expected) = expected {
+            let Some(ClosedContracts::FirstViolation(output)) = result else { panic!("{result:?}"); };
+            assert_eq!(output.stderr, expected);
+        } else {
+            assert_eq!(result, Some(ClosedContracts::NoViolation));
+        }
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_cli_artifact_llvm(&build, false, None, ResolvedStdlibPolicies::default())
+            .expect("actual LLVM emission independently of Check").to_text();
+        assert!(!ir.contains("integer addition overflows"));
+        assert!(!ir.contains("integer subtraction overflows"));
+    }
+}

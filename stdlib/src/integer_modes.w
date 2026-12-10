@@ -1,4 +1,47 @@
 %%start
+u8(u8, u8) checked_add_unsigned = fn(left, right) {
+    u8 result = core.add_wrapping<u8>(left, right);
+    core.require(result >= left, {
+        .stdout = "";
+        .stderr = "integer addition overflows";
+        .code = 1;
+        .files = [];
+    });
+    result
+};
+
+u8(u8, u8) checked_sub_unsigned = fn(left, right) {
+    core.require(left >= right, {
+        .stdout = "";
+        .stderr = "integer subtraction underflows";
+        .code = 1;
+        .files = [];
+    });
+    core.sub_wrapping<u8>(left, right)
+};
+
+i8(i8, i8) checked_add_signed = fn(left, right) {
+    i8 result = core.add_wrapping<i8>(left, right);
+    core.require((right >= 0 && result >= left) || (right < 0 && result <= left), {
+        .stdout = "";
+        .stderr = "integer addition overflows";
+        .code = 1;
+        .files = [];
+    });
+    result
+};
+
+i8(i8, i8) checked_sub_signed = fn(left, right) {
+    i8 result = core.sub_wrapping<i8>(left, right);
+    core.require((right >= 0 && result <= left) || (right < 0 && result >= left), {
+        .stdout = "";
+        .stderr = "integer subtraction overflows";
+        .code = 1;
+        .files = [];
+    });
+    result
+};
+
 u8(u8, u8) wrap_add = fn(left, right) {
     core.add_wrapping<u8>(left, right)
 };
