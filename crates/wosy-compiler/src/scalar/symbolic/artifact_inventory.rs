@@ -47,10 +47,34 @@ pub enum RuntimeArtifactDiscovery {
 pub struct RuntimeArtifactObservation {
     selection: RuntimeArtifactSelection,
     pub outcome: RuntimeArtifactDiscovery,
-    parameter_defaults: Vec<RuntimeResolvedParameterDefault>,
-    package_defaults: Vec<RuntimeResolvedParameterDefault>,
+    parameter_defaults: ParameterDefaultRecords,
+    package_defaults: ParameterDefaultRecords,
     prepared: Arc<()>,
     pub reads: SemanticReads,
+}
+
+type ParameterSiteArguments = BTreeMap<Vec<SemanticType>, usize>;
+
+struct ParameterDefaultRecords {
+    ordered: Vec<RuntimeResolvedParameterDefault>,
+    sites: BTreeMap<SemanticExecutionAddress, BTreeMap<usize, ParameterSiteArguments>>,
+}
+
+impl ParameterDefaultRecords {
+    fn new(ordered: Vec<RuntimeResolvedParameterDefault>) -> Self {
+        let mut sites = BTreeMap::<_, BTreeMap<_, ParameterSiteArguments>>::new();
+        for (index, row) in ordered.iter().enumerate() {
+            sites.entry(row.root.clone()).or_default()
+                .entry(row.occurrence).or_default().insert(row.type_arguments.clone(), index);
+        }
+        Self { ordered, sites }
+    }
+
+    fn at(&self, site: &CompileParameterDefaultSite<'_>) -> Option<&RuntimeResolvedParameterDefault> {
+        let index = self.sites.get(site.root)?.get(&site.occurrence)?.get(site.type_arguments)?;
+        let row = self.ordered.get(*index)?;
+        matches_default(row, site).then_some(row)
+    }
 }
 
 pub struct CompileParameterDefaultSite<'a> {
@@ -97,7 +121,7 @@ impl RuntimeArtifactObservation {
     /// The list is empty unless the ordinary producer classified its own
     /// executable space. No Check outcome can populate this collection.
     pub fn parameter_defaults(&self) -> &[RuntimeResolvedParameterDefault] {
-        if matches!(self.outcome, RuntimeArtifactDiscovery::Complete(_)) { &self.parameter_defaults }
+        if matches!(self.outcome, RuntimeArtifactDiscovery::Complete(_)) { &self.parameter_defaults.ordered }
         else { &[] }
     }
 
@@ -106,7 +130,7 @@ impl RuntimeArtifactObservation {
     {
         // The default frontier is certified independently; an unrelated
         // declaration may still block publishing the Build inventory.
-        let observed = self.parameter_defaults.iter().find(|row| matches_default(row, &site))?;
+        let observed = self.parameter_defaults.at(&site)?;
         Some(CompiledParameterDefaultReceipt {
             selection: self.selection.clone(), observed: observed.clone(), artifact_scoped: true,
             prepared: Arc::clone(&self.prepared),
@@ -118,7 +142,7 @@ impl RuntimeArtifactObservation {
     pub fn package_parameter_default_at(&self, site: CompileParameterDefaultSite<'_>)
         -> Option<CompiledParameterDefaultReceipt>
     {
-        let observed = self.package_defaults.iter().find(|row| matches_default(row, &site))?;
+        let observed = self.package_defaults.at(&site)?;
         Some(CompiledParameterDefaultReceipt {
             selection: self.selection.clone(), observed: observed.clone(), artifact_scoped: false,
             prepared: Arc::clone(&self.prepared),
@@ -228,7 +252,9 @@ fn observe_runtime_base(
     {
         execution.resolved_parameter_defaults.into_values().flatten().collect()
     } else { Vec::new() };
-    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults, package_defaults,
+    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome,
+        parameter_defaults: ParameterDefaultRecords::new(parameter_defaults),
+        package_defaults: ParameterDefaultRecords::new(package_defaults),
         prepared: Arc::clone(prepared.live_snapshot_token()), reads: evaluator.take_reads() })
 }
 
