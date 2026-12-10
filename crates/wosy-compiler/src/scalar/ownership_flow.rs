@@ -2205,6 +2205,21 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn scalar_only_access_can_elide_fixed_local_array_materialization() {
+        use super::super::ownership_resources::ScalarPlacement;
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8[2] values = [4, 5];
+    values[0]
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared fixed local array");
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert_eq!(observed.scalar_placements, [ScalarPlacement::ValueOnly]);
+    }
+
+    #[test]
     fn a_proven_inactive_closure_does_not_require_a_captured_scalar_slot() {
         use super::super::ownership_resources::ScalarPlacement;
         let (prepared, root) = prepare(r#"

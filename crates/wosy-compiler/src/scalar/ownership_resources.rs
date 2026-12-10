@@ -628,15 +628,22 @@ pub(super) enum ScalarPlacement {
     NeedsStorageProof,
 }
 
-/// A plain local scalar only needs value semantics if the prepared body
-/// contains no observable use of its address. An unused borrow expression
-/// does not make memory materialize; its initializer is still evaluated.
+/// A local scalar or fixed tree of scalar cells needs only value semantics
+/// when the prepared body cannot observe its backing. An unused borrow
+/// expression does not materialize storage; its initializer still runs.
+/// Runtime-length and owning-member aggregates need separate disposition.
+fn fixed_scalar_array(ty: &SemanticType) -> bool {
+    let SemanticType::Array { element: mut_element, .. } = ty else { return false; };
+    let mut element = mut_element.as_ref();
+    while let SemanticType::Array { element: next, .. } = element { element = next; }
+    matches!(element, SemanticType::Primitive(_))
+}
 pub(super) fn scalar_placements(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
 ) -> Vec<ScalarPlacement> {
     let mut placements = facts.bindings.iter().map(|binding| {
-        if matches!(binding.ty, super::SemanticType::Primitive(_))
+        if (matches!(binding.ty, super::SemanticType::Primitive(_)) || fixed_scalar_array(&binding.ty))
             && matches!(binding.storage, SemanticStorageFact::Local(_))
             && binding.initializes_value && binding.lexical_exit.is_some()
         {
@@ -651,6 +658,26 @@ pub(super) fn scalar_placements(
         PlaceRoot::Storage(storage) => bindings.get(storage).copied(),
         _ => None,
     };
+    // An aggregate read can send the value to an ABI or owner handoff.
+    // Keep that separate from scalar operations on a statically sized
+    // local slot. Unresolved aggregate storage is never evidence of no use.
+    let mut unknown_array_read = false;
+    for row in facts.value_sources.iter().filter(|row| fixed_scalar_array(&row.ty)
+        && solver.is_reachable(facts.points[&row.point]))
+    {
+        match &row.source {
+            ValueSource::Named(root) | ValueSource::Place(super::ownership_prepare::PreparedPlace { root, .. }) => {
+                if let Some(index) = binding(root) { placements[index] = ScalarPlacement::NeedsStorageProof; }
+            }
+            ValueSource::UnresolvedStorage => unknown_array_read = true,
+            _ => {}
+        }
+    }
+    if unknown_array_read {
+        for (index, _) in facts.bindings.iter().enumerate().filter(|(_, row)| fixed_scalar_array(&row.ty)) {
+            placements[index] = ScalarPlacement::NeedsStorageProof;
+        }
+    }
     for access in facts.places.iter().filter(|access| access.intent == AccessIntent::ExposeRawAddress
         && solver.is_reachable(facts.points[&access.point])) {
         if let Some(index) = binding(&access.place.root) {
