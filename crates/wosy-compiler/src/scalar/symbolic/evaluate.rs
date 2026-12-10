@@ -1451,6 +1451,24 @@ impl ExecutionPartition {
 
     pub fn is_proof_conditioned(&self) -> bool { self.purpose == EvalPurpose::ProofConditioned }
 
+    /// When an unfinished operation is in this same nonrecursive root,
+    /// its future is contained in the prepared CFG walk from its point.
+    /// A pending child may eventually resume an unknown caller site;
+    /// do not use its local address to prune any root edge.
+    fn unfinished_runtime_future(&self, graph: &ExecutionGraph) -> Option<HashSet<Point>> {
+        if self.purpose != EvalPurpose::RuntimeObservation || graph.root() != &self.entry_root
+            || !self.represented_generators.is_empty()
+        { return None; }
+        if self.pending.is_empty() {
+            return (!self.returns.is_empty() || !self.terminal_paths.is_empty()).then(HashSet::new);
+        }
+        if self.pending.iter().any(|open| open.root != self.entry_root)
+            || self.calls.iter().any(|call| call.activation.target.root() == self.entry_root)
+            || self.deferred_cycles.iter().any(|cycle| cycle.activation.target.root() == self.entry_root)
+        { return None; }
+        graph.future_points(self.pending.iter().map(|open| open.point))
+    }
+
     pub(super) fn target_policy_is_closed(&self) -> bool {
         let Some(require) = self.selected_target_requirement else { return false; };
         if !self.pending.is_empty() || !self.terminal_paths.is_empty() || !self.narrow_discards.is_empty() {
@@ -1994,11 +2012,11 @@ impl PreparedExecution<'_> {
             EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
             Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, None, Arc::from([]), probe,
         ) else { return unresolved(); };
-        if !execution.pending.is_empty() || (execution.returns.is_empty() && execution.terminal_paths.is_empty()) {
-            return unresolved();
-        }
+        let SemanticLookup::Found(graph) = self.graph(root) else { return unresolved(); };
+        let Some(future) = execution.unfinished_runtime_future(&graph) else { return unresolved(); };
         for trace in execution.returns.iter().map(|row| &row.trace)
             .chain(execution.terminal_paths.iter().map(|(_, trace)| trace))
+            .chain(execution.pending.iter().map(|open| &open.trace))
         {
             if guarded.is_empty() { break; }
             for step in trace.newest_first() {
@@ -2009,8 +2027,8 @@ impl PreparedExecution<'_> {
             }
         }
         edges.iter().zip(observations).map(|(edge, observation)| match observation {
-            EdgeObservation::Guard => guarded.contains(edge),
-            EdgeObservation::Continuation(point) => !reached.contains(&point),
+            EdgeObservation::Guard => guarded.contains(edge) && !future.contains(&edge.from),
+            EdgeObservation::Continuation(point) => !reached.contains(&point) && !future.contains(&point),
             EdgeObservation::Unavailable => false,
         }).collect()
     }
@@ -2052,9 +2070,13 @@ impl PreparedExecution<'_> {
         // A generated family may compress actual intermediate edges.
         if !execution.represented_generators.is_empty() { return Evidence::Unknown; }
         if reached { return Evidence::Observed; }
-        if execution.pending.is_empty() && (!execution.returns.is_empty() || !execution.terminal_paths.is_empty()) {
-            Evidence::Impossible
-        } else { Evidence::Unknown }
+        let SemanticLookup::Found(graph) = self.graph(root) else { return Evidence::Unknown; };
+        let Some(future) = execution.unfinished_runtime_future(&graph) else { return Evidence::Unknown; };
+        // A suffix may already have a feasible prefix at the pending
+        // point. We must exclude all points from which any needed edge
+        // could still be traversed, not just the first.
+        if edges.iter().any(|edge| future.contains(&edge.from)) { Evidence::Unknown }
+        else { Evidence::Impossible }
     }
 
     /// Compare the values captured at two specific flow points, at the

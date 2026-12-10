@@ -6,7 +6,7 @@ use super::super::{
     SemanticExecutionAddress, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard,
     SemanticFlowPoint, SemanticLookup,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct ExecutionGraph {
@@ -32,6 +32,30 @@ impl ExecutionGraph {
 
     pub fn successors(&self, point: SemanticFlowPoint) -> &[SemanticFlowEdge] {
         self.successors.get(&point).map_or(&[], Vec::as_slice)
+    }
+
+    /// An intentionally guard-agnostic forward closure: unresolved work
+    /// may take every prepared continuation, but cannot jump to a point
+    /// absent from this graph. Reuse the indexed semantic adjacency.
+    pub(super) fn future_points(&self, seeds: impl IntoIterator<Item = SemanticFlowPoint>)
+        -> Option<HashSet<SemanticFlowPoint>>
+    {
+        let mut work: Vec<_> = seeds.into_iter().collect();
+        let mut unanchored: HashSet<_> = work.iter().copied().filter(|point|
+            *point != self.entry && *point != self.completion && !self.successors.contains_key(point)).collect();
+        if !unanchored.is_empty() {
+            for edge in self.successors.values().flatten() {
+                unanchored.remove(&edge.to);
+                if unanchored.is_empty() { break; }
+            }
+        }
+        if !unanchored.is_empty() { return None; }
+        let mut reached = HashSet::new();
+        while let Some(at) = work.pop() {
+            if !reached.insert(at) { continue; }
+            work.extend(self.successors(at).iter().map(|edge| edge.to));
+        }
+        Some(reached)
     }
 
     /// Partition successors given *evaluated* guard conditions. The caller

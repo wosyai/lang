@@ -5791,3 +5791,41 @@ fn a_later_guard_across_one_wrap_uses_the_original_coordinate_on_both_sides() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn a_runtime_edge_backed_by_the_same_cfg_is_not_blocked_by_a_later_open_point() {
+    use wosy_compiler::SemanticFlowGuard as Guard;
+    use wosy_compiler::symbolic::RuntimeCorridorEvidence as Evidence;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "runtime-open-suffix.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        enum Choice { skip; keep(u8); }
+        u8() after_match = fn {
+            Choice selected = Choice::keep(4);
+            u8 result = match(selected) { skip { 9 } keep(value) { value } };
+            core.this_artifact_id();
+            result
+        };
+        u8() before_match = fn {
+            core.this_artifact_id();
+            Choice selected = Choice::keep(4);
+            match(selected) { skip { 9 } keep(value) { value } }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for (name, evidence) in [("after_match", Evidence::Impossible), ("before_match", Evidence::Unknown)] {
+        let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+        let root = Root::from(body.template_id().unwrap().clone());
+        let mut interpreter = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = interpreter.flow(&root) else { panic!("prepared Match"); };
+        let skip = flow.edges.iter().find(|edge| matches!(edge.guard, Guard::Match { index: 0, tag: Some(_), .. })).unwrap();
+        let keep = flow.edges.iter().find(|edge| matches!(edge.guard, Guard::Match { index: 1, tag: Some(_), .. })).unwrap();
+        assert_eq!(interpreter.observe_runtime_corridor(&root, None, skip.from, &[*skip]), evidence, "{name}");
+        assert_eq!(interpreter.prove_runtime_edges_dead_at(&root, None, &[*skip, *keep]),
+            vec![evidence == Evidence::Impossible, false], "{name}");
+    }
+}
