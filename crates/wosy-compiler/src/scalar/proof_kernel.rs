@@ -58,6 +58,13 @@ pub trait ProofEngine {
     type SummaryDependency: Ord;
     type Failure;
 
+    /// Include verified-summary receipts inherited from ordinary execution.
+    /// Automatic application, like explicit use, remains subject to the
+    /// authority's declaration cycle and contextual invalidation checks.
+    fn record_observed_dependencies(
+        &self, _state: &Self::State, _credentials: &mut BTreeSet<Self::SummaryDependency>,
+    ) {}
+
     /// Answer only after refining this query. Failure may retain a symbolic
     /// witness, but unresolved facts never authorize a proof.
     fn establish(&mut self, state: &Self::State, proposition: &Self::Goal)
@@ -270,11 +277,18 @@ pub fn verify_returning_states<E: ProofEngine>(
     let mut dependencies = BTreeSet::new();
     let mut applicable = false;
     for (state, goal) in returning_states {
+        engine.record_observed_dependencies(&state, &mut dependencies);
         for branch in run(engine, Branch { state, goal: GoalState::Open(goal) }, steps, &mut dependencies)? {
-            if let GoalState::Open(goal) = branch.goal {
-                let closed = engine.establish_states(branch.state, &goal)
-                    .map_err(|reason| ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) })?;
-                if closed.is_empty() { return Err(missing_partition(goal_span)); }
+            match branch.goal {
+                GoalState::Open(goal) => {
+                    let closed = engine.establish_states(branch.state, &goal)
+                        .map_err(|reason| ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) })?;
+                    if closed.is_empty() { return Err(missing_partition(goal_span)); }
+                    for state in closed {
+                        engine.record_observed_dependencies(&state, &mut dependencies);
+                    }
+                }
+                GoalState::Established => engine.record_observed_dependencies(&branch.state, &mut dependencies),
             }
             applicable = true;
         }
@@ -296,6 +310,12 @@ mod tests {
         type Witness = (&'static str, &'static str);
         type SummaryDependency = &'static str;
         type Failure = &'static str;
+
+        fn record_observed_dependencies(
+            &self, state: &Self::State, dependencies: &mut BTreeSet<Self::SummaryDependency>,
+        ) {
+            if state.contains("automatic") { dependencies.insert("automatic"); }
+        }
 
         fn establish(&mut self, state: &Self::State, proposition: &Self::Goal) -> Result<(), Self::Failure> {
             state.contains(proposition).then_some(()).ok_or(*proposition)
@@ -364,6 +384,13 @@ mod tests {
         assert_eq!(derivation.dependencies(), &BTreeSet::from(["verified"]));
         let states = [(BTreeSet::from(["right"]), "unverified")];
         assert!(verify_returning_states(&mut Facts, states, GOAL, &steps).is_err());
+    }
+
+    #[test]
+    fn automatic_refinement_is_a_dependency_even_when_the_body_is_empty() {
+        let applicable = (BTreeSet::from(["bound", "automatic"]), "bound");
+        let certificate = verify_returning_states(&mut Facts, [applicable], GOAL, &[]).unwrap().unwrap();
+        assert_eq!(certificate.dependencies(), &BTreeSet::from(["automatic"]));
     }
 
     #[test]
