@@ -98,7 +98,7 @@ impl StoragePool {
     /// Backpressure is explicit to the scheduler. Cancelled waiters do not
     /// release resources still used by an in-flight transaction.
     pub fn submit<T, F, Job>(
-        &self, estimated_working_bytes: usize, prior: &mut Option<Parked>, work: F,
+        &self, estimated_working_bytes: usize, prior: &mut Option<Parked>, only_when_idle: bool, work: F,
     ) -> Result<Option<impl Future<Output = (T, Option<Parked>)> + Send + '_>, Error>
     where
         T: Send + 'static,
@@ -117,7 +117,8 @@ impl StoragePool {
             let total = state.working_bytes.checked_sub(parked)
                 .and_then(|bytes| bytes.checked_add(working))
                 .ok_or(Error::Invalid("storage admission byte count overflow"))?;
-            if state.jobs >= self.limits.jobs.get() || total > self.limits.working_bytes.get() {
+            if (only_when_idle && state.jobs > 0)
+                || state.jobs >= self.limits.jobs.get() || total > self.limits.working_bytes.get() {
                 return Ok(None);
             }
             if let Some(mut token) = prior.take() { token.bytes = 0; }

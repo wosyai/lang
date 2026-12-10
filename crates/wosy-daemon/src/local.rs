@@ -40,11 +40,10 @@ pub struct MaintenanceReport {
 
 impl LocalCache {
     pub async fn try_maintenance(&self, policy: MaintenancePolicy) -> Result<Option<MaintenanceReport>, Error> {
-        if self.storage.admitted()?.jobs > 0 { return Ok(None); }
         let graph = Arc::clone(&self.graph);
         let cas = Arc::clone(&self.cas);
         let mut held = None;
-        let Some(task) = self.storage.submit(policy.worker_budget_bytes, &mut held, move || async move {
+        let Some(task) = self.storage.submit(policy.worker_budget_bytes, &mut held, true, move || async move {
             let started = Instant::now();
             let completed = async {
                 let collected = graph.collect_graph(policy.now_unix_millis, policy.graph_record_budget).await?;
@@ -70,7 +69,7 @@ impl LocalCache {
         let storage = StoragePool::install(settings.worker_limits)?;
         let root = root.to_path_buf();
         let mut held = None;
-        let Some(task) = storage.submit(settings.startup_budget_bytes, &mut held, move || async move {
+        let Some(task) = storage.submit(settings.startup_budget_bytes, &mut held, true, move || async move {
             let ready = async {
                 private_directory(&root)?;
                 let graph = GraphStore::open(

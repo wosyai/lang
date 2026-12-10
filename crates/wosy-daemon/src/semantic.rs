@@ -221,6 +221,9 @@ pub fn encode_derivation<T: PersistedCompilerValue>(
     observations: &[Observation],
     mut dependencies: Vec<Edge>,
 ) -> Result<(Node, Vec<Node>), Error> {
+    if observations.is_empty() && dependencies.is_empty() {
+        return Err(Error::Invalid("derived semantic output requires an observed compiler input"));
+    }
     if dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
         return Err(Error::Invalid("explicit dependencies cannot use the receipt relation"));
     }

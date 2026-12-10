@@ -79,7 +79,7 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
         let compilation = matches!(request, Request::Prepare { .. } | Request::Derive { .. });
         let mut retention_budget = None;
         let previous = if compilation { &mut parked } else { &mut retention_budget };
-        let submitted = storage.submit(estimated, previous, move || async move {
+        let submitted = storage.submit(estimated, previous, false, move || async move {
             let mut session = session.lock().await;
             let outcome = match request {
                 Request::ReadPartition { root, artifact, partition, offset, maximum_bytes: _ } =>
