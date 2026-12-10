@@ -5858,3 +5858,35 @@ fn ordinary_arithmetic_preserves_the_sign_and_source_of_a_periodic_result() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn low_bit_masks_and_integer_truncation_share_original_machine_coordinates() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "wide-low-bits.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) mask_signed = fn(input) {
+            i64 lower = input & 255;
+            u8 truncated = core.int_trunc<u8>(input);
+            lower == core.int_extend<i64>(truncated)
+        };
+        bool(u128) mask_unsigned = fn(input) {
+            u128 lower = input & 1023;
+            lower == core.rem<u128>(input, 1024)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut execution = PreparedExecution::new(&prepared);
+    for name in ["mask_signed", "mask_unsigned"] {
+        let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("symbolic {name}"); };
+        assert!(run.pending.is_empty(), "{name}: {} pending", run.pending.len());
+        assert!(!run.returns.is_empty());
+        assert!(run.returns.iter().all(|row|
+            matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)), "{name}");
+    }
+}

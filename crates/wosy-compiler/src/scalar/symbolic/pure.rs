@@ -94,6 +94,16 @@ impl PureOp {
                     {
                         return one(result);
                     }
+                    if *operator == BitAnd && fixed > &BigInt::ZERO && fixed <= ty.high() {
+                        let period = fixed + 1_u8;
+                        if (fixed & &period) == BigInt::ZERO {
+                            // Low bits of a signed number use the nonnegative
+                            // modular representative, not signed truncating %.
+                            if let Some(value) = super::MachineResidue::remainder(symbolic, &period, false) {
+                                return one(Value::MachineResidue(value));
+                            }
+                        }
+                    }
                 }
                 let (a, b) = (a?, b?);
                 let value = match operator {
@@ -1031,7 +1041,13 @@ fn wrap_difference(ty: &IntegerType, path: &PathCondition, value: Difference) ->
     // is far larger than the destination's entire machine range.
     let base = wrap_constant(ty, first.clone());
     let shift = base.exact_constant()? - first;
-    if last + &shift > ty.high() + &width { return None; }
+    if last + &shift > ty.high() + &width {
+        let value = super::MachineResidue::new(ty, ScaledInteger {
+            term: value, scale: BigInt::from(1), bias: BigInt::ZERO,
+        });
+        return Some(PurePartition { values: vec![(path.clone(), Value::MachineResidue(value))],
+            arithmetic_violation: vec![] });
+    }
     let direct = value.translate(shift);
     let fits = Condition::Compare(direct.translate(-ty.high()), Relation::Le);
     let wrapped = direct.translate(-width);
