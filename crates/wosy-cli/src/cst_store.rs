@@ -4,6 +4,14 @@ use std::{fs::{self, OpenOptions}, io::{self, Write}, path::{Path, PathBuf}, syn
 use wosy_project::incremental_state::{ClientState, FileRoots};
 use wosy_protocol::{source::identity, CstDelta, Identity, StructuralElement};
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NamespaceHeader {
+    pub package: String,
+    pub binding: String,
+    pub path: String,
+    pub span: wosy_syntax::ByteSpan,
+}
+
 pub struct CstStore {
     nodes: PathBuf,
 }
@@ -50,6 +58,59 @@ impl CstStore {
         result?;
         #[cfg(unix)]
         fs::File::open(base)?.sync_all()?;
+        Ok(())
+    }
+
+    fn header_path(&self, raw: Identity, syntax: Identity) -> io::Result<PathBuf> {
+        let home = self.nodes.parent().ok_or_else(|| io::Error::other("CST node directory has no parent"))?;
+        let mut hash = blake3::Hasher::new_derive_key("Wosy CST-only namespace headers v1");
+        hash.update(&raw.0);
+        hash.update(&syntax.0);
+        Ok(home.join("namespaces").join(hash.finalize().to_hex().as_str()))
+    }
+
+    pub(crate) fn namespace_headers(
+        &self, raw: Identity, syntax: Identity,
+    ) -> io::Result<Option<Vec<NamespaceHeader>>> {
+        let bytes = match fs::read(self.header_path(raw, syntax)?) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (recorded_raw, recorded_syntax, headers) = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if (recorded_raw, recorded_syntax) != (raw, syntax) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "namespace header inputs differ from selected raw observation"));
+        }
+        Ok(Some(headers))
+    }
+
+    pub(crate) fn remember_namespace_headers(
+        &self, raw: Identity, syntax: Identity, headers: &[NamespaceHeader],
+    ) -> io::Result<()> {
+        let path = self.header_path(raw, syntax)?;
+        let directory = path.parent().ok_or_else(|| io::Error::other("CST namespace directory has no parent"))?;
+        fs::create_dir_all(directory)?;
+        let bytes = serde_json::to_vec(&(raw, syntax, headers)).map_err(io::Error::other)?;
+        if self.namespace_headers(raw, syntax)?.as_deref() == Some(headers) { return Ok(()); }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let staged = directory.join(format!(".namespace-{}-{}", std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&staged)?;
+        let result = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            match fs::hard_link(&staged, &path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists
+                    && self.namespace_headers(raw, syntax)?.as_deref() == Some(headers) => Ok(()),
+                Err(error) => Err(error),
+            }
+        })();
+        drop(file);
+        let cleanup = fs::remove_file(&staged);
+        result?;
+        cleanup?;
+        fs::File::open(directory)?.sync_all()?;
         Ok(())
     }
 

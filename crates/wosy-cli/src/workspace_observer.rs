@@ -26,6 +26,13 @@ pub struct SelectedFile {
     pub comment_categories: Vec<String>,
 }
 
+pub(crate) struct ObservedSource {
+    pub file: SelectedFile,
+    /// A freshly parsed root used during namespace discovery. No second
+    /// parser invocation is needed to build its CST delta afterward.
+    pub parsed: Option<wosy_syntax::CanonicalCstRoot>,
+}
+
 #[derive(Debug)]
 pub enum ObservationError {
     State(wosy_project::incremental_state::Error),
@@ -70,12 +77,23 @@ pub fn observe_base_sources(
     projection: Projection,
     files: impl IntoIterator<Item = SelectedFile>,
 ) -> Result<Observation, ObservationError> {
+    observe_canonical_sources(state, cst_store, worktree, inputs, projection,
+        files.into_iter().map(|file| ObservedSource { file, parsed: None }))
+}
+
+pub(crate) fn observe_canonical_sources(
+    state: &mut ClientState,
+    cst_store: &CstStore,
+    worktree: &str,
+    inputs: Inputs,
+    projection: Projection,
+    files: impl IntoIterator<Item = ObservedSource>,
+) -> Result<Observation, ObservationError> {
     let mut selected = BTreeMap::new();
-    for file in files {
-        let raw = Identity(*blake3::hash(file.text.as_bytes()).as_bytes());
-        let context = syntax_context(&inputs, &file.comment_categories);
-        let key = (file.package, file.path.clone());
-        if selected.insert(key, (file, raw, context)).is_some() {
+    for observed in files {
+        let (raw, context) = file_context(&inputs, &observed.file);
+        let key = (observed.file.package, observed.file.path.clone());
+        if selected.insert(key, (observed, raw, context)).is_some() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "resolver supplied one file twice").into());
         }
     }
@@ -89,28 +107,38 @@ pub fn observe_base_sources(
     let mut source = SourcePlan::new(base.map(Identity), catalog, limit)?;
     let mut parsed = 0;
     let mut reused = 0;
-    for (file, raw, context) in selected.into_values() {
+    for (ObservedSource { file, parsed: prepared }, raw, context) in selected.into_values() {
+        let parsed_earlier = prepared.is_some();
+        parsed += usize::from(parsed_earlier);
         if source.accept_if_unchanged(file.package, &file.path, raw, context)? {
-            reused += 1;
+            if !parsed_earlier { reused += 1; }
             continue;
         }
         if let Some(saved) = pending.get(&(file.package, file.path.clone())).filter(|saved|
             saved.raw_content == raw.0 && saved.syntax_context == context.0)
         {
             if source.use_staged_file(cst_store, saved)? {
-                reused += 1;
+                if !parsed_earlier { reused += 1; }
                 continue;
             }
         }
         let provenance = SourceIdentity::new(
             file.project_name, file.package_name, file.path, blake3::Hash::from_bytes(raw.0).to_hex().to_string(),
         );
-        let parse = wosy_syntax::parse(provenance.clone(), file.text, &file.comment_categories);
-        if !parse.errors.is_empty() {
-            return Err(ObservationError::Parse { source: provenance, diagnostics: parse.errors });
-        }
-        source.changed_file(cst_store, file.package, raw, context, parse.canonical_cst())?;
-        parsed += 1;
+        let canonical = if let Some(cst) = prepared {
+            if cst.source != provenance {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "preparsed namespace source differs from selected revision").into());
+            }
+            cst
+        } else {
+            let parse = wosy_syntax::parse(provenance.clone(), file.text, &file.comment_categories);
+            if !parse.errors.is_empty() {
+                return Err(ObservationError::Parse { source: provenance, diagnostics: parse.errors });
+            }
+            parsed += 1;
+            parse.canonical_cst().clone()
+        };
+        source.changed_file(cst_store, file.package, raw, context, &canonical)?;
     }
     let source = source.complete();
     local.roots = workspace_roots(input, &source);
@@ -132,6 +160,10 @@ fn sized(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+pub(crate) fn file_context(inputs: &Inputs, file: &SelectedFile) -> (Identity, Identity) {
+    (Identity(*blake3::hash(file.text.as_bytes()).as_bytes()), syntax_context(inputs, &file.comment_categories))
+}
+
 fn syntax_context(inputs: &Inputs, categories: &[String]) -> Identity {
     let mut hash = blake3::Hasher::new_derive_key("Wosy local parser and lowering context v1");
     hash.update(&inputs.grammar.0);
@@ -141,7 +173,7 @@ fn syntax_context(inputs: &Inputs, categories: &[String]) -> Identity {
 }
 
 fn raw_input(
-    inputs: &Inputs, selected: &BTreeMap<(Identity, String), (SelectedFile, Identity, Identity)>,
+    inputs: &Inputs, selected: &BTreeMap<(Identity, String), (ObservedSource, Identity, Identity)>,
 ) -> io::Result<[u8; 32]> {
     let mut observed = blake3::Hasher::new_derive_key("Wosy observed workspace inputs v1");
     for id in [inputs.project_config, inputs.dependencies, inputs.grammar, inputs.lowering, inputs.profile] {
