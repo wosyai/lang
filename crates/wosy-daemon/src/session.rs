@@ -26,8 +26,18 @@ pub struct SelectedComptime {
 }
 
 impl SelectedComptime {
+    #[cfg(test)]
     pub(crate) async fn schedule(
         self, prior: Option<&crate::graph::GraphRead<'_>>,
+    ) -> Result<(Vec<ExpectedInvocation>, Vec<ComptimeFragment>, Vec<Node>), Error> {
+        self.schedule_with(async |expected| {
+            if let Some(prior) = prior { bind_retained_values(prior, expected).await?; }
+            Ok(())
+        }).await
+    }
+
+    async fn schedule_with(
+        self, rank: impl AsyncFnOnce(&mut [ExpectedInvocation]) -> Result<(), Error>,
     ) -> Result<(Vec<ExpectedInvocation>, Vec<ComptimeFragment>, Vec<Node>), Error> {
         let mut staged = BTreeMap::new();
         for node in self.evidence {
@@ -58,9 +68,7 @@ impl SelectedComptime {
             expected.push(ExpectedInvocation { fragment: source_id.wire(), inputs: row.inputs, retained: None });
             binding.push((source_id, code_id));
         }
-        if let Some(prior) = prior {
-            bind_retained_values(prior, &mut expected).await?;
-        }
+        rank(&mut expected).await?;
         let mut missing = Vec::new();
         let mut cold = BTreeMap::new();
         for (row, (source, evaluator)) in expected.iter().zip(binding) {
@@ -546,16 +554,27 @@ impl<P: CompilerProducers> Session<P> {
         &mut self, prepared: PreparationStage, selected: SelectedComptime,
         base: Option<wosy_protocol::Identity>, now: u64, lease: RootLease, projection: Projection,
     ) -> Result<Response, Error> {
-        let resumed = if !selected.invocations.is_empty() && matches!(&prepared, PreparationStage::Draft(_)) {
-            self.store.read_comptime_draft_results(prepared.snapshot(), self.principal, now).await?
-        } else { None };
-        let prior = match (resumed, base.filter(|_| !selected.invocations.is_empty())) {
-            (Some(read), _) => Some(read),
-            (None, Some(previous)) => self.store.read_authorized(previous, self.principal, now).await?
-                .map(|(_, read)| read),
-            _ => None,
-        };
-        let (expected, missing, evidence) = selected.schedule(prior.as_ref()).await?;
+        let store = &self.store;
+        let workspace = self.principal;
+        let (expected, missing, evidence) = selected.schedule_with(async |expected| {
+            if expected.is_empty() { return Ok(()); }
+            if let PreparationStage::Draft(draft) = &prepared {
+                if let Some(resumed) = store.read_comptime_draft_results(draft.snapshot, workspace, now).await? {
+                    bind_retained_values(&resumed, expected).await?;
+                }
+            }
+            // Open one retention read at a time. A pending graph writer
+            // should not deadlock a second read, and an old base can still
+            // provide results not present in the resumed candidate.
+            if expected.iter().any(|invocation| invocation.retained.is_none()) {
+                if let Some(previous) = base {
+                    if let Some((_, authorized)) = store.read_authorized(previous, workspace, now).await? {
+                        bind_retained_values(&authorized, expected).await?;
+                    }
+                }
+            }
+            Ok(())
+        }).await?;
         let sources: BTreeMap<_, _> = evidence.iter()
             .filter(|node| node.kind() == crate::graph::NodeKind::ComptimeSource)
             .map(|node| node.id().map(|id| (id.wire().0, id))).collect::<Result<_, _>>()?;
