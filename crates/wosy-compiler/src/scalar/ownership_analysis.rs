@@ -5,9 +5,9 @@
 use super::ownership_descriptor_summary::{self, DescriptorPort, Provider};
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
-    ProjectedArgumentDemand, ProjectedReturnDemand};
+    ProjectedArgumentDemand, ProjectedReturnDemand, TransferTarget};
 use super::ownership_origins::Loan;
-use super::ownership_prepare::{IndexComparison, IndexRelation, ResourceIntent};
+use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
 use super::ownership_resources::{self, MatchingRegionOwner, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
@@ -21,6 +21,7 @@ pub(super) enum BodyDerivation {
         observed: BodyObservations,
         scalar_placements: Vec<ScalarPlacement>,
         matching_regions: Vec<MatchingRegionOwner>,
+        publication_transfers: Vec<PublicationTransfer>,
     },
     Open {
         reads: SemanticReads,
@@ -62,6 +63,54 @@ pub(super) struct ResourcePorts {
     pub(super) bindings: Vec<ResourcePort>,
     pub(super) fields: Vec<ResourcePort>,
     pub(super) explicit: Vec<ResourcePort>,
+}
+
+/// An actual move to a function's result. Logical transfer is distinct
+/// from release/escape authority and does not imply a physical backing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PublicationTransfer {
+    pub(super) taken_at: SemanticFlowPoint,
+    pub(super) published_at: SemanticFlowPoint,
+    pub(super) from: ResourcePort,
+    pub(super) projection: Option<super::ownership_subplaces::Path>,
+    pub(super) output: usize,
+}
+
+fn publication_transfers(
+    body: &LocalOriginFacts,
+    observed: &BodyObservations,
+) -> Vec<PublicationTransfer> {
+    // First-unique storage identity. Do not translate an ambiguous slot
+    // or a value from a previous activation into an owned resource.
+    let mut storage = std::collections::HashMap::new();
+    for (index, binding) in body.bindings.iter().enumerate() {
+        storage.entry(&binding.storage).and_modify(|old| *old = None).or_insert(Some(index));
+    }
+    let ports = body.resource_ports();
+    let mut result = Vec::new();
+    for transfer in &observed.moved_storage {
+        let PlaceRoot::Storage(source) = &transfer.place.root else { continue; };
+        let Some(source) = storage.get(source).copied().flatten() else { continue; };
+        let projection = if transfer.place.steps.is_empty() {
+            None
+        } else {
+            let Some(projection) = super::ownership_subplaces::place_path(&transfer.place) else { continue; };
+            Some(projection)
+        };
+        for &destination in &transfer.destinations {
+            let destination = &body.transfers[destination];
+            if destination.commit != body.completion {
+                continue;
+            }
+            let TransferTarget::Published { output, .. } = destination.target else { continue; };
+            result.push(PublicationTransfer {
+                taken_at: body.point_anchors[transfer.at.0],
+                published_at: body.point_anchors[destination.commit.0],
+                from: ports.bindings[source].clone(), projection: projection.clone(), output,
+            });
+        }
+    }
+    result
 }
 
 /// Backend-neutral schedule for one unescaped local allocation. This
@@ -255,7 +304,8 @@ pub(super) fn derive(
                 });
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, matching_regions }
+                let publication_transfers = publication_transfers(&local, &observed);
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, matching_regions, publication_transfers }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
