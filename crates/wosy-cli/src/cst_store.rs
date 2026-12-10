@@ -12,6 +12,15 @@ pub(crate) struct NamespaceHeader {
     pub span: wosy_syntax::ByteSpan,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LocalStructure {
+    raw: Identity,
+    syntax: Identity,
+    executable: Identity,
+    annotations: Identity,
+    statements: i64,
+}
+
 pub struct CstStore {
     nodes: PathBuf,
 }
@@ -61,23 +70,27 @@ impl CstStore {
         Ok(())
     }
 
-    fn header_path(&self, raw: Identity, syntax: Identity) -> io::Result<PathBuf> {
+    fn receipt_path(&self, subdirectory: &str, domain: &str, raw: Identity, syntax: Identity) -> io::Result<PathBuf> {
         let home = self.nodes.parent().ok_or_else(|| io::Error::other("CST node directory has no parent"))?;
-        let mut hash = blake3::Hasher::new_derive_key("Wosy CST-only namespace headers v1");
+        let mut hash = blake3::Hasher::new_derive_key(domain);
         hash.update(&raw.0);
         hash.update(&syntax.0);
-        Ok(home.join("namespaces").join(hash.finalize().to_hex().as_str()))
+        Ok(home.join(subdirectory).join(hash.finalize().to_hex().as_str()))
+    }
+
+    fn header_path(&self, raw: Identity, syntax: Identity) -> io::Result<PathBuf> {
+        self.receipt_path("namespaces", "Wosy CST-only namespace headers v1", raw, syntax)
+    }
+
+    fn structure_path(&self, raw: Identity, syntax: Identity) -> io::Result<PathBuf> {
+        self.receipt_path("by-input", "Wosy client CST receipts by observed input v1", raw, syntax)
     }
 
     pub(crate) fn namespace_headers(
         &self, raw: Identity, syntax: Identity,
     ) -> io::Result<Option<Vec<NamespaceHeader>>> {
-        let bytes = match fs::read(self.header_path(raw, syntax)?) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let (recorded_raw, recorded_syntax, headers) = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let Some((recorded_raw, recorded_syntax, headers)) =
+            read_json(&self.header_path(raw, syntax)?)? else { return Ok(None); };
         if (recorded_raw, recorded_syntax) != (raw, syntax) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "namespace header inputs differ from selected raw observation"));
         }
@@ -87,31 +100,29 @@ impl CstStore {
     pub(crate) fn remember_namespace_headers(
         &self, raw: Identity, syntax: Identity, headers: &[NamespaceHeader],
     ) -> io::Result<()> {
-        let path = self.header_path(raw, syntax)?;
-        let directory = path.parent().ok_or_else(|| io::Error::other("CST namespace directory has no parent"))?;
-        fs::create_dir_all(directory)?;
-        let bytes = serde_json::to_vec(&(raw, syntax, headers)).map_err(io::Error::other)?;
-        if self.namespace_headers(raw, syntax)?.as_deref() == Some(headers) { return Ok(()); }
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let staged = directory.join(format!(".namespace-{}-{}", std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&staged)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            match fs::hard_link(&staged, &path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists
-                    && self.namespace_headers(raw, syntax)?.as_deref() == Some(headers) => Ok(()),
-                Err(error) => Err(error),
-            }
-        })();
-        drop(file);
-        let cleanup = fs::remove_file(&staged);
-        result?;
-        cleanup?;
-        fs::File::open(directory)?.sync_all()?;
-        Ok(())
+        install_receipt(&self.header_path(raw, syntax)?, &(raw, syntax, headers))
+    }
+
+    pub(crate) fn structure_for(
+        &self, package: Identity, path: &str, raw: Identity, syntax: Identity,
+    ) -> io::Result<Option<FileRoots>> {
+        let Some(saved): Option<LocalStructure> = read_json(&self.structure_path(raw, syntax)?)?
+            else { return Ok(None); };
+        if (saved.raw, saved.syntax) != (raw, syntax) || saved.statements < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "saved CST structure belongs to different observation inputs"));
+        }
+        Ok(Some(FileRoots {
+            package: package.0, path: path.to_owned(), raw_content: raw.0, syntax_context: syntax.0,
+            executable: saved.executable.0, annotations: saved.annotations.0, statements: saved.statements,
+        }))
+    }
+
+    pub(crate) fn remember_structure(&self, file: &FileRoots) -> io::Result<()> {
+        let (raw, syntax) = (Identity(file.raw_content), Identity(file.syntax_context));
+        install_receipt(&self.structure_path(raw, syntax)?, &LocalStructure {
+            raw, syntax, executable: Identity(file.executable), annotations: Identity(file.annotations),
+            statements: file.statements,
+        })
     }
 
     fn node_path(&self, id: Identity) -> PathBuf {
@@ -170,4 +181,44 @@ impl CstStore {
         fs::File::open(&self.nodes)?.sync_all()?;
         Ok(())
     }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(serde_json::from_slice(&bytes).map_err(io::Error::other)?))
+}
+
+fn install_receipt(path: &Path, receipt: &impl serde::Serialize) -> io::Result<()> {
+    let directory = path.parent().ok_or_else(|| io::Error::other("CST receipt has no directory"))?;
+    let bytes = serde_json::to_vec(receipt).map_err(io::Error::other)?;
+    match fs::read(path) {
+        Ok(existing) if existing == bytes => return Ok(()),
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "CST receipt identity disagrees with saved content")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::create_dir_all(directory)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let staged = directory.join(format!(".receipt-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&staged)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        match fs::hard_link(&staged, path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && fs::read(path)? == bytes => Ok(()),
+            Err(error) => Err(error),
+        }
+    })();
+    drop(file);
+    let cleanup = fs::remove_file(staged);
+    result?;
+    cleanup?;
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }

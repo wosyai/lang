@@ -124,6 +124,12 @@ pub(crate) fn observe_canonical_sources(
                 continue;
             }
         }
+        if let Some(saved) = cst_store.structure_for(file.package, &file.path, raw, context)? {
+            if source.use_staged_file(cst_store, &saved)? {
+                if !parsed_earlier { reused += 1; }
+                continue;
+            }
+        }
         let provenance = SourceIdentity::new(
             file.project_name, file.package_name, file.path, blake3::Hash::from_bytes(raw.0).to_hex().to_string(),
         );
@@ -144,6 +150,7 @@ pub(crate) fn observe_canonical_sources(
     }
     let source = source.complete();
     local.roots = workspace_roots(input, &source);
+    for file in &source.edited_files { cst_store.remember_structure(file)?; }
     if !state.stage_observed_files(worktree, &local, source.selected_files())? {
         return Err(ObservationError::Superseded);
     }
@@ -267,6 +274,7 @@ mod tests {
         let restored = observe_base_sources(
             &mut state, &cst, "fixture", inputs(), Projection::Build, [file()],
         ).unwrap();
+        assert_eq!((restored.parsed, restored.reused), (0, 1));
         assert_ne!(restored.request.wire.event, first.request.wire.event);
         assert_eq!(restored.request.wire.previous_observation, Some(Identity(invalid_event)));
         assert_eq!(restored.request.local.roots.executable, first.request.local.roots.executable);
