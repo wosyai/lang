@@ -208,6 +208,10 @@ impl Node {
     pub fn kind(&self) -> NodeKind { self.kind }
     pub fn data(&self) -> &[u8] { &self.data }
     pub fn edges(&self) -> &[Edge] { &self.edges }
+    pub(crate) fn edge(&self, kind: EdgeKind, slot: u32) -> Option<&Edge> {
+        self.edges.binary_search_by_key(&(kind, slot), |edge| (edge.kind, edge.slot)).ok()
+            .map(|index| &self.edges[index])
+    }
     pub fn blobs(&self) -> &[BlobId] { &self.blobs }
     pub fn id(&self) -> Result<NodeId, Error> { Ok(encoded(self)?.0) }
 }
@@ -457,16 +461,13 @@ impl GraphRead<'_> {
     pub(crate) async fn selected_dependency_async(
         &self, parent: &Node, slot: u32,
     ) -> Result<Option<Node>, Error> {
-        let Some(edge) = parent.edges().iter().find(|edge|
-            edge.kind == EdgeKind::DerivedFrom && edge.slot == slot)
-        else { return Ok(None); };
-        Ok(Some(load_async(&self.tx, edge.to).await?))
+        self.selected_relation_async(parent, EdgeKind::DerivedFrom, slot).await
     }
 
     pub(crate) async fn selected_relation_async(
         &self, parent: &Node, kind: EdgeKind, slot: u32,
     ) -> Result<Option<Node>, Error> {
-        let Some(edge) = parent.edges().iter().find(|edge| edge.kind == kind && edge.slot == slot)
+        let Some(edge) = parent.edge(kind, slot)
         else { return Ok(None); };
         Ok(Some(load_async(&self.tx, edge.to).await?))
     }
@@ -478,7 +479,7 @@ impl GraphRead<'_> {
     ) -> Result<Option<(Node, Vec<(Node, Option<Node>)>)>, Error> {
         let Some(mut parent) = self.component(role)? else { return Ok(None); };
         for &(kind, slot) in path {
-            let Some(link) = parent.edges().iter().find(|edge| edge.kind == kind && edge.slot == slot)
+            let Some(link) = parent.edge(kind, slot)
                 else { return Ok(None); };
             parent = load(&self.tx, link.to)?;
         }

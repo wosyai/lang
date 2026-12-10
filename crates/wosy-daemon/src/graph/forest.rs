@@ -60,7 +60,7 @@ impl GraphRead<'_> {
 
     fn selected_lineage_index(&self) -> Result<Option<Node>, Error> {
         let Some(provenance) = self.component(RootKind::Provenance)? else { return Ok(None); };
-        let Some(edge) = provenance.edges().iter().find(|e| e.kind == EdgeKind::About && e.slot == LINEAGE_SLOT)
+        let Some(edge) = provenance.edge(EdgeKind::About, LINEAGE_SLOT)
             else { return Ok(None); };
         let node = load(&self.tx, edge.to)?;
         if node.kind() != NodeKind::FileLineageIndex {
@@ -83,7 +83,7 @@ impl GraphRead<'_> {
             if birth.kind() != NodeKind::FileLineageIndex {
                 return Err(Error::Invalid("lineage subindex has the wrong kind"));
             }
-            let Some(edge) = birth.edges().iter().find(|e| e.kind == EdgeKind::Contains && e.slot == slot)
+            let Some(edge) = birth.edge(EdgeKind::Contains, slot)
                 else { return Ok(Some(epoch)); };
             birth = load(&self.tx, edge.to)?;
         }
