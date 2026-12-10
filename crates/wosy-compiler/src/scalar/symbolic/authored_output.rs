@@ -209,7 +209,8 @@ fn type_json(ty: &SemanticType) -> Option<Json> {
             SemanticPrimitive::U8 => "u8", SemanticPrimitive::U16 => "u16", SemanticPrimitive::U32 => "u32",
             SemanticPrimitive::U64 => "u64", SemanticPrimitive::U128 => "u128",
             SemanticPrimitive::F32 => "f32", SemanticPrimitive::F64 => "f64",
-            SemanticPrimitive::Char => "char", _ => return None,
+            SemanticPrimitive::Char => "char", SemanticPrimitive::ArtifactId => "artifact_id",
+            _ => return None,
         } }),
         SemanticType::Struct { name, .. } => json!({ "kind": "struct", "name": name }),
         SemanticType::Enum { name, .. } => json!({ "kind": "enum", "name": name }),
@@ -236,7 +237,8 @@ fn encode(state: &SelectedState) -> Option<Json> {
         SelectedValue::Boolean(ConditionFact::AlwaysFalse) => Json::Bool(false),
         SelectedValue::Boolean(ConditionFact::BothPossible) => json!({ "kind": "alternatives", "values": [false, true] }),
         SelectedValue::Char(values) => alternatives(values.iter().map(|value| Some(Json::String(value.to_string()))))?,
-        SelectedValue::Text(values) => alternatives(values.iter().map(|value| Some(Json::String(value.clone()))))?,
+        SelectedValue::Text(values) | SelectedValue::ArtifactId(values) =>
+            alternatives(values.iter().map(|value| Some(Json::String(value.clone()))))?,
         SelectedValue::Float32(values) => alternatives(values.iter().map(|bits|
             Number::from_f64(f64::from(f32::from_bits(*bits))).map(Json::Number)))?,
         SelectedValue::Float64(values) => alternatives(values.iter().map(|bits|

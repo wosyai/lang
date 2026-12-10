@@ -116,6 +116,21 @@ impl CheckRoots {
         self.partitions().flat_map(|execution| &execution.contract_failures)
     }
 
+    /// Compare logical names across every analyzed invocation of the same
+    /// authored occurrence, not merely within each independent root.
+    pub fn artifact_declaration_conflict(&self) -> Option<(&SemanticExecutionAddress, usize)> {
+        let mut artifact_names = BTreeMap::new();
+        for ((root, occurrence), arrived) in self.partitions().flat_map(|run| &run.declared_artifacts) {
+            let key = (root, *occurrence);
+            let uniform = match arrived {
+                None => false,
+                Some(name) => artifact_names.insert(key, name).is_none_or(|before| before == name),
+            };
+            if !uniform { return Some(key); }
+        }
+        None
+    }
+
     fn ready_witness(&self) -> Option<&ContractFailure> {
         self.partitions().find_map(|execution| execution.contract_failures.iter().find(|witness|
             !uses_unexpanded_summary(witness)
@@ -172,6 +187,20 @@ impl PreparedExecution<'_> {
     fn finish_check(&mut self, roots: &CheckRoots, resolver: &dyn RegionInputs)
         -> Result<(Option<CheckVerdict>, Option<wosy_syntax::SourceSpan>), AuthoredOutputError>
     {
+        if let Some((root, occurrence)) = roots.artifact_declaration_conflict() {
+            let span = match self.location(root, occurrence) {
+                SemanticLookup::Found(span) => Some(span),
+                _ => None,
+            };
+            let labels = span.iter().cloned().map(|span| crate::DiagnosticLabel {
+                kind: crate::DiagnosticLabelKind::Primary, span, message: "artifact declared here".into(),
+            }).collect();
+            let diagnostic = crate::Diagnostic {
+                code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
+                message: "artifact declaration does not resolve to one static name".into(), labels, notes: Vec::new(),
+            };
+            return Ok((Some(CheckVerdict::Failure(CheckFailure::Diagnostic(diagnostic))), span));
+        }
         // Each diagnostic here is already a refuted proof obligation.
         // Open unrelated proofs cannot turn this counterexample into success.
         if let Some(first) = roots.partitions().flat_map(|run| &run.parameter_diagnostics)

@@ -24,6 +24,7 @@ pub enum SelectedValue {
     Float64(Vec<u64>),
     FiniteScalar { order: FiniteOrder, intervals: Vec<IntegerInterval> },
     Text(Vec<String>),
+    ArtifactId(Vec<String>),
     Enumeration(Vec<SelectedVariant>),
     /// Ordered, non-overlapping intervals. A singleton is exact and
     /// separated intervals preserve alternatives across disjunctive paths.
@@ -59,6 +60,10 @@ impl PreparedExecution<'_> {
                 if values.iter().any(|(_, value)| !matches!(value, Value::Unit)) { return None; }
                 SelectedValue::Unit
             }
+            SemanticType::Primitive(SemanticPrimitive::ArtifactId) =>
+                SelectedValue::ArtifactId(unique(values, |value| match value {
+                    Value::ArtifactId(name) => Some(name.to_string()), _ => None,
+                })?),
             SemanticType::Primitive(SemanticPrimitive::Bool) => {
                 let mut yes = false;
                 let mut no = false;
@@ -237,6 +242,7 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
             if span.low != span.high { return None; }
             Literal::Scalar(Scalar::Integer(span.low))
         }
+        SelectedValue::ArtifactId(_) => return None,
         SelectedValue::Text(values) => Literal::Scalar(Scalar::Utf8(only(values)?.into_bytes())),
         SelectedValue::Char(values) => Literal::Scalar(Scalar::Char(only(values)?)),
         SelectedValue::Float32(values) =>

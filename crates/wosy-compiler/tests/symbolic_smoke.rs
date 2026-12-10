@@ -1392,3 +1392,95 @@ fn signed_symbolic_displacement_keeps_word_alignment_and_the_same_value() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
 }
+
+fn prepare_artifact_fixture(source: &SourceIdentity, cst: &wosy_syntax::CanonicalCstRoot)
+    -> wosy_compiler::PreparedScalarProject
+{
+    let std_source = SourceIdentity::new("project".into(), "std".into(), "bootstrap.w".into(), "r1".into());
+    let std = parse_source(std_source.clone(),
+        "%%start\nstruct utf8 { *?u8 data; u64 length; }\n%%end".into(), &[]);
+    let declarations = derive_scalar_declarations_from_cst(cst);
+    let namespace = declarations.namespaces().next().expect("explicit std namespace");
+    let binding = wosy_compiler::ScalarNamespaceBinding {
+        binding: namespace.binding.clone(), target: std_source.clone(), span: namespace.binding_span,
+    };
+    prepare_scalar_project(
+        vec![(declarations, vec![binding]),
+            (derive_scalar_declarations_from_cst(std.result.canonical_cst()), vec![])],
+        vec![std_source, source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+}
+
+#[test]
+fn artifact_names_are_logical_and_declarations_must_be_uniform_over_arrivals() {
+    struct MainArtifact;
+    impl RegionInputs for MainArtifact {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn current_artifact(&mut self, site: PreparedSourceSite<'_>) -> Option<Arc<str>> {
+            assert_eq!(site.canonical.source.package, "fixture");
+            Some("Main".into())
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "app.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        bool() selected = fn {
+            artifact_id declared = core.declare_artifact("Main");
+            declared == core.this_artifact_id()
+        };
+        artifact_id(bool) varying = fn(flag) {
+            core.declare_artifact(if (flag) { "First" } else { "Second" })
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_artifact_fixture(&source, parsed.result.canonical_cst());
+    let mut engine = PreparedExecution::new(&prepared);
+    for (name, uniform) in [("selected", true), ("varying", false)] {
+        let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+        let template = body.template_id().expect("template");
+        let root = Root::from(template.clone());
+        let SemanticLookup::Found(run) = engine.partition_symbolic_callable_with_inputs(template, &mut MainArtifact)
+            else { panic!("typed root"); };
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("flow"); };
+        let declaration = flow.edges.iter().find_map(|edge| {
+            let SemanticFlowPoint::SelectInvocation { occurrence } = edge.from else { return None; };
+            run.artifact_declaration_is_uniform(&root, occurrence).is_some().then_some(occurrence)
+        }).expect("real prepared declaration");
+        assert_eq!(run.artifact_declaration_is_uniform(&root, declaration), Some(uniform));
+        if uniform {
+            let [row] = run.returns.as_slice() else { panic!("one observed variant"); };
+            assert!(matches!(&row.outputs[..], [Value::Bool(answer)] if row.path.fact(answer) == ConditionFact::AlwaysTrue));
+        } else {
+            assert_eq!(run.returns.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_declaration_name_conflict_can_be_between_two_independent_package_roots() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "app.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        artifact_id(std.utf8) identify = fn(name) { core.declare_artifact(name) };
+        artifact_id() first = fn { identify("First") };
+        artifact_id() second = fn { identify("Second") };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_artifact_fixture(&source, parsed.result.canonical_cst());
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("prepared package"); };
+    let Some((Root::Callable(target), occurrence)) = roots.artifact_declaration_conflict()
+        else { panic!("the declaration must have a single name across roots"); };
+    assert_eq!(target.function.name, "identify");
+    for root in &roots.additional {
+        assert!(matches!(root.template.function.name.as_str(), "first" | "second"));
+        let [context] = root.contexts.as_slice() else { panic!("single startup revision"); };
+        let SemanticLookup::Found(run) = &context.execution else { panic!("typed invocation"); };
+        assert!(run.pending.is_empty());
+        assert_eq!(run.artifact_declaration_is_uniform(&Root::Callable(target.clone()), occurrence), Some(true));
+    }
+}

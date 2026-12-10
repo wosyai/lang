@@ -24,6 +24,8 @@ pub enum Value {
     /// particular address, distinct allocation, or permission to read it.
     OpaqueRawPointer(GeneratedSymbol),
     GlobalRegion,
+    /// Logical identity only, not a cache key or encoded wire value.
+    ArtifactId(Arc<str>),
     /// A binding with an explicitly fallible allocation did not get any
     /// storage. Address observation is null; there is no readable value.
     NoAllocation,
@@ -331,6 +333,7 @@ impl PathCondition {
                 let (right_order, right) = FiniteOrder::observe(right)?;
                 (left_order == right_order).then(|| Condition::Compare(super::Difference::new(left, right), Relation::Eq))
             }
+            (ArtifactId(left), ArtifactId(right)) => Some(Condition::Constant(left == right)),
             (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
             | (Null | Place(_), OpaqueRawPointer(_)) => {
                 let rows = PureOp::ComparePointers(Relation::Eq).transfer(self, &[left.clone(), right.clone()])?;
@@ -355,7 +358,7 @@ impl PathCondition {
                 (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
                 | (Null | Place(_), OpaqueRawPointer(_))
                     if entails(PureOp::ComparePointers(Relation::Eq), left, right) => (),
-                (Text(left), Text(right)) if left == right => (),
+                (Text(left), Text(right)) | (ArtifactId(left), ArtifactId(right)) if left == right => (),
                 (Bool(_), Bool(_)) if entails(PureOp::CompareBooleans(Relation::Eq), left, right) => (),
                 (Integer(_) | IntegerDifference(_), Integer(_) | IntegerDifference(_))
                     if entails(PureOp::CompareIntegers(Relation::Eq), left, right) => (),
@@ -625,6 +628,10 @@ pub trait RegionInputs {
     fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> { None }
 
     fn source_metadata(&mut self, _: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> { None }
+
+    /// The actual selected artifact's logical name. A project-only Check
+    /// without a named variant must not fabricate a current artifact.
+    fn current_artifact(&mut self, _: PreparedSourceSite<'_>) -> Option<Arc<str>> { None }
 
     fn wants_operand_observation(&self, _: &Root, _: usize) -> bool { false }
 
@@ -936,6 +943,7 @@ pub struct ExecutionPartition {
     pub call_completions: Vec<CallCompletion>,
     pub contract_failures: Vec<ContractFailure>,
     pub parameter_diagnostics: Vec<crate::Diagnostic>,
+    pub(super) declared_artifacts: BTreeMap<(Root, usize), Option<Arc<str>>>,
     pub narrow_discards: Vec<NarrowDiscard>,
     pub deferred_cycles: Vec<DeferredCycle>,
     pub conditional_returns: Vec<ConditionedReturn>,
@@ -951,6 +959,12 @@ pub struct ExecutionPartition {
 }
 
 impl ExecutionPartition {
+    /// True/false only for a declaration actually reached in this run.
+    /// Staticness across all analyzed roots is checked by the package job.
+    pub fn artifact_declaration_is_uniform(&self, root: &Root, occurrence: usize) -> Option<bool> {
+        self.declared_artifacts.get(&(root.clone(), occurrence)).map(Option::is_some)
+    }
+
     fn register_call(&mut self, call: ObservedCall) {
         if let Some(parent) = &call.parent_activation {
             self.observed_children.entry(parent.clone()).or_default().push(self.calls.len());
@@ -1590,6 +1604,7 @@ impl PreparedExecution<'_> {
         let mut result = ExecutionPartition {
             root_call,
             returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
+            declared_artifacts: BTreeMap::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
             proof_conditioned: purpose == EvalPurpose::ProofConditioned,
@@ -2312,6 +2327,33 @@ impl PreparedExecution<'_> {
                                     } else {
                                         result.pending.push(PendingExecution { root: root.clone(), point,
                                             path: state.path, trace: state.trace });
+                                    }
+                                    break 'step;
+                                }
+                                if matches!(operation, CoreOperationId::ThisArtifactId | CoreOperationId::DeclareArtifact) {
+                                    let name = match (operation, args.as_slice()) {
+                                        (CoreOperationId::DeclareArtifact, [Value::Text(name)]) => {
+                                            result.declared_artifacts.entry((root.clone(), ordinal)).and_modify(|known| {
+                                                if known.as_ref().is_some_and(|before| before != name) { *known = None; }
+                                            }).or_insert_with(|| Some(Arc::clone(name)));
+                                            Some(Arc::clone(name))
+                                        }
+                                        (CoreOperationId::ThisArtifactId, []) => match self.location(root, ordinal) {
+                                            SemanticLookup::Found(location) => resolver.current_artifact(PreparedSourceSite {
+                                                root, occurrence: ordinal, canonical: &location,
+                                            }),
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    };
+                                    if let Some(name) = name {
+                                        let node = Node::Expression(ordinal);
+                                        frame.values.insert(node, vec![Value::ArtifactId(name)]);
+                                        work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                                    } else {
+                                        result.pending.push(PendingExecution {
+                                            root: root.clone(), point, trace: state.trace, path: state.path,
+                                        });
                                     }
                                     break 'step;
                                 }
@@ -3714,6 +3756,11 @@ impl PreparedExecution<'_> {
                     Bin::Greater => Relation::Gt, Bin::GreaterEqual => Relation::Ge,
                     _ => unreachable!("comparison operator"),
                 };
+                if let (Value::ArtifactId(a), Value::ArtifactId(b)) = (left, right) {
+                    return Some(vec![Value::Bool(Condition::Constant(match relation {
+                        Relation::Eq => a == b, Relation::Ne => a != b, _ => return None,
+                    }))]);
+                }
                 let op = match (left, right) {
                     (Value::Integer(_) | Value::IntegerDifference(_), Value::Integer(_) | Value::IntegerDifference(_)) =>
                         PureOp::CompareIntegers(relation),
