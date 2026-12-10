@@ -1521,6 +1521,19 @@ u8() inspect = fn {
         assert_eq!(moved.formal, super::super::ownership_analysis::ResourcePort::Formal { position: 0 });
         assert_eq!(moved.possible_handoffs.len(), 1);
         assert_eq!(moved.executed, local.calls[0].invocation.execution);
+        // The planner takes a placement decision as an input. This
+        // exercises the handoff if that backing has already materialized.
+        let [binding] = local.bindings.as_slice() else { panic!("one caller binding"); };
+        let materialization = local.graph.edges.iter().position(|edge| edge.from == binding.install)
+            .expect("typed placement edge");
+        let planned = result.analysis.standard_call_handoff(&caller, local.calls[0].invocation.selection, 0,
+            super::super::ownership_resources::Placement { receiver: 0, materialization }, None)
+            .expect("paired owner planning");
+        assert_eq!(planned.boundary, moved);
+        assert!(planned.caller_releases.is_empty());
+        assert_eq!(planned.transferred.len(), 1);
+        assert_eq!(planned.callee.local_releases.len(), 1);
+        assert!(planned.callee.returned_owner.is_empty());
     }
 
     #[test]
