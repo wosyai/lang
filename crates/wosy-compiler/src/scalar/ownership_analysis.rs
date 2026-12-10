@@ -45,11 +45,15 @@ pub(super) fn derive(
     let mut arguments = BTreeMap::<Context, Vec<ProjectedArgumentDemand>>::new();
     let mut formals = BTreeMap::<Context, Vec<super::ownership_subplaces::ProjectedInput>>::new();
     let mut links = BTreeMap::<Context, BTreeSet<(Context, usize)>>::new();
+    let mut sessions = BTreeMap::new();
     let mut lowered = BTreeMap::new();
     while let Some(context) = pending.pop_first() {
-        let mut session = prepared.semantic_queries();
+        // Expanding the contextual leaf frontier can revisit this same
+        // body. Reuse immutable Prepare reads, but keep each concrete
+        // context's actual receipt set separate.
+        let session = sessions.entry(context.clone()).or_insert_with(|| prepared.semantic_queries());
         let local = ownership_flow::lower_origins_with_demand(
-            &mut session, &context.scope, context.instance.as_ref(),
+            session, &context.scope, context.instance.as_ref(),
             projected.get(&context).map(Vec::as_slice).unwrap_or_default(),
             arguments.get(&context).map(Vec::as_slice).unwrap_or_default(),
         );
@@ -99,10 +103,11 @@ pub(super) fn derive(
                 }
             }
         }
-        lowered.insert(context, (session.finish(), local));
+        lowered.insert(context, local);
     }
     let mut bodies = BTreeMap::new();
-    for (context, (reads, local)) in lowered {
+    for (context, local) in lowered {
+        let reads = sessions.remove(&context).expect("lowered context has its own Prepare receipt set").finish();
         let result = match local {
             Ok(local) => {
                 let points = local.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<_, _>>();
