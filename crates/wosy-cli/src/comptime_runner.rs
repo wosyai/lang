@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use wosy_project::{comptime_config::ComptimeMount, BuilderConfig, RunnerConfig};
-use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity};
+use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity, comptime_key::EffectiveComptimeInputs};
 
 // A builder always emits to the manifest's module path, regardless of its
 // object format. A selected runner receives that same manifest.
@@ -26,7 +26,7 @@ pub struct SelectedEnvironment<'a> {
     pub parameters: &'a BTreeMap<String, serde_json::Value>,
     /// Derived from selected IR, compiler config, actual watched files and
     /// granted capabilities, independently of the daemon's expectation.
-    pub effective_inputs: Identity,
+    pub effective_inputs: &'a EffectiveComptimeInputs,
     pub max_result_bytes: usize,
 }
 
@@ -68,20 +68,27 @@ pub fn evaluate(
     preparation: Identity,
     fragment: ComptimeFragment,
     emit_llvm: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
-    reobserve_inputs: impl Fn() -> io::Result<Identity>,
+    reobserve_inputs: impl Fn() -> io::Result<EffectiveComptimeInputs>,
     validate_value: impl Fn(&[u8]) -> io::Result<()>,
 ) -> io::Result<ComptimeResult> {
     if !selected.root.is_absolute() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "comptime requires the resolved consuming project directory"));
     }
+    let effective = selected.effective_inputs.identity()?;
+    if fragment.declaration != selected.effective_inputs.declaration()
+        || fragment.specialization.0 != selected.effective_inputs.specialize
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "evaluator request belongs to another package-local specialization"));
+    }
     let verify_inputs = || -> io::Result<()> {
-        if fragment.expected_inputs != selected.effective_inputs || reobserve_inputs()? != selected.effective_inputs {
+        if fragment.expected_inputs != effective || &reobserve_inputs()? != selected.effective_inputs {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "effective comptime inputs changed"));
         }
         Ok(())
     };
     verify_inputs()?;
-    let key = blake3::Hash::from_bytes(selected.effective_inputs.0).to_hex().to_string();
+    let key = blake3::Hash::from_bytes(effective.0).to_hex().to_string();
     let cache = selected.root.join(".wosy/comptime/v2");
     let destination = cache.join(key);
     if let Some(bytes) = read_existing(&destination, selected.max_result_bytes)? {
