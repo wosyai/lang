@@ -928,9 +928,11 @@ pub(super) fn select_local_region_publication(
         RegionSubject::Binding(index) => local.bindings.get(*index).map(|row| &row.storage),
         _ => None,
     }).collect::<std::collections::HashSet<_>>();
+    let direct_loans = local.sites.iter().filter_map(|site|
+        matches!(&site.place.root, PlaceRoot::Storage(place) if storage.contains(place)).then_some(site.loan));
+    let family = ownership_resources::region_loan_family(direct_loans, &observed.reborrow_grants);
     let returned_checked = observed.returns.iter().map(|(&output, loans)| {
-        let retained = loans.iter().copied().filter(|loan| local.sites.get(loan.0)
-            .is_some_and(|site| matches!(&site.place.root, PlaceRoot::Storage(place) if storage.contains(place))))
+        let retained = loans.iter().copied().filter(|loan| family.contains(loan))
             .collect::<BTreeSet<_>>();
         (output, retained)
     }).filter(|(_, loans)| !loans.is_empty()).collect();

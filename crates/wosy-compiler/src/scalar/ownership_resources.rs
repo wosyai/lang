@@ -879,7 +879,7 @@ pub(super) struct LocalRegionRoute {
 // Known grants keep the whole region's backing alive. A child with
 // several possible parents is a potential dependency of every parent;
 // the anchored use/release check still tests flow reachability.
-fn region_loan_family(
+pub(super) fn region_loan_family(
     issued: impl IntoIterator<Item = super::ownership_origins::Loan>,
     parents: &BTreeMap<super::ownership_origins::Loan, Vec<super::ownership_origins::Loan>>,
 ) -> BTreeSet<super::ownership_origins::Loan> {
