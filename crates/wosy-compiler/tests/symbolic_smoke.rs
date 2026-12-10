@@ -3761,8 +3761,13 @@ fn an_ordinary_foreign_boundary_does_not_treat_opaque_raw_inputs_as_null() {
             assert!(run.returns.iter().any(|row| matches!(&row.outputs[..], [Value::Integer(value)]
                 if row.path.integers().bounds(value).high == Some(255.into()))));
         } else {
-            assert!(completion.return_rows.is_empty());
-            assert_eq!(completion.terminating, 0, "unclassified is not a non-return proof");
+            let [argument] = &examination.activation.arguments[..] else { panic!("one real argument"); };
+            let [result] = completion.return_rows.as_slice() else { panic!("the exact null slice still returns"); };
+            assert!(run.call_returns[*result].path.same_observed_value(argument, &Value::Null));
+            let [unresolved] = run.pending.as_slice() else { panic!("the remaining non-null effects are open"); };
+            let is_null = unresolved.path.observed_equality_condition(argument, &Value::Null).unwrap();
+            assert_eq!(unresolved.path.fact(&is_null), ConditionFact::AlwaysFalse);
+            assert_eq!(completion.terminating, 1, "the non-null slice is not called non-returning");
         }
     }
 }

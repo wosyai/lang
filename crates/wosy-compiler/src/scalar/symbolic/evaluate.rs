@@ -3564,23 +3564,25 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                     break 'step;
                                 }
-                                // A scalar or a proved-null raw operand does not
-                                // give this boundary access to a Wosy place. Do
-                                // not use ABI type or opaque pointer origin as
-                                // evidence that a nonnull address is isolated.
-                                let scalar = |ty: &SemanticType| matches!(ty, SemanticType::Primitive(p)
-                                    if !matches!(p, SemanticPrimitive::ArtifactId | SemanticPrimitive::StorageRegion));
-                                let no_address = |ty: &SemanticType, value: &Value| scalar(ty)
-                                    || matches!(ty, SemanticType::RawPointer(_))
-                                        && state.path.same_observed_value(value, &Value::Null);
                                 if inputs.len() != args.len() {
                                     result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                     break 'step;
                                 }
-                                let scalar_boundary = !link.requires_unsafe
-                                    && inputs.iter().zip(&args).all(|(ty, value)| no_address(ty, value))
-                                    && outputs.iter().all(|ty| scalar(ty) || matches!(ty, SemanticType::RawPointer(_)));
-                                let domains = scalar_boundary.then(|| self.complete_inputs(&outputs, state.path.clone(), ids)).flatten();
+                                let (admitted, mut open_rows) = if link.requires_unsafe {
+                                    (Vec::new(), vec![state.path.clone()])
+                                } else {
+                                    partition_scalar_boundary(&state.path, &inputs, &args, &outputs)
+                                };
+                                let mut domains = Vec::new();
+                                let mut classified = Vec::new();
+                                for path in admitted {
+                                    if let Some(rows) = self.complete_inputs(&outputs, path.clone(), ids) {
+                                        domains.extend(rows);
+                                        classified.push(path);
+                                    } else {
+                                        open_rows.push(path);
+                                    }
+                                }
                                 state.trace.push(TraceStep::External { caller: root.clone(), occurrence: ordinal,
                                     target: symbol.clone() });
                                 let selector = SemanticInvocationTarget::External { symbol: symbol.clone(), link: link.clone() };
@@ -3594,17 +3596,14 @@ impl PreparedExecution<'_> {
                                         result.root_call.as_ref().map(|row| row.activation.id().clone())),
                                     observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
                                 });
-                                let Some(domains) = domains else {
-                                    // The checked invocation and live operands
-                                    // exist even when its foreign effects are
-                                    // not classified. Do not publish a return,
-                                    // a termination claim, or unchanged memory.
+                                // The typed invocation is one activation on
+                                // these original arguments. Unclassified rows
+                                // have no fabricated return or memory snapshot.
+                                let open = !open_rows.is_empty() || in_analysis_argument && !classified.is_empty();
+                                for path in open_rows {
                                     result.pending.push(PendingExecution { root: root.clone(), point,
-                                        path: state.path, trace: state.trace });
-                                    immediate = Some(work.classified_boundary(id, current_activation.as_ref(), observation,
-                                        Vec::new(), 0, true));
-                                    break 'step;
-                                };
+                                        path, trace: state.trace.clone() });
+                                }
                                 let mut parked = Vec::new();
                                 let node = Node::Expression(ordinal);
                                 for (path, values) in domains {
@@ -3620,15 +3619,19 @@ impl PreparedExecution<'_> {
                                     parked.push((row, (Point::Leave(node), next)));
                                 }
                                 // An ABI declaration does not promise that
-                                // its implementation returns.
-                                if in_analysis_argument {
-                                    result.pending.push(PendingExecution { root: root.clone(), point,
-                                        path: state.path, trace: state.trace });
-                                } else {
-                                    result.terminal_paths.push((state.path, state.trace));
+                                // its implementation returns. Keep this
+                                // possibility only on the classified rows.
+                                let terminating = if in_analysis_argument { 0 } else { classified.len() };
+                                for path in classified {
+                                    if in_analysis_argument {
+                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                            path, trace: state.trace.clone() });
+                                    } else {
+                                        result.terminal_paths.push((path, state.trace.clone()));
+                                    }
                                 }
                                 immediate = Some(work.classified_boundary(id, current_activation.as_ref(), observation,
-                                    parked, usize::from(!in_analysis_argument), in_analysis_argument));
+                                    parked, terminating, open));
                                 break 'step;
                             }
                             Selected::Core { operation: CoreOperationId::Free, .. }
@@ -6370,6 +6373,37 @@ fn rebound_raw_address(place: &SymbolicPlace, memory: &Memory<Value>, path: &Pat
         array.address.index(path, &index.value(), array.layout.size)?
     } else { array.address.clone() };
     Some(SymbolicPlace::Raw { allocation: array.allocation.clone(), offset })
+}
+
+/// Apply the existing ordinary scalar boundary only where every raw argument
+/// is proved null. Non-null pointers remain an effects question. Each row is
+/// removed once, at its first unclassified operand, without enumerating the
+/// product of pointer nullities or observing any argument a second time.
+fn partition_scalar_boundary(
+    path: &PathCondition, inputs: &[SemanticType], values: &[Value], outputs: &[SemanticType],
+) -> (Vec<PathCondition>, Vec<PathCondition>) {
+    let scalar = |ty: &SemanticType| matches!(ty, SemanticType::Primitive(p)
+        if !matches!(p, SemanticPrimitive::ArtifactId | SemanticPrimitive::StorageRegion));
+    let admitted_type = |ty: &SemanticType| scalar(ty) || matches!(ty, SemanticType::RawPointer(_));
+    if !inputs.iter().chain(outputs).all(admitted_type) {
+        return (Vec::new(), vec![path.clone()]);
+    }
+    let mut active = vec![path.clone()];
+    let mut open = Vec::new();
+    for (ty, value) in inputs.iter().zip(values) {
+        if scalar(ty) { continue; }
+        active = active.into_iter().flat_map(|row| {
+            if let Some(is_null) = row.observed_equality_condition(value, &Value::Null) {
+                open.extend(row.refine(&is_null, false));
+                row.refine(&is_null, true)
+            } else {
+                open.push(row);
+                Vec::new()
+            }
+        }).collect();
+        if active.is_empty() { break; }
+    }
+    (active, open)
 }
 
 fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
