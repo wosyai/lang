@@ -663,6 +663,29 @@ pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildVali
     build_layout_result(prepared, results, BuildLayoutAuthority::Ordinary)
 }
 
+/// Failures from the candidate Build are intentionally not interchangeable.
+#[derive(Debug)]
+pub(crate) enum PreparedOwnerBuildFailure {
+    /// Real ownership policy diagnostics in the accepted Prepare snapshot.
+    OwnershipDiagnostics(Vec<Diagnostic>),
+    /// Layout bridge limitations/diagnostics are not a new language verdict.
+    LayoutDiagnostics(Vec<Diagnostic>),
+    /// Analysis/receipts were incomplete or did not belong to this snapshot.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for PreparedOwnerBuildFailure {
+    fn fmt(&self, stream: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnershipDiagnostics(diagnostics) =>
+                write!(stream, "prepared Ownership rejected this project: {diagnostics:?}"),
+            Self::LayoutDiagnostics(diagnostics) =>
+                write!(stream, "cannot emit LLVM for an invalid prepared project: {diagnostics:?}"),
+            Self::Unavailable(message) => stream.write_str(message),
+        }
+    }
+}
+
 /// One admitted ownership Build. The detached caller can own the plan
 /// returned by analysis instead of keeping a separate transport borrow.
 /// Rows borrow that immutable plan when the emitter reads them; neither
@@ -690,40 +713,43 @@ impl<'p, 't> PreparedOwnerBuild<'p, 't> {
     /// Derive once from the exact prepared source and retain the admitted
     /// product. Export and command hosts can carry this result, not a
     /// second invocation of the ownership solver after validation.
-    pub(crate) fn derive(prepared: &'p PreparedScalarProject) -> Result<Self, String> {
-        let transport = super::ownership_emission::PreparedProjectedTransport::derive_for_validation(prepared)?;
+    pub(crate) fn derive(prepared: &'p PreparedScalarProject) -> Result<Self, PreparedOwnerBuildFailure> {
+        let transport = super::ownership_emission::PreparedProjectedTransport::derive_for_validation(prepared)
+            .map_err(PreparedOwnerBuildFailure::Unavailable)?;
         Self::admit_owned(prepared, transport)
     }
 
     pub(crate) fn admit(
         prepared: &'p PreparedScalarProject,
         transport: &'t super::ownership_emission::PreparedProjectedTransport<'p>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PreparedOwnerBuildFailure> {
         Self::admit_transport(prepared, OwnerTransportInput::Borrowed(transport))
     }
 
     pub(crate) fn admit_owned(
         prepared: &'p PreparedScalarProject,
         transport: super::ownership_emission::PreparedProjectedTransport<'p>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PreparedOwnerBuildFailure> {
         Self::admit_transport(prepared, OwnerTransportInput::Owned(transport))
     }
 
     fn admit_transport(
         prepared: &'p PreparedScalarProject,
         transport: OwnerTransportInput<'p, 't>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PreparedOwnerBuildFailure> {
         let plan = transport.plan();
         if !std::ptr::eq(prepared, plan.prepared()) {
-            return Err("owner result transport belongs to another Prepare snapshot".into());
+            return Err(PreparedOwnerBuildFailure::Unavailable(
+                "owner result transport belongs to another Prepare snapshot".into()));
         }
-        let (_, origins) = plan.artifact_rows()?;
-        let layout = analyze_scalar_build_for_owner_transport(prepared, &origins)?;
+        if !plan.structural_diagnostics().is_empty() {
+            return Err(PreparedOwnerBuildFailure::OwnershipDiagnostics(plan.structural_diagnostics().to_vec()));
+        }
+        let (_, origins) = plan.artifact_rows().map_err(PreparedOwnerBuildFailure::Unavailable)?;
+        let layout = analyze_scalar_build_for_owner_transport(prepared, &origins)
+            .map_err(PreparedOwnerBuildFailure::Unavailable)?;
         if !layout.diagnostics().is_empty() {
-            return Err(format!(
-                "cannot emit LLVM for an invalid prepared project: {:?}",
-                layout.diagnostics()
-            ));
+            return Err(PreparedOwnerBuildFailure::LayoutDiagnostics(layout.diagnostics().to_vec()));
         }
         Ok(Self { layout, transport })
     }

@@ -124,8 +124,9 @@ if (inspect() != 7) { core.system_panic(); };
         let policies = super::test_stdlib_policies();
         let policies = super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) };
         let other = prepare_initializer_test(source, target);
-        assert!(crate::scalar::PreparedOwnerBuild::admit(&other, &transport).is_err(),
-            "even equal text does not authorize a receipt from another live snapshot");
+        assert!(matches!(crate::scalar::PreparedOwnerBuild::admit(&other, &transport),
+            Err(crate::scalar::PreparedOwnerBuildFailure::Unavailable(_))),
+            "even equal text does not authorize a receipt or produce a source diagnostic in another live snapshot");
         let admitted = crate::scalar::PreparedOwnerBuild::admit(&prepared, &transport)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         let ir = super::emit_admitted_owner_build(admitted, policies, None)

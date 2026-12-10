@@ -1425,7 +1425,8 @@ pub(crate) fn emit_prepared_owner_transport(
     stdlib: ResolvedStdlibPolicies<'_>,
     root_exports: Option<(&wosy_syntax::SourceIdentity, &BTreeMap<String, String>)>,
 ) -> Result<LlvmPartition, String> {
-    let admitted = crate::scalar::PreparedOwnerBuild::admit(prepared, transport)?;
+    let admitted = crate::scalar::PreparedOwnerBuild::admit(prepared, transport)
+        .map_err(|failure| failure.to_string())?;
     emit_admitted_owner_build(admitted, stdlib, root_exports)
 }
 
