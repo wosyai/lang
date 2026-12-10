@@ -526,6 +526,51 @@ fn fixed_authored_index_routes_do_not_bypass_the_real_policy_for_an_in_range_ind
 }
 
 #[test]
+fn a_qualified_generator_observes_replaced_owned_allocator_callbacks_after_count() {
+    use wosy_compiler::symbolic::ObservedCallSite;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-slot-after-count.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        struct Packet { u64[] body; }
+        bool() probe = fn {
+            u8 selected = 0;
+            *?u8(u64, u64) updated = fn(size, alignment) {
+                selected = 19;
+                unsafe { core.alloc(size, alignment, core.global_region()) }
+            };
+            Allocator heap = {
+                .alloc = fn(size, alignment) { size; alignment; selected = 7; null };
+                .free_all = fn {};
+            };
+            u64() count = fn { heap.alloc = updated; 3 };
+            u64(u64) factory = fn(index) { index };
+            Packet packet = {$heap .body = [factory; count()];};
+            packet.body[2] == 2 && selected == 19
+        };
+        probe();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
+        run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [callback] = run.calls.iter().filter(|call| matches!(call.site, ObservedCallSite::FieldAllocation { .. }))
+        .collect::<Vec<_>>()[..] else { panic!("actual one field callback"); };
+    assert!(run.call_returns.iter().any(|row| &row.activation == callback.activation.id()
+        && matches!(&row.outputs[..], [Value::Place(_)])));
+    let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+        target.template.function.name == "probe")).expect("actual call");
+    assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+        && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn qualified_literal_fields_evaluate_elements_only_after_actual_backing_acquisition() {
     use wosy_compiler::symbolic::ObservedCallSite;
     for always_null in [false, true] {
