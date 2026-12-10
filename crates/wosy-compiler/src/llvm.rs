@@ -2010,7 +2010,12 @@ fn emit_project_llvm_inner<'a>(
         for (ordinal, &position) in ordered_positions.iter().enumerate() {
             let source_module = modules[position];
             let nodes = &initializers[position];
-            if nodes.lexical_constructions().is_empty() { continue; }
+            if nodes.lexical_constructions().is_empty() {
+                if projected.requires_startup_lexical(Some(ordinal)) {
+                    return Err("projected startup lexical caller has no authored construction".into());
+                }
+                continue;
+            }
             let prepared = closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
@@ -2022,6 +2027,8 @@ fn emit_project_llvm_inner<'a>(
             startup_child_cases[position] = projected.startup_lexical_caller_bodies(ordinal, nodes, &prepared)?;
             startup[position] = Some(prepared);
         }
+    } else if projected.requires_startup_lexical(None) {
+        return Err("projected startup lexical caller has no prepared module".into());
     }
     for (position, entry) in startup.iter().enumerate() {
         let Some(prepared) = entry else { continue; };
@@ -2040,6 +2047,9 @@ fn emit_project_llvm_inner<'a>(
                 &names.scopes[position], name, &module, &all_structs, &layouts, target_layout,
             )?;
         }
+    }
+    if startup_child_cases.iter().any(|cases| !cases.is_empty()) {
+        return Err("projected startup lexical caller has no emitted body".into());
     }
     let startup_entries = startup.iter().map(|entry| entry.as_ref().map(|prepared| &prepared.entries)).collect::<Vec<_>>();
     emit_project_main(

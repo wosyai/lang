@@ -1330,6 +1330,10 @@ impl<'p> ProjectedPartition<'p> {
             lexical.ok_or("prepared lexical caller has no reserved entry")?, cases)
     }
 
+    pub(super) fn requires_startup_lexical(&self, module: Option<usize>) -> bool {
+        module.map_or(!self.startup_lexical.is_empty(), |module| self.startup_lexical.contains_key(&module))
+    }
+
     pub(super) fn startup_lexical_caller_bodies(
         &self, module: usize, nodes: &InitializerCallNodes<'_>,
         lexical: &super::closure_cells::PreparedLexicalEmission<'_, '_>,
