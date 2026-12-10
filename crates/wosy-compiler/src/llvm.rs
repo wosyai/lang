@@ -2473,6 +2473,18 @@ fn authored_function_type<'ctx>(
     inline_result: Option<BasicTypeEnum<'ctx>>,
     owner_outputs: usize,
 ) -> Result<FunctionType<'ctx>, String> {
+    authored_function_type_with_owner_slots(context, signature, target_layout, layouts, inline_result,
+        std::iter::repeat_n(crate::scalar::OwnerResultSlot::Whole, owner_outputs))
+}
+
+fn authored_function_type_with_owner_slots<'ctx>(
+    context: &'ctx Context,
+    signature: &ScalarType,
+    target_layout: ScalarTargetLayout,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
+    inline_result: Option<BasicTypeEnum<'ctx>>,
+    owner_outputs: impl IntoIterator<Item = crate::scalar::OwnerResultSlot>,
+) -> Result<FunctionType<'ctx>, String> {
     let ScalarType::Callable {
         outputs,
         parameters,
@@ -2484,10 +2496,8 @@ fn authored_function_type<'ctx>(
         .iter()
         .map(|ty| authored_parameter_type(context, ty, target_layout, layouts).map(Into::into))
         .collect::<Result<Vec<BasicMetadataTypeEnum>, _>>()?;
-    for _ in 0..owner_outputs {
-        owner_receipt::BoundOwnerResultSlot::append_parameter_types(
-            context, crate::scalar::OwnerResultSlot::Whole, &mut arguments,
-        );
+    for shape in owner_outputs {
+        owner_receipt::BoundOwnerResultSlot::append_parameter_types(context, shape, &mut arguments);
     }
     if let Some(result) = inline_result {
         return Ok(result.fn_type(&arguments, false));
