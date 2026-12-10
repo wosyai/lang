@@ -39,3 +39,6 @@ pub mod witness;
 
 #[cfg(feature = "compiler-kernel")]
 pub mod canonical_check;
+
+#[cfg(all(unix, feature = "compiler-kernel"))]
+pub mod unix_host;
