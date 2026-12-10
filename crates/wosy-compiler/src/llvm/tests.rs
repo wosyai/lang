@@ -660,7 +660,13 @@ u8() inspect = fn {
     *writer = 10;
     cells[0] + cells[1] + cells[2]
 };
-if (inspect() != 24) { core.system_panic(); };
+u8() through_grant = fn {
+    u8[2] cells = [1, 2];
+    *!u8 writer = &!cells[1];
+    cells[0], *writer = 8, 10;
+    cells[0] + cells[1]
+};
+if (inspect() != 24 || through_grant() != 18) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
