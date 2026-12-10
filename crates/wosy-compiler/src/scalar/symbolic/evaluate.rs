@@ -2861,6 +2861,15 @@ impl PreparedExecution<'_> {
                     } else if selected_access {
                         let type_arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         match self.checked_access_site(root, occurrence, type_arguments) {
+                            SemanticLookup::Found(super::super::SemanticCheckedAccessSite::MatchNonNull { .. })
+                                if frame.match_views.contains_key(&occurrence) =>
+                            {
+                                // The same Leave point is scheduled once
+                                // more after partitioning the discriminant.
+                                // Its view is created after the actual guard,
+                                // and is erased by the next Execute of the
+                                // scrutinee (including in a later iteration).
+                            }
                             SemanticLookup::Found(site) if site.continuation(occurrence) == point => {
                                 let ready = self.prepare_checked_access_call(site, occurrence, point, &state);
                                 if let Some(call) = ready {
