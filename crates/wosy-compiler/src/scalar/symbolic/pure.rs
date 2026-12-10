@@ -57,13 +57,13 @@ impl PureOp {
             },
             (Bitwise(operator, ty), [left, right]) => {
                 use BinaryOperator::{BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight};
+                if matches!(operator, ShiftLeft | ShiftRight) {
+                    return shifts(path, *operator, ty, left, right);
+                }
                 let zero = BigInt::ZERO;
                 let all = ty.high() + ty.low();
                 let a = exact_integer_value(path, left);
                 let b = exact_integer_value(path, right);
-                if matches!(operator, ShiftLeft | ShiftRight) {
-                    return shifts(path, *operator, ty, left, right);
-                }
                 let same = || difference(path, left, right).is_some_and(|difference|
                     path.fact(&Condition::Compare(difference, Relation::Eq)) == super::ConditionFact::AlwaysTrue);
                 if matches!(operator, BitAnd | BitOr | BitXor) {
@@ -102,7 +102,7 @@ impl PureOp {
             (Or, [Value::Bool(left), Value::Bool(right)]) =>
                 one(Value::Bool(Condition::Or(Box::new(left.clone()), Box::new(right.clone())))),
             (CompareIntegers(op), [left, right]) =>
-                one(Value::Bool(Condition::Compare(difference(path, left, right)?, *op))),
+                one(Value::Bool(integer_comparison(path, left, right, *op)?)),
             (CompareScalars(rel), [left, right]) =>
                 one(Value::Bool(super::FiniteOrder::compare(left, right, *rel)?)),
             (CompareBooleans(op @ (Relation::Eq | Relation::Ne)), [Value::Bool(left), Value::Bool(right)]) => {
@@ -179,7 +179,7 @@ impl PureOp {
             (DivTrunc(ty) | Remainder(ty), [left, right]) => {
                 let remainder = matches!(self, Remainder(_));
                 let compare = |left: &Value, right: &Value, relation| {
-                    Some(path.fact(&Condition::Compare(difference(path, left, right)?, relation)))
+                    Some(path.fact(&integer_comparison(path, left, right, relation)?))
                 };
                 let zero = Value::Integer(Term::constant(0));
                 let right_fixed = exact_integer_value(path, right);
@@ -199,11 +199,7 @@ impl PureOp {
                 // Compare correlated magnitudes first, then use separated
                 // interval bounds if the forms do not fit a difference.
                 if let (Some(lhs), Some(rhs)) = (known_magnitude(path, left), known_magnitude(path, right)) {
-                    if compare(&lhs, &rhs, Relation::Lt) == Some(super::ConditionFact::AlwaysTrue)
-                        || integer_bounds(path, &lhs).and_then(|a| a.high)
-                            .zip(integer_bounds(path, &rhs).and_then(|b| b.low))
-                            .is_some_and(|(max, min)| max < min)
-                    {
+                    if compare(&lhs, &rhs, Relation::Lt) == Some(super::ConditionFact::AlwaysTrue) {
                         return one(if remainder { left.clone() } else { zero.clone() });
                     }
                     if ty.low() < &BigInt::ZERO && compare(&lhs, &rhs, Relation::Eq) == Some(super::ConditionFact::AlwaysTrue)
@@ -302,6 +298,30 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
         Value::IntegerDifference(term) => Some(term.clone()),
         _ => None,
     }
+}
+
+fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
+    -> Option<Condition>
+{
+    if let Some(exact) = difference(path, left, right) {
+        return Some(Condition::Compare(exact, relation));
+    }
+    let left = as_difference(left)?;
+    let right = as_difference(right)?;
+    // (a-b) - (c-d) can be bounded either directly or as
+    // (a-c) + (d-b). Use both facts from the same arrival, and decide
+    // only when a bound is sufficient. Nothing is added to the DBM.
+    let enclosure = |p: Difference, q: Difference| {
+        let p = path.integers().difference_bounds(&p);
+        let q = path.integers().difference_bounds(&q);
+        (p.low.zip(q.low).map(|(a, b)| a + b), p.high.zip(q.high).map(|(a, b)| a + b))
+    };
+    let (direct_low, direct_high) = enclosure(left.clone(), right.negate());
+    let (cross_low, cross_high) = enclosure(Difference::new(left.left, right.left),
+        Difference::new(right.right, left.right));
+    let low = direct_low.into_iter().chain(cross_low).max();
+    let high = direct_high.into_iter().chain(cross_high).min();
+    super::IntegerBounds { low, high }.decide_zero(relation).map(Condition::Constant)
 }
 
 fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {

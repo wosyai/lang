@@ -1580,14 +1580,14 @@ fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payl
     }
     let source = SourceIdentity::new("project".into(), "fixture".into(), "repeat.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
-        u8(u64, u8) keep = fn(remaining, payload) {
+        u8(u64, u8, bool) keep = fn(remaining, payload, toggles) {
             if (remaining == 0) { payload } else {
-                keep(core.sub_wrapping<u64>(remaining, 1), payload)
+                keep(core.sub_wrapping<u64>(remaining, 1), payload, !toggles)
             }
         };
-        unit(u64, u8) report = fn(rank, payload) {
+        unit(u64, u8, bool) report = fn(rank, payload, toggles) {
             if (rank >= 1000000000000000) {
-                u8 result = keep(rank, payload);
+                u8 result = keep(rank, payload, toggles);
                 core.require(result != payload, {.stdout = ""; .stderr = "kept payload"; .code = 1;
                     .files = [{.path = "recursive.json"; .state = {.rank = rank; .payload = payload;};}];});
             } else {};
@@ -1648,6 +1648,31 @@ fn equal_symbolic_indices_select_the_same_checked_address() {
             u8[2] entries = [11, 13];
             if (i < 2 && i == j) {
                 &entries[i] == &entries[j]
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn cross_bounds_decide_comparison_between_two_unconcretized_differences() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "relations.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u16, u16, u16, u16) observed = fn(a,b,c,d) {
+            if (a > c && c >= d && d >= b) {
+                core.sub_wrapping<u16>(a,b) > core.sub_wrapping<u16>(c,d)
             } else { true }
         };
     %%end"#.into(), &[]);

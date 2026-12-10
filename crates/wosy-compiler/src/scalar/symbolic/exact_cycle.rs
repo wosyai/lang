@@ -160,7 +160,7 @@ pub(super) fn prove_exact_cycle(
                 && child.activation.arguments.get(slot).zip(parent.arguments.get(slot))
                     .is_some_and(|(after, before)| child.activation.entry_path.same_observed_value(before, after)))
     }).collect();
-    let repeated_corridor_rank = repeated_corridor_rank(&base, &induction, parameters, &invariant_arguments);
+    let repeated_corridor_rank = repeated_corridor_rank(&base, &induction, parameters);
     Some(ExactCycleCertificate { outputs: formulas, parameter_count: parameters.len(),
         invariant_arguments, repeated_corridor_rank, templates: templates.into_iter().collect() })
 }
@@ -169,7 +169,7 @@ pub(super) fn prove_exact_cycle(
 /// rank zero follows one base corridor; every positive rank follows one
 /// recursive corridor, subtracts one, and follows one exit corridor.
 fn repeated_corridor_rank(base: &ExecutionPartition, induction: &ExecutionPartition,
-    parameters: &[SemanticType], invariant_arguments: &[usize],
+    parameters: &[SemanticType],
 ) -> Option<usize> {
     use super::TraceStep;
     let [base_return] = base.returns.as_slice() else { return None; };
@@ -185,11 +185,8 @@ fn repeated_corridor_rank(base: &ExecutionPartition, induction: &ExecutionPartit
         || conditional.child != *step_call.activation.id()
     { return None; }
 
-    let [slot]: [usize; 1] = (0..parameters.len()).filter(|slot| !invariant_arguments.contains(slot))
-        .collect::<Vec<_>>().try_into().ok()?;
-    let SemanticType::Primitive(ty) = parameters.get(slot)? else { return None; };
-    if IntegerType::from_primitive(*ty)?.low() != &num_bigint::BigInt::ZERO { return None; }
-    let prove_rows = |execution: &ExecutionPartition, zero_row: &super::ClosedReturn, child: &DeferredCycle| {
+    let prove_rows = |slot: usize, execution: &ExecutionPartition,
+        zero_row: &super::ClosedReturn, child: &DeferredCycle| {
         let parent = &execution.root_call.as_ref()?.activation;
         let (Value::Integer(rank), Value::Integer(next)) = (parent.arguments.get(slot)?,
             child.activation.arguments.get(slot)?) else { return None; };
@@ -202,9 +199,15 @@ fn repeated_corridor_rank(base: &ExecutionPartition, induction: &ExecutionPartit
             && positive.covers(entry) && entry.covers(&positive)
             && entry.fact(&one_less) == ConditionFact::AlwaysTrue).then_some(())
     };
-    prove_rows(base, base_return, probe_call)?;
-    prove_rows(induction, zero_row, step_call)?;
-    Some(slot)
+    // Other arguments may change, provided the unique corridors above
+    // were proved over *all* their typed arrivals on each side of zero.
+    parameters.iter().enumerate().find_map(|(slot, ty)| {
+        let SemanticType::Primitive(ty) = ty else { return None; };
+        if IntegerType::from_primitive(*ty)?.low() != &num_bigint::BigInt::ZERO { return None; }
+        prove_rows(slot, base, base_return, probe_call)?;
+        prove_rows(slot, induction, zero_row, step_call)?;
+        Some(slot)
+    })
 }
 
 struct Step<'a> {

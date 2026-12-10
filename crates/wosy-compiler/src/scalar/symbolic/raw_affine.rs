@@ -180,24 +180,7 @@ impl RawByteAddress {
     pub(super) fn compare(&self, other: &Self, path: &PathCondition, relation: Relation) -> Option<Condition> {
         let (term, step, bias) = match self.difference_or_bounds(other, path) {
             Ok(exact) => exact,
-            Err(limits) => {
-                let (least, greatest) = (limits.low?, limits.high?);
-                let zero = BigInt::ZERO;
-                let truth = match relation {
-                    Relation::Eq if least > zero || greatest < zero => false,
-                    Relation::Ne if least > zero || greatest < zero => true,
-                    Relation::Lt if greatest < zero => true,
-                    Relation::Lt if least >= zero => false,
-                    Relation::Le if greatest <= zero => true,
-                    Relation::Le if least > zero => false,
-                    Relation::Ge if least >= zero => true,
-                    Relation::Ge if greatest < zero => false,
-                    Relation::Gt if least > zero => true,
-                    Relation::Gt if greatest <= zero => false,
-                    _ => return None,
-                };
-                return Some(Condition::Constant(truth));
-            }
+            Err(limits) => return limits.decide_zero(relation).map(Condition::Constant),
         };
         let (term, step) = if step < BigInt::ZERO { (term.negate(), -step) } else { (term, step) };
         let ceiling = -bias;

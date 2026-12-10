@@ -101,6 +101,34 @@ pub struct IntegerBounds {
     pub high: Option<BigInt>,
 }
 
+impl IntegerBounds {
+    /// Decide a comparison to zero only when every value in the
+    /// enclosure agrees. This also works for one-sided and outer bounds.
+    pub(super) fn decide_zero(&self, relation: Relation) -> Option<bool> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let floor = self.low.as_ref().map(|value| value.cmp(&BigInt::ZERO));
+        let ceiling = self.high.as_ref().map(|value| value.cmp(&BigInt::ZERO));
+        let equal = floor == Some(Equal) && ceiling == Some(Equal);
+        let negative = ceiling == Some(Less);
+        let positive = floor == Some(Greater);
+        let nonnegative = matches!(floor, Some(Equal | Greater));
+        let nonpositive = matches!(ceiling, Some(Equal | Less));
+        let (yes, no) = match relation {
+            Relation::Eq => (equal, positive || negative),
+            Relation::Ne => (positive || negative, equal),
+            Relation::Lt => (negative, nonnegative),
+            Relation::Le => (nonpositive, positive),
+            Relation::Gt => (positive, nonpositive),
+            Relation::Ge => (nonnegative, negative),
+        };
+        match (yes, no) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
 type ConstraintEdge = (Option<Symbol>, Option<Symbol>, BigInt);
 
 /// Persistent edge ancestry makes a split or recorded snapshot share all
