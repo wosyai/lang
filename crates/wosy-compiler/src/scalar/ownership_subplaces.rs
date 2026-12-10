@@ -240,6 +240,154 @@ pub(super) fn collect_value_joins(
     Ok(result)
 }
 
+fn literal_member_segment(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    transport: &TransferUse,
+    occurrence: usize,
+    member: SemanticOperandRole,
+) -> Result<Option<Segment>, LoweringError> {
+    Ok(match member {
+        SemanticOperandRole::AggregateField(_) => {
+            match session.read(SemanticQuery::LiteralField { root: root.clone(), ordinal: transport.producer }) {
+                SemanticLookup::Found(SemanticFact::Projection(field)) => segment(&field),
+                _ => None,
+            }
+        }
+        SemanticOperandRole::AggregateElement(index) => {
+            let (tag, _, _) = ownership_prepare::operation(session, root, occurrence)?;
+            (tag == SemanticOperation::ConstructArray).then(|| Segment::Index(BigInt::from(index)))
+        }
+        _ => None,
+    })
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct FieldValue {
+    pub(super) occurrence: usize,
+    pub(super) output: usize,
+    pub(super) suffix: Vec<Segment>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum FieldDestination {
+    Installed(Path),
+    Returned(usize),
+    Argument { selected: Point, position: usize },
+    Discarded,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QualifiedFieldTransfer {
+    pub(super) input: FieldValue,
+    pub(super) commit: Point,
+    pub(super) destination: FieldDestination,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QualifiedFieldLink {
+    pub(super) input: FieldValue,
+    pub(super) output: FieldValue,
+    /// A branch join lives on its actual incoming edge.
+    pub(super) edge: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QualifiedFieldRoute {
+    pub(super) qualification: usize,
+    pub(super) links: Vec<QualifiedFieldLink>,
+    pub(super) destinations: Vec<QualifiedFieldTransfer>,
+    pub(super) open: bool,
+}
+
+/// Follow only authored qualifiers. These are candidate destinations of
+/// a value, not claims that all transports move a physical allocation.
+pub(super) fn route_qualified_fields(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    accesses: &PreparedAccesses,
+    transports: &[TransferUse],
+    joins: &[ValueJoin],
+    points: &[SemanticFlowPoint],
+    completion: Point,
+) -> Result<Vec<QualifiedFieldRoute>, LoweringError> {
+    use ownership_prepare::QualifiedReceiver;
+    let fields = accesses.qualifiers.iter().filter_map(|qualifier| match &qualifier.receiver {
+        QualifiedReceiver::Field { construction, field } => Some((*construction, segment(field))),
+        _ => None,
+    }).collect::<Vec<_>>();
+    if fields.is_empty() { return Ok(Vec::new()); }
+    let mut consumers = HashMap::<_, Vec<_>>::new();
+    for transport in transports {
+        consumers.entry((transport.producer, transport.projection)).or_default().push(transport);
+    }
+    let mut join_links = HashMap::<_, Vec<_>>::new();
+    for join in joins {
+        let from = accesses.flow.edges.get(join.edge).ok_or(LoweringError::InvalidPoint)?.from;
+        join_links.entry((join.producer, join.projection)).or_default().push((join, from));
+    }
+    let mut result = Vec::with_capacity(fields.len());
+    for (qualification, (construction, field)) in fields.into_iter().enumerate() {
+        let mut route = QualifiedFieldRoute { qualification, links: Vec::new(), destinations: Vec::new(), open: false };
+        let (SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)), Some(field)) = (construction, field) else {
+            route.open = true;
+            result.push(route);
+            continue;
+        };
+        let mut pending = VecDeque::from([FieldValue { occurrence, output: 0, suffix: vec![field] }]);
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(value) = pending.pop_front() {
+            if !seen.insert(value.clone()) { continue; }
+            let key = (value.occurrence, value.output);
+            let linked = join_links.get(&key).map(Vec::as_slice).unwrap_or_default();
+            for &(join, _) in linked {
+                let next = FieldValue { occurrence: join.occurrence, output: join.output, suffix: value.suffix.clone() };
+                route.links.push(QualifiedFieldLink { input: value.clone(), output: next.clone(), edge: Some(join.edge) });
+                pending.push_back(next);
+            }
+            let mut handled = !linked.is_empty();
+            for transport in consumers.get(&key).into_iter().flatten() {
+                handled = true;
+                let destination = match &transport.target {
+                    TransferTarget::Binding(storage) => {
+                        let mut path = Path::stored(storage);
+                        path.segments.extend_from_slice(&value.suffix);
+                        FieldDestination::Installed(path)
+                    }
+                    TransferTarget::Assignment { destination, .. } => {
+                        let Some(mut path) = place_path(destination) else { route.open = true; continue; };
+                        path.segments.extend_from_slice(&value.suffix);
+                        FieldDestination::Installed(path)
+                    }
+                    TransferTarget::Aggregate { occurrence, member } => {
+                        let Some(prefix) = literal_member_segment(session, root, transport, *occurrence, *member)?
+                            else { route.open = true; continue; };
+                        let suffix = std::iter::once(prefix).chain(value.suffix.iter().cloned()).collect();
+                        let next = FieldValue { occurrence: *occurrence, output: 0, suffix };
+                        route.links.push(QualifiedFieldLink { input: value.clone(), output: next.clone(), edge: None });
+                        pending.push_back(next);
+                        continue;
+                    }
+                    TransferTarget::Published { output, .. } if transport.commit == completion =>
+                        FieldDestination::Returned(*output),
+                    TransferTarget::Published { .. } => {
+                        let point = points.get(transport.commit.0).ok_or(LoweringError::InvalidPoint)?;
+                        if !linked.iter().any(|(_, from)| from == point) { route.open = true; }
+                        continue;
+                    }
+                    TransferTarget::Argument { selection, position } =>
+                        FieldDestination::Argument { selected: *selection, position: *position },
+                    TransferTarget::DiscardedOutput { .. } => FieldDestination::Discarded,
+                };
+                route.destinations.push(QualifiedFieldTransfer { input: value.clone(), commit: transport.commit, destination });
+            }
+            if !handled { route.open = true; }
+        }
+        result.push(route);
+    }
+    Ok(result)
+}
+
 pub(super) fn plan(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
@@ -327,19 +475,7 @@ pub(super) fn plan(
             TransferTarget::Assignment { destination, .. } => place_path(destination),
             TransferTarget::Aggregate { occurrence, member } => {
                 let mut target = Path::value(*occurrence, 0);
-                let selected = match member {
-                    SemanticOperandRole::AggregateField(_) => {
-                        match session.read(SemanticQuery::LiteralField { root: root.clone(), ordinal: transport.producer }) {
-                            SemanticLookup::Found(SemanticFact::Projection(field)) => segment(&field),
-                            _ => None,
-                        }
-                    }
-                    SemanticOperandRole::AggregateElement(index) => {
-                        let (tag, _, _) = ownership_prepare::operation(session, root, *occurrence)?;
-                        (tag == SemanticOperation::ConstructArray).then(|| Segment::Index(BigInt::from(*index)))
-                    }
-                    _ => None,
-                };
+                let selected = literal_member_segment(session, root, transport, *occurrence, *member)?;
                 selected.map(|selected| { target.segments.push(selected); target })
             }
             _ => None,

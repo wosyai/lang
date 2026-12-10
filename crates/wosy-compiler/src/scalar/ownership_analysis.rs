@@ -308,6 +308,57 @@ fn ownership_transfers(
     result
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum AnchoredFieldDestination {
+    Storage(super::ownership_subplaces::Path),
+    Return(usize),
+    Argument { selected: SemanticFlowPoint, executed: SemanticFlowPoint,
+        target: SemanticInvocationTarget, position: usize },
+    Discarded,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredQualifiedField {
+    pub(super) field: ResourcePort,
+    pub(super) incoming_edges: Vec<SemanticFlowEdge>,
+    pub(super) destinations: Vec<(SemanticFlowPoint, Vec<super::ownership_subplaces::Segment>, AnchoredFieldDestination)>,
+    pub(super) unresolved_transport: bool,
+}
+
+pub(super) fn qualified_field_boundaries(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+) -> Result<Vec<AnchoredQualifiedField>, OpenReleaseSchedule> {
+    use super::ownership_subplaces::FieldDestination;
+    let fields = local.resource_ports().fields;
+    let calls = local.calls.iter().map(|row| (&row.invocation.selection, row))
+        .collect::<HashMap<_, _>>();
+    local.qualified_field_routes.iter().filter(|row|
+        observed.reachable_qualified_fields.contains(&row.qualification)).map(|row| {
+        let field = fields.get(row.qualification).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+        let incoming_edges = row.links.iter().filter_map(|link| link.edge)
+            .filter(|edge| !local.graph.impossible.contains(edge)).collect::<BTreeSet<_>>();
+        let incoming_edges = incoming_edges.into_iter().map(|edge| edge_anchor(local, edge))
+            .collect::<Result<Vec<_>, _>>()?;
+        let destinations = row.destinations.iter().map(|transfer| {
+            let commit = local.point_anchors[transfer.commit.0];
+            let destination = match &transfer.destination {
+                FieldDestination::Installed(path) => AnchoredFieldDestination::Storage(path.clone()),
+                FieldDestination::Returned(position) => AnchoredFieldDestination::Return(*position),
+                FieldDestination::Discarded => AnchoredFieldDestination::Discarded,
+                FieldDestination::Argument { selected, position } => {
+                    let selected = local.point_anchors[selected.0];
+                    let call = calls.get(&selected).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+                    AnchoredFieldDestination::Argument { selected, executed: call.invocation.execution,
+                        target: call.invocation.call.target.clone(), position: *position }
+                }
+            };
+            Ok((commit, transfer.input.suffix.clone(), destination))
+        }).collect::<Result<Vec<_>, OpenReleaseSchedule>>()?;
+        Ok(AnchoredQualifiedField { field, incoming_edges, destinations, unresolved_transport: row.open })
+    }).collect()
+}
+
 /// An actual, reached invocation boundary as represented by Prepare.
 /// A grant designates the reference value that traveled to the selected
 /// callable; it does not itself clear interference or prove validity of

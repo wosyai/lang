@@ -835,8 +835,9 @@ pub(super) fn local_region_lifetime(
         // lane, only already matched operations can justify discharge.
         match inventory.by_discharge.get(&index) {
             Some(owner) if *owner == instance => {}
-            Some(_) => continue,
-            None => return Err(PendingRoute::UnresolvedRelease),
+            // Different lexical slots alone do not establish different
+            // allocator instances. Call or copy identity needs evidence.
+            Some(_) | None => return Err(PendingRoute::UnresolvedRelease),
         }
         let mut traversed = false;
         for row in observed.resource_continuations.iter().filter(|row| row.operation == index) {

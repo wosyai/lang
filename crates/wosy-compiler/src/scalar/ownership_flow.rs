@@ -92,6 +92,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) terminal: Option<Point>,
     pub(super) bindings: Vec<BindingSite>,
     pub(super) qualified_fields: Vec<QualifiedFieldSite>,
+    pub(super) qualified_field_routes: Vec<super::ownership_subplaces::QualifiedFieldRoute>,
     pub(super) value_sources: Vec<ValueTransport>,
     pub(super) value_joins: Vec<super::ownership_subplaces::ValueJoin>,
     pub(super) dynamic_references: Vec<super::ownership_subplaces::DynamicDemand>,
@@ -674,6 +675,8 @@ pub(super) fn lower_origins_with_demand(
     }).collect::<Result<Vec<_>, LoweringError>>()?;
     let bindings = lower_binding_sites(&access, &points)?;
     let completion = points.get(&access.flow.completion).copied().ok_or(LoweringError::InvalidPoint)?;
+    let qualified_field_routes = super::ownership_subplaces::route_qualified_fields(
+        session, root, &access, &transports, &value_joins, &ordered_points, completion)?;
     let region_selectors = access.region_releases.iter().enumerate()
         .map(|(index, (point, _))| (*point, index)).collect::<HashMap<_, _>>();
     let resource_observations = access.resource_intents.into_iter().map(|(point, intent)| {
@@ -759,7 +762,7 @@ pub(super) fn lower_origins_with_demand(
         root: root.clone(), context, graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, closures,
     })
 }
 
@@ -1180,6 +1183,7 @@ pub(super) struct BodyObservations {
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
     pub(super) resource_continuations: Vec<ResourceContinuation>,
     pub(super) reachable_calls: BTreeSet<usize>,
+    pub(super) reachable_qualified_fields: BTreeSet<usize>,
     pub(super) referent_uses: Vec<ReferentUse>,
     pub(super) reborrow_grants: BTreeMap<Loan, Vec<Loan>>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
@@ -1233,6 +1237,8 @@ pub(super) fn observe_body_anchored(
         }));
     }
     let returns = returned_loan_candidates(facts, &mut solver);
+    let reachable_qualified_fields = facts.qualified_fields.iter().enumerate().filter_map(|(index, row)|
+        solver.is_reachable(row.at).then_some(index)).collect();
     let reachable_calls = facts.calls.iter().enumerate().filter_map(|(index, row)|
         solver.is_reachable(row.point).then_some(index)).collect();
     let referent_uses = referent_uses(facts, &mut solver);
@@ -1258,7 +1264,7 @@ pub(super) fn observe_body_anchored(
         .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, environment_cells, resource_continuations, reachable_calls, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
+        captured_call_values, captured_publications, environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]
