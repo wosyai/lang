@@ -862,9 +862,16 @@ pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
         }
     }
     for (name, (pointer, ty)) in state.storage.introduced_in(scope) {
+        // Returning the data of a separately backed field does not
+        // publish its descriptor holder. Only the exact proven holder
+        // can override the legacy lexical name escape heuristic.
+        #[cfg(test)]
+        let field_detached = state.projected_producer.as_mut().is_some_and(|producer| producer.take_detached_container(pointer));
+        #[cfg(not(test))]
+        let field_detached = false;
         let owned_by_capture_cell = state.capture_lifetimes.as_ref()
             .is_some_and(|lifetime| lifetime.names_managed_slot(pointer));
-        if memory::uses_address_value(&ty, state.layouts) && !escaped.contains(&name)
+        if memory::uses_address_value(&ty, state.layouts) && (field_detached || !escaped.contains(&name))
             && !owned_by_capture_cell && !state.storage.named_object_owners.contains_key(&pointer) {
             runtime_array::drop_inline_owners(context, state, pointer, &ty)?;
         }

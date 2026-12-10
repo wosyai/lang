@@ -668,6 +668,7 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
 /// or an address reconstructed from the returned element.
 #[cfg(test)]
 pub(super) struct InstalledFieldElement<'ctx, 'p> {
+    container: PointerValue<'ctx>,
     descriptor: PointerValue<'ctx>,
     element: ScalarType,
     authorization: crate::scalar::ProjectedFieldElementSite<'p>,
@@ -700,7 +701,7 @@ impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
         let ScalarType::RuntimeArray { element, .. } = &selected.ty
             else { return Err("selected field has no runtime-array descriptor".into()); };
         let descriptor = memory::resolved_field_pointer(context, state, container, &selected.id)?;
-        Ok(Self { descriptor, element: (**element).clone(), authorization })
+        Ok(Self { container, descriptor, element: (**element).clone(), authorization })
     }
 
     pub(super) fn take_on(
@@ -1499,6 +1500,7 @@ pub(super) struct ProjectedProducer<'ctx, 'module> {
     installed: BTreeMap<usize, BoundProjectedMaterialization<'ctx>>,
     field_sites: HashMap<crate::SemanticFlowPoint, (usize, crate::scalar::ProjectedFieldElementSite<'module>)>,
     installed_fields: BTreeMap<usize, InstalledFieldElement<'ctx, 'module>>,
+    detached_field_containers: HashSet<PointerValue<'ctx>>,
 }
 
 #[cfg(test)]
@@ -1527,7 +1529,11 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
             }
         }
         Ok(Self { prepared, scope, instance, sites, selected, field_sites,
-            installed: BTreeMap::new(), installed_fields: BTreeMap::new() })
+            installed: BTreeMap::new(), installed_fields: BTreeMap::new(), detached_field_containers: HashSet::new() })
+    }
+
+    pub(super) fn take_detached_container(&mut self, container: PointerValue<'ctx>) -> bool {
+        self.detached_field_containers.remove(&container)
     }
 
     fn field_install(
@@ -1603,7 +1609,10 @@ pub(super) fn publish_installed_field_at_exit<'ctx, 'module>(
     let Some((producer, nodes)) = state.projected_producer.as_mut().zip(state.body_call_nodes) else { return Ok(()); };
     let Some(exit) = nodes.semantic_scope_exit(block) else { return Ok(()); };
     let Some((output, edge, installed)) = producer.take_field_at_exit(exit)? else { return Ok(()); };
+    let container = installed.container;
     publish_projected_field_array(context, state, installed, edge, output)?;
+    state.projected_producer.as_mut().ok_or("missing published field producer")?
+        .detached_field_containers.insert(container);
     state.fresh_return_outputs.remove(&output);
     Ok(())
 }
