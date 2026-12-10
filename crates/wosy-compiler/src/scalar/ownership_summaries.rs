@@ -106,6 +106,39 @@ impl SummaryWorklist {
     }
 }
 
+/// Context comes from the selected typed call or from the selected
+/// lexical descriptor, not from matching names or function shapes.
+pub(super) fn invocation_targets(
+    facts: &LocalOriginFacts,
+    body: &Context,
+    invocation: usize,
+    descriptor: Option<&super::ownership_closures::DescriptorObservation>,
+) -> (Vec<Context>, bool) {
+    let mut unresolved = false;
+    let targets = match &facts.calls[invocation].invocation.call.target {
+        SemanticInvocationTarget::Instance(instance) => {
+            let target = SemanticExecutionAddress::Callable(instance.template.clone());
+            Context::validated(&target, (instance.template.generic_arity != 0).then_some(instance))
+                .into_iter().collect::<Vec<_>>()
+        }
+        _ => match descriptor {
+            Some(descriptor) => {
+                unresolved = descriptor.includes_unresolved;
+                descriptor.constructions.iter().filter_map(|&id| {
+                    let scope = &facts.closures[id].construction.invocation_root;
+                    match Context::validated(scope, body.instance.as_ref()) {
+                        Ok(selected) => Some(selected),
+                        Err(_) => { unresolved = true; None }
+                    }
+                }).collect()
+            }
+            None => Vec::new(),
+        },
+    };
+    unresolved |= targets.is_empty();
+    (targets, unresolved)
+}
+
 /// Build a monotone summary fixed point using just the observed local origin
 /// graph and actual direct or lexically resolved targets. Every unknown target
 /// or nonlocal caller context is explicit. An empty may-source result is
@@ -156,35 +189,14 @@ pub(super) fn summarize_calls(
             _ => None,
         }).collect::<BTreeMap<_, _>>();
         for loan in &facts.call_loans {
-            let call = &facts.calls[loan.invocation];
             let destination = start + loan.loan.0;
             if loan.projection.is_some() {
                 // A scalar result summary cannot justify a selected field.
                 state.add(destination, SummarySource::PendingInvocation(loan.loan));
                 continue;
             }
-            let mut unresolved = false;
-            let targets = match &call.invocation.call.target {
-                SemanticInvocationTarget::Instance(instance) => {
-                    let target = SemanticExecutionAddress::Callable(instance.template.clone());
-                    Context::validated(&target, (instance.template.generic_arity != 0).then_some(instance))
-                        .into_iter().collect::<Vec<_>>()
-                }
-                _ => match descriptors.get(&loan.invocation) {
-                    Some(descriptor) => {
-                        unresolved = descriptor.includes_unresolved;
-                        descriptor.constructions.iter().filter_map(|&id| {
-                            let scope = &facts.closures[id].construction.invocation_root;
-                            match Context::validated(scope, body.instance.as_ref()) {
-                                Ok(selected) => Some(selected),
-                                Err(_) => { unresolved = true; None }
-                            }
-                        }).collect()
-                    }
-                    None => Vec::new(),
-                },
-            };
-            unresolved |= targets.is_empty();
+            let (targets, mut unresolved) =
+                invocation_targets(facts, body, loan.invocation, descriptors.get(&loan.invocation).copied());
             for target in targets {
                 let Some(root) = outputs.get(&(target.clone(), loan.output)) else {
                     unresolved = true;

@@ -2,7 +2,8 @@
 //! canonical values actually read even when a selected body is incomplete.
 //! This artifact is intentionally not a Build acceptance certificate.
 
-use super::ownership_flow::{self, BodyObservations, LocalOriginFacts, LoweringError};
+use super::ownership_closures::{observe_descriptors, DescriptorDemand};
+use super::ownership_flow::{self, BodyObservations, LocalOriginFacts, LoweringError, ProjectedReturnDemand};
 use super::ownership_prepare::IndexRelation;
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
@@ -35,13 +36,37 @@ pub(super) fn derive(
     mut compare_indexes: impl FnMut(&Context, SemanticFlowPoint, SemanticNode, SemanticNode) -> IndexRelation,
 ) -> OwnershipDerivation {
     let selected = selected.into_iter().collect::<BTreeSet<_>>();
-    let mut bodies = BTreeMap::new();
-    for context in selected {
+    let mut pending = selected.clone();
+    let mut projected = BTreeMap::<Context, Vec<ProjectedReturnDemand>>::new();
+    let mut lowered = BTreeMap::new();
+    while let Some(context) = pending.pop_first() {
         let mut session = prepared.semantic_queries();
-        let local = ownership_flow::lower_origins_in_context(
+        let local = ownership_flow::lower_origins_with_demand(
             &mut session, &context.scope, context.instance.as_ref(),
+            projected.get(&context).map(Vec::as_slice).unwrap_or_default(),
         );
-        let reads = session.finish();
+        if let Ok(local) = &local {
+            let descriptors = observe_descriptors(local);
+            for port in &local.projected_call_outputs {
+                let descriptor = descriptors.iter().find(|row| matches!(row.demand,
+                    DescriptorDemand::Invocation { index } if index == port.invocation));
+                let (targets, _) = ownership_summaries::invocation_targets(
+                    local, &context, port.invocation, descriptor,
+                );
+                for target in targets.into_iter().filter(|target| selected.contains(target)) {
+                    let demand = ProjectedReturnDemand { output: port.output, suffix: port.suffix.clone() };
+                    let needed = projected.entry(target.clone()).or_default();
+                    if !needed.contains(&demand) {
+                        needed.push(demand);
+                        pending.insert(target);
+                    }
+                }
+            }
+        }
+        lowered.insert(context, (session.finish(), local));
+    }
+    let mut bodies = BTreeMap::new();
+    for (context, (reads, local)) in lowered {
         let result = match local {
             Ok(local) => {
                 let points = local.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<_, _>>();
