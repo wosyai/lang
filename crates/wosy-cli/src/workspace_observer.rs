@@ -2,7 +2,7 @@
 //! inputs. The resolver supplies source bytes and immutable configuration;
 //! the daemon is never asked to read these paths or reinterpret parser state.
 use crate::{cst_store::CstStore, incremental_session::RequestedRevision, source_plan::SourcePlan};
-use std::{fmt, io};
+use std::{collections::BTreeMap, fmt, io};
 use wosy_project::incremental_state::{ClientState, SourceRoots};
 use wosy_protocol::{GitSource, Identity, Projection, WorkspaceRevision};
 use wosy_syntax::{SourceIdentity, SyntaxError};
@@ -70,6 +70,8 @@ pub fn observe_base_sources(
 ) -> Result<Observation, ObservationError> {
     let base = state.current(worktree)?.and_then(|revision| revision.delta_base);
     let catalog = if let Some(root) = base { state.accepted_files(worktree, root)? } else { Vec::new() };
+    let pending: BTreeMap<_, _> = state.observed_files(worktree)?.into_iter().map(|file|
+        ((Identity(file.package), file.path.clone()), file)).collect();
     let limit = if projection == Projection::Parse { i64::MAX } else { inputs.statement_limit };
     let mut source = SourcePlan::new(base.map(Identity), catalog, limit)?;
     let mut parsed = 0;
@@ -81,6 +83,14 @@ pub fn observe_base_sources(
         if source.accept_if_unchanged(file.package, &file.path, raw, context)? {
             reused += 1;
             continue;
+        }
+        if let Some(saved) = pending.get(&(file.package, file.path.clone())).filter(|saved|
+            saved.raw_content == raw.0 && saved.syntax_context == context.0)
+        {
+            if source.use_staged_file(cst_store, saved)? {
+                reused += 1;
+                continue;
+            }
         }
         let provenance = SourceIdentity::new(
             file.project_name, file.package_name, file.path, digest.to_hex().to_string(),
@@ -95,6 +105,9 @@ pub fn observe_base_sources(
     let source = source.complete();
     let observed = workspace_roots(&inputs, &source)?;
     let local = state.observe(worktree, observed)?;
+    if !state.stage_observed_files(worktree, &local, source.selected_files())? {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "a newer revision replaced this observation").into());
+    }
     if local.delta_base != base {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "a newer acknowledgement changed the observed CST base").into());
     }

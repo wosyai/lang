@@ -43,22 +43,57 @@ impl SourcePlan {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "statement count exceeds range"))?;
         self.check_limit(&path, statements)?;
         let current = FileStructure::from_lowered(&cst.snapshot().root)?;
-        let previous = self.table.remove(&(package, path.clone()));
         let file = FileRoots {
             package: package.0, path: path.clone(), executable: current.executable.0,
             annotations: current.annotations.0, statements, raw_content: raw.0, syntax_context: syntax.0,
         };
-        let same_structure = previous.as_ref().is_some_and(|old|
+        self.install_structure(store, file, current)
+    }
+
+    pub fn use_staged_file(&mut self, store: &CstStore, file: &FileRoots) -> io::Result<bool> {
+        self.check_limit(&file.path, file.statements)?;
+        let structure = match FileStructure::from_cached_roots(
+            Identity(file.executable), Identity(file.annotations), |id| store.get(id),
+        ) {
+            Ok(structure) => structure,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        self.install_structure(store, file.clone(), structure)?;
+        Ok(true)
+    }
+
+    fn install_structure(&mut self, store: &CstStore, file: FileRoots, current: FileStructure) -> io::Result<()> {
+        let package = Identity(file.package);
+        let path = file.path.clone();
+        let address = (package, path.clone());
+        if self.selected.contains_key(&address) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "file observed twice in one revision"));
+        }
+        let previous = self.table.get(&address);
+        let same_structure = previous.is_some_and(|old|
             old.executable == file.executable && old.annotations == file.annotations);
         if !same_structure {
-            let previous = previous.as_ref().map(|file| FileStructure::from_cached_roots(
-                Identity(file.executable), Identity(file.annotations), |id| store.get(id))).transpose()?;
-            let delta = current.delta(package, path.clone(), previous.as_ref())?;
+            let previous_structure = previous.map(|old| FileStructure::from_cached_roots(
+                Identity(old.executable), Identity(old.annotations), |id| store.get(id))).transpose();
+            let delta = match previous_structure {
+                Ok(prior) => current.delta(package, path.clone(), prior.as_ref())?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // The old file's exact acknowledged identity is known,
+                    // even though one local CST node disappeared. Resend this
+                    // file's structure without invalidating unrelated files.
+                    let mut replacement = current.delta(package, path.clone(), None)?;
+                    replacement.previous_file = previous.map(|old| Identity(old.executable));
+                    replacement
+                }
+                Err(error) => return Err(error),
+            };
             store.remember_delta(&delta)?;
             self.deltas.push(delta);
         }
-        if previous.as_ref() != Some(&file) { self.edited_files.push(file.clone()); }
-        self.selected.insert((package, path), file);
+        if previous != Some(&file) { self.edited_files.push(file.clone()); }
+        self.table.remove(&address);
+        self.selected.insert(address, file);
         Ok(())
     }
 

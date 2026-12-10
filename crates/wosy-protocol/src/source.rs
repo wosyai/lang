@@ -42,7 +42,7 @@ impl FileStructure {
         let mut pending = vec![executable, annotations];
         while let Some(id) = pending.pop() {
             if elements.contains_key(&id) { continue; }
-            let node = get(id)?.ok_or_else(|| invalid("local CST base element unavailable"))?;
+            let node = get(id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "local CST base element unavailable"))?;
             if identity(&node).map_err(io::Error::other)? != id {
                 return Err(invalid("local CST base element hash mismatch"));
             }
