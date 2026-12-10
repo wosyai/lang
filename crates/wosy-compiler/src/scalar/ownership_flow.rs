@@ -1419,6 +1419,27 @@ mod tests {
     }
 
     #[test]
+    fn confined_scalar_address_uses_frame_backing_without_a_heap_receipt() {
+        use super::super::ownership_analysis::{derive, BodyDerivation};
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, NamedDisposition};
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8 value = 5;
+    *u8 local = &value;
+    *local
+};
+"#);
+        let context = Context::validated(&root, None).expect("prepared root");
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, .. } = &analysis.bodies[&context] else { panic!("typed body"); };
+        let receiver = &local.resource_ports().bindings[0];
+        let plan = analysis.local_emission_plan(&context, &[LocalStoragePlan {
+            receiver: receiver.clone(), placement: LocalPlacement::FrameSlot,
+        }]).expect("address is confined to this activation");
+        assert_eq!(plan.bind(&prepared, &context).unwrap().named_retirement(receiver), Ok(NamedDisposition::FrameSlot));
+    }
+
+    #[test]
     fn caller_selected_lanes_and_excess_results_have_separate_prepared_roles() {
         let (prepared, root) = prepare(r#"
 (u8, u8)() pair = fn { 3, 4 };

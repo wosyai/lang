@@ -3,6 +3,7 @@
 //! and release are actions on that identity, not descriptions in backend IR.
 
 pub(super) mod previous;
+pub(super) mod frame;
 
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, OriginKey, TransferTarget};
 use super::ownership_origins::{Graph, Loan, Origins, Point};

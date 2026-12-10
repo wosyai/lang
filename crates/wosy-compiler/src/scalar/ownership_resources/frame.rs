@@ -1,0 +1,59 @@
+//! Fixed lexical backing allowed to have an address inside this activation,
+//! without acquiring an allocator-owned resource or inventing a release.
+use super::*;
+
+pub(in crate::scalar) struct FrameStorageInputs<'a> {
+    facts: &'a LocalOriginFacts,
+    reborrows: ReborrowIndex,
+    observable_loans: BTreeSet<Loan>,
+    issued: HashMap<&'a SemanticStorageFact, Vec<Loan>>,
+    captured: std::collections::HashSet<&'a SemanticStorageFact>,
+    opaque_storage_effect: bool,
+}
+
+impl<'a> FrameStorageInputs<'a> {
+    pub(in crate::scalar) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
+        let observable_loans = observed.returns.values().flatten()
+            .chain(observed.call_ports.projected_outputs.iter().flat_map(|(_, loans)| loans))
+            .chain(observed.call_ports.arguments.iter().flat_map(|positions| positions.values().flatten()))
+            .chain(observed.call_ports.projected_arguments.iter().flat_map(|(_, loans)| loans))
+            .chain(observed.captured_call_values.iter().flat_map(|row| &row.possible_loans))
+            .chain(observed.escaping_captures().flat_map(|row| &row.possible_loans))
+            .copied().collect();
+        let mut issued = HashMap::<_, Vec<_>>::new();
+        for site in &facts.sites {
+            if let PlaceRoot::Storage(storage) = &site.place.root {
+                issued.entry(storage).or_default().push(site.loan);
+            }
+        }
+        let topology = facts.topology();
+        let reachable = topology.reachable_points();
+        let captured = facts.closures.iter().filter(|row| reachable[row.at.0])
+            .flat_map(|row| &row.construction.cells).filter(|cell| cell.owner == facts.root)
+            .map(|cell| &cell.storage).collect();
+        let opaque_storage_effect = observed.resources.iter().any(|(operation, _)|
+            reachable[operation.point.0] && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. }))
+            || facts.places.iter().any(|row| reachable[facts.points[&row.point].0]
+                && (row.intent == AccessIntent::ExposeRawAddress
+                    || row.intent == AccessIntent::Write
+                        && !matches!(row.place.root, PlaceRoot::Storage(SemanticStorageFact::Local(_)))))
+            || !observed.unresolved_transfers.is_empty()
+            || facts.transfers.iter().any(|row| reachable[row.commit.0] && matches!(&row.target,
+                TransferTarget::Binding(storage) if !matches!(storage, SemanticStorageFact::Local(_))));
+        Self { facts, reborrows: ReborrowIndex::new(&observed.reborrow_grants),
+            observable_loans, issued, captured, opaque_storage_effect }
+    }
+
+    pub(in crate::scalar) fn permits(&self, index: usize) -> bool {
+        let Some(site) = self.facts.bindings.get(index) else { return false; };
+        if self.opaque_storage_effect || self.captured.contains(&site.storage)
+            || site.allocator.is_some() || site.success_edge.is_some() || site.lexical_exit.is_none()
+            || !site.initializes_value || !matches!(site.storage, SemanticStorageFact::Local(_))
+            || !matches!(site.ty, SemanticType::Primitive(_))
+        {
+            return false;
+        }
+        let family = self.reborrows.family(self.issued.get(&site.storage).into_iter().flatten().copied());
+        family.is_disjoint(&self.observable_loans)
+    }
+}

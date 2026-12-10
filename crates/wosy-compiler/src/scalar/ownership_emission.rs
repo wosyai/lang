@@ -47,6 +47,7 @@ impl LocalOriginFacts {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LocalPlacement {
     Value,
+    FrameSlot,
     Owned(SemanticFlowEdge),
 }
 
@@ -262,6 +263,7 @@ pub(super) enum NamedRetirementGuard {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NamedDisposition {
     ValueOnly,
+    FrameSlot,
     NoImplicitRetirement,
     Retire(NamedRetirement),
 }
@@ -526,6 +528,7 @@ impl<'p> OwnershipDerivation<'p> {
             && local.topology().reachable_points()[operation.point.0]);
         let mut receipt_guarded = BTreeSet::new();
         let mut selected_named = HashMap::with_capacity(input.len());
+        let mut frame = None;
         let moved = observed.moved_storage.iter().filter_map(|movement| match &movement.place.root {
             PlaceRoot::Storage(root) => Some(root),
             _ => None,
@@ -540,6 +543,11 @@ impl<'p> OwnershipDerivation<'p> {
             match request.placement {
                 LocalPlacement::Value if observed.scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},
                 LocalPlacement::Value => return Err(open()),
+                LocalPlacement::FrameSlot => {
+                    let facts = frame.get_or_insert_with(||
+                        super::ownership_resources::frame::FrameStorageInputs::new(local, observed));
+                    if !facts.permits(receiver) { return Err(open()); }
+                }
                 LocalPlacement::Owned(edge) => {
                     let materialization = local.find_emission_edge(edge)?;
                     if let Some(allocator) = &site.allocator {
@@ -553,7 +561,11 @@ impl<'p> OwnershipDerivation<'p> {
                     selected.insert(Placement { receiver, materialization });
                 }
             }
-            let disposition = (request.placement == LocalPlacement::Value).then_some(NamedDisposition::ValueOnly);
+            let disposition = match request.placement {
+                LocalPlacement::Value => Some(NamedDisposition::ValueOnly),
+                LocalPlacement::FrameSlot => Some(NamedDisposition::FrameSlot),
+                LocalPlacement::Owned(_) => None,
+            };
             selected_named.insert(key, NamedSlot { index: storage.len(), disposition });
             storage.push(request.clone());
         }
