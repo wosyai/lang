@@ -67,6 +67,23 @@ pub(super) enum OriginVerdict {
 pub(super) struct PrecisionStats {
     pub(super) candidates_refined: usize,
     pub(super) point_origins_examined: usize,
+    pub(super) joint_point_origins_examined: usize,
+}
+
+fn predecessor_origins(
+    edge: &Edge,
+    goal: Option<Origin>,
+    loan: Loan,
+) -> impl Iterator<Item = Option<Origin>> + '_ {
+    let discharged = goal.is_none() || edge.issues.iter().any(|issue|
+        issue.loan == loan && Some(issue.origin) == goal);
+    let assignment = goal.and_then(|origin|
+        edge.assignments.iter().find(|row| row.destination == origin));
+    let inherited = if !discharged && assignment.is_none() { goal } else { None };
+    let sources = assignment.filter(|_| !discharged).into_iter().flat_map(|row| &row.sources);
+    discharged.then_some(None).into_iter()
+        .chain(inherited.map(Some))
+        .chain(sources.map(|&origin| Some(origin)))
 }
 
 pub(super) struct Origins<'a> {
@@ -213,6 +230,54 @@ impl<'a> Origins<'a> {
         OriginVerdict::NotAtPoint
     }
 
+    /// Report whether both requested loans can reach the point on the
+    /// same structural CFG path. The separate cheap candidate relation
+    /// is necessary but not sufficient at a join. This query makes no
+    /// claim about predicates, allocation state or call contracts.
+    pub(super) fn reaches_together(
+        &mut self,
+        point: Point,
+        left: (Origin, Loan),
+        right: (Origin, Loan),
+    ) -> bool {
+        if !self.reachable[point.0] {
+            return false;
+        }
+        let mut work = vec![(point, Some(left.0), Some(right.0))];
+        let mut visited = HashSet::new();
+        while let Some((point, a, b)) = work.pop() {
+            if a.is_some_and(|origin| !self.global[origin.0].contains(&left.1))
+                || b.is_some_and(|origin| !self.global[origin.0].contains(&right.1))
+                || !visited.insert((point, a, b))
+            {
+                continue;
+            }
+            self.stats.joint_point_origins_examined += 1;
+            if a.is_none() && b.is_none() {
+                return true;
+            }
+            if point == self.graph.entry {
+                let offered = |goal: Option<Origin>, loan: Loan| goal.is_none() || self.graph.incoming_loans.iter()
+                    .any(|issue| issue.loan == loan && Some(issue.origin) == goal);
+                if offered(a, left.1) && offered(b, right.1) {
+                    return true;
+                }
+            }
+            for &index in &self.incoming[point.0] {
+                let edge = &self.graph.edges[index];
+                if !self.reachable[edge.from.0] {
+                    continue;
+                }
+                for a in predecessor_origins(edge, a, left.1) {
+                    for b in predecessor_origins(edge, b, right.1) {
+                        work.push((edge.from, a, b));
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn stats(&self) -> PrecisionStats {
         self.stats
     }
@@ -228,6 +293,25 @@ mod tests {
 
     fn observe(point: usize, origin: usize, loan: usize) -> Candidate {
         Candidate { point: Point(point), origin: Origin(origin), loan: Loan(loan) }
+    }
+
+    #[test]
+    fn independent_branch_origins_do_not_appear_on_the_same_path() {
+        let graph = Graph {
+            points: 4, origins: 2, entry: Point(0), incoming_loans: vec![],
+            edges: vec![
+                edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
+                edge(0, 2, vec![], vec![Issuance { origin: Origin(1), loan: Loan(1) }]),
+                edge(1, 3, vec![], vec![]),
+                edge(2, 3, vec![], vec![]),
+            ],
+            uses: vec![(Point(3), Origin(0)), (Point(3), Origin(1))],
+        };
+        let mut analysis = Origins::new(&graph);
+        assert_eq!(analysis.resolve_live(observe(3, 0, 0)), OriginVerdict::ReachesPoint);
+        assert_eq!(analysis.resolve_live(observe(3, 1, 1)), OriginVerdict::ReachesPoint);
+        assert!(!analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(1), Loan(1))));
+        assert!(analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(0), Loan(0))));
     }
 
     #[test]
