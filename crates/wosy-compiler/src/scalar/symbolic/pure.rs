@@ -57,6 +57,8 @@ impl PureOp {
                 one(match operand {
                     Value::ScaledInteger(value) => scaled_value(path, &value.negated().translated(bias)),
                     Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated().translated(bias)),
+                    Value::MachineResidue(value) if value.same_type(ty) =>
+                        Value::MachineResidue(value.scaled(&BigInt::from(-1)).translated(bias)),
                     _ => difference_value(path, &as_difference(operand)?.negate().translate(bias)),
                 })
             },
@@ -216,6 +218,22 @@ impl PureOp {
                     }
                 }
 
+                if wraps {
+                    let modular = match (left, right) {
+                        (Value::MachineResidue(a), Value::MachineResidue(b)) if a.same_type(ty) =>
+                            a.combine(b, subtract),
+                        (Value::MachineResidue(value), other) if value.same_type(ty) =>
+                            exact_integer_value(path, other).map(|adjustment|
+                                value.translated(if subtract { -adjustment } else { adjustment })),
+                        (other, Value::MachineResidue(value)) if value.same_type(ty) =>
+                            exact_integer_value(path, other).map(|adjustment| {
+                                let value = if subtract { value.scaled(&BigInt::from(-1)) } else { value.clone() };
+                                value.translated(adjustment)
+                            }),
+                        _ => None,
+                    };
+                    if let Some(value) = modular { return one(Value::MachineResidue(value)); }
+                }
                 if let (Value::IntegerQuotient(left), Value::IntegerQuotient(right)) = (left, right) {
                     if let Some(combined) = left.combine(right, subtract) {
                         return match combined {
@@ -282,6 +300,10 @@ impl PureOp {
                 }
                 if let Value::IntegerQuotient(quotient) = other {
                     return wrap_quotient(ty, path, quotient.scaled(&factor)?);
+                }
+                if let Value::MachineResidue(value) = other {
+                    if !value.same_type(ty) { return None; }
+                    return one(Value::MachineResidue(value.scaled(&factor)));
                 }
                 if factor == BigInt::from(-1) {
                     if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }
@@ -396,6 +418,7 @@ impl PureOp {
                 match input {
                     Value::ScaledInteger(value) => wrap_scaled(ty, path, value.clone()),
                     Value::IntegerQuotient(value) => wrap_quotient(ty, path, value.clone()),
+                    Value::MachineResidue(value) => one(Value::MachineResidue(value.cast(ty)?)),
                     _ => wrap_difference(ty, path, as_difference(input)?),
                 }
             }
@@ -411,12 +434,17 @@ fn bitwise_fixed_low_lanes(
     path: &PathCondition, op: BinaryOperator, ty: &IntegerType, mask: &BigInt, source: &Value,
 ) -> Option<Value> {
     if mask < &BigInt::ZERO || mask > ty.high() { return None; }
-    let (step, bias) = match source {
+    let step;
+    let (divisor, bias) = match source {
         Value::ScaledInteger(value) => (&value.scale, &value.bias),
         Value::IntegerQuotient(value) => (value.step(), value.offset()),
+        Value::MachineResidue(value) if value.same_type(ty) => {
+            step = value.wrapping_step();
+            (&step, value.phase())
+        }
         _ => return None,
     };
-    if mask.bits() > step.magnitude().trailing_zeros()? { return None; }
+    if mask.bits() > divisor.magnitude().trailing_zeros()? { return None; }
     let selected = bias & mask;
     let shift = match op {
         BinaryOperator::BitAnd => return Some(Value::Integer(Term::constant(selected))),
@@ -427,6 +455,7 @@ fn bitwise_fixed_low_lanes(
     Some(match source {
         Value::ScaledInteger(value) => scaled_value(path, &value.translated(shift)),
         Value::IntegerQuotient(value) => Value::IntegerQuotient(value.translated(shift)),
+        Value::MachineResidue(value) => Value::MachineResidue(value.translated(shift)),
         _ => return None,
     })
 }
@@ -498,6 +527,9 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::MachineResidue(_)) || matches!(right, Value::MachineResidue(_)) {
+        return super::MachineResidue::compare(path, left, right, relation);
+    }
     if matches!(left, Value::IntegerQuotient(_)) || matches!(right, Value::IntegerQuotient(_)) {
         return super::IntegerQuotient::compare(path, left, right, relation);
     }
@@ -654,6 +686,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
         Value::Integer(term) => Some(path.integers().bounds(term)),
         Value::IntegerDifference(term) => Some(path.integers().difference_bounds(term)),
         Value::IntegerQuotient(value) => Some(value.bounds(path)),
+        Value::MachineResidue(value) => Some(value.bounds(path)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
         Value::FloatIntegerProjection(value) => value.bounds(path),
         _ => None,
@@ -836,8 +869,12 @@ fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger
     // e.g. (2^128 - 1) * x is exactly -x mod 2^128, not 2^128 bands.
     scaled.scale = centered_modulo(&scaled.scale, &cardinality);
     scaled.bias = centered_modulo(&scaled.bias, &cardinality);
-    wrap_monotone_integer(ty, path, scaled, ScaledInteger::bounds,
-        ScaledInteger::translated, ScaledInteger::compare_to, scaled_value)
+    let narrow_bands = wrap_monotone_integer(ty, path, scaled.clone(), ScaledInteger::bounds,
+        ScaledInteger::translated, ScaledInteger::compare_to, scaled_value);
+    Some(narrow_bands.unwrap_or_else(|| PurePartition {
+        values: vec![(path.clone(), Value::MachineResidue(super::MachineResidue::new(ty, scaled)))],
+        arithmetic_violation: Vec::new(),
+    }))
 }
 
 fn checked_quotient(ty: &IntegerType, path: &PathCondition, quotient: super::IntegerQuotient) -> PurePartition {

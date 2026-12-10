@@ -143,6 +143,19 @@ impl PreparedExecution<'_> {
                 let mut strides = BTreeSet::new();
                 let mut symbolic_bounds = Vec::new();
                 for (path, value) in values {
+                    if let Value::MachineResidue(value) = value {
+                        if let Some((bounds, step)) = value.complete_progression(path) {
+                            let (low, high) = (bounds.low?, bounds.high?);
+                            if low == high || step == BigInt::from(1) { intervals.push(IntegerInterval { low, high }); }
+                            else { strides.insert(IntegerProgression { low, high, step }); }
+                        } else {
+                            let bounds = value.bounds(path);
+                            let (low, high) = (bounds.low?, bounds.high?);
+                            if low == high { intervals.push(IntegerInterval { low, high }); }
+                            else { symbolic_bounds.push(IntegerInterval { low, high }); }
+                        }
+                        continue;
+                    }
                     if let Value::FloatIntegerProjection(image) = value {
                         if let Some((dense, bands)) = project_float_integer(path, image) {
                             intervals.extend(dense);

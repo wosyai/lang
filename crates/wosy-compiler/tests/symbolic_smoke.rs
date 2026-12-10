@@ -5533,3 +5533,52 @@ fn an_index_factory_with_an_authored_gate_keeps_its_real_failure() {
     assert!(!run.returns.iter().any(|row| row.trace.steps().iter()
         .any(|step| matches!(step, TraceStep::ExactGenerator { .. }))));
 }
+
+#[test]
+fn multi_band_machine_wrapping_preserves_its_phase_and_original_coordinate() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "complete-machine-period.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) even = fn(input) { core.mul_wrapping<u64>(input, 6) };
+        bool(u64) check_phase = fn(input) {
+            u64 product = core.mul_wrapping<u64>(input, 6);
+            u64 reflected = core.sub_wrapping<u64>(0, product);
+            u64 odd = core.add_wrapping<u64>(product, 1);
+            product != 1 && (product & 1) == 0 && (odd & 1) == 1
+                && core.add_wrapping<u64>(product, reflected) == 0
+        };
+        bool(u64) inverse = fn(input) {
+            if (input < 7) {
+                u64 result = core.mul_wrapping<u64>(input, 9223372036854775807);
+                u64 related = core.mul_wrapping<u64>(input, 9223372036854775805);
+                ((result == 9223372036854775805) == (input == 3)) && result != 1
+                    && ((result == related) == (input == 0))
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let template = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed machine integer {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    for name in ["check_phase", "inverse"] {
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&template(name))
+            else { panic!("prepared machine-period operation {name}"); };
+        assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&template("even"))
+        else { panic!("prepared full period observation"); };
+    let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U64), &rows).unwrap();
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::IntegerProgressions { intervals, strides }
+        if intervals.is_empty() && matches!(&strides[..], [even] if even.low == 0.into()
+            && even.high == (u64::MAX - 1).into() && even.step == 2.into())));
+}
