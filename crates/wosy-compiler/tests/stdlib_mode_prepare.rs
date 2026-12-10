@@ -350,7 +350,19 @@ fn regular_shifts_use_the_effective_authored_contract_and_emit_only_machine_shif
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             let ir = emit_scalar_build_cli_artifact_llvm(&build, false, None, ResolvedStdlibPolicies::default())
                 .expect("ordinary Build still independent").to_text();
-            assert!(ir.contains(" ashr i8") && ir.contains(" shl i8"), "{ir}");
+            for (helper, instruction) in [
+                ("__wosy_std_integer_mode_checked_shr_i8_policy", " ashr i8"),
+                ("__wosy_std_integer_mode_checked_shl_u8_policy", " shl i8"),
+            ] {
+                let encoded: String = helper.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+                let suffix = format!("__{encoded}(");
+                let header = ir.lines().find(|line| line.starts_with("define") && line.contains(&suffix))
+                    .unwrap_or_else(|| panic!("no selected shift definition {helper} in {ir}"));
+                let body = ir.split_once(header).and_then(|(_, body)| body.split_once('}'))
+                    .expect("selected helper body").0;
+                assert!(body.contains(instruction), "{body}");
+                assert!(!body.contains("icmp ") && !body.contains("br i1"), "{body}");
+            }
             assert!(!ir.contains(note) && !ir.contains("wrong shift result"));
         }
     }
