@@ -360,6 +360,35 @@ if (inspect() != 1) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_nested_inline_field_keeps_only_its_original_backing() {
+    let text = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Inner { u8[] bytes; u8[] sibling; }
+struct Packet { Inner inner; u8[] other; }
+*u8() make = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    Packet packet = { .inner = { $heap .bytes = [7, 9]; .sibling = [1, 2]; }; .other = [3, 4]; };
+    &packet.inner.bytes[1]
+};
+u8() inspect = fn {
+    *u8 value = make();
+    if (value != null && *value == 9) { 1 } else { 0 }
+};
+if (inspect() != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let (ir, _) = render_prepared_qualified_element_case(text, target, crate::scalar::OwnerResultSlot::Projected);
+        assert!(ir.contains("exported_field_descriptor"), "{target:?}: {ir}");
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("nested-qualified-field-element", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_sibling_fields_can_publish_distinct_receipts_on_one_edge() {
     let text = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }

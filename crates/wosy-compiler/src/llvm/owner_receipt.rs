@@ -680,24 +680,26 @@ impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
         instance: Option<&crate::SemanticInstanceId>, authorization: crate::scalar::ProjectedFieldElementSite<'p>,
     ) -> Result<Self, String> {
         let installation = nodes.semantic_binding_install(binding).ok_or("field owner has no prepared installation")?;
-        let projection = authorization.installed_projection(prepared, scope, instance, installation, receiver)
+        let fields = authorization.installed_fields(prepared, scope, instance, installation, receiver)
             .ok_or("field descriptor does not belong to this prepared receiver")?;
-        let crate::SemanticProjection::Field { owner, name, bits: None, raw_receiver: false } = projection
-            else { return Err("field receipt must name an ordinary inline descriptor".into()); };
-        let Some(ScalarType::Struct(id)) = binding.receivers.get(receiver).map(|row| &row.ty)
-            else { return Err("field receipt requires a genuinely installed nominal receiver".into()); };
-        let record = memory::structure(state.structs, id.clone())?;
-        if record.name != owner.name || crate::SemanticModuleId::from(&id.source) != owner.module {
-            return Err("field receipt selected a different nominal owner".into());
+        let mut current = &binding.receivers.get(receiver).ok_or("missing genuine installed receiver")?.ty;
+        let mut descriptor = container;
+        for (owner, name) in fields {
+            let ScalarType::Struct(id) = current else { return Err("descriptor path is not an ordinary inline field".into()); };
+            let record = memory::structure(state.structs, id.clone())?;
+            if record.name != owner.name || crate::SemanticModuleId::from(&id.source) != owner.module {
+                return Err("field receipt selected a different nominal owner".into());
+            }
+            let mut matching = record.fields.iter().filter(|field| field.name == name);
+            let selected = matching.next().ok_or("missing exact field descriptor")?;
+            if matching.next().is_some() || selected.packed_bits.is_some() {
+                return Err("field descriptor must be an exact independent slot".into());
+            }
+            descriptor = memory::resolved_field_pointer(context, state, descriptor, &selected.id)?;
+            current = &selected.ty;
         }
-        let mut matching = record.fields.iter().filter(|field| field.name == *name);
-        let selected = matching.next().ok_or("missing exact field descriptor")?;
-        if matching.next().is_some() || selected.packed_bits.is_some() {
-            return Err("field descriptor must be an exact independent slot".into());
-        }
-        let ScalarType::RuntimeArray { element, .. } = &selected.ty
+        let ScalarType::RuntimeArray { element, .. } = current
             else { return Err("selected field has no runtime-array descriptor".into()); };
-        let descriptor = memory::resolved_field_pointer(context, state, container, &selected.id)?;
         Ok(Self { container, descriptor, element: (**element).clone(), authorization })
     }
 
@@ -1697,12 +1699,8 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
         for field in requested_fields {
             let (install, position) = field.installation(prepared, scope, instance)
                 .ok_or("projected field does not belong to this exact prepared body")?;
-            let projection = field.installed_projection(prepared, scope, instance, install, position)
-                .ok_or("projected field has no exact installed descriptor")?;
             let fields = field_sites.entry(install).or_default();
-            if !selected.insert(field.output()) || fields.iter().any(|(prior_position, prior)|
-                *prior_position == position &&
-                    prior.installed_projection(prepared, scope, instance, install, position) == Some(projection))
+            if !selected.insert(field.output()) || fields.iter().any(|(_, prior)| field.same_installed_descriptor(prior))
             {
                 return Err("one installed field descriptor may publish only one independent receipt".into());
             }

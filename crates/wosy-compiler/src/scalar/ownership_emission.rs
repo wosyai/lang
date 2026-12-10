@@ -1115,9 +1115,8 @@ pub(super) struct QualifiedElementEmissionPlan<'p> {
     pub(super) reads: super::SemanticReads,
 }
 
-/// Narrow backend binding for a descriptor installed directly in a
-/// prepared local. A grouped/nested descriptor requires its own
-/// field-path binding rather than a guessed field offset.
+/// Exact backend binding for a descriptor installed under a prepared
+/// local, with each ordinary inline field identified nominally.
 #[derive(Clone, Copy)]
 pub(crate) struct ProjectedFieldElementSite<'p> {
     prepared: &'p PreparedScalarProject,
@@ -1126,7 +1125,7 @@ pub(crate) struct ProjectedFieldElementSite<'p> {
     installation: SemanticFlowPoint,
     receiver: usize,
     output: usize,
-    projection: &'p SemanticProjection,
+    field_path: &'p [super::ownership_subplaces::Segment],
     publications: &'p [ownership_analysis::AnchoredHandoff],
 }
 
@@ -1139,12 +1138,24 @@ impl ProjectedFieldElementSite<'_> {
             .then_some((self.installation, self.receiver))
     }
 
-    pub(crate) fn installed_projection(
+    pub(crate) fn installed_fields(
         &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
         instance: Option<&super::SemanticInstanceId>, installation: SemanticFlowPoint, receiver: usize,
-    ) -> Option<&SemanticProjection> {
-        (std::ptr::eq(self.prepared, prepared) && self.scope == scope && self.instance == instance
-            && self.installation == installation && self.receiver == receiver).then_some(self.projection)
+    ) -> Option<impl Iterator<Item = (&super::SemanticNominalId, &str)> + '_> {
+        use super::ownership_subplaces::Segment;
+        if self.installation(prepared, scope, instance) != Some((installation, receiver)) {
+            return None;
+        }
+        Some(self.field_path.iter().map(|segment| match segment {
+            Segment::Field { owner, name } => (owner, name.as_str()),
+            Segment::Index(_) => unreachable!("field-only path was sealed by the owner plan"),
+        }))
+    }
+
+    pub(crate) fn same_installed_descriptor(&self, other: &Self) -> bool {
+        std::ptr::eq(self.prepared, other.prepared) && self.scope == other.scope
+            && self.instance == other.instance && self.installation == other.installation
+            && self.receiver == other.receiver && self.field_path == other.field_path
     }
 
     pub(crate) fn output(&self) -> usize { self.output }
@@ -1166,15 +1177,17 @@ impl QualifiedElementEmissionPlan<'_> {
         use super::ownership_subplaces::Segment;
         let SemanticStorageFact::Local(SemanticLocalSlot::Item { block, item, slot }) =
             self.publication.descriptor.storage_root()? else { return None; };
-        let [Segment::Field { owner, name }] = self.publication.descriptor.suffix() else { return None; };
-        let ResourcePort::Field { field: projection @ SemanticProjection::Field {
+        let field_path = self.publication.descriptor.suffix();
+        let Segment::Field { owner, name } = field_path.last()? else { return None; };
+        if field_path.iter().any(|part| !matches!(part, Segment::Field { .. })) { return None; }
+        let ResourcePort::Field { field: SemanticProjection::Field {
             owner: prepared_owner, name: prepared_name, bits: None, raw_receiver: false,
         }, .. } = &self.publication.field else { return None; };
         if owner != prepared_owner || name != prepared_name { return None; }
         Some(ProjectedFieldElementSite {
             prepared: self.prepared, scope: &self.context.scope, instance: self.context.instance.as_ref(),
             installation: SemanticFlowPoint::Install { block: *block, item: *item }, receiver: *slot,
-            output: self.output, projection, publications: &self.publication.handoffs,
+            output: self.output, field_path, publications: &self.publication.handoffs,
         })
     }
 
