@@ -4,7 +4,7 @@
 
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, TransferTarget};
 use super::ownership_origins::{Graph, Origins, Point};
-use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent};
+use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent, ValueSource};
 use super::{ScalarReferenceMutability, SemanticExecutionAddress, SemanticFlowPoint, SemanticLocalSlot, SemanticStorageFact, SemanticType};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -58,6 +58,9 @@ pub(super) enum Effect {
     ProjectMove { from: Holder, to: Holder },
     /// No language lifetime is changed by merely observing a reference.
     Observe,
+    /// An authored value read of a uniquely tracked backing. Taking
+    /// its potentially-null checked address is not this operation.
+    ReadOwned(Holder),
     ExplicitRelease(Holder),
     ReleaseRegion(Holder),
     /// Project the verified allocator discharge onto one member. A
@@ -192,6 +195,7 @@ pub(super) enum Violation {
     MoveNotOwned,
     ExplicitReleaseNotOwned,
     BackingChangeNotOwned,
+    BackingReadNotOwned,
     WrongReleasePolicy,
     TransferNotOwned,
     RegionCannotTransfer,
@@ -257,6 +261,8 @@ fn step(
         E::Move { .. } => return Err(V::MoveNotOwned),
         E::ProjectMove { from, to } => if state.owner() == Some(from) { state.move_owner(to) } else { state },
         E::Observe => state,
+        E::ReadOwned(holder) if state.owner() == Some(holder) => state,
+        E::ReadOwned(_) => return Err(V::BackingReadNotOwned),
         E::ExplicitRelease(holder) | E::ReleaseRegion(holder) => {
             if state.owner() != Some(holder) {
                 return Err(V::ExplicitReleaseNotOwned);
@@ -1035,10 +1041,36 @@ fn route_owner(
         endpoints.entry(end).or_default().push(Holder(index));
     }
 
+    let mut required_reads = BTreeSet::new();
+    if let OwnerEntry::Binding(placement) = entry {
+        let original = &facts.bindings[placement.receiver];
+        if original.success_edge.is_some() {
+            let owns = |place: &PlaceRoot|
+                matches!(place, PlaceRoot::Storage(storage) if *storage == original.storage);
+            if facts.places.iter().any(|row| row.intent == AccessIntent::Write && row.place.steps.is_empty()
+                && owns(&row.place.root))
+            {
+                // This slot may get another materialized backing. A
+                // single-generation route cannot classify its reads.
+                return Err(PendingRoute::UnresolvedTransport);
+            }
+            required_reads.extend(facts.places.iter().filter(|row| owns(&row.place.root)
+                && matches!(row.intent, AccessIntent::Observe | AccessIntent::CallThroughPlace))
+                .map(|row| facts.points[&row.point]));
+            required_reads.extend(facts.value_sources.iter().filter(|row| match &row.source {
+                ValueSource::Named(root) => owns(root),
+                ValueSource::Place(place) => owns(&place.root),
+                _ => false,
+            }).map(|row| facts.points[&row.point]));
+        }
+    }
     let mut actions = BTreeMap::<_, Vec<_>>::new();
     for (index, edge) in facts.graph.edges.iter().enumerate() {
         if Some(index) == birth_edge {
             actions.entry(index).or_default().push(Effect::Materialize(Holder(receiver)));
+        }
+        if required_reads.contains(&edge.from) {
+            actions.entry(index).or_default().push(Effect::ReadOwned(Holder(receiver)));
         }
         if let Some(row) = start_actions.get(&edge.from) {
             actions.entry(index).or_default().extend(row.iter().copied());
@@ -1150,6 +1182,18 @@ mod tests {
         assert_eq!(result.release, BTreeSet::from([ScopedRelease {
             edge: 2, action: 0, holder: Holder(0),
         }]));
+    }
+
+    #[test]
+    fn a_fallible_owner_read_requires_the_success_state_not_an_address_test() {
+        let policy = ReleasePolicy::Individual;
+        let holder = Holder(0);
+        assert_eq!(step(policy, State::Owned(holder), Effect::ReadOwned(holder)),
+            Ok((State::Owned(holder), None)));
+        assert_eq!(step(policy, State::Unmaterialized, Effect::ReadOwned(holder)),
+            Err(Violation::BackingReadNotOwned));
+        assert_eq!(step(policy, State::Unmaterialized, Effect::Observe),
+            Ok((State::Unmaterialized, None)));
     }
 
     #[test]
