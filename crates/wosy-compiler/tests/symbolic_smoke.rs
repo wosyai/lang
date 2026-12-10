@@ -5196,7 +5196,14 @@ fn a_checked_address_of_a_fixed_field_uses_the_actual_record_backing() {
     let mut eval = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("actual trial flow"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| {
+        let selected = match row.point {
+            wosy_compiler::SemanticFlowPoint::Execute(wosy_compiler::SemanticNode::Expression(ordinal)) =>
+                Some((eval.operation(&row.root, ordinal), eval.location(&row.root, ordinal))),
+            _ => None,
+        };
+        (&row.root, row.point, selected)
+    }).collect::<Vec<_>>());
     assert_eq!(run.returns.len(), 2);
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));

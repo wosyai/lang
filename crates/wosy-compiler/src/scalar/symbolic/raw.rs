@@ -251,8 +251,8 @@ impl RawAllocation {
         &self, evaluator: &mut PreparedExecution<'_>,
         path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
-        let (mut values, open) = self.read_projected(path, offset, ty, layout, |written, value, delta|
-            project_stored_record(evaluator, self.target, written, value, delta, ty, layout.size))?;
+        let (mut values, open) = self.read_projected(path, offset, ty, layout, |written, delta, state|
+            project_stored_aggregate(evaluator, self.target, written, delta, ty, layout.size, state))?;
         if open.is_empty() { return Some((values, open)); }
         if let SemanticType::Array { element, length } = ty {
             let mut unresolved = Vec::new();
@@ -327,7 +327,7 @@ impl RawAllocation {
 
     fn read_projected(
         &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
-        mut project: impl FnMut(&SemanticType, &Value, u64) -> Option<Value>,
+        mut project: impl FnMut(&TypedRawWrite<'_>, u64, &PathCondition) -> Option<Value>,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
         let inside = self.span(path, offset, layout)?;
         let mut remaining = path.refine(&inside, true);
@@ -373,7 +373,7 @@ impl RawAllocation {
                     older.extend(projected.outside);
                     continue;
                 }
-                if matches!(write.value, Value::Record(_)) && write.width >= layout.size && write.ty != ty {
+                if matches!(write.value, Value::Record(_) | Value::Array(_)) && write.width >= layout.size && write.ty != ty {
                     // Record fields need one exact displacement; their
                     // varying layout cannot be divided by a guessed stride.
                     let bounds = offset.difference_bounds(write.offset, &state);
@@ -381,7 +381,7 @@ impl RawAllocation {
                         .and_then(|first| u64::try_from(first).ok());
                     if let Some(value) = displacement.filter(|delta|
                         delta.checked_add(layout.size).is_some_and(|end| end <= write.width))
-                        .and_then(|delta| project(write.ty, write.value, delta))
+                        .and_then(|delta| project(&write, delta, &state))
                     {
                         exact.push((state, value));
                         continue;
@@ -764,30 +764,50 @@ pub(super) fn prepared_record_geometry(
     }).collect()
 }
 
-/// Observe a complete stored field through its canonical physical layout.
-/// No padding or unknown overlapping bytes are turned into a typed value.
-fn project_stored_record(
+/// Project an exact typed lane inside a previously stored aggregate.
+/// Padding, partial lanes and unresolved layout never license a value.
+fn project_stored_aggregate(
     evaluator: &mut PreparedExecution<'_>, target: ScalarTargetLayout,
-    stored: &SemanticType, value: &Value, mut start: u64, wanted: &SemanticType, width: u64,
+    stored: &TypedRawWrite<'_>, mut start: u64, wanted: &SemanticType, width: u64,
+    path: &PathCondition,
 ) -> Option<Value> {
-    // Real nested fields decrease layout depth; iterate without recursing
-    // in the host or walking unrelated aggregate values.
-    let (mut ty, mut current) = (stored.clone(), value);
+    let (mut ty, mut current, mut stored_width) = (stored.ty.clone(), stored.value.clone(), stored.width);
     loop {
-        if start == 0 && &ty == wanted { return Some(current.clone()); }
-        let (SemanticType::Struct { module, name }, Value::Record(record)) = (ty, current) else { return None; };
-        let owner = SemanticNominalId { module, name, kind: SemanticNominalKind::Struct };
-        let fields = prepared_record_geometry(evaluator, target, &owner)?;
+        if start == 0 && &ty == wanted && stored_width == width { return Some(current); }
         let finish = start.checked_add(width)?;
-        let mut candidates = fields.into_iter().filter_map(|(field, offset, layout)| {
-            (layout.size != 0 && start >= offset && finish <= offset.checked_add(layout.size)?)
-                .then_some((field, offset))
-        });
-        let (member, begin) = candidates.next()?;
-        if candidates.next().is_some() { return None; }
-        current = record.field(&owner, &member.name)?;
-        ty = member.ty;
-        start -= begin;
+        match (ty, current) {
+            (SemanticType::Struct { module, name }, Value::Record(record)) => {
+                let owner = SemanticNominalId { module, name, kind: SemanticNominalKind::Struct };
+                let fields = prepared_record_geometry(evaluator, target, &owner)?;
+                let mut candidates = fields.into_iter().filter(|(_, offset, layout)|
+                    layout.size != 0 && start >= *offset
+                        && offset.checked_add(layout.size).is_some_and(|end| finish <= end));
+                let (member, begin, layout) = candidates.next()?;
+                if candidates.next().is_some() { return None; }
+                current = record.field(&owner, &member.name)?.clone();
+                ty = member.ty;
+                stored_width = layout.size;
+                start -= begin;
+            }
+            (SemanticType::Array { element, length }, Value::Array(array)) => {
+                if length == 0 || u64::try_from(array.authored_length()).ok()? != length
+                    || stored_width % length != 0 || finish > stored_width { return None; }
+                let stride = stored_width / length;
+                let position = start.checked_div(stride)?;
+                let relative = start % stride;
+                if relative.checked_add(width)? > stride { return None; }
+                let mut projected = array.project_index(path, &Term::constant(position).into());
+                if !projected.outside.is_empty() || !projected.unresolved.is_empty()
+                    || projected.values.len() != 1 { return None; }
+                let (covered, value) = projected.values.pop()?;
+                if !covered.covers(path) { return None; }
+                ty = *element;
+                current = value;
+                stored_width = stride;
+                start = relative;
+            }
+            _ => return None,
+        }
     }
 }
 
