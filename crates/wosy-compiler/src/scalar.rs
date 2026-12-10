@@ -4290,6 +4290,8 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
 pub(crate) mod control;
 mod occurrence_obligations;
 #[cfg(test)]
+mod ownership_closures;
+#[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]
 mod ownership_origins;

@@ -1072,6 +1072,7 @@ fn moved_accesses(
 
 pub(super) struct BodyObservations {
     pub(super) call_ports: CallPorts,
+    pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     pub(super) moved_storage: Vec<MoveCandidate>,
     pub(super) unresolved_transfers: Vec<usize>,
     pub(super) moved_uses: Vec<PossibleMovedUse>,
@@ -1120,7 +1121,8 @@ pub(super) fn observe_body(
     let call_ports = coarse_call_ports(facts, &solver);
     let (moved_storage, unresolved_transfers) = move_candidates(facts);
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
-    BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates,
+    let descriptors = super::ownership_closures::observe_descriptors(facts);
+    BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
         moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
 }
 
@@ -1184,6 +1186,11 @@ i32(i32)(i32) inspect = fn(amount) {
         assert!(matches!(cell.storage, SemanticStorageFact::Local(_)));
         assert_ne!(closure.at, facts.completion);
         assert!(matches!(closure.construction.invocation_root, SemanticExecutionAddress::Closure { .. }));
+        let observations = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert!(observations.descriptors.iter().any(|row|
+            matches!(row.demand, super::super::ownership_closures::DescriptorDemand::Publication { .. })
+                && row.constructions == [0]
+                && !row.includes_unresolved));
     }
 
     #[test]

@@ -1,0 +1,203 @@
+//! Descriptor transport over the prepared execution topology. Each closure
+//! refers to the lexical cells collected at construction; selecting a copy
+//! of the descriptor does not copy the cells or freeze the values in them.
+
+use super::ownership_flow::{LocalOriginFacts, OriginKey, TransferTarget};
+use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point};
+use super::ownership_prepare::{PlaceRoot, ValueSource};
+use super::{SemanticClosureSite, SemanticInvocationTarget, SemanticLocalSlot, SemanticStorageFact, SemanticType};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DescriptorDemand {
+    Invocation { index: usize },
+    Pass { transport: usize },
+    Publication { transport: usize },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct DescriptorObservation {
+    pub(super) demand: DescriptorDemand,
+    pub(super) point: Point,
+    pub(super) constructions: Vec<usize>,
+    /// An argument, load, nested output or context not yet resolved to
+    /// a concrete descriptor. This is never evidence of local placement.
+    pub(super) includes_unresolved: bool,
+}
+
+#[derive(Default)]
+struct DescriptorFacts {
+    origins: HashMap<OriginKey, Origin>,
+    points: BTreeMap<Point, BTreeMap<Origin, Option<Origin>>>,
+    local: BTreeMap<Point, Vec<Issuance>>,
+    unknown_storages: HashSet<Origin>,
+    unresolved: HashSet<Origin>,
+}
+
+impl DescriptorFacts {
+    fn origin(&mut self, key: OriginKey) -> Origin {
+        let id = Origin(self.origins.len());
+        *self.origins.entry(key).or_insert(id)
+    }
+
+    fn storage(&mut self, storage: &SemanticStorageFact) -> Origin {
+        let origin = self.origin(OriginKey::Slot(storage.clone()));
+        self.unknown_storages.insert(origin);
+        origin
+    }
+
+    fn value(&mut self, producer: usize, projection: usize) -> Origin {
+        self.origin(OriginKey::Value { occurrence: producer, output: projection })
+    }
+
+    fn replace(&mut self, point: Point, destination: Origin, source: Option<Origin>) {
+        let assignments = self.points.entry(point).or_default();
+        match assignments.entry(destination) {
+            std::collections::btree_map::Entry::Vacant(row) => { row.insert(source); }
+            // Simultaneous ambiguous replacement needs actual place
+            // ownership/authority, not arbitrary last-write guessing.
+            std::collections::btree_map::Entry::Occupied(mut row) => { row.insert(None); }
+        }
+    }
+}
+
+fn direct_callable_slot(root: &PlaceRoot) -> Option<&SemanticStorageFact> {
+    match root {
+        PlaceRoot::Storage(row) => Some(row),
+        _ => None,
+    }
+}
+
+/// Select descriptor providers before argument evaluation or at actual
+/// transfers, rather than using every lexical construction of the same
+/// signature. Even an exact lexical provider is not an escape verdict:
+/// captures must be resolved in that invocation's actual activation.
+pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObservation> {
+    let mut table = DescriptorFacts::default();
+    let mut known_values = HashSet::new();
+    let mut demands = Vec::new();
+
+    for (index, closure) in facts.closures.iter().enumerate() {
+        let origin = match closure.construction.site {
+            SemanticClosureSite::LocalFunction { block, item } =>
+                table.storage(&SemanticStorageFact::Local(SemanticLocalSlot::Item { block, item, slot: 0 })),
+            SemanticClosureSite::Literal { occurrence } => {
+                known_values.insert((occurrence, 0));
+                table.value(occurrence, 0)
+            }
+        };
+        table.replace(closure.at, origin, None);
+        table.local.entry(closure.at).or_default().push(Issuance { origin, loan: Loan(index) });
+    }
+
+    for row in &facts.value_sources {
+        if !matches!(row.ty, SemanticType::Callable { .. }) {
+            continue;
+        }
+        known_values.insert((row.occurrence, 0));
+        let source = match &row.source {
+            ValueSource::Named(root) => direct_callable_slot(root),
+            ValueSource::Place(place) if place.steps.is_empty() => direct_callable_slot(&place.root),
+            _ => None,
+        }.map(|storage| table.storage(storage));
+        let destination = table.value(row.occurrence, 0);
+        table.replace(facts.points[&row.point], destination, source);
+    }
+
+    let callable_bindings = facts.bindings.iter()
+        .filter(|row| matches!(row.ty, SemanticType::Callable { .. }))
+        .map(|row| &row.storage).collect::<HashSet<_>>();
+    let calls = facts.calls.iter().map(|call| (call.point, call)).collect::<HashMap<_, _>>();
+    for (index, row) in facts.transfers.iter().enumerate() {
+        let known = known_values.contains(&(row.producer, row.projection));
+        let (destination, demand) = match &row.target {
+            TransferTarget::Binding(storage) if callable_bindings.contains(storage) =>
+                (Some(table.storage(storage)), None),
+            TransferTarget::Assignment { destination, .. }
+                if matches!(destination.ty, SemanticType::Callable { .. }) =>
+                (direct_callable_slot(&destination.root).filter(|_| destination.steps.is_empty())
+                    .map(|storage| table.storage(storage)), None),
+            TransferTarget::Argument { position, .. } if calls.get(&row.commit)
+                .and_then(|call| call.invocation.call.signature.inputs.get(*position))
+                .is_some_and(|ty| matches!(ty, SemanticType::Callable { .. })) =>
+                (None, Some(DescriptorDemand::Pass { transport: index })),
+            TransferTarget::Published { .. } | TransferTarget::Aggregate { .. } if known =>
+                (None, Some(DescriptorDemand::Publication { transport: index })),
+            _ => continue,
+        };
+        let source = table.value(row.producer, row.projection);
+        if !known {
+            table.unresolved.insert(source);
+        }
+        if let Some(destination) = destination {
+            table.replace(row.commit, destination, Some(source));
+        }
+        if let Some(demand) = demand {
+            demands.push((demand, row.commit, source));
+        }
+    }
+
+    for (index, call) in facts.calls.iter().enumerate() {
+        let selection = facts.points[&call.invocation.selection];
+        let origin = match &call.invocation.call.target {
+            SemanticInvocationTarget::Local(slot) => table.storage(&SemanticStorageFact::Local(*slot)),
+            SemanticInvocationTarget::Capture { slot } => table.storage(&SemanticStorageFact::Capture { slot: *slot }),
+            SemanticInvocationTarget::Field { .. } | SemanticInvocationTarget::Indirect => {
+                let id = table.value(
+                    match call.invocation.selection {
+                        super::SemanticFlowPoint::SelectInvocation { occurrence } => occurrence,
+                        _ => continue,
+                    }, usize::MAX,
+                );
+                table.unresolved.insert(id);
+                id
+            }
+            _ => continue,
+        };
+        demands.push((DescriptorDemand::Invocation { index }, selection, origin));
+    }
+
+    if demands.is_empty() {
+        return Vec::new();
+    }
+
+    let unresolved = Loan(facts.closures.len());
+    table.unknown_storages.extend(table.unresolved);
+    let graph = Graph {
+        points: facts.graph.points, origins: table.origins.len(), entry: facts.graph.entry,
+        incoming_loans: table.unknown_storages.into_iter().map(|origin|
+            Issuance { origin, loan: unresolved }).collect(),
+        uses: demands.iter().map(|(_, point, origin)| (*point, *origin)).collect(),
+        edges: facts.graph.edges.iter().map(|edge| {
+            let local = table.local.get(&edge.from);
+            let mut issues = local.into_iter().flatten().map(|issue|
+                Issuance { origin: issue.origin, loan: issue.loan }).collect::<Vec<_>>();
+            let assignments = table.points.get(&edge.from).into_iter().flat_map(|row| row.iter())
+                .map(|(&destination, &source)| {
+                    if source.is_none() && !issues.iter().any(|row| row.origin == destination) {
+                        issues.push(Issuance { origin: destination, loan: unresolved });
+                    }
+                    Assignment { destination, sources: source.into_iter().collect() }
+                }).collect();
+            Edge { from: edge.from, to: edge.to, assignments, issues }
+        }).collect(),
+    };
+    let mut analysis = Origins::new(&graph);
+    demands.into_iter().map(|(demand, point, origin)| {
+        let candidates = analysis.candidate_loans(point, origin).collect::<Vec<_>>();
+        let mut constructions = Vec::new();
+        let mut includes_unresolved = false;
+        for loan in candidates {
+            if analysis.resolve_live(Candidate { point, origin, loan }) != OriginVerdict::ReachesPoint {
+                continue;
+            }
+            if loan == unresolved {
+                includes_unresolved = true;
+            } else {
+                constructions.push(loan.0);
+            }
+        }
+        includes_unresolved |= constructions.is_empty();
+        DescriptorObservation { demand, point, constructions, includes_unresolved }
+    }).collect()
+}
