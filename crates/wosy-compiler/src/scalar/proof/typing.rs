@@ -87,7 +87,6 @@ pub struct PreparedProofTermType {
     pub evaluation: PreparedProofTermEvaluation,
     pub ty: ScalarType,
     pub graph: ProofTypedNode,
-    pub logical_bindings: BTreeMap<String, ProofLogicalBinding>,
 }
 
 /// Rewrite equality operands are published by one ordinary region, so the
@@ -143,9 +142,9 @@ pub enum ProofTypedForm {
     Index { array: Box<ProofTypedNode>, index: Box<ProofTypedNode> },
     Dereference { pointer: Box<ProofTypedNode>, raw_explicit: bool },
     Core { operation: CoreOperationId, type_arguments: Vec<ScalarType>, operands: Vec<ProofTypedNode> },
-    /// Structured ordinary language expression retained, not approximated
-    /// as a fresh value. Its transfer must use the Prepared semantics.
-    Structured(ScalarExpression),
+    /// This structure comes exclusively from the authoritative prepared
+    /// region until it has a proof-specific structural selector.
+    Structured(SemanticOperation),
 }
 
 fn scoped_read(scope: &Scope, name: &str) -> ProofTypedForm {
@@ -191,7 +190,7 @@ fn form_for(
                     .unwrap_or_else(|| scoped_read(scope, name))
             }
             ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } => projected_place(place, occurrence, scope, special, base)
-                .map(|node| node.form).unwrap_or_else(|| ProofTypedForm::Structured(expression.clone())),
+                .map(|node| node.form).unwrap_or_else(|| ProofTypedForm::Structured(SemanticOperation::expression(expression))),
             ScalarExpression::Unary { operand, .. } => ProofTypedForm::Apply {
                 operation: SemanticOperation::expression(expression),
                 operands: vec![form_for(operand, occurrence, scope, special, base)],
@@ -208,7 +207,7 @@ fn form_for(
                         operands: arguments.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
                     }
                 } else {
-                    ProofTypedForm::Structured(expression.clone())
+                    ProofTypedForm::Structured(SemanticOperation::expression(expression))
                 }
             }
             ScalarExpression::Call { receiver, name, type_arguments, arguments, overload_selection, .. } => {
@@ -234,7 +233,7 @@ fn form_for(
                         operands: arguments.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
                     }
                 } else {
-                    ProofTypedForm::Structured(expression.clone())
+                    ProofTypedForm::Structured(SemanticOperation::expression(expression))
                 }
             }
             ScalarExpression::ValueField { receiver, indices, name, .. } => ProofTypedForm::ValueField {
@@ -249,7 +248,7 @@ fn form_for(
                 operation: SemanticOperation::expression(expression),
                 operands: elements.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
             },
-            _ => ProofTypedForm::Structured(expression.clone()),
+            _ => ProofTypedForm::Structured(SemanticOperation::expression(expression)),
         }
     };
     ProofTypedNode { span, ty, form }
@@ -514,7 +513,6 @@ impl Checker<'_> {
         self.regions.push(region);
         self.terms.push(PreparedProofTermType {
             span, ty: ty.clone(), evaluation, graph,
-            logical_bindings: special.into_iter().collect(),
         });
         (ty, operand)
     }

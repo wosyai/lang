@@ -191,7 +191,7 @@ mod tests {
         let typed = |node: ProofTypedNode| PreparedProofTermType {
             span: node.span, ty: ScalarType::U8,
             evaluation: super::super::PreparedProofTermEvaluation::Value,
-            graph: node, logical_bindings: Default::default(),
+            graph: node,
         };
         let terms = [typed(name("entry", 5)), typed(name("entry", 11))];
         let current = eq(name("a", 8), old(0));
