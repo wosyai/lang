@@ -59,6 +59,9 @@ pub enum Value {
     /// An arbitrary, supplied callable with an exact ABI but no observed
     /// body. It can be transported, never called as a guessed procedure.
     OpaqueCallable(OpaqueCallable),
+    /// Transport only, with no inferred address, nullability, memory
+    /// cell, alias relationship or read/write authority.
+    OpaqueCheckedReference(Arc<OpaqueCheckedReference>),
     AnalysisRecord(Arc<BTreeMap<String, AnalysisOperand>>),
     AnalysisList(Arc<[AnalysisOperand]>),
     Place(SymbolicPlace),
@@ -584,6 +587,16 @@ pub struct OpaqueCallable {
 
 impl OpaqueCallable {
     pub fn signature(&self) -> &SemanticType { &self.signature }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpaqueCheckedReference {
+    ty: SemanticType,
+    origin: GeneratedSymbol,
+}
+
+impl OpaqueCheckedReference {
+    pub fn ty(&self) -> &SemanticType { &self.ty }
 }
 
 #[derive(Clone, Copy)]
@@ -1640,6 +1653,10 @@ impl PreparedExecution<'_> {
                 Some(vec![(path.clone(), Value::OpaqueCallable(OpaqueCallable {
                     signature: Arc::new(ty.clone()), origin: ids.next(),
                 }))]),
+            SemanticType::CheckedReference { .. } if matches!(domain, ValueDomain::Supplied) =>
+                Some(vec![(path.clone(), Value::OpaqueCheckedReference(Arc::new(OpaqueCheckedReference {
+                    ty: ty.clone(), origin: ids.next(),
+                })))]),
             _ => Some(vec![fresh_typed(ty, path, ids)?]),
         }
     }
@@ -5725,6 +5742,7 @@ impl PlaceObservations {
                 // this says nothing about whether the type is inhabited.
                 Value::Parametric { origin, .. } if boundary.includes(origin) => (),
                 Value::OpaqueCallable(callable) if boundary.includes(&callable.origin) => (),
+                Value::OpaqueCheckedReference(reference) if boundary.includes(&reference.origin) => (),
                 Value::Bool(Condition::Generated(symbol)) if boundary.includes(symbol) =>
                     projected = projected.project_input_out(value)?,
                 Value::Integer(term) | Value::OrderedScalar { rank: term, .. }

@@ -3429,3 +3429,48 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
     assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::Float32(bits)
         if bits == vec![16_777_216.0f32.to_bits()]));
 }
+
+#[test]
+fn supplied_checked_references_transport_without_a_guessed_address_or_nullness() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-reference.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        *u8(*u8) relay = fn(input) { input };
+        bool(*u8) tests_null = fn(input) { input == null };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let extract = |name| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name,
+        }).result else { panic!("typed checked-reference ABI"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(relay) = evaluator.partition_symbolic_callable(&extract("relay".into()))
+        else { panic!("valid supplied checked-reference input"); };
+    let root = relay.root_call.as_ref().unwrap();
+    let [Value::OpaqueCheckedReference(incoming)] = &root.activation.arguments[..]
+        else { panic!("typed carrier rather than an address"); };
+    assert!(matches!(incoming.ty(), SemanticType::CheckedReference { inner, .. }
+        if inner.as_ref() == &SemanticType::Primitive(SemanticPrimitive::U8)));
+    assert!(relay.pending.is_empty());
+    assert!(matches!(&relay.returns[..], [row] if matches!(&row.outputs[..],
+        [Value::OpaqueCheckedReference(returned)] if Arc::ptr_eq(incoming, returned))));
+
+    let SemanticLookup::Found(null_test) = evaluator.partition_symbolic_callable(&extract("tests_null".into()))
+        else { panic!("typed comparison must be represented but not guessed"); };
+    assert!(!null_test.pending.is_empty());
+    assert!(null_test.returns.is_empty() && null_test.contract_failures.is_empty());
+
+    let mut ids = EvaluationIds::default();
+    let path = PathCondition::default();
+    assert!(ids.typed_input(incoming.ty(), &path).is_none());
+    let boundary = ids.input_boundary();
+    let supplied = evaluator.typed_value_partitions(incoming.ty(), &path, &mut ids).unwrap();
+    let [(_, value)] = &supplied[..] else { panic!("one symbolic reference carrier"); };
+    assert!(wosy_compiler::symbolic::PlaceObservations::default()
+        .project_quantified_input_out(&path, value, &boundary).is_some());
+}
