@@ -463,6 +463,86 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
 }
 
 #[test]
+fn borrowed_allocators_are_guarded_at_the_actual_acquisition_not_before_overflow() {
+    use wosy_compiler::{SemanticCheckedAccessSite, SemanticFlowPoint, StdlibPolicySource};
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for (generated, qualifier, extent, invalid, guard) in [
+        (false, "&heap", 3, false, true),
+        (false, "null", 3, true, true),
+        (true, "&heap", 3, false, true),
+        (true, "null", 3, true, true),
+        (true, "null", u64::MAX, false, false),
+    ] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-null-guard.w".into(), "r1".into());
+        let allocation = if generated {
+            format!("u64 count = {extent}; u64(u64) factory = fn(index) {{ index }}; $selected u64[] item =? [factory; count];")
+        } else { "$selected Boxed item =? {.value = 7;};".into() };
+        let authored = format!(r#"%%start
+            struct Allocator {{ *?u8(u64, u64) alloc; unit() free_all; }}
+            struct Boxed {{ u8 value; }}
+            bool() probe = fn {{
+                Allocator heap = {{.alloc = fn(size, align) {{ size; align; null }}; .free_all = fn {{}};}};
+                heap;
+                *Allocator selected = {qualifier};
+                {allocation}
+                &item == null
+            }};
+            probe();
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w")
+                .replace("checked access through null", "selected borrowed allocator null obligation"),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty(), "generated={generated}, qualifier={qualifier}, extent={extent}: {:?}",
+            run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let call_sites = run.calls.iter().filter_map(|call| match call.site {
+            ObservedCallSite::CheckedAccess { occurrence } => {
+                match prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
+                    root: call.caller.clone(), occurrence, type_arguments: Vec::new(),
+                }) {
+                    SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::AllocatorNonNull {
+                        acquisition, ..
+                    })) => Some(acquisition),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }).collect::<Vec<_>>();
+        if guard {
+            assert!(matches!(call_sites.as_slice(),
+                [SemanticFlowPoint::MaterializeGenerator { .. }] if generated)
+                || matches!(call_sites.as_slice(), [SemanticFlowPoint::MaterializeBinding { .. }] if !generated));
+        } else {
+            assert!(call_sites.is_empty());
+        }
+        assert_eq!(run.calls.iter().any(|call| matches!(call.site, ObservedCallSite::Allocation { .. })), guard && !invalid);
+        if invalid {
+            let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+                else { panic!("selected checked allocator obligation"); };
+            assert_eq!(output.stderr, "selected borrowed allocator null obligation");
+        } else {
+            assert!(run.contract_failures.is_empty());
+            let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+                target.template.function.name == "probe")).expect("actual call");
+            assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+                && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+        }
+    }
+}
+
+#[test]
 fn borrowed_match_invokes_the_selected_null_guard_before_dispatch() {
     use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
     use wosy_compiler::symbolic::ObservedCallSite;
