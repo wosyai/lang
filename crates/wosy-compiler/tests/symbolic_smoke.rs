@@ -3319,9 +3319,14 @@ fn parametric_stride_is_aligned_only_for_its_own_type_and_target() {
         bool(T) related = fn(_) {
             core.rem<u64>(core.size_of<T>(), core.align_of<T>()) == 0
         };
-        generic T, U;
-        bool(T, U) unrelated = fn(_, _) {
-            core.rem<u64>(core.size_of<T>(), core.align_of<U>()) == 0
+        generic T;
+        bool(T) unrelated = fn(_) {
+            core.rem<u64>(core.size_of<T>(), core.align_of<u128>()) == 0
+        };
+        generic T;
+        bool(T) shifted = fn(_) {
+            u64 offset = core.add_wrapping<u64>(core.size_of<T>(), 1);
+            core.rem<u64>(offset, core.align_of<T>()) == 0
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -3330,7 +3335,7 @@ fn parametric_stride_is_aligned_only_for_its_own_type_and_target() {
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
             vec![source.clone()], ScalarPreparationInputs { target_layout },
         ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-        for (name, known) in [("related", true), ("unrelated", false)] {
+        for (name, known) in [("related", true), ("unrelated", false), ("shifted", false)] {
             let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
                 module: (&source).into(), name: name.into(),
             }).result else { panic!("typed {name}"); };
