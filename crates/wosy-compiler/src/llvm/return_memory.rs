@@ -69,7 +69,7 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
     };
     if let Some(release) = release {
         owner_receipt::OwnerReceipt::write_release(
-            context, state.builder, state.return_owner_slots[&destination], release,
+            context, state.builder, state.return_owner_slots[&destination].whole()?, release,
         )?;
     }
     Ok(())
@@ -94,7 +94,7 @@ pub(super) fn record_named_branch_return_owners<'ctx>(
         state.return_owner_flags.insert(output, owner);
         if let Some(release) = state.checked_release_receipts.get(name).copied() {
             owner_receipt::OwnerReceipt::write_release(
-                context, state.builder, state.return_owner_slots[&output], release,
+                context, state.builder, state.return_owner_slots[&output].whole()?, release,
             )?;
         }
     }
@@ -133,8 +133,8 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
     }
     let address = value.into_pointer_value();
     if let Some((output, (object, live))) = output.zip(state.storage.named_object_owners.get(&address).copied()) {
-        let receipt = state.return_owner_slots.get(&output).copied()
-            .ok_or("selected physical owner has no resolved result receipt")?;
+        let receipt = state.return_owner_slots.get(&output)
+            .ok_or("selected physical owner has no resolved result receipt")?.whole()?;
         owner_receipt::OwnerReceipt::write_release(context, state.builder, receipt, object.release)?;
         let owned = state.builder.build_load(context.bool_type(), live, "returned_physical_owner")
             .map_err(builder_error)?.into_int_value();
@@ -262,7 +262,7 @@ pub(super) fn emit_return<'ctx, 'module>(
             .get(output)
             .copied()
             .ok_or_else(|| format!("mixed return output {output} lacks path-specific owner"))?;
-        owner_receipt::OwnerReceipt::write_owned(context, state.builder, *slot, owned)?;
+        owner_receipt::OwnerReceipt::write_owned(context, state.builder, slot.ownership_record(), owned)?;
     }
     match outputs.outputs.as_slice() {
         [] => {

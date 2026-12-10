@@ -637,7 +637,7 @@ pub(super) fn publish_checked_backing_arm<'ctx>(
                 environment: select(code.environment, "dependent_backing_address")?,
                 drop_view: select(code.drop_view, "dependent_backing_drop")?,
             };
-            let output = *state.return_owner_slots.get(&0).ok_or("dependent transfer has no checked result sidecar")?;
+            let output = state.return_owner_slots.get(&0).ok_or("dependent transfer has no checked result sidecar")?.whole()?;
             owner_receipt::OwnerReceipt::write_release(context, state.builder, output, release)?;
             state.builder.build_store(live, context.bool_type().const_zero()).map_err(builder_error)?;
         }

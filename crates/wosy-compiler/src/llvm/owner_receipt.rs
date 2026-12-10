@@ -257,6 +257,17 @@ pub(super) enum BoundOwnerResultSlot<'ctx> {
 }
 
 impl<'ctx> BoundOwnerResultSlot<'ctx> {
+    pub(super) fn ownership_record(&self) -> PointerValue<'ctx> {
+        match self { Self::Whole(record) | Self::Projected { owner: record, .. } => *record }
+    }
+
+    pub(super) fn whole(&self) -> Result<PointerValue<'ctx>, String> {
+        match self {
+            Self::Whole(record) => Ok(*record),
+            Self::Projected { .. } => Err("projected owner requires the complete backing receipt".into()),
+        }
+    }
+
     pub(super) fn append_parameter_types(
         context: &'ctx Context, shape: crate::scalar::OwnerResultSlot,
         parameters: &mut Vec<BasicMetadataTypeEnum<'ctx>>,
@@ -389,11 +400,11 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
 
 pub(super) fn bind_whole_owner_outputs<'ctx>(
     function: FunctionValue<'ctx>, first_parameter: usize, outputs: impl IntoIterator<Item = usize>,
-    slots: &mut BTreeMap<usize, PointerValue<'ctx>>,
+    slots: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
 ) -> Result<(), String> {
     let mut index = u32::try_from(first_parameter).map_err(|_| "owner parameters exceeded the LLVM index range")?;
     for output in outputs {
-        let Some(BoundOwnerResultSlot::Whole(slot)) = BoundOwnerResultSlot::receive(
+        let Some(slot @ BoundOwnerResultSlot::Whole(_)) = BoundOwnerResultSlot::receive(
             function, &mut index, crate::scalar::OwnerResultSlot::Whole,
         )? else {
             return Err(format!("missing mixed-return owner slot {output}"));
@@ -481,14 +492,15 @@ impl<'ctx, 'scope> BoundProjectedMaterialization<'ctx, 'scope> {
 pub(super) fn publish_projected_owner<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    projected: &ProjectedBackingSlot<'ctx>,
     original: BoundProjectedMaterialization<'ctx, '_>,
 ) -> Result<(), String> {
     let BoundProjectedMaterialization {
         output, allocated: materialized, allocation_type, captured_allocator,
     } = original;
-    let receipt = state.return_owner_slots.get(&output).copied()
-        .ok_or("projected backing has no selected return owner slot")?;
+    let Some(BoundOwnerResultSlot::Projected { owner: receipt, backing: projected }) =
+        state.return_owner_slots.get(&output)
+        else { return Err("projected backing has no complete selected owner slot".into()); };
+    let (receipt, projected) = (*receipt, ProjectedBackingSlot::from_output_parameter(projected.pointer()));
     let presence = state.builder.build_load(context.bool_type(), materialized.live, "published_backing_live")
         .map_err(builder_error)?.into_int_value();
     state.return_owner_flags.insert(output, presence);

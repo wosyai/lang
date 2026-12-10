@@ -327,7 +327,7 @@ struct EmitState<'ctx, 'module> {
     checked_release_receipts: BTreeMap<String, runtime_array::AllocatorRelease<'ctx>>,
     call_owner_receipts: BTreeMap<usize, owner_receipt::CallOwnerReceipt<'ctx>>,
     return_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
-    return_owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
+    return_owner_slots: BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>,
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
