@@ -6207,6 +6207,45 @@ fn runtime_artifact_inventory_uses_selected_root_without_check_narrowing() {
 }
 
 #[test]
+fn ordinary_artifact_inventory_cannot_skip_a_producer_in_the_unresolved_suffix() {
+    use wosy_compiler::symbolic::{
+        RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection, observe_runtime_base_artifacts,
+    };
+    struct StaticInputs;
+    impl RuntimeArtifactInputs for StaticInputs {}
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "inventory-cone.w".into(), "r1".into());
+    for (suffix, complete) in [
+        ("", true),
+        (r#"core.declare_artifact("Later");"#, false),
+        (r#"u8 later = core.comp_param("later", 0); later;"#, false),
+    ] {
+        let authored = format!(r#"%%start
+            std = namespace std "bootstrap.w";
+            env = extern wasm "env" {{ u8() read; }};
+            core.declare_artifact("Before");
+            u8 left = env.read();
+            u8 right = env.read();
+            u8 result = left | right;
+            result;
+            {suffix}
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+        let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
+            profile: "dev".into(), artifact: "Primary".into() };
+        let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection, &mut StaticInputs)
+            else { panic!("actual prepared artifact root"); };
+        match (&run.outcome, complete) {
+            (RuntimeArtifactDiscovery::Complete(declarations), true) =>
+                assert!(matches!(declarations.as_slice(), [declaration] if declaration.name.as_ref() == "Before")),
+            (RuntimeArtifactDiscovery::Open, false) => (),
+            _ => panic!("incorrect projection closure over suffix {suffix:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_missing_compile_parameter_observes_its_default_in_the_actual_lexical_frame() {
     use wosy_compiler::symbolic::{
         RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection, observe_runtime_base_artifacts,

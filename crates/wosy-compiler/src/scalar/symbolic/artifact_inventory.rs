@@ -2,13 +2,15 @@
 //! The adapter owns selected configuration, not runtime semantics.
 
 use super::{
-    CompileParameterSelection, CompileParameterSite, CompileParameterValue, EvaluationIds, Memory, PathCondition,
+    CompileParameterSelection, CompileParameterSite, CompileParameterValue, EvaluationIds, ExecutionPartition,
+    Memory, PathCondition,
     PlaceObservations, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
     RegionInputs, RuntimeResolvedParameterDefault, StaticSourceMetadata,
 };
 use super::evaluate::EvalPurpose;
 use super::super::{
-    PreparedScalarProject, SemanticExecutionAddress, SemanticLookup, SemanticModuleId, SemanticReads, SemanticType,
+    PreparedScalarProject, SemanticExecutionAddress, SemanticFlowPoint, SemanticLookup, SemanticMaterialization,
+    SemanticModuleId, SemanticReads, SemanticType,
 };
 use std::sync::Arc;
 
@@ -157,8 +159,9 @@ pub fn observe_runtime_base_artifacts(
         RuntimeArtifactDiscovery::InvalidConfiguration(std::mem::take(&mut execution.parameter_diagnostics))
     } else if let Some(((root, occurrence), _)) = execution.declared_artifacts.iter().find(|(_, name)| name.is_none()) {
         RuntimeArtifactDiscovery::NonUniform { root: root.clone(), occurrence: *occurrence }
-    } else if !execution.pending.is_empty() || !execution.parameter_defaults_are_uniform()
-        || (execution.returns.is_empty() && execution.terminal_paths.is_empty())
+    } else if !execution.parameter_defaults_are_uniform()
+        || (execution.pending.is_empty() && execution.returns.is_empty() && execution.terminal_paths.is_empty())
+        || (!execution.pending.is_empty() && !inventory_is_independent_of_pending(&mut evaluator, &entry, &execution))
     {
         RuntimeArtifactDiscovery::Open
     } else {
@@ -176,4 +179,40 @@ pub fn observe_runtime_base_artifacts(
     } else { Vec::new() };
     SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults,
         prepared: Arc::clone(prepared.live_snapshot_token()), reads: evaluator.take_reads() })
+}
+
+/// Completeness of the Build-side projection, not of the program's
+/// execution. A pending arithmetic value in the entry's own frame cannot
+/// mutate a past declaration, and it cannot select a later declaration or
+/// compile parameter if no structurally possible continuation can do so.
+/// A pending child may return to a different frame: this local rule never
+/// discards it, a deferred cycle, a dispatch, or an unknown call.
+fn inventory_is_independent_of_pending(
+    evaluator: &mut PreparedExecution<'_>, entry: &SemanticExecutionAddress, execution: &ExecutionPartition,
+) -> bool {
+    if !execution.deferred_cycles.is_empty() || execution.pending.iter().any(|row| &row.root != entry)
+        || execution.calls.iter().enumerate().any(|(row, child)|
+            !execution.completed_call(row, child.activation.id()).is_some_and(|completion| !completion.open))
+    {
+        return false;
+    }
+    let SemanticLookup::Found(graph) = evaluator.graph(entry) else { return false; };
+    let Some(points) = graph.future_points(execution.pending.iter().map(|row| row.point)) else { return false; };
+    // Reuse the indexed graph authority, retaining its stable successor
+    // order for semantic reads and consulting even unknown branch sides.
+    let mut classified = 0;
+    for point in graph.entry_points().filter(|point| points.contains(point)) {
+        classified += 1;
+        if evaluator.flow_point_stays_in_frame(entry, point) { continue; }
+        if let SemanticFlowPoint::Install { block, item } = point {
+            if matches!(evaluator.binding_install(entry, block, item), SemanticLookup::Found(binding)
+                if binding.materialization == SemanticMaterialization::Infallible
+                    && binding.receivers.iter().all(|receiver| receiver.allocator.is_none()))
+            {
+                continue;
+            }
+        }
+        return false;
+    }
+    classified == points.len()
 }
