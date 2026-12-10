@@ -542,10 +542,46 @@ impl InvocationEmission<'_, ProjectedInvocationResult<ReturnedReferenceBoundary>
 /// result. Neither the relay nor its caller reconstructs an allocation.
 pub(super) struct ProjectedRelay {
     pub(super) executed: SemanticFlowPoint,
+    pub(super) exit: SemanticFlowPoint,
+    pub(super) callee: Context,
     pub(super) from_owner_lane: usize,
     pub(super) to_owner_lane: usize,
     pub(super) presence: OwnerResultPresence,
     pub(super) lanes: Vec<(usize, usize)>,
+}
+
+pub(crate) struct ProjectedRelaySite<'p> {
+    prepared: &'p PreparedScalarProject,
+    caller: &'p Context,
+    relay: &'p ProjectedRelay,
+}
+
+impl ProjectedRelaySite<'_> {
+    pub(crate) fn bind(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint, leave: SemanticFlowPoint,
+    ) -> Option<(usize, usize, OwnerResultPresence)> {
+        (std::ptr::eq(self.prepared, prepared) && &self.caller.scope == scope
+            && self.caller.instance.as_ref() == instance && self.relay.executed == executed
+            && self.relay.exit == leave).then_some((
+                self.relay.from_owner_lane, self.relay.to_owner_lane, self.relay.presence,
+            ))
+    }
+
+    pub(crate) fn output_layout(&self) -> Vec<(usize, OwnerResultSlot)> {
+        let mut lanes = self.relay.lanes.iter().map(|&(_, output)| {
+            (output, if output == self.relay.to_owner_lane { OwnerResultSlot::Projected }
+                else { OwnerResultSlot::SharedAlias { owner_output: self.relay.to_owner_lane } })
+        }).collect::<Vec<_>>();
+        lanes.sort_unstable_by_key(|row| row.0);
+        lanes
+    }
+}
+
+impl InvocationEmission<'_, ProjectedRelay> {
+    pub(super) fn relay_site(&self) -> ProjectedRelaySite<'_> {
+        ProjectedRelaySite { prepared: self.prepared, caller: &self.caller, relay: &self.effects }
+    }
 }
 
 pub(super) struct OwnedArgumentPlacement {
@@ -1036,8 +1072,12 @@ impl<'p> OwnershipDerivation<'p> {
             lanes.push((lane, output));
         }
         let to_owner_lane = *targets.first().ok_or(Open::OpaqueCall)?;
+        let exit = local.point_anchors[local.completion.0];
+        if !matches!(exit, SemanticFlowPoint::Leave(SemanticNode::Block(_))) {
+            return Err(Open::Caller(OpenReleaseSchedule::MissingAnchor));
+        }
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects: ProjectedRelay {
-            executed: call.invocation.execution, from_owner_lane, to_owner_lane, presence, lanes,
+            executed: call.invocation.execution, exit, callee, from_owner_lane, to_owner_lane, presence, lanes,
         } })
     }
 

@@ -536,6 +536,29 @@ pub(super) fn move_projected_call_into_binding<'ctx>(
     Ok(InstalledProjectedCall { owner_lane, presence, slot })
 }
 
+#[cfg(test)]
+pub(super) fn relay_projected_call_at_return<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+    incoming: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
+    prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
+    instance: Option<&crate::SemanticInstanceId>, executed: crate::SemanticFlowPoint,
+    nodes: &CallableBodyCallNodes<'_>, block: &ScalarBlock, relay: &crate::scalar::ProjectedRelaySite<'_>,
+) -> Result<(), String> {
+    let leave = nodes.semantic_scope_exit(block).ok_or("relay has no prepared return edge")?;
+    let (from, to, presence) = relay.bind(prepared, scope, instance, executed, leave)
+        .ok_or("relay does not belong to this execution and return")?;
+    let source = incoming.remove(&from).ok_or("relay has no selected source backing receipt")?;
+    let target = state.return_owner_slots.get(&to).ok_or("relay has no prepared return backing slot")?;
+    let live = match presence {
+        crate::scalar::OwnerResultPresence::OnEveryNormalReturn => context.bool_type().const_int(1, false),
+        crate::scalar::OwnerResultPresence::SelectedByReceipt =>
+            OwnerReceipt::read_owned(context, state.builder, source.ownership_record())?,
+    };
+    source.transfer_projected_to_empty_with_presence(target, context, state.builder, presence)?;
+    state.return_owner_flags.insert(to, live);
+    Ok(())
+}
+
 /// The original type is known inside the producing branch, not at the
 /// consumer of a checked reference. Encode its retirement as callable LLVM
 /// code without storing heap metadata, recomputing the base from the result,
