@@ -21,6 +21,9 @@ pub enum SemanticFlowPoint {
     AnalysisGate { occurrence: usize, condition: usize },
     AnalysisReport { occurrence: usize, output: usize },
     Terminal,
+    /// Qualified contextual generated storage is acquired after the
+    /// evaluated factory and extent, before the first element invocation.
+    MaterializeQualifiedArray { value: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -198,6 +201,11 @@ pub(super) fn graph(
                     push(Point::Leave(extent), attempt, Guard::Next);
                     push(attempt, iteration, Guard::Materialized { success: true });
                     push(attempt, finish, Guard::Materialized { success: false });
+                } else if qualified_array_fields(structure).contains_key(&ordinal) {
+                    let acquire = Point::MaterializeQualifiedArray { value: ordinal };
+                    push(Point::Leave(extent), acquire, Guard::Next);
+                    push(acquire, iteration, Guard::Materialized { success: true });
+                    push(acquire, Point::Terminal, Guard::Materialized { success: false });
                 } else {
                     push(Point::Leave(extent), iteration, Guard::Next);
                 }

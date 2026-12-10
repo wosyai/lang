@@ -122,6 +122,13 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub(super) fn qualified_array_field(
+        &mut self, root: &SemanticExecutionAddress, value: usize, type_arguments: &[SemanticType],
+    ) -> SemanticLookup<crate::SemanticQualifiedArrayField> {
+        only(self.reads.read(SemanticQuery::QualifiedArrayField { root: root.clone(), value, type_arguments: type_arguments.to_vec() }),
+            |fact| match fact { SemanticFact::QualifiedArrayField(field) => Some(field), _ => None })
+    }
+
     pub(super) fn is_qualified_array_field_value(&mut self, root: &SemanticExecutionAddress, ordinal: usize) -> Option<bool> {
         if let Some(values) = self.qualified_array_field_values.get(root) {
             return Some(values.binary_search(&ordinal).is_ok());

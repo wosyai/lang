@@ -4959,7 +4959,7 @@ impl PreparedExecution<'_> {
                         }
                     }
                     Point::Dispatch { .. } | Point::PreviousValues(_) | Point::MaterializeBinding { .. }
-                    | Point::MaterializeGenerator { .. } => return None,
+                    | Point::MaterializeGenerator { .. } | Point::MaterializeQualifiedArray { .. } => return None,
                     _ => {},
                 }
             }
