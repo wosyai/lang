@@ -157,6 +157,39 @@ impl IntegerSpace {
         residual
     }
 
+    /// Eliminate exactly one introduced difference vertex. Incoming
+    /// lower/upper bounds compose through it; integral closed intervals
+    /// admit a witness precisely when all these composed inequalities hold.
+    pub(crate) fn project_input_out(&self, input: &Term) -> Option<Self> {
+        use std::collections::BTreeMap;
+        let Some(Symbol::Generated(witness)) = &input.variable else { return None; };
+        if input.offset != BigInt::from(0) { return None; }
+        let removed = Some(Symbol::Generated(witness.clone()));
+        let mut incoming = Vec::new();
+        let mut outgoing = Vec::new();
+        let mut projected = BTreeMap::new();
+        let mut retain = |from: Option<Symbol>, to: Option<Symbol>, bound: BigInt| {
+            if from == to { return; } // This space is already feasible.
+            projected.entry((from, to)).and_modify(|old: &mut BigInt| {
+                if bound < *old { *old = bound.clone(); }
+            }).or_insert(bound);
+        };
+        for (from, to, weight) in &self.edges {
+            match (*from == removed, *to == removed) {
+                (true, true) => {},
+                (true, false) => outgoing.push((to, weight)),
+                (false, true) => incoming.push((from, weight)),
+                (false, false) => retain(from.clone(), to.clone(), weight.clone()),
+            }
+        }
+        for (from, a) in incoming {
+            for (to, b) in &outgoing {
+                retain(from.clone(), (*to).clone(), a + *b);
+            }
+        }
+        Some(Self { edges: projected.into_iter().map(|((from, to), weight)| (from, to, weight)).collect() })
+    }
+
     pub fn bounds(&self, term: &Term) -> IntegerBounds {
         if term.variable.is_none() {
             return IntegerBounds { low: Some(term.offset.clone()), high: Some(term.offset.clone()) };

@@ -107,6 +107,22 @@ impl PathCondition {
         residual
     }
 
+    /// Existentially forget a fresh input introduced by `EvaluationIds`.
+    /// Arithmetic/boolean expressions are not accepted as binders.
+    pub fn project_input_out(&self, input: &super::Value) -> Option<Self> {
+        let mut projected = self.clone();
+        match input {
+            super::Value::Bool(Condition::Generated(id)) => {
+                projected.booleans.remove(&BooleanName::Generated(id.clone()));
+            },
+            super::Value::Integer(term) => {
+                projected.integers = self.integers.project_input_out(term)?;
+            },
+            _ => return None,
+        }
+        Some(projected)
+    }
+
     pub fn refine(&self, condition: &Condition, truth: bool) -> Vec<Self> {
         match condition {
             Condition::Constant(value) => (*value == truth).then_some(self.clone()).into_iter().collect(),
@@ -160,6 +176,23 @@ impl PathCondition {
 mod tests {
     use super::*;
     use super::super::{Term, Variable};
+
+    #[test]
+    fn projecting_an_existential_preserves_transitive_endpoints() {
+        use super::super::{EvaluationIds, Term, Value, Variable};
+        let mut ids = EvaluationIds::default();
+        let x = Term::variable(Variable(0));
+        let y = Term::variable(Variable(1));
+        let witness = Term::generated(ids.next());
+        let path = PathCondition::default()
+            .refine(&Condition::Compare(Difference::new(x.clone(), witness.clone()), Relation::Lt), true)
+            .remove(0)
+            .refine(&Condition::Compare(Difference::new(witness.clone(), y.clone()), Relation::Lt), true)
+            .remove(0);
+        let projected = path.project_input_out(&Value::Integer(witness)).unwrap();
+        let less_by_two = Condition::Compare(Difference::new(x.translate(2), y), Relation::Le);
+        assert_eq!(projected.fact(&less_by_two), ConditionFact::AlwaysTrue);
+    }
 
     #[test]
     fn inclusion_and_intersection_respect_correlations_and_literals() {
