@@ -36,3 +36,6 @@ pub mod canonical_build;
 pub mod project_route;
 
 pub mod witness;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod canonical_check;

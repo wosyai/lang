@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Wire identities are opaque. A daemon resolves them only in the supplied
 /// snapshot/workspace context, not as permission for global graph traversal.
