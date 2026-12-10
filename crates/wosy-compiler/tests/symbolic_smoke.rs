@@ -290,7 +290,14 @@ fn runtime_array_access_observes_the_selected_std_requirement_before_any_element
         let work = roots.additional.iter().find(|root| root.template.function.name == "probe").unwrap();
         let [context] = work.contexts.as_slice() else { panic!("one root entry context"); };
         let SemanticLookup::Found(run) = &context.execution else { panic!("real entered context"); };
-        assert!(run.calls.iter().any(|call| matches!(call.site, ObservedCallSite::CheckedAccess { .. })));
+        let observed = run.calls.iter().find_map(|call| match call.site {
+            ObservedCallSite::CheckedAccess { occurrence } => Some((call, occurrence)), _ => None,
+        }).expect("ordinary observation of the selected policy call");
+        let site = prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
+            root: observed.0.caller.clone(), occurrence: observed.1, type_arguments: Vec::new(),
+        });
+        assert!(matches!(site, SemanticLookup::Found(SemanticFact::CheckedAccessSite(
+            wosy_compiler::SemanticCheckedAccessSite::RuntimeExtent { .. }))));
         if index == 2 {
             assert!(run.pending.is_empty() && run.contract_failures.is_empty());
             assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
@@ -353,6 +360,51 @@ fn checked_dereference_runs_the_selected_non_null_requirement_before_loading() {
             assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..], [Value::Bool(condition)]
                 if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
         }
+    }
+}
+
+#[test]
+fn patched_foreign_access_policy_is_not_hidden_behind_a_readonly_cycle_receipt() {
+    use wosy_compiler::StdlibPolicySource;
+    for external in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "access-cycle.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(bool) repeat = fn(looping) {
+                if (looping) {
+                    u8[] buffer = [7];
+                    u8 observed = buffer[0];
+                    if (observed == 7) { repeat(looping) } else { observed }
+                } else { 0 }
+            };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let stock = include_str!("../../../stdlib/src/checked_access.w");
+        let text = if external {
+            stock.replacen("%%start", r#"%%start
+env = extern wasm "env" { unit() tick; };"#, 1)
+                .replacen("= fn(index, count) {", "= fn(index, count) {
+env.tick();", 1)
+        } else { stock.into() };
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "fixture".into()),
+            text, comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual selected std policy");
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: "repeat".into(),
+        }).result else { panic!("typed recursive caller"); };
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("real access and recursive edges"); };
+        assert!(run.returns.iter().any(|row| matches!(&row.outputs[..], [Value::Integer(value)]
+            if value == &Term::constant(0))));
+        let compressed = run.terminal_paths.iter().any(|(_, trace)| trace.steps().iter().any(|step|
+            matches!(step, TraceStep::ProvenNonReturn { .. })));
+        assert_eq!(compressed, !external);
+        assert_eq!(!run.pending.is_empty(), external);
     }
 }
 

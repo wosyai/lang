@@ -4776,6 +4776,12 @@ impl PreparedExecution<'_> {
                                 { return None; }
                                 work.push(Visit::Enter(target, selected));
                             }
+                            // A deterministic terminal instruction does not
+                            // invalidate an already-observed repeated
+                            // corridor that did not reach it. Abstract
+                            // induction/entry observations stay stricter.
+                            SemanticInvocationTarget::Core(CoreOperationId::SystemPanic)
+                                if observed_repeat && !observation => {},
                             SemanticInvocationTarget::Core(operation) if operation.integer_arithmetic().is_some()
                                 || matches!(operation, CoreOperationId::ArrayLen | CoreOperationId::IntTrunc
                                     | CoreOperationId::IntExtend | CoreOperationId::Require | CoreOperationId::Narrow
