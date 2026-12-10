@@ -526,6 +526,49 @@ fn fixed_authored_index_routes_do_not_bypass_the_real_policy_for_an_in_range_ind
 }
 
 #[test]
+fn selected_access_uses_an_ordinary_delegated_gate_not_a_hypothetical_require() {
+    use wosy_compiler::StdlibPolicySource;
+    for ordinary in [true, false] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "checked-ordinary-gate.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool() probe = fn { u8[] values = [7, 9]; values[0] == 7 };
+            probe();
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let stock = include_str!("../../../stdlib/src/checked_access.w");
+        let policy = if ordinary {
+            stock.replace("check_index_in_extent", "ordinary_extent")
+                .replace("%%end", "unit(u64, u64) check_index_in_extent = fn(index, count) { ordinary_extent(index, count); };
+%%end")
+        } else {
+            let initial = stock.find("core.require(index < count,").expect("ordinary selected gate");
+            let tail = stock[initial..].find("if (index >= count)").expect("ordinary trap") + initial;
+            format!("{}{}{}", &stock[..initial], r#"
+                core.narrow(if (true) {
+                    core.require(true, {.stdout = ""; .stderr = "hypothetical"; .code = 1; .files = [];});
+                    true
+                } else { false }, {.stdout = ""; .stderr = "outer"; .code = 1; .files = [];});
+            "#, &stock[tail..])
+        };
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: policy, comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.contract_failures.is_empty());
+        assert_eq!(run.pending.is_empty(), ordinary, "{ordinary}: {:?}",
+            run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn a_qualified_generator_observes_replaced_owned_allocator_callbacks_after_count() {
     use wosy_compiler::symbolic::ObservedCallSite;
     let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-slot-after-count.w".into(), "r1".into());

@@ -3651,9 +3651,18 @@ impl PreparedExecution<'_> {
                     if kind == Contract::Narrow && !survivors.is_empty() {
                         narrowed_through.insert(scope.clone());
                     }
-                    let reached_target_requirement = kind == Contract::Require
+                    // A saved ancestor gate means this calculation is
+                    // part of an erased predicate/report, not an ordinary
+                    // path through the selected requirement policy.
+                    let ordinary_requirement = kind == Contract::Require
+                        && state.frames.split_last().is_some_and(|(current, ancestors)|
+                            current.contracts.len() == 1 && ancestors.iter().all(|frame| frame.contracts.is_empty()));
+                    let reached_target_requirement = ordinary_requirement
                         && result.selected_target_requirement == Some(occurrence)
                         && state.frames.len() == 1 && root == &result.entry_root;
+                    let reached_access_requirement = ordinary_requirement.then(||
+                        state.frames.iter().rposition(|frame|
+                            matches!(frame.returns_to, Some(Resume::CheckedAccess { .. })))).flatten();
                     for path in survivors {
                         let mut next = state.clone();
                         next.path = path;
@@ -3663,11 +3672,11 @@ impl PreparedExecution<'_> {
                         next.memory = entry.memory.clone();
                         next.modules = entry.modules.clone();
                         next.initialized = entry.initialized.clone();
+                        if let Some(guard) = reached_access_requirement {
+                            next.frames[guard].access_requirement_satisfied = true;
+                        }
                         let owner = next.frames.last_mut().expect("analysis continuation");
                         owner.locals = entry.locals.clone();
-                        if kind == Contract::Require && matches!(owner.returns_to, Some(Resume::CheckedAccess { .. })) {
-                            owner.access_requirement_satisfied = true;
-                        }
                         owner.contracts.remove(&occurrence);
                         owner.values.insert(Node::Expression(occurrence), vec![Value::Unit]);
                         work.schedule((success.to, next), current_activation.as_ref());
