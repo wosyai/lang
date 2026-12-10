@@ -1722,6 +1722,7 @@ pub(super) fn derive_with_runtime_facts(
             arguments.get(&context).map(Vec::as_slice).unwrap_or_default(),
             indexes,
         );
+        let mut descriptors = Vec::new();
         if let Ok(local) = &mut local {
             let excluded = impossible.entry(context.clone()).or_insert_with(|| {
                 let calls = local.calls.iter().map(|call| call.invocation.execution)
@@ -1764,7 +1765,11 @@ pub(super) fn derive_with_runtime_facts(
                     }
                 }
             }
-            let descriptors = observe_descriptors(local);
+            descriptors = observe_descriptors(local);
+            let indexed = descriptors.iter().filter_map(|row| match row.demand {
+                DescriptorDemand::Invocation { index } => Some((index, row)),
+                _ => None,
+            }).collect::<HashMap<_, _>>();
             let inputs = formals.entry(context.clone()).or_default();
             for formal in &local.projected_formal_inputs {
                 if !inputs.contains(formal) {
@@ -1772,8 +1777,7 @@ pub(super) fn derive_with_runtime_facts(
                 }
             }
             for (invocation, _) in local.calls.iter().enumerate() {
-                let descriptor = descriptors.iter().find(|row| matches!(row.demand,
-                    DescriptorDemand::Invocation { index } if index == invocation));
+                let descriptor = indexed.get(&invocation).copied();
                 let (targets, _) = ownership_summaries::invocation_targets(
                     local, &context, invocation, descriptor,
                 );
@@ -1798,14 +1802,14 @@ pub(super) fn derive_with_runtime_facts(
                 }
             }
         }
-        lowered.insert(context, local);
+        lowered.insert(context, (local, descriptors));
     }
     let mut bodies = BTreeMap::new();
-    for (context, local) in lowered {
+    for (context, (local, descriptors)) in lowered {
         let reads = sessions.remove(&context).expect("lowered context has its own Prepare receipt set").finish();
         let result = match local {
             Ok(local) => {
-                let observed = ownership_flow::observe_body_anchored(&local, |row| {
+                let observed = ownership_flow::observe_body_with_descriptors(&local, descriptors, |row| {
                     let capture = |operand| {
                         let SemanticNode::Expression(_) = operand else { return None; };
                         let completed = SemanticFlowPoint::Leave(operand);

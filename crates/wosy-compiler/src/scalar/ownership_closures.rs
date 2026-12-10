@@ -67,12 +67,17 @@ pub(super) struct EnvironmentCell {
 pub(super) fn environment_cells(
     facts: &LocalOriginFacts,
     observed: &[DescriptorObservation],
+    reachable: impl Fn(Point) -> bool,
 ) -> Vec<EnvironmentCell> {
     let mut index = HashMap::<(&SemanticExecutionAddress, &SemanticStorageFact), usize>::new();
     let mut cells = Vec::<EnvironmentCell>::new();
     let mut captured_cells = Vec::with_capacity(facts.closures.len());
     for (descriptor, site) in facts.closures.iter().enumerate() {
         let mut members = Vec::new();
+        if !reachable(site.at) {
+            captured_cells.push(members);
+            continue;
+        }
         for cell in &site.construction.cells {
             let position = *index.entry((&cell.owner, &cell.storage)).or_insert_with(|| {
                 let position = cells.len();
@@ -376,7 +381,8 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
         }).collect(),
     };
     let mut analysis = Origins::new(&graph);
-    demands.into_iter().map(|(demand, point, origin)| {
+    demands.into_iter().filter_map(|(demand, point, origin)| {
+        if !analysis.is_reachable(point) { return None; }
         let candidates = analysis.candidate_loans(point, origin).collect::<Vec<_>>();
         let mut constructions = Vec::new();
         let mut invocation_outputs = Vec::new();
@@ -397,6 +403,6 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
             }
         }
         includes_unresolved |= constructions.is_empty() || !invocation_outputs.is_empty() || !formal_providers.is_empty();
-        DescriptorObservation { demand, point, constructions, invocation_outputs, formal_providers, includes_unresolved }
+        Some(DescriptorObservation { demand, point, constructions, invocation_outputs, formal_providers, includes_unresolved })
     }).collect()
 }

@@ -1297,13 +1297,20 @@ pub(super) fn observe_body(
 
 pub(super) fn observe_body_anchored(
     facts: &LocalOriginFacts,
+    compare_indexes: impl FnMut(IndexComparison<Point>) -> IndexRelation,
+) -> BodyObservations {
+    observe_body_with_descriptors(facts, super::ownership_closures::observe_descriptors(facts), compare_indexes)
+}
+
+pub(super) fn observe_body_with_descriptors(
+    facts: &LocalOriginFacts,
+    descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     mut compare_indexes: impl FnMut(IndexComparison<Point>) -> IndexRelation,
 ) -> BodyObservations {
     let mut solver = Origins::new(&facts.graph);
-    let descriptors = super::ownership_closures::observe_descriptors(facts);
     let captured_call_values = captured_call_values(facts, &descriptors, &mut solver);
     let captured_publications = captured_publications(facts, &descriptors, &mut solver);
-    let environment_cells = super::ownership_closures::environment_cells(facts, &descriptors);
+    let environment_cells = super::ownership_closures::environment_cells(facts, &descriptors, |point| solver.is_reachable(point));
     let mut borrow_candidates = Vec::new();
     for issued in &facts.sites {
         let probe = Probe { point: issued.creation, place: &issued.place,
