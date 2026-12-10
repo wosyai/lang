@@ -199,3 +199,69 @@ pub(super) fn ownership_environments(
             logical_owner, boundaries, reference_dependencies }
     }).collect()
 }
+
+/// Passing a descriptor is not inherently an environment escape. This
+/// route certifies just a statically selected, unused by-value formal;
+/// transitive retention of used descriptors still needs its own proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ConfinedDescriptorPass {
+    pub(super) selected: SemanticFlowPoint,
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) callee: super::ownership_specialization::Context,
+    pub(super) formal: usize,
+    pub(super) cells: Vec<SemanticCaptureFact>,
+}
+
+impl super::ownership_analysis::OwnershipDerivation<'_> {
+    pub(super) fn confined_unused_descriptor_argument(
+        &self,
+        caller: &super::ownership_specialization::Context,
+        selected: SemanticFlowPoint,
+        position: usize,
+    ) -> Option<ConfinedDescriptorPass> {
+        use super::ownership_analysis::BodyDerivation;
+        use super::ownership_prepare::ValueSource;
+        use super::ownership_specialization::Context;
+        use super::{SemanticExecutionAddress, SemanticInvocationTarget, SemanticType};
+        let BodyDerivation::Observed { local, observed, environments, .. } = self.bodies.get(caller)?
+            else { return None; };
+        let mut calls = observed.reachable_calls.iter().filter_map(|&index| {
+            let inv = &local.calls[index].invocation;
+            (inv.selection == selected).then_some(inv)
+        });
+        let call = calls.next()?;
+        if calls.next().is_some() || !matches!(call.call.signature.inputs.get(position),
+            Some(SemanticType::Callable { .. }))
+            || !call.arguments.iter().any(|(number, _)| *number == position)
+        {
+            return None;
+        }
+        let SemanticInvocationTarget::Instance(id) = &call.call.target else { return None; };
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+            (id.template.generic_arity != 0).then_some(id)).ok()?;
+        let BodyDerivation::Observed { local: target, observed: body, .. } = self.bodies.get(&callee)?
+            else { return None; };
+        let formal = SemanticLocalSlot::Parameter { position };
+        let storage = SemanticStorageFact::Local(formal);
+        let places_formal = |root: &PlaceRoot| matches!(root, PlaceRoot::Storage(held) if held == &storage);
+        if target.value_sources.iter().any(|row| match &row.source {
+            ValueSource::Named(root) => places_formal(root),
+            ValueSource::Place(place) => places_formal(&place.root),
+            ValueSource::UnresolvedStorage => true,
+            _ => false,
+        }) || target.places.iter().any(|row| places_formal(&row.place.root))
+            || target.closures.iter().any(|closure| closure.construction.cells.iter()
+                .any(|cell| cell.owner == target.root && cell.storage == storage))
+            || body.reachable_calls.iter().any(|&index| matches!(&target.calls[index].invocation.call.target,
+                SemanticInvocationTarget::Local(slot) if *slot == formal))
+        {
+            return None;
+        }
+        let cells = environments.iter().filter(|plan| plan.cell.owner == local.root
+            && plan.boundaries.iter().any(|row|
+                row.channel == (EnvironmentChannel::Argument { selected, position })))
+            .map(|plan| plan.cell.clone()).collect::<Vec<_>>();
+        (!cells.is_empty()).then_some(ConfinedDescriptorPass { selected, executed: call.execution,
+            callee, formal: position, cells })
+    }
+}
