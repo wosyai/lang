@@ -135,6 +135,9 @@ pub enum ProofTypedForm {
     Bound(PreparedProofInput),
     Logical(ProofLogicalBinding),
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
+    ReadMember { receiver: String, name: String, enum_tag: Option<u32> },
+    ExpressionBlock { terminated: Vec<bool>, expressions: Vec<ProofTypedNode> },
+    StructFields { names: Vec<(String, bool)>, operands: Vec<ProofTypedNode> },
     Invoke { callee: ProofInvocationShape, operands: Vec<ProofTypedNode> },
     IndexedInvoke { place: Box<ProofTypedNode>, operands: Vec<ProofTypedNode> },
     ValueField { name: String, receiver: Box<ProofTypedNode>, indices: Vec<ProofTypedNode> },
@@ -172,6 +175,23 @@ fn projected_place(
     Some(ProofTypedNode { span, ty, form })
 }
 
+fn block_form(
+    block: &ScalarBlock, occurrence: &PreparationOccurrenceTyping, scope: &Scope,
+    special: &HashMap<String, ProofLogicalBinding>, base: u32,
+) -> ProofTypedNode {
+    // Only blocks whose prepared children are ordinary expressions can
+    // use this selector. Declarations/assignments retain distinct
+    // scopes and cannot be erased by source-only comparison.
+    let expressions = block.items.iter().map(|item| match item {
+        ScalarBlockItem::Expression(expr) => Some(form_for(expr, occurrence, scope, special, base)),
+        _ => None,
+    }).collect::<Option<Vec<_>>>();
+    let form = expressions.map_or(ProofTypedForm::Structured(SemanticOperation::Block), |expressions|
+        ProofTypedForm::ExpressionBlock { terminated: block.terminated_items.clone(), expressions }
+    );
+    ProofTypedNode { span: shifted(block.span, base), ty: None, form }
+}
+
 fn form_for(
     expression: &ScalarExpression,
     occurrence: &PreparationOccurrenceTyping,
@@ -191,6 +211,31 @@ fn form_for(
             }
             ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } => projected_place(place, occurrence, scope, special, base)
                 .map(|node| node.form).unwrap_or_else(|| ProofTypedForm::Structured(SemanticOperation::expression(expression))),
+            ScalarExpression::Member { receiver, name, enum_tag, .. } => ProofTypedForm::ReadMember {
+                receiver: receiver.clone(), name: name.clone(), enum_tag: *enum_tag,
+            },
+            ScalarExpression::If { condition, then_branch, else_branch, .. } => ProofTypedForm::Apply {
+                operation: SemanticOperation::expression(expression),
+                operands: vec![form_for(condition, occurrence, scope, special, base),
+                    block_form(then_branch, occurrence, scope, special, base),
+                    block_form(else_branch, occurrence, scope, special, base)],
+            },
+            ScalarExpression::UnitIf { condition, then_branch, .. } => ProofTypedForm::Apply {
+                operation: SemanticOperation::expression(expression),
+                operands: vec![form_for(condition, occurrence, scope, special, base),
+                    block_form(then_branch, occurrence, scope, special, base)],
+            },
+            ScalarExpression::Block(block) => block_form(block, occurrence, scope, special, base).form,
+            ScalarExpression::StructLiteral { fields, .. } => ProofTypedForm::StructFields {
+                names: fields.iter().map(|field| (field.name.clone(), field.allocator.is_some())).collect(),
+                operands: fields.iter().flat_map(|field| field.allocator.iter().chain(std::iter::once(&field.value)))
+                    .map(|child| form_for(child, occurrence, scope, special, base)).collect(),
+            },
+            ScalarExpression::GeneratedArray { factory, count, .. } => ProofTypedForm::Apply {
+                operation: SemanticOperation::expression(expression),
+                operands: vec![form_for(factory, occurrence, scope, special, base),
+                    form_for(count, occurrence, scope, special, base)],
+            },
             ScalarExpression::Unary { operand, .. } => ProofTypedForm::Apply {
                 operation: SemanticOperation::expression(expression),
                 operands: vec![form_for(operand, occurrence, scope, special, base)],

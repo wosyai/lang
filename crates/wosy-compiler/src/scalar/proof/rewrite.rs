@@ -70,6 +70,14 @@ fn fill(
             }
             return Ok(replacement.clone());
         }
+        F::ExpressionBlock { terminated, expressions } => F::ExpressionBlock {
+            terminated: terminated.clone(),
+            expressions: expressions.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
+        F::StructFields { names, operands } => F::StructFields {
+            names: names.clone(),
+            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
         F::Apply { operation, operands } => F::Apply {
             operation: operation.clone(),
             operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
@@ -108,7 +116,7 @@ fn fill(
             // their typed identities before rewriting underneath them.
             return Err(ProofRewriteFailure::UnpreparedContext);
         }
-        F::Logical(_) | F::Constant(_) | F::Read(_) | F::Bound(_) => context.form.clone(),
+        F::Logical(_) | F::Constant(_) | F::Read(_) | F::ReadMember { .. } | F::Bound(_) => context.form.clone(),
     };
     Ok(ProofTypedNode { span: context.span, ty: context.ty.clone(), form })
 }
@@ -128,6 +136,12 @@ fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedPr
                 .is_some_and(|(a, b)| same_shape(&a.graph, &b.graph, terms))
         }
         (F::Logical(a), F::Logical(b)) => a == b,
+        (F::ReadMember { receiver: r, name: a, enum_tag: at }, F::ReadMember { receiver: s, name: b, enum_tag: bt }) =>
+            r == s && a == b && at == bt,
+        (F::ExpressionBlock { terminated: a, expressions: lhs }, F::ExpressionBlock { terminated: b, expressions: rhs }) =>
+            a == b && equal_operands(lhs, rhs),
+        (F::StructFields { names: a, operands: lhs }, F::StructFields { names: b, operands: rhs }) =>
+            a == b && equal_operands(lhs, rhs),
         (F::Apply { operation: a, operands: lhs }, F::Apply { operation: b, operands: rhs }) =>
             a == b && equal_operands(lhs, rhs),
         (F::Core { operation: a, type_arguments: ta, operands: lhs },
