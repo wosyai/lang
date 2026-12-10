@@ -1611,43 +1611,51 @@ pub(super) fn local_qualified_field_release(
 pub(super) fn local_imported_reference_release(
     input: &mut ReleaseInputs<'_>,
     invocation: usize,
-    output: usize,
-    receiver: usize,
+    receivers: &[(usize, usize)],
     optional_owner: bool,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
     let call = facts.calls.get(invocation).ok_or(PendingRoute::UnresolvedTransport)?;
-    let site = facts.bindings.get(receiver).ok_or(PendingRoute::UnknownHolder)?;
+    let &(_, primary) = receivers.first().ok_or(PendingRoute::UnknownHolder)?;
+    let first = facts.bindings.get(primary).ok_or(PendingRoute::UnknownHolder)?;
+    let endpoint = first.lexical_exit.ok_or(PendingRoute::UnknownHolder)?;
     let SemanticFlowPoint::Execute(node @ SemanticNode::Expression(_)) = call.invocation.execution
         else { return Err(PendingRoute::UnresolvedTransport); };
     let normal = *facts.points.get(&SemanticFlowPoint::Leave(node)).ok_or(PendingRoute::UnresolvedTransport)?;
-    let loan = facts.call_loans.iter().find(|row|
-        row.invocation == invocation && row.output == output && row.projection.is_none())
-        .ok_or(PendingRoute::UnresolvedTransport)?.loan;
-    if site.success_edge.is_some() || site.allocator.is_some()
-        || !matches!(site.storage, SemanticStorageFact::Local(_))
-        || !matches!(site.ty, SemanticType::CheckedReference { .. })
-    {
-        return Err(PendingRoute::UnknownPlacement);
+    let mut roots = Vec::new();
+    let mut slots = HashSet::new();
+    for &(output, receiver) in receivers {
+        let site = facts.bindings.get(receiver).ok_or(PendingRoute::UnknownHolder)?;
+        if site.success_edge.is_some() || site.allocator.is_some()
+            || !matches!(site.storage, SemanticStorageFact::Local(_))
+            || !matches!(site.ty, SemanticType::CheckedReference { .. })
+            || site.install != first.install || site.lexical_exit != Some(endpoint)
+            || !slots.insert(&site.storage)
+        {
+            return Err(PendingRoute::UnknownPlacement);
+        }
+        roots.push(facts.call_loans.iter().find(|row|
+            row.invocation == invocation && row.output == output && row.projection.is_none())
+            .ok_or(PendingRoute::UnresolvedTransport)?.loan);
     }
-    let endpoint = site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?;
-    let tracks = |candidate: &super::ownership_origins::Loan| loan == *candidate;
+    let family = input.loan_family(roots);
+    let tracks = |candidate: &Loan| family.contains(candidate);
     if observed.call_ports.outputs.values().flatten().any(tracks)
         || observed.call_ports.projected_outputs(facts).flat_map(|(_, loans)| loans).any(tracks)
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).any(tracks)
         || observed.call_ports.projected_arguments(facts).flat_map(|(_, loans)| loans).any(tracks)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).any(tracks)
         || observed.escaping_captures().flat_map(|row| &row.possible_loans).any(tracks)
-        || observed.environment_cells.iter().any(|row| row.cell.owner == facts.root
-            && row.cell.storage == site.storage)
+        || observed.environment_cells.iter().any(|row| row.cell.owner == facts.root && slots.contains(&row.cell.storage))
         || observed.moved_storage.iter().any(|row| matches!(&row.place.root,
-            PlaceRoot::Storage(storage) if *storage == site.storage))
-        || facts.places.iter().any(|row| matches!(&row.place.root, PlaceRoot::Storage(storage) if *storage == site.storage)
+            PlaceRoot::Storage(storage) if slots.contains(storage)))
+        || facts.places.iter().any(|row| matches!(&row.place.root,
+            PlaceRoot::Storage(storage) if slots.contains(storage))
             && matches!(row.intent, AccessIntent::Write | AccessIntent::ExposeRawAddress | AccessIntent::Borrow(_))
             && input.solver.is_reachable(facts.points[&row.point]))
         || observed.referent_uses.iter().any(|row| row.mode == super::ownership_flow::ReferentIntent::RawAddress
-            && reaching_loans(&mut input.solver, row.at, row.origin).contains(&loan))
+            && reaching_loans(&mut input.solver, row.at, row.origin).iter().any(tracks))
     {
         return Err(PendingRoute::Escape);
     }
@@ -1657,38 +1665,36 @@ pub(super) fn local_imported_reference_release(
         return Err(PendingRoute::UnresolvedRelease);
     }
     let temporary = Holder(facts.bindings.len());
-    let owner = Holder(receiver);
+    let owner = Holder(primary);
     let mut overlay = BTreeMap::<usize, Vec<Effect>>::new();
     let mut has_normal_return = false;
-    for (edge, step) in facts.graph.edges.iter().enumerate() {
-        if facts.graph.impossible.contains(&edge) { continue; }
-        if step.from == call.point && step.to == normal {
-            has_normal_return = true;
-            overlay.entry(edge).or_default().push(if optional_owner {
-                Effect::AcquireTransferredIfPresent(temporary)
-            } else { Effect::AcquireTransferred(temporary) });
-        }
-        if step.from == site.install {
-            overlay.entry(edge).or_default().push(if optional_owner {
-                Effect::ProjectMove { from: temporary, to: owner }
-            } else { Effect::Move { from: temporary, to: owner } });
-        }
-        if step.to == endpoint {
-            let candidates = input.solver.candidates_at(endpoint).filter(|(candidate, _)| *candidate == loan)
-                .collect::<Vec<_>>();
-            if candidates.into_iter().any(|(candidate, origin)| input.solver.reaches_via(edge, origin, candidate)) {
-                return Err(PendingRoute::DependentLoan);
-            }
-            overlay.entry(edge).or_default().push(Effect::EndScope(owner));
-        }
+    for &edge in input.topology.outgoing(call.point) {
+        if facts.graph.edges[edge].to != normal { continue; }
+        has_normal_return = true;
+        overlay.entry(edge).or_default().push(if optional_owner {
+            Effect::AcquireTransferredIfPresent(temporary)
+        } else { Effect::AcquireTransferred(temporary) });
     }
     if !has_normal_return { return Err(PendingRoute::UnresolvedTransport); }
+    for &edge in input.topology.outgoing(first.install) {
+        overlay.entry(edge).or_default().push(if optional_owner {
+            Effect::ProjectMove { from: temporary, to: owner }
+        } else { Effect::Move { from: temporary, to: owner } });
+    }
+    let candidates = input.solver.candidates_at(endpoint).filter(|(candidate, _)| family.contains(candidate))
+        .collect::<Vec<_>>();
+    for &(edge, _) in input.topology.incoming().at(endpoint) {
+        if candidates.iter().any(|&(candidate, origin)| input.solver.reaches_via(edge, origin, candidate)) {
+            return Err(PendingRoute::DependentLoan);
+        }
+        overlay.entry(edge).or_default().push(Effect::EndScope(owner));
+    }
     let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_addresses: Vec::new(), returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None,
-        obligations, terminal_states })
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([primary]), published: None, returned_addresses: Vec::new(),
+        returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None, obligations, terminal_states })
 }
 
 /// The selected result was authored as discarded by the receiver.

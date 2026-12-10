@@ -839,6 +839,7 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) executed: SemanticFlowPoint,
     pub(super) reference: OriginPort,
     pub(super) receiving_binding: ResourcePort,
+    pub(super) retained_aliases: Vec<(usize, ResourcePort)>,
     pub(super) receiving_backing: ResourcePort,
     pub(super) owner_handoff: Arc<PlannedOwnerHandoff>,
     pub(super) receiving_releases: Vec<AnchoredRelease>,
@@ -924,20 +925,23 @@ impl OwnershipDerivation<'_> {
         let reference = local.origin_ports().get(&loan.loan).cloned()
             .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
         let owner_handoff = self.prepared_callee_handoff(&callee, position, handoff)?;
-        owner_handoff.verify_other_aliases_discarded(local, producer, position, None)
+        let receivers = owner_handoff.receiving_aliases(local, producer, (position, receiving))
             .map_err(Open::Caller)?;
         let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut input = ReleaseInputs::new(local, receives);
-        let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving, optional)
+        let route = ownership_resources::local_imported_reference_release(&mut input, index, &receivers, optional)
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
-        let receiving_backing = ResourcePort::ReturnedBacking { executed, output: position };
+        let owner_output = *owner_handoff.returned_alias_outputs.first().ok_or(Open::OpaqueCall)?;
+        let receiving_backing = ResourcePort::ReturnedBacking { executed, output: owner_output };
         let original_receipt = optional.then_some((&receiving_binding,
-            ReleaseGuard::ReturnedOwner { executed, output: position }));
+            ReleaseGuard::ReturnedOwner { executed, output: owner_output }));
         let receiving_releases = anchor_release_schedule_with_receipt(
             local, local.resource_ports(), &receiving_backing, route, original_receipt)
             .map_err(Open::Caller)?;
+        let retained_aliases = receivers.into_iter().map(|(output, receiver)|
+            (output, local.resource_ports().bindings[receiver].clone())).collect();
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
-            reference, receiving_binding, receiving_backing, owner_handoff, receiving_releases })
+            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases })
     }
 }
 
@@ -994,7 +998,7 @@ impl OwnershipDerivation<'_> {
         }
         let callee = self.unique_observed_callee(caller, index)?;
         let owner_handoff = self.prepared_callee_handoff(&callee, output, handoff)?;
-        owner_handoff.verify_other_aliases_discarded(local, producer, output, Some(use_site.commit))
+        owner_handoff.verify_group_discarded_at(local, producer, output, use_site.commit)
             .map_err(Open::Caller)?;
         let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut receives = ReleaseInputs::new(local, observed);
@@ -1157,17 +1161,42 @@ impl PlannedOwnerHandoff {
         self.returned_addresses.iter().any(|path| !path.suffix().is_empty())
     }
 
-    /// With no live sibling, one receiver can own the backing. A
-    /// completely discarded group also has a single endpoint, provided
-    /// every lane is discarded by that exact consumer event.
-    fn verify_other_aliases_discarded(
+    fn receiving_aliases(
+        &self, local: &LocalOriginFacts, producer: usize, selected: (usize, usize),
+    ) -> Result<Vec<(usize, usize)>, OpenReleaseSchedule> {
+        if self.returned_alias_outputs.as_slice() == [selected.0] { return Ok(vec![selected]); }
+        let shared = || OpenReleaseSchedule::SharedReturnedBacking { outputs: self.returned_alias_outputs.clone() };
+        let mut seen = BTreeSet::from([selected.0]);
+        let mut receivers = vec![selected];
+        for row in local.transfers.iter().filter(|row| row.producer == producer && row.projection != selected.0
+            && self.returned_alias_outputs.binary_search(&row.projection).is_ok())
+        {
+            if !seen.insert(row.projection) { return Err(shared()); }
+            match &row.target {
+                TransferTarget::DiscardedOutput { .. } => {}
+                TransferTarget::Binding(storage) => {
+                    let receiver = local.bindings.iter().position(|site|
+                        site.install == row.commit && &site.storage == storage).ok_or_else(shared)?;
+                    receivers.push((row.projection, receiver));
+                }
+                _ => return Err(shared()),
+            }
+        }
+        if seen.len() != self.returned_alias_outputs.len() { return Err(shared()); }
+        receivers.sort_unstable_by_key(|&(output, _)| output);
+        if receivers.first() != Some(&selected) { return Err(shared()); }
+        Ok(receivers)
+    }
+
+    /// Completely discarded groups retire once at the actual common
+    /// discard event; no lexical slot is installed for any result lane.
+    fn verify_group_discarded_at(
         &self, local: &LocalOriginFacts, producer: usize, selected: usize,
-        discarding: Option<super::ownership_origins::Point>,
+        endpoint: super::ownership_origins::Point,
     ) -> Result<(), OpenReleaseSchedule> {
         if self.returned_alias_outputs.as_slice() == [selected] { return Ok(()); }
         let shared = || OpenReleaseSchedule::SharedReturnedBacking { outputs: self.returned_alias_outputs.clone() };
-        if self.returned_alias_outputs.binary_search(&selected).is_err()
-            || discarding.is_some() && self.returned_alias_outputs.first() != Some(&selected) {
+        if self.returned_alias_outputs.first() != Some(&selected) {
             return Err(shared());
         }
         let mut discarded = BTreeSet::new();
@@ -1175,7 +1204,7 @@ impl PlannedOwnerHandoff {
             && self.returned_alias_outputs.binary_search(&row.projection).is_ok())
         {
             if !matches!(&row.target, TransferTarget::DiscardedOutput { .. })
-                || discarding.is_some_and(|endpoint| row.commit != endpoint)
+                || row.commit != endpoint
                 || !discarded.insert(row.projection) {
                 return Err(shared());
             }
