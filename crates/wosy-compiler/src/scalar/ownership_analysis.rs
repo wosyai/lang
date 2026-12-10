@@ -536,7 +536,12 @@ impl OwnershipDerivation<'_> {
             }
             if found_edge { resolved.insert(operation); }
         }
-        for index in regions.unknown_releases.iter().filter(|i| !resolved.contains(i)) {
+        // A different lexical allocator can still carry the incoming
+        // instance through a copied descriptor. Knowing its slot does
+        // not make it independent of the selected formal.
+        for index in regions.unknown_releases.iter().chain(regions.by_discharge.keys())
+            .filter(|index| !resolved.contains(index))
+        {
             let operation = local.resource_observations.get(*index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
             unresolved_releases.push(local.point_anchors[operation.point.0]);
         }
