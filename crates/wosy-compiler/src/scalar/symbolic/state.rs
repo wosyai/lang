@@ -273,28 +273,63 @@ impl Drop for MemoryJournal {
     }
 }
 
+/// A region lookup is anchored to the actual allocator storage version,
+/// not to callback identity, record equality, or a guessed raw address.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct RegionOrigin {
+    pub(super) cell: CellId,
+    pub(super) version: CellVersion,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RegionLifetime {
+    origin: RegionOrigin,
+    epoch: GeneratedSymbol,
+}
+
+#[derive(Clone, Debug)]
+struct LiveRegion {
+    lifetime: RegionLifetime,
+    may_inline_cleanup: bool,
+    closing: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RegionLifetimes {
+    live: BTreeMap<RegionOrigin, LiveRegion>,
+    unanchored: bool,
+}
+
 /// Cloning a snapshot is constant time and replacing one cell rewrites only
 /// the balanced tree path. Values in older snapshots are not overwritten.
 #[derive(Debug)]
-pub struct Memory<V> { root: Link<V>, journal: MemoryJournal }
+pub struct Memory<V> {
+    root: Link<V>,
+    journal: MemoryJournal,
+    regions: Arc<RegionLifetimes>,
+}
 
 impl<V> Clone for Memory<V> {
-    fn clone(&self) -> Self { Self { root: self.root.clone(), journal: self.journal.clone() } }
+    fn clone(&self) -> Self { Self { root: self.root.clone(), journal: self.journal.clone(), regions: Arc::clone(&self.regions) } }
 }
 impl<V> Default for Memory<V> {
-    fn default() -> Self { Self { root: None, journal: MemoryJournal::default() } }
+    fn default() -> Self { Self { root: None, journal: MemoryJournal::default(), regions: Default::default() } }
 }
 
 impl<V> Memory<V> {
     /// Capture values, not the chronological write-event log. Used
     /// only by authored reports which borrow an immutable backing view.
     pub(super) fn frozen_values(&self) -> Self {
-        Self { root: self.root.clone(), journal: MemoryJournal::default() }
+        Self { root: self.root.clone(), journal: MemoryJournal::default(), regions: Arc::clone(&self.regions) }
     }
 
     /// Check identity of the exact persistent store, not equality of
     /// values under separately allocated/released cell versions.
     pub fn same_snapshot(&self, other: &Self) -> bool {
+        if !Arc::ptr_eq(&self.regions, &other.regions)
+            && (self.regions.unanchored || other.regions.unanchored
+                || !self.regions.live.is_empty() || !other.regions.live.is_empty())
+        { return false; }
         match (&self.root, &other.root) {
             (None, None) => true,
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -318,7 +353,63 @@ impl<V> Memory<V> {
     /// Test effects relative to an immutable visibility snapshot, without
     /// copying the changes or relying on chronological transfer order.
     pub(super) fn changed_existing_since(&self, older: &Self, visible: &Self) -> Option<bool> {
-        self.journal.any_newer_than(&older.journal, |event| visible.observe(&event.cell).is_some())
+        let changed = self.journal.any_newer_than(&older.journal, |event| visible.observe(&event.cell).is_some())?;
+        let retirement = !Arc::ptr_eq(&self.regions, &older.regions)
+            && visible.regions.live.values().any(|row|
+                older.region_is_live(&row.lifetime) && !self.region_is_live(&row.lifetime));
+        Some(changed || retirement)
+    }
+
+    pub(super) fn observe_region_member(&mut self, ids: &mut EvaluationIds, owner: Option<RegionOrigin>,
+        may_inline_cleanup: bool,
+    ) -> Option<RegionLifetime> {
+        let Some(owner) = owner else {
+            if !self.regions.unanchored { Arc::make_mut(&mut self.regions).unanchored = true; }
+            return None;
+        };
+        if let Some(already) = self.regions.live.get(&owner) {
+            if !may_inline_cleanup || already.may_inline_cleanup { return Some(already.lifetime.clone()); }
+            let lifetime = already.lifetime.clone();
+            Arc::make_mut(&mut self.regions).live.get_mut(&owner).expect("observed live region").may_inline_cleanup = true;
+            return Some(lifetime);
+        }
+        let lifetime = RegionLifetime { origin: owner.clone(), epoch: ids.next() };
+        Arc::make_mut(&mut self.regions).live.insert(owner, LiveRegion { lifetime: lifetime.clone(), may_inline_cleanup, closing: false });
+        Some(lifetime)
+    }
+
+    pub(super) fn region_is_live(&self, lifetime: &RegionLifetime) -> bool {
+        self.regions.live.get(&lifetime.origin).is_some_and(|row| row.lifetime == *lifetime && !row.closing)
+    }
+
+    /// The present direct-slot model does not authorize alias transfers or
+    /// compiler-inserted cleanup. Keep those arrivals open, not effect-free.
+    pub(super) fn prepare_region_close(&self, owner: Option<&RegionOrigin>) -> Option<Option<RegionLifetime>> {
+        if self.regions.unanchored { return None; }
+        if self.regions.live.is_empty() { return Some(None); }
+        if self.regions.live.len() != 1 { return None; }
+        let row = self.regions.live.get(owner?)?;
+        (!row.may_inline_cleanup && !row.closing).then(|| Some(row.lifetime.clone()))
+    }
+
+    /// Descriptor reads in the callback cannot borrow the pre-cleanup
+    /// snapshot: ordinary emission may clear member descriptors before
+    /// calling FreeAll. Hide their typed authority rather than guessing
+    /// a zero/null value. The raw backing still has its actual contents.
+    pub(super) fn begin_region_close(&mut self, lifetime: &RegionLifetime) -> bool {
+        if !self.region_is_live(lifetime) { return false; }
+        Arc::make_mut(&mut self.regions).live.get_mut(&lifetime.origin).expect("live group").closing = true;
+        true
+    }
+
+    /// Commits logical invalidation only after the actual callback
+    /// returns. The underlying raw storage still follows its own effects.
+    pub(super) fn finish_region_close(&mut self, lifetime: &RegionLifetime) -> bool {
+        if !self.regions.live.get(&lifetime.origin).is_some_and(|row| row.lifetime == *lifetime && row.closing) {
+            return false;
+        }
+        Arc::make_mut(&mut self.regions).live.remove(&lifetime.origin);
+        true
     }
 
     pub fn reserve(&mut self, ids: &mut EvaluationIds) -> CellId {
@@ -521,6 +612,54 @@ pub struct ReturningState<V> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn region_retirement_is_epoch_scoped_and_preserves_the_raw_store() {
+        use super::{CellState, EvaluationIds, Memory, RegionOrigin};
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::<u8>::default();
+        let owner = memory.reserve(&mut ids);
+        let raw = memory.reserve(&mut ids);
+        assert!(memory.write(&mut ids, &owner, 7));
+        assert!(memory.write(&mut ids, &raw, 19));
+        let origin = RegionOrigin { cell: owner.clone(), version: memory.observe(&owner).unwrap().version.clone() };
+        let first = memory.observe_region_member(&mut ids, Some(origin.clone()), false).unwrap();
+        let earlier = memory.clone();
+        assert_eq!(memory.prepare_region_close(Some(&origin)), Some(Some(first.clone())));
+        assert!(!memory.finish_region_close(&first), "must actually cross the call boundary");
+        assert!(memory.begin_region_close(&first));
+        assert!(!memory.region_is_live(&first));
+        assert!(memory.prepare_region_close(Some(&origin)).is_none());
+        assert!(matches!(memory.observe(&raw).map(|row| row.state), Some(CellState::Initialized(19))));
+        assert!(memory.finish_region_close(&first));
+        assert!(earlier.region_is_live(&first));
+        assert!(!memory.preserves_entry_cells(&earlier));
+        let second = memory.observe_region_member(&mut ids, Some(origin), false).unwrap();
+        assert_ne!(first, second);
+        assert!(!memory.region_is_live(&first));
+        assert!(memory.region_is_live(&second));
+        assert!(!memory.finish_region_close(&first));
+    }
+
+    #[test]
+    fn region_identity_and_cleanup_require_actual_authority() {
+        use super::{EvaluationIds, Memory, RegionOrigin};
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::<u8>::default();
+        let old = memory.reserve(&mut ids);
+        assert!(memory.write(&mut ids, &old, 7));
+        let origin = RegionOrigin { cell: old.clone(), version: memory.observe(&old).unwrap().version.clone() };
+        let lifetime = memory.observe_region_member(&mut ids, Some(origin.clone()), false).unwrap();
+        assert!(memory.write(&mut ids, &old, 7));
+        let overwritten = RegionOrigin { cell: old.clone(), version: memory.observe(&old).unwrap().version.clone() };
+        assert!(memory.prepare_region_close(Some(&overwritten)).is_none());
+        assert!(memory.region_is_live(&lifetime));
+        let mut unknown = memory.clone();
+        assert!(unknown.observe_region_member(&mut ids, None, false).is_none());
+        assert!(unknown.prepare_region_close(Some(&origin)).is_none());
+        assert!(memory.observe_region_member(&mut ids, Some(origin.clone()), true).is_some());
+        assert!(memory.prepare_region_close(Some(&origin)).is_none());
+    }
+
     #[test]
     fn nested_evaluators_share_one_monotonic_identity_source() {
         let mut root = super::EvaluationIds::default();
