@@ -76,6 +76,11 @@ pub trait ProofEngine {
     /// may publish it only after the enclosing derivation succeeds.
     fn record_closed_return(&mut self, _: &Self::State) {}
 
+    /// An overapproximation can close a universal goal without supplying
+    /// an inhabitant for its domain. If proof fails, preserve that open
+    /// work rather than publishing the hypothetical state as a witness.
+    fn unresolved_refutation(&self, _: &Self::State) -> Option<Self::Failure> { None }
+
     /// Include verified-summary receipts inherited from ordinary execution.
     /// Automatic application, like explicit use, remains subject to the
     /// authority's declaration cycle and contextual invalidation checks.
@@ -303,26 +308,34 @@ pub fn verify_returning_states<E: ProofEngine>(
     let mut dependencies = BTreeSet::new();
     let mut applicable = false;
     for (state, goal) in returning_states {
-        engine.record_observed_dependencies(&state, &mut dependencies);
-        for branch in run(engine, Branch { state, goal: GoalState::Open(goal) }, steps, &mut dependencies)? {
-            match branch.goal {
-                GoalState::Open(goal) => {
-                    let closed = engine.establish_states(branch.state, &goal)
-                        .map_err(|reason| ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) })?;
-                    if closed.is_empty() { return Err(missing_partition(goal_span)); }
-                    for state in closed {
-                        engine.record_observed_dependencies(&state, &mut dependencies);
-                        engine.record_closed_return(&state);
+        let unresolved = engine.unresolved_refutation(&state);
+        let check = (|| {
+            engine.record_observed_dependencies(&state, &mut dependencies);
+            for branch in run(engine, Branch { state, goal: GoalState::Open(goal) }, steps, &mut dependencies)? {
+                match branch.goal {
+                    GoalState::Open(goal) => {
+                        let closed = engine.establish_states(branch.state, &goal)
+                            .map_err(|reason| ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) })?;
+                        if closed.is_empty() { return Err(missing_partition(goal_span)); }
+                        for state in closed {
+                            engine.record_observed_dependencies(&state, &mut dependencies);
+                            engine.record_closed_return(&state);
+                        }
                     }
-                }
-                GoalState::Established => {
-                    engine.record_observed_dependencies(&branch.state, &mut dependencies);
-                    engine.record_closed_return(&branch.state);
-                }
+                    GoalState::Established => {
+                        engine.record_observed_dependencies(&branch.state, &mut dependencies);
+                        engine.record_closed_return(&branch.state);
+                    }
 
+                }
+                applicable = true;
             }
-            applicable = true;
-        }
+            Ok(())
+        })();
+        check.map_err(|failure: ProofFailure<E::Failure>| match unresolved {
+            Some(reason) => ProofFailure { span: failure.span, reason: ProofFailureKind::Goal(reason) },
+            None => failure,
+        })?;
     }
     Ok(applicable.then_some(VerifiedDerivation { dependencies }))
 }
