@@ -1630,17 +1630,21 @@ fn local_qualified_field_route(
     }
     let mut effects = BTreeMap::<usize, Vec<Effect>>::new();
     effects.entry(placement.materialization).or_default().push(Effect::Materialize(temporary));
-    for (edge, step) in facts.graph.edges.iter().enumerate() {
-        if facts.graph.impossible.contains(&edge) { continue; }
-        if let Some(moves) = stage.get(&step.from) {
+    // Overlay only the incident edges of an effect, rather than scan
+    // every CFG edge again for each separately qualified field.
+    let incoming = input.topology.incoming();
+    for (point, moves) in stage {
+        for &edge in input.topology.outgoing(point) {
             effects.entry(edge).or_default().extend(moves.iter().copied());
         }
-        if step.to == facts.completion {
-            if let Some((holder, _)) = &publication {
-                effects.entry(edge).or_default().push(Effect::TransferToCaller(*holder));
-            }
+    }
+    if let Some((holder, _)) = &publication {
+        for &(edge, _) in incoming.at(facts.completion) {
+            effects.entry(edge).or_default().push(Effect::TransferToCaller(*holder));
         }
-        if let Some(ends) = endpoints.get(&step.to) {
+    }
+    for (endpoint, ends) in endpoints {
+        for &(edge, _) in incoming.at(endpoint) {
             effects.entry(edge).or_default().extend(ends.iter().copied().map(Effect::EndScope));
         }
     }
