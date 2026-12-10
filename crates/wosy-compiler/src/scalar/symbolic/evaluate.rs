@@ -1025,6 +1025,11 @@ impl EvalPurpose {
         self == Self::RuntimeObservation || self.static_parameter()
     }
 
+    pub(super) fn erased_contract_continuation(self, operation: CoreOperationId, ordinal: usize) -> Option<Point> {
+        (self.erases_analysis_contracts() && matches!(operation, CoreOperationId::Require | CoreOperationId::Narrow))
+            .then_some(Point::Leave(Node::Expression(ordinal)))
+    }
+
     fn static_parameter(self) -> bool {
         matches!(self, Self::StaticParameter | Self::IndependentStaticParameter)
     }
@@ -3544,10 +3549,9 @@ impl PreparedExecution<'_> {
                             break 'step;
                         }
                         SemanticInvocationTarget::Core(op @ (CoreOperationId::Require | CoreOperationId::Narrow)) => {
-                            if purpose.erases_analysis_contracts() {
-                                let node = Node::Expression(occurrence);
-                                frame.values.insert(node, vec![Value::Unit]);
-                                work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                            if let Some(continuation) = purpose.erased_contract_continuation(op, occurrence) {
+                                frame.values.insert(Node::Expression(occurrence), vec![Value::Unit]);
+                                work.schedule((continuation, state), current_activation.as_ref());
                                 break 'step;
                             }
                             let kind = if op == CoreOperationId::Require { Contract::Require } else { Contract::Narrow };

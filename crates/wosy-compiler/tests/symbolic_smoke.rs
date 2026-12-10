@@ -8229,7 +8229,8 @@ fn an_unused_package_root_reads_the_runtime_startup_default_without_check_assump
     };
     struct Missing;
     impl RuntimeArtifactInputs for Missing {
-        fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+        fn compile_parameter(&mut self, site: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            assert_ne!(site.name, "only_check", "ordinary observation erased the requirement's condition");
             Some(CompileParameterSelection::Absent)
         }
     }
@@ -8249,7 +8250,10 @@ fn an_unused_package_root_reads_the_runtime_startup_default_without_check_assump
     for (expression, abstract_helper, available) in [
         ("core.add_wrapping<u8>(initial, 10)", "", true),
         ("core.add_wrapping<u8>(input, initial)", "", false),
-        ("core.add_wrapping<u8>(initial, 10)", "generic T; T(T) identity = fn(value) { value };", true),
+        ("core.add_wrapping<u8>(initial, 10)", r#"generic T; T(T) identity = fn(value) {
+            core.require(core.comp_param("only_check", true), {.stdout = ""; .stderr = ""; .code = 1; .files = [];});
+            value
+        };"#, true),
     ] {
         let authored = format!(r#"%%start
             std = namespace std "bootstrap.w";

@@ -2,7 +2,7 @@
 //! The adapter owns selected configuration, not runtime semantics.
 
 use super::{
-    CompileParameterSelection, CompileParameterSite, CompileParameterValue, EvaluationIds, ExecutionPartition,
+    CompileParameterSelection, CompileParameterSite, CompileParameterValue, EvaluationIds, ExecutionGraph, ExecutionPartition,
     Memory, PathCondition,
     PlaceObservations, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
     RegionInputs, RuntimeResolvedParameterDefault, StaticSourceMetadata,
@@ -13,7 +13,7 @@ use super::super::{
     SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticModuleId, SemanticNode,
     SemanticReads, SemanticType,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -320,8 +320,7 @@ fn observe_package_defaults(
 /// not qualify, and the callable is not removed from Check coverage.
 fn locally_excludes_defaults(evaluator: &mut PreparedExecution<'_>, entry: &SemanticExecutionAddress) -> bool {
     let SemanticLookup::Found(graph) = evaluator.graph(entry) else { return false; };
-    let local = graph.entry_points().all(|point| flow_point_excludes_default(evaluator, entry, point).is_some());
-    local
+    ordinary_projection_closure(evaluator, &graph, vec![graph.entry()]).is_some()
 }
 
 fn flow_point_excludes_default(
@@ -344,6 +343,34 @@ fn flow_point_excludes_default(
     None
 }
 
+/// Use the scheduler's erased-contract continuation; the condition and
+/// output subgraphs do not execute in ordinary observation. Other guards
+/// are followed in both directions, not decided by missing values.
+fn ordinary_projection_closure(
+    evaluator: &mut PreparedExecution<'_>, graph: &ExecutionGraph, mut work: Vec<SemanticFlowPoint>,
+) -> Option<bool> {
+    let mut seen = HashSet::new();
+    let mut artifacts_closed = true;
+    while let Some(point) = work.pop() {
+        if !seen.insert(point) { continue; }
+        if let SemanticFlowPoint::SelectInvocation { occurrence } = point {
+            if let SemanticLookup::Found(invocation) = evaluator.invocation(graph.root(), occurrence) {
+                if let SemanticInvocationTarget::Core(operation) = invocation.target {
+                    if let Some(resume) = EvalPurpose::RuntimeObservation.erased_contract_continuation(operation, occurrence) {
+                        work.push(resume);
+                        continue;
+                    }
+                }
+            }
+        }
+        artifacts_closed &= flow_point_excludes_default(evaluator, graph.root(), point)?;
+        let edges = graph.successors(point);
+        if edges.is_empty() && point != graph.completion() && point != SemanticFlowPoint::Terminal { return None; }
+        work.extend(edges.iter().rev().map(|edge| edge.to));
+    }
+    Some(artifacts_closed)
+}
+
 /// Independently classify the artifact/default producers in the shared
 /// ordinary future cone. Unknown calls stay outside both certifications.
 /// A typed declaration itself cannot read another parameter; evaluation
@@ -359,13 +386,13 @@ fn projection_closure_beyond_pending(
         return OPEN;
     }
     let SemanticLookup::Found(graph) = evaluator.graph(entry) else { return OPEN; };
-    let Some(points) = graph.future_points(execution.pending.iter().map(|row| row.point)) else { return OPEN; };
-    let mut classified = 0;
-    let mut artifacts_closed = true;
-    for point in graph.entry_points().filter(|point| points.contains(point)) {
-        classified += 1;
-        let Some(excludes_artifact) = flow_point_excludes_default(evaluator, entry, point) else { return OPEN; };
-        artifacts_closed &= excludes_artifact;
+    let seeds = execution.pending.iter().map(|row| row.point).collect::<Vec<_>>();
+    let mut missing = seeds.iter().copied().collect::<HashSet<_>>();
+    for point in graph.entry_points() {
+        missing.remove(&point);
+        if missing.is_empty() { break; }
     }
-    if classified == points.len() { (artifacts_closed, true) } else { OPEN }
+    if !missing.is_empty() { return OPEN; }
+    ordinary_projection_closure(evaluator, &graph, seeds)
+        .map_or(OPEN, |artifacts_closed| (artifacts_closed, true))
 }
