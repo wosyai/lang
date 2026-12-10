@@ -925,6 +925,44 @@ mod tests {
         }, &[("a.w", &a), ("b.w", &b)], package).await.unwrap() else { panic!("initial Prepare was rejected"); };
         assert_eq!((cold.files_rederived, cold.files_reused), (2, 0));
         let base = cold.snapshot.wire();
+        use crate::graph::RootKind;
+        use crate::semantic::{capture, encode_derivation, reuse_at, PersistedCompilerValue, Subject};
+        use wosy_compiler::{SemanticBodyId, SemanticFact, SemanticLookup, SemanticModuleId, SemanticQuery, SemanticType};
+
+        #[derive(Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+        struct RetainedMember(SemanticType);
+        impl PersistedCompilerValue for RetainedMember {
+            const KIND: NodeKind = NodeKind::PreparedFact;
+            const SCHEMA: &'static str = "fixture:retained-nominal-member-v1";
+            const NOMINAL_ONLY: bool = true;
+        }
+        let kernel = cold.typed(&store).unwrap();
+        let module = kernel.project().modules.iter().find(|module| module.source.path == "a.w").unwrap();
+        let module = SemanticModuleId::from(&module.source);
+        let id = SemanticBodyId { module: module.clone(), name: "f".into() };
+        let SemanticLookup::Found(body) = kernel.semantic_ordinary_body(&id).result else { panic!("fixture body"); };
+        let subject = Subject::Callable(body.template_id().unwrap().clone());
+        let mut query = kernel.semantic_queries();
+        let SemanticLookup::Found(SemanticFact::MemberType(result)) = query.read(SemanticQuery::ModuleMember {
+            module, name: "f".into(),
+        }) else { panic!("fixture member type"); };
+        let tracked = capture(&query.finish(), |_| None).unwrap();
+        let retained_member = RetainedMember(result);
+        let producer = [14; 32];
+        let (derived, mut objects) = encode_derivation(producer, &subject, &cold, &retained_member, &tracked, vec![]).unwrap();
+
+        const MEMBER_SLOT: u32 = 91;
+        let read = store.read(cold.snapshot).await.unwrap().unwrap();
+        let old_provenance = read.component(RootKind::Provenance).unwrap().unwrap();
+        let mut snapshot = read.selected_snapshot().unwrap();
+        let mut attached = old_provenance.edges().to_vec();
+        attached.push(Edge { kind: EdgeKind::Contains, slot: MEMBER_SLOT, to: derived.id().unwrap() });
+        let provenance = Node::new(NodeKind::Provenance, old_provenance.data().to_vec(), attached).unwrap();
+        snapshot.roots.insert(RootKind::Provenance, provenance.id().unwrap());
+        drop(read);
+        objects.extend([derived, provenance]);
+        let retained_result = store.publish_with_lease(&snapshot, objects, Some(scope(1).result)).await.unwrap();
+        let cold_context = cold.occurrence_context;
         drop(cold);
         store.close().await.unwrap();
         drop(store);
@@ -936,6 +974,12 @@ mod tests {
         assert_eq!((warm.files_rederived, warm.files_reused), (1, 1));
         assert_eq!((warm.changed_items_derived, warm.changed_items_reused), (1, 1));
         assert!(warm.typed_is_resident());
+        assert_ne!(warm.occurrence_context, cold_context);
+        {
+            let (_, prior) = store.read_authorized(retained_result.wire(), principal, 500).await.unwrap().unwrap();
+            assert_eq!(reuse_at::<RetainedMember>(&prior, RootKind::Provenance, &[(EdgeKind::Contains, MEMBER_SLOT)],
+                producer, &subject, vec![], &warm, |_| None).unwrap(), Some(retained_member));
+        }
         {
             use crate::graph::RootKind;
             let current = store.read(warm.snapshot).await.unwrap().unwrap();
