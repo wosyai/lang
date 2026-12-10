@@ -620,6 +620,24 @@ pub(super) fn lower_origins_with_demand(
         }
     }
 
+    // A parameter captured by a closure need not be read by the
+    // enclosing body itself. Seed that real entry definition instead
+    // of mistaking absence of a local ReadName for absence of a loan.
+    for cell in access.closures.iter().flat_map(|closure| &closure.cells) {
+        if cell.owner != *root || !matches!(cell.ty, SemanticType::CheckedReference { .. }) {
+            continue;
+        }
+        let source = match &cell.storage {
+            SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position }) =>
+                IncomingSource::Parameter { position: *position, ty: cell.ty.clone() },
+            SemanticStorageFact::Module(_) => IncomingSource::Module { storage: cell.storage.clone(), ty: cell.ty.clone() },
+            _ => continue,
+        };
+        let origin = lower.origin(OriginKey::Slot(cell.storage.clone()));
+        let loan = Loan(sites.len() + call_loans.len() + incoming_loans.len());
+        incoming_loans.entry(origin).or_insert(IncomingLoan { loan, origin, source });
+    }
+
     let closures = access.closures.iter().map(|closure| {
         let at = points.get(&closure.point).copied().ok_or(LoweringError::InvalidPoint)?;
         Ok(ClosureConnection { at, construction: closure.clone() })
@@ -1205,6 +1223,23 @@ i32(i32)(i32) inspect = fn(amount) {
         assert_eq!(environment.descriptors, [0]);
         assert_eq!(environment.publications.len(), 1);
         assert_eq!(environment.placement, super::super::ownership_closures::CellPlacement::Promote);
+    }
+
+    #[test]
+    fn published_descriptor_keeps_the_formal_reference_received_at_entry() {
+        let (prepared, root) = prepare(r#"
+*u8()(*u8) inspect = fn(input) {
+    *u8() capture = fn { input };
+    capture
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared capture");
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let [incoming] = facts.incoming_loans.as_slice() else { panic!("one entry reference"); };
+        let [captured] = observed.captured_publications.as_slice() else { panic!("one published capture"); };
+        assert_eq!(captured.possible_loans, [incoming.loan]);
+        assert_eq!(captured.point, facts.completion);
     }
 
     #[test]
