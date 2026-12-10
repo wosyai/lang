@@ -1434,8 +1434,7 @@ fn emit_admitted_owner_build(
     stdlib: ResolvedStdlibPolicies<'_>,
     root_exports: Option<(&wosy_syntax::SourceIdentity, &BTreeMap<String, String>)>,
 ) -> Result<LlvmPartition, String> {
-    let (validation, transport, rows) = admitted.into_inputs();
-    let validation = &validation;
+    let (validation, transport, rows) = admitted.inputs()?;
     let prepared = validation.prepared();
     // The project emitter names even a singleton's checked definitions
     // by their project identity. The export wrapper must use that map.

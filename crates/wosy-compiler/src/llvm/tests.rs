@@ -484,7 +484,9 @@ if (inspect<i8>(0) != 7 || retired != 2) { core.system_panic(); };
                 crate::scalar::PreparedTransportUse::Retain(_))]));
         }
         let (checked_access, integer_modes) = super::test_stdlib_policies();
-        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+        let admitted = crate::scalar::PreparedOwnerBuild::admit_owned(&prepared, transport)
+            .unwrap_or_else(|why| panic!("{target:?}: {why}"));
+        let ir = super::emit_admitted_owner_build(admitted,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
             None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");

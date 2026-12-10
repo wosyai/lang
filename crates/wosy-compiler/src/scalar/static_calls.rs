@@ -663,12 +663,27 @@ pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildVali
     build_layout_result(prepared, results, BuildLayoutAuthority::Ordinary)
 }
 
-/// One admitted ownership Build, borrowing its exact producer. Neither a
-/// regular layout validation nor a set of unattached rows can construct it.
+/// One admitted ownership Build. The detached caller can own the plan
+/// returned by analysis instead of keeping a separate transport borrow.
+/// Rows borrow that immutable plan when the emitter reads them; neither
+/// a normal layout nor detached rows can construct this admission.
 pub(crate) struct PreparedOwnerBuild<'p, 't> {
     layout: ScalarBuildValidation<'p>,
-    transport: &'t super::ownership_emission::PreparedProjectedTransport<'p>,
-    rows: Vec<super::ownership_emission::PreparedTransportProducer<'t>>,
+    transport: OwnerTransportInput<'p, 't>,
+}
+
+enum OwnerTransportInput<'p, 't> {
+    Borrowed(&'t super::ownership_emission::PreparedProjectedTransport<'p>),
+    Owned(super::ownership_emission::PreparedProjectedTransport<'p>),
+}
+
+impl<'p> OwnerTransportInput<'p, '_> {
+    fn plan(&self) -> &super::ownership_emission::PreparedProjectedTransport<'p> {
+        match self {
+            Self::Borrowed(transport) => transport,
+            Self::Owned(transport) => transport,
+        }
+    }
 }
 
 impl<'p, 't> PreparedOwnerBuild<'p, 't> {
@@ -676,10 +691,25 @@ impl<'p, 't> PreparedOwnerBuild<'p, 't> {
         prepared: &'p PreparedScalarProject,
         transport: &'t super::ownership_emission::PreparedProjectedTransport<'p>,
     ) -> Result<Self, String> {
-        if !std::ptr::eq(prepared, transport.prepared()) {
+        Self::admit_transport(prepared, OwnerTransportInput::Borrowed(transport))
+    }
+
+    pub(crate) fn admit_owned(
+        prepared: &'p PreparedScalarProject,
+        transport: super::ownership_emission::PreparedProjectedTransport<'p>,
+    ) -> Result<Self, String> {
+        Self::admit_transport(prepared, OwnerTransportInput::Owned(transport))
+    }
+
+    fn admit_transport(
+        prepared: &'p PreparedScalarProject,
+        transport: OwnerTransportInput<'p, 't>,
+    ) -> Result<Self, String> {
+        let plan = transport.plan();
+        if !std::ptr::eq(prepared, plan.prepared()) {
             return Err("owner result transport belongs to another Prepare snapshot".into());
         }
-        let (rows, origins) = transport.artifact_rows()?;
+        let (_, origins) = plan.artifact_rows()?;
         let layout = analyze_scalar_build_for_owner_transport(prepared, &origins)?;
         if !layout.diagnostics().is_empty() {
             return Err(format!(
@@ -687,15 +717,19 @@ impl<'p, 't> PreparedOwnerBuild<'p, 't> {
                 layout.diagnostics()
             ));
         }
-        Ok(Self { layout, transport, rows })
+        Ok(Self { layout, transport })
     }
 
-    pub(crate) fn into_inputs(self) -> (
-        ScalarBuildValidation<'p>,
-        &'t super::ownership_emission::PreparedProjectedTransport<'p>,
-        Vec<super::ownership_emission::PreparedTransportProducer<'t>>,
-    ) {
-        (self.layout, self.transport, self.rows)
+    pub(crate) fn inputs(&self) -> Result<(
+        &ScalarBuildValidation<'p>,
+        &super::ownership_emission::PreparedProjectedTransport<'p>,
+        Vec<super::ownership_emission::PreparedTransportProducer<'_>>,
+    ), String> {
+        let plan = self.transport.plan();
+        // Only read the immutable selection; no Prepare, flow analysis,
+        // symbolic execution, validation or layout derivation on this path.
+        let rows = plan.rows().map_err(|problem| problem.to_string())?;
+        Ok((&self.layout, plan, rows))
     }
 }
 
