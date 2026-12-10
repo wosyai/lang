@@ -3610,22 +3610,15 @@ pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidatio
 }
 
 fn derive_namespace(node: &CstNode) -> ScalarNamespace {
-    let identifiers: Vec<CstToken> = node
-        .children_with_tokens()
-        .filter_map(|element| match element {
-            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Identifier => Some(token),
-            _ => None,
-        })
-        .collect();
-    let path = direct_token(node, SyntaxKind::String).expect("namespace path");
+    let head = wosy_syntax::namespace_head(node).expect("accepted namespace header");
     ScalarNamespace {
-        binding: identifiers[0].text().to_owned(),
-        package: identifiers[1].text().to_owned(),
-        path: path.text().to_owned(),
-        binding_span: token_span(&identifiers[0]),
-        package_span: token_span(&identifiers[1]),
-        path_span: token_span(&path),
-        span: wosy_syntax::byte_span(node),
+        binding: head.binding.text().to_owned(),
+        package: head.package.text().to_owned(),
+        path: head.path.text().to_owned(),
+        binding_span: token_span(&head.binding),
+        package_span: token_span(&head.package),
+        path_span: token_span(&head.path),
+        span: head.span,
     }
 }
 

@@ -233,6 +233,25 @@ impl Language for WosyLanguage {
 pub type CstNode = SyntaxNode<WosyLanguage>;
 pub type CstToken = SyntaxToken<WosyLanguage>;
 
+/// CST-only namespace header. The client uses it to supply reachable
+/// source files; the compiler uses the same selector when deriving its AST.
+#[derive(Clone, Debug)]
+pub struct NamespaceHead {
+    pub binding: CstToken,
+    pub package: CstToken,
+    pub path: CstToken,
+    pub span: ByteSpan,
+}
+
+pub fn namespace_head(node: &CstNode) -> Option<NamespaceHead> {
+    if node.kind() != SyntaxKind::NamespaceDecl { return None; }
+    let mut tokens = node.children_with_tokens().filter_map(|part| part.into_token());
+    let binding = tokens.find(|token| token.kind() == SyntaxKind::Identifier)?;
+    let package = tokens.find(|token| token.kind() == SyntaxKind::Identifier)?;
+    let path = tokens.find(|token| token.kind() == SyntaxKind::String)?;
+    Some(NamespaceHead { binding, package, path, span: byte_span(node) })
+}
+
 #[derive(Clone, Debug)]
 pub struct CanonicalCstRoot {
     pub source: SourceIdentity,
@@ -242,6 +261,14 @@ pub struct CanonicalCstRoot {
 impl CanonicalCstRoot {
     pub fn new(source: SourceIdentity, root: CstNode) -> Self {
         Self { source, root }
+    }
+
+    pub fn namespace_heads(&self) -> impl Iterator<Item = NamespaceHead> + '_ {
+        self.root.children().flat_map(|node| {
+            let top = (node.kind() != SyntaxKind::Item).then(|| node.clone());
+            let wrapped = (node.kind() == SyntaxKind::Item).then(|| node.children());
+            top.into_iter().chain(wrapped.into_iter().flatten())
+        }).filter_map(|node| namespace_head(&node))
     }
 
     pub fn snapshot(&self) -> CanonicalCstSnapshot {
