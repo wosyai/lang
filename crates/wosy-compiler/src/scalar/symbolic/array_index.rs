@@ -60,7 +60,9 @@ impl ArrayIndex {
                 .map(Value::IntegerQuotient),
             Self::Modular(value) => return value.affine_image(&BigInt::from(bytes_per_element), &BigInt::ZERO)
                 .map(Value::MachineResidue),
-            Self::Reciprocal(_) => return None,
+            Self::Reciprocal(value) => return Some(Value::ReciprocalQuotient(Arc::new(
+                value.affine_image(&BigInt::from(bytes_per_element), &BigInt::ZERO)?))),
+
         };
         Some(Value::ScaledInteger(ScaledInteger { term, scale, bias }))
     }

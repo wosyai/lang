@@ -6455,6 +6455,64 @@ fn an_authored_uniform_literal_does_not_need_to_name_an_individual_periodic_lane
 }
 
 #[test]
+fn a_custom_array_allocator_receives_the_real_scaled_reciprocal_extent() {
+    struct FactoryGate;
+    impl RegionInputs for FactoryGate {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal-allocator.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        u64(u64) factory = fn(index) { index };
+        bool(u64) checked = fn(divisor) {
+            if (divisor >= 334 && divisor <= 1000) {
+                u64 count = core.div_trunc<u64>(1000, divisor);
+                *?u8 backing = null;
+                Allocator heap = {
+                    .alloc = fn(size, align) { unsafe {
+                        backing = core.alloc(size, align, core.global_region());
+                        backing
+                    } },
+                    .free_all = fn { unsafe { core.free(backing, core.global_region()); }; },
+                };
+                $heap u64[] generated =? [factory; count];
+                bool ok = if (&generated == null) { backing == null } else { unsafe {
+                    bool known = core.array_len(&generated) == count && generated[0] == 0;
+                    bool second = if (divisor <= 500) { generated[1] == 1 } else { true };
+                    core.invalidate(&generated);
+                    known && second
+                } };
+                core.free_all(heap);
+                ok
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "checked".into(),
+    }).result else { panic!("typed reciprocal allocator"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, divisor) = ty.constrain_input(&PathCondition::default(), Variable(607)).unwrap();
+    let SemanticLookup::Found(run) = evaluator.partition_callable_with_inputs(
+        &Root::Callable(body.template_id().unwrap().clone()), path,
+        Arc::from([RegionInput::Ready(Value::Integer(divisor))]), &mut FactoryGate,
+    ) else { panic!("actual allocator flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|event| matches!(event, TraceStep::ExactGenerator { .. }))));
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+        if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn a_raw_byte_address_preserves_the_actual_reciprocal_index() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal-backing.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

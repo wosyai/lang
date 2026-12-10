@@ -119,8 +119,12 @@ impl RawByteAddress {
                     fixed += bias;
                     step % alignment == BigInt::ZERO
                 }
-                ByteTerm::Periodic { scale, .. } | ByteTerm::Reciprocal { scale, .. } =>
-                    scale % alignment == BigInt::ZERO,
+                ByteTerm::Periodic { scale, .. } => scale % alignment == BigInt::ZERO,
+                ByteTerm::Reciprocal { value, scale } => {
+                    let (_, step, bias) = ReciprocalQuotient::affine_parts(value);
+                    fixed += bias * scale;
+                    step * scale % alignment == BigInt::ZERO
+                }
             }));
         (naturally_aligned && fixed % alignment == BigInt::ZERO)
             || singleton(self.difference_bounds(&Self::zero(), path))
@@ -259,7 +263,9 @@ impl RawByteAddress {
                         if let Some(exact) = value.bounds(path).and_then(singleton) {
                             fixed += exact * scale;
                         } else {
-                            *reciprocals.entry(Arc::clone(value)).or_default() += scale;
+                            let (basis, step, bias) = ReciprocalQuotient::affine_parts(value);
+                            *reciprocals.entry(basis).or_default() += step * &scale;
+                            fixed += bias * scale;
                         }
                     }
                     ByteTerm::Periodic { value, scale } => {
@@ -309,8 +315,12 @@ impl RawByteAddress {
             let ([], [], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice(),
                 nonlinear.reciprocals.as_slice()) else { return None; };
             let linear = singleton(self.linear_difference_bounds(base, path))? + &fixed;
-            return (scale == &divisor && linear == BigInt::ZERO)
-                .then(|| ArrayIndex::Reciprocal(Arc::clone(value)));
+            if scale % &divisor != BigInt::ZERO || &linear % &divisor != BigInt::ZERO { return None; }
+            if scale == &divisor && linear == BigInt::ZERO {
+                return Some(ArrayIndex::Reciprocal(Arc::clone(value)));
+            }
+            return value.affine_image(&(scale / &divisor), &(linear / divisor))
+                .map(|value| ArrayIndex::Reciprocal(Arc::new(value)));
         }
         if !nonlinear.periodics.is_empty() {
             let ([], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice())

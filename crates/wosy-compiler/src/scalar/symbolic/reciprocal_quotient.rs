@@ -8,6 +8,8 @@ pub struct ReciprocalQuotient {
     numerator: BigInt,
     denominator: ScaledInteger,
     negative: bool,
+    scale: BigInt,
+    bias: BigInt,
 }
 
 impl ReciprocalQuotient {
@@ -26,7 +28,8 @@ impl ReciprocalQuotient {
             else { return None; };
         let negative = (numerator < BigInt::ZERO) != divisor_negative;
         let divisor = if divisor_negative { denominator.negated() } else { denominator };
-        let value = Self { numerator: BigInt::from(numerator.magnitude().clone()), denominator: divisor, negative };
+        let value = Self { numerator: BigInt::from(numerator.magnitude().clone()), denominator: divisor, negative,
+            scale: 1.into(), bias: BigInt::ZERO };
         let limits = value.bounds(path)?;
         (limits.low.as_ref()? >= ty.low() && limits.high.as_ref()? <= ty.high()).then_some(value)
     }
@@ -37,7 +40,21 @@ impl ReciprocalQuotient {
         if low <= BigInt::ZERO { return None; }
         let (a, b) = (&self.numerator / high, &self.numerator / low);
         let (a, b) = if self.negative { (-b, -a) } else { (a, b) };
-        Some(IntegerBounds { low: Some(a), high: Some(b) })
+        let (a, b) = if self.scale < BigInt::ZERO { (b, a) } else { (a, b) };
+        Some(IntegerBounds { low: Some(a * &self.scale + &self.bias), high: Some(b * &self.scale + &self.bias) })
+    }
+
+    fn is_basis(&self) -> bool { self.scale == BigInt::from(1_u8) && self.bias == BigInt::ZERO }
+
+    pub(super) fn affine_image(&self, factor: &BigInt, bias: &BigInt) -> Option<Self> {
+        if factor == &BigInt::ZERO { return None; }
+        Some(Self { scale: &self.scale * factor, bias: &self.bias * factor + bias, ..self.clone() })
+    }
+
+    pub(super) fn affine_parts(value: &std::sync::Arc<Self>) -> (std::sync::Arc<Self>, &BigInt, &BigInt) {
+        let basis = if value.is_basis() { std::sync::Arc::clone(value) }
+            else { std::sync::Arc::new(Self { scale: 1.into(), bias: BigInt::ZERO, ..value.as_ref().clone() }) };
+        (basis, &value.scale, &value.bias)
     }
 
     /// Invert factor-vs-quotient when the factor is the *same* live
@@ -46,7 +63,7 @@ impl ReciprocalQuotient {
     pub(super) fn compare_matching_factor(&self, path: &PathCondition, factor: &Value, relation: Relation)
         -> Option<Condition>
     {
-        if !matches!(factor, Value::Integer(_) | Value::IntegerDifference(_) | Value::ScaledInteger(_))
+        if !self.is_basis() || !matches!(factor, Value::Integer(_) | Value::IntegerDifference(_) | Value::ScaledInteger(_))
             || self.denominator.bounds(path).low? <= BigInt::ZERO
         { return None; }
         let (expected, relation) = if self.negative {
@@ -77,7 +94,10 @@ impl ReciprocalQuotient {
     }
 
     pub(super) fn compare_related(&self, path: &PathCondition, other: &Self, relation: Relation) -> Option<Condition> {
-        if self.numerator != other.numerator || self.negative != other.negative { return None; }
+        if self.numerator != other.numerator || self.negative != other.negative
+            || self.scale != other.scale || self.bias != other.bias
+        { return None; }
+        let relation = if self.scale < BigInt::ZERO { super::scalar_order::reverse_relation(relation) } else { relation };
         if self.denominator.bounds(path).low? <= BigInt::ZERO
             || other.denominator.bounds(path).low? <= BigInt::ZERO
         { return None; }
@@ -110,11 +130,12 @@ impl ReciprocalQuotient {
         -> Option<Condition>
     {
         if scale == &BigInt::ZERO { return None; }
-        let (scale, bias, relation) = if scale < &BigInt::ZERO {
+        let (scale, bias) = (&self.scale * scale, &self.bias * scale + bias);
+        let (scale, bias, relation) = if scale < BigInt::ZERO {
             (-scale, -bias, super::scalar_order::reverse_relation(relation))
-        } else { (scale.clone(), bias.clone(), relation) };
+        } else { (scale, bias, relation) };
         let ceiling = -bias;
-        let le = |bound| self.compare_constant(path, &super::scaled_integer::floor_quotient(bound, &scale), Relation::Le);
+        let le = |bound| self.compare_basis(path, &super::scaled_integer::floor_quotient(bound, &scale), Relation::Le);
         match relation {
             Relation::Le => le(ceiling),
             Relation::Lt => le(ceiling - 1_u8),
@@ -122,11 +143,16 @@ impl ReciprocalQuotient {
             Relation::Gt => Some(Condition::Not(Box::new(le(ceiling)?))),
             Relation::Eq | Relation::Ne if &ceiling % &scale != BigInt::ZERO =>
                 Some(Condition::Constant(relation == Relation::Ne)),
-            Relation::Eq | Relation::Ne => self.compare_constant(path, &(ceiling / scale), relation),
+            Relation::Eq | Relation::Ne => self.compare_basis(path, &(ceiling / scale), relation),
         }
     }
 
     pub(super) fn compare_constant(&self, path: &PathCondition, point: &BigInt, relation: Relation) -> Option<Condition> {
+        if self.is_basis() { return self.compare_basis(path, point, relation); }
+        self.compare_scaled_zero(path, &BigInt::from(1_u8), &-point, relation)
+    }
+
+    fn compare_basis(&self, path: &PathCondition, point: &BigInt, relation: Relation) -> Option<Condition> {
         if self.denominator.bounds(path).low? <= BigInt::ZERO { return None; }
         let (point, relation) = if self.negative {
             (-point, super::scalar_order::reverse_relation(relation))
