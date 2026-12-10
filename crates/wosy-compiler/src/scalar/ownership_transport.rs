@@ -202,7 +202,8 @@ pub(super) struct PossibleMovedUse {
 /// moved slot. Pointer-relative roots still need explicit origin resolution.
 fn logical_slot(place: &PreparedPlace) -> Option<(Option<&SemanticExecutionAddress>, &SemanticStorageFact)> {
     if !place.steps.iter().all(|step| matches!(step,
-        PlaceStep::Field(super::SemanticProjection::Field { raw_receiver: false, .. })))
+        PlaceStep::Field(super::SemanticProjection::Field { raw_receiver: false, .. })
+        | PlaceStep::Index { .. }))
     {
         return None;
     }
@@ -253,17 +254,18 @@ pub(super) fn moved_accesses(
             indirect.push(index);
         }
     }
-    let installs = facts.bindings.iter().filter(|site| site.initializes_value && site.success_edge.is_none())
-        .map(|site| (site.install, PreparedPlace {
+    let installs = facts.bindings.iter().filter(|site| site.initializes_value)
+        .map(|site| (site.success_edge.map_or(site.install, |edge| facts.graph.edges[edge].from),
+            site.success_edge, PreparedPlace {
             owner: facts.root.clone(), root: PlaceRoot::Storage(site.storage.clone()),
             steps: Vec::new(), ty: site.ty.clone(),
         })).collect::<Vec<_>>();
     let mut writes = HashMap::<_, Vec<_>>::new();
     for row in facts.places.iter().filter(|row| row.intent == AccessIntent::Write) {
-        writes.entry(facts.points[&row.point]).or_default().push(&row.place);
+        writes.entry(facts.points[&row.point]).or_default().push((None, &row.place));
     }
-    for (point, place) in &installs {
-        writes.entry(*point).or_default().push(place);
+    for (point, guarded, place) in &installs {
+        writes.entry(*point).or_default().push((*guarded, place));
     }
     let mut result = Vec::new();
     for (moved, event) in moves.iter().enumerate() {
@@ -286,8 +288,9 @@ pub(super) fn moved_accesses(
                 PlaceRelation::AncestorOverlap if event.place.steps.len() <= access.steps.len() => Some((access, *point)),
                 PlaceRelation::AncestorOverlap => Some((&event.place, event.at)),
             };
-            let reaches = solver.reaches_after_without(event.at, *point, |prior| relevant.is_some_and(|(relevant, frozen)| {
-                writes.get(&prior).into_iter().flatten().any(|write| {
+            let reaches = solver.reaches_after_without_edge(event.at, *point, |edge, prior| relevant.is_some_and(|(relevant, frozen)| {
+                writes.get(&prior).into_iter().flatten().any(|&(guarded, write)| {
+                    if guarded.is_some_and(|required| required != edge) { return false; }
                     let relationship = ownership_prepare::relate_direct_places(write, relevant,
                         |left, right| if solver.can_reissue(prior) || solver.can_reissue(frozen) {
                             IndexRelation::Unknown

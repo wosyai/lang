@@ -129,6 +129,7 @@ pub(super) struct Origins<'a> {
     incoming: Vec<Vec<usize>>,
     outgoing: Vec<Vec<usize>>,
     reachable: Vec<bool>,
+    cyclic: std::cell::OnceCell<Vec<bool>>,
     global: Vec<BTreeSet<Loan>>,
     live: Vec<BTreeSet<Origin>>,
     stats: PrecisionStats,
@@ -191,7 +192,7 @@ impl<'a> Origins<'a> {
         // no point-specific subset relation and never visits an unreachable
         // predecessor. Record only pairs demanded by an actual use.
         let mut pass = Self {
-            graph, incoming, outgoing, reachable, global, live: vec![BTreeSet::new(); graph.points],
+            graph, incoming, outgoing, reachable, cyclic: std::cell::OnceCell::new(), global, live: vec![BTreeSet::new(); graph.points],
             stats: PrecisionStats::default(),
         };
         pass.demand(graph.uses.iter().copied());
@@ -457,11 +458,21 @@ impl<'a> Origins<'a> {
     /// Reachability from an executed change to a later use. Changes
     /// occur on transitions leaving the anchored point, not before the
     /// observation made at the same point.
+    #[cfg(test)]
     pub(super) fn reaches_after_without(
         &self,
         change: Point,
         observation: Point,
         mut restored: impl FnMut(Point) -> bool,
+    ) -> bool {
+        self.reaches_after_without_edge(change, observation, |_, prior| restored(prior))
+    }
+
+    pub(super) fn reaches_after_without_edge(
+        &self,
+        change: Point,
+        observation: Point,
+        mut restored: impl FnMut(usize, Point) -> bool,
     ) -> bool {
         if !self.reachable[observation.0] {
             return false;
@@ -474,7 +485,7 @@ impl<'a> Origins<'a> {
             }
             for &index in &self.incoming[point.0] {
                 let prior = self.graph.edges[index].from;
-                if !self.reachable[prior.0] || restored(prior) {
+                if !self.reachable[prior.0] || restored(index, prior) {
                     continue;
                 }
                 if prior == change {
@@ -489,18 +500,49 @@ impl<'a> Origins<'a> {
     /// Only queried for concrete, potentially authorizing issuances.
     /// The same static site may produce different dynamic loans in a loop.
     pub(super) fn can_reissue(&self, point: Point) -> bool {
-        let mut seen = HashSet::new();
-        let mut work = self.outgoing[point.0].iter()
-            .map(|&index| self.graph.edges[index].to).collect::<Vec<_>>();
-        while let Some(row) = work.pop() {
-            if row == point {
-                return true;
-            }
-            if seen.insert(row) {
-                work.extend(self.outgoing[row.0].iter().map(|&index| self.graph.edges[index].to));
+        self.cyclic.get_or_init(|| self.cyclic_points())[point.0]
+    }
+
+    /// One lazily computed arrangement of SCCs on the already filtered
+    /// CFG. Checking a frozen operand must not walk the same loop graph
+    /// for every candidate loan. Iterative walks avoid stack-depth limits.
+    fn cyclic_points(&self) -> Vec<bool> {
+        let points = self.graph.points;
+        let mut seen = vec![false; points];
+        let mut postorder = Vec::with_capacity(points);
+        let mut stack = Vec::new();
+        for root in 0..points {
+            if std::mem::replace(&mut seen[root], true) { continue; }
+            stack.push((root, 0));
+            while let Some((point, edge_index)) = stack.last_mut() {
+                if let Some(&edge) = self.outgoing[*point].get(*edge_index) {
+                    *edge_index += 1;
+                    let next = self.graph.edges[edge].to.0;
+                    if !std::mem::replace(&mut seen[next], true) { stack.push((next, 0)); }
+                } else {
+                    postorder.push(*point);
+                    stack.pop();
+                }
             }
         }
-        false
+        seen.fill(false);
+        let mut cyclic = vec![false; points];
+        let mut pending = Vec::new();
+        let mut members = Vec::new();
+        for root in postorder.into_iter().rev() {
+            if std::mem::replace(&mut seen[root], true) { continue; }
+            pending.push(root);
+            while let Some(point) = pending.pop() {
+                members.push(point);
+                for &edge in &self.incoming[point] {
+                    let parent = self.graph.edges[edge].from.0;
+                    if !std::mem::replace(&mut seen[parent], true) { pending.push(parent); }
+                }
+            }
+            let repeats = members.len() > 1 || self.outgoing[root].iter().any(|&edge| self.graph.edges[edge].to.0 == root);
+            for point in members.drain(..) { cyclic[point] = repeats; }
+        }
+        cyclic
     }
 
     pub(super) fn is_reachable(&self, point: Point) -> bool {
@@ -602,6 +644,40 @@ mod tests {
         assert_eq!(analysis.resolve_live(observe(3, 1, 1)), OriginVerdict::ReachesPoint);
         assert!(!analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(1), Loan(1))));
         assert!(analysis.reaches_together(Point(3), (Origin(0), Loan(0)), (Origin(0), Loan(0))));
+    }
+
+    #[test]
+    fn only_points_in_syntactic_cycles_can_reissue_a_frozen_operand() {
+        let graph = Graph {
+            points: 6, origins: 0, entry: Point(0), incoming_loans: vec![], uses: vec![],
+            impossible: BTreeSet::from([5]).into(),
+            edges: vec![
+                edge(0, 1, vec![], vec![]), edge(1, 2, vec![], vec![]),
+                edge(2, 1, vec![], vec![]), edge(2, 3, vec![], vec![]),
+                edge(3, 4, vec![], vec![]), edge(4, 4, vec![], vec![]),
+                edge(4, 5, vec![], vec![]), edge(5, 5, vec![], vec![]),
+            ],
+        };
+        let solver = Origins::new(&graph);
+        assert_eq!((0..6).map(|i| solver.can_reissue(Point(i))).collect::<Vec<_>>(),
+            vec![false, true, true, false, false, true]);
+    }
+
+    #[test]
+    fn restoration_applies_to_its_guarded_edge_not_the_other_continuation() {
+        let graph = Graph {
+            points: 5, origins: 0, entry: Point(0), incoming_loans: Vec::new(), uses: Vec::new(),
+            impossible: BTreeSet::new().into(),
+            edges: vec![
+                edge(0, 1, vec![], vec![]), edge(1, 2, vec![], vec![]),
+                edge(1, 3, vec![], vec![]), edge(2, 4, vec![], vec![]),
+                edge(3, 4, vec![], vec![]),
+            ],
+        };
+        let solver = Origins::new(&graph);
+        assert!(!solver.reaches_after_without_edge(Point(0), Point(2), |edge, _| edge == 1));
+        assert!(solver.reaches_after_without_edge(Point(0), Point(3), |edge, _| edge == 1));
+        assert!(solver.reaches_after_without_edge(Point(0), Point(4), |edge, _| edge == 1));
     }
 
     #[test]
