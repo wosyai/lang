@@ -230,4 +230,3 @@ impl OwnershipDerivation<'_> {
         Ok(BorrowedDischargeBoundary { callee, invoked: call.execution, actual, local_version, authored })
     }
 }
-

@@ -830,7 +830,7 @@ pub(super) fn discarded_previous_owner_schedule(
     let allocation = local.resource_ports().bindings.get(placement.receiver)
         .cloned().ok_or(OpenReleaseSchedule::MissingAnchor)?;
     let saved = ResourcePort::PreviousBacking {
-        snapshot: local.point_anchors[discarded.previous.0], storage: source.storage.clone(),
+        snapshot: *local.point_anchors.get(discarded.previous.0).ok_or(OpenReleaseSchedule::MissingAnchor)?, storage: source.storage.clone(),
     };
     let mut inputs = ReleaseInputs::new(local, observed);
     let plan = ownership_resources::previous::standard_discarded_previous(&mut inputs, placement, discarded)
