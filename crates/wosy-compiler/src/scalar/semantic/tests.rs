@@ -406,6 +406,26 @@ fn initializer_exposes_order_and_checked_invocation_without_build() {
 }
 
 #[test]
+fn initializer_binding_and_invocation_anchors_match_the_prepared_execution() {
+    let from = source("p", "init-owner");
+    let module = SemanticModuleId::from(&from);
+    let prepared = prepare(from, "u8() id = fn() { 7 }; u8 a = id(); u8 b = a;", ScalarTargetLayout::NATIVE64);
+    let items = &prepared.project().modules[0].items;
+    let crate::ScalarItem::Binding(binding) = &items[1] else { panic!("prepared initializer binding"); };
+    let nodes = prepared.initialization_region(0).unwrap().bind_call_nodes(items).unwrap();
+    let SemanticFlowPoint::Install { block, item } = nodes.semantic_binding_install(binding).unwrap()
+        else { panic!("prepared install"); };
+    let SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) = nodes.semantic_call_execution(&binding.value).unwrap()
+        else { panic!("prepared invocation"); };
+    let root = SemanticExecutionAddress::ModuleInitialization(module);
+    let mut queries = prepared.semantic_queries();
+    assert!(matches!(queries.read(SemanticQuery::BindingInstall { root: root.clone(), block, item }),
+        SemanticLookup::Found(SemanticFact::BindingInstall(_))));
+    assert!(matches!(queries.read(SemanticQuery::Invocation { root, ordinal }),
+        SemanticLookup::Found(SemanticFact::Invocation(_))));
+}
+
+#[test]
 fn retains_correspondence_across_relocation_without_merging_twins() {
     let first = source("p", "first");
     let id = SemanticBodyId { module: (&first).into(), name: "caller".into() };

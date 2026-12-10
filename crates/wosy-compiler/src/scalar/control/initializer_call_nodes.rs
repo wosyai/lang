@@ -15,6 +15,8 @@ use super::*;
 mod initializer_facts_tests;
 
 pub(crate) struct InitializerCallNodes<'a> {
+    #[cfg(test)]
+    semantic_bindings: HashMap<*const ScalarBinding, BlockPosition>,
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
     members: HashMap<*const ScalarExpression, BoundInitializerMember<'a>>,
@@ -115,6 +117,8 @@ impl<'a> InitializerCallNodes<'a> {
             ));
         };
         let mut nodes = Self {
+            #[cfg(test)]
+            semantic_bindings: HashMap::new(),
             source: &region.source,
             targets: HashMap::with_capacity(topology.calls.len()),
             members: HashMap::with_capacity(topology.identities.members.len()),
@@ -253,6 +257,8 @@ impl<'a> InitializerCallNodes<'a> {
             }
         };
         let mut proof = CallableProofNodes {
+            #[cfg(test)]
+            initializer_bindings: true,
             initializer_lexical_calls: Some(&topology.lexical_calls),
             ..Default::default()
         };
@@ -273,6 +279,8 @@ impl<'a> InitializerCallNodes<'a> {
         nodes.imported_places = proof.places
             .into_iter().filter_map(|(key, occurrence)|
                 imported.get(&occurrence).map(|site| (key, *site))).collect();
+        #[cfg(test)]
+        { nodes.semantic_bindings = proof.bindings; }
         nodes.lexical_constructions = proof.lexical_constructions;
         if nodes.targets.len() != topology.calls.len() {
             return Err(format!(
@@ -311,6 +319,18 @@ impl<'a> InitializerCallNodes<'a> {
         operand: &ScalarExpression,
     ) -> Option<&'a ScalarType> {
         self.integer_conversion_sources.get(&std::ptr::from_ref(operand)).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_binding_install(&self, binding: &ScalarBinding) -> Option<super::super::SemanticFlowPoint> {
+        let position = self.semantic_bindings.get(&std::ptr::from_ref(binding))?;
+        Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_call_execution(&self, call: &ScalarExpression) -> Option<super::super::SemanticFlowPoint> {
+        let (ordinal, _) = self.bound_call(call).ok()?;
+        Some(super::super::SemanticFlowPoint::Execute(super::super::SemanticNode::Expression(ordinal)))
     }
 
     pub(crate) fn target(
