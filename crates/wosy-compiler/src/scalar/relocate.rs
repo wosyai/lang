@@ -150,11 +150,22 @@ impl Relocate for ScalarExternModule {
 
 impl Relocate for ScalarFunction {
     fn relocate(&mut self, delta: i64) -> Option<()> {
-        let cfg = &self.reference_cfg;
-        if !cfg.points.is_empty() || !cfg.initial_points.is_empty() || !cfg.facts.is_empty()
-            || !cfg.regional_receiving_pairs.is_empty() || !cfg.regional_borrowed_pairs.is_empty()
-            || cfg.kinded_region_plan.is_some()
-        {
+        let ScalarReferenceCfg {
+            facts, points, initial_points, allocations, array_receiver_release_candidates,
+            nominal_qualified_owners, kinded_region_plan, regional_receiving_pairs,
+            regional_borrowed_pairs, regional_return_pairs, regional_borrowed_returns,
+            unwritten_raw_bindings, fallible_array_declarations, fallible_array_guards,
+            specialized_policies, primary_call_points, indirect_checked_returns,
+        } = &self.reference_cfg;
+        if ![
+            facts.is_empty(), points.is_empty(), initial_points.is_empty(), allocations.is_empty(),
+            array_receiver_release_candidates.is_empty(), nominal_qualified_owners.is_empty(),
+            kinded_region_plan.is_none(), regional_receiving_pairs.is_empty(),
+            regional_borrowed_pairs.is_empty(), regional_return_pairs.is_empty(),
+            regional_borrowed_returns.is_empty(), unwritten_raw_bindings.is_empty(),
+            fallible_array_declarations.is_empty(), fallible_array_guards.is_empty(),
+            specialized_policies.is_empty(), primary_call_points.is_empty(), indirect_checked_returns.is_empty(),
+        ].into_iter().all(|empty| empty) {
             return None;
         }
         fields!(delta; self.name_span, self.signature, self.parameter_spans, self.body, self.span,
