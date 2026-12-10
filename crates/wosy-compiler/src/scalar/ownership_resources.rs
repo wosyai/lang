@@ -151,6 +151,27 @@ impl Topology {
         false
     }
 
+    fn incoming(&self) -> Vec<Vec<Point>> {
+        let mut incoming = vec![Vec::new(); self.offsets.len() - 1];
+        for (index, incoming_range) in self.offsets.windows(2).enumerate() {
+            for &edge in &self.outgoing[incoming_range[0]..incoming_range[1]] {
+                incoming[self.destinations[edge].0].push(Point(index));
+            }
+        }
+        incoming
+    }
+
+    fn predecessors_avoiding(incoming: &[Vec<Point>], to: Point, cut: &[Point]) -> Vec<bool> {
+        let mut reached = vec![false; incoming.len()];
+        let mut queue = vec![to];
+        while let Some(point) = queue.pop() {
+            if cut.contains(&point) || std::mem::replace(&mut reached[point.0], true) { continue; }
+            queue.extend(incoming[point.0].iter().copied());
+        }
+        reached
+    }
+
+    #[cfg(test)]
     fn reaches_after_cut(&self, from: Point, to: Point, cut: &[Point]) -> bool {
         // Each state records whether this precise path crossed a version
         // boundary after the first selection and before the second.
@@ -158,10 +179,7 @@ impl Topology {
         let mut reached = BTreeSet::new();
         while let Some((point, crossed)) = queue.pop_front() {
             if !reached.insert((point, crossed)) { continue; }
-            if point == to {
-                if crossed { return true; }
-                continue;
-            }
+            if point == to && crossed { return true; }
             for &edge in self.outgoing(point) {
                 let next = self.destinations[edge];
                 queue.push_back((next, crossed || cut.contains(&next)));
@@ -569,146 +587,132 @@ pub(super) struct AllocatorVersion {
     pub(super) installed_at: Point,
 }
 
-pub(super) fn same_lexical_allocator_version(
-    facts: &LocalOriginFacts,
-    observed: &BodyObservations,
-    topology: &Topology,
-    left: &AllocatorSelection,
-    right: &AllocatorSelection,
-) -> Option<AllocatorVersion> {
-    let direct_storage = |selection: &AllocatorSelection| {
-        if selection.via_checked_reference || selection.projection.is_some() {
-            return None;
+struct AllocatorSelections<'a> {
+    installs: HashMap<&'a SemanticStorageFact, Option<usize>>,
+    unstable: std::collections::HashSet<&'a SemanticStorageFact>,
+}
+
+impl<'a> AllocatorSelections<'a> {
+    fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
+        let mut installs = HashMap::new();
+        for (index, site) in facts.bindings.iter().enumerate() {
+            installs.entry(&site.storage).and_modify(|old| *old = None).or_insert(Some(index));
         }
-        match &selection.storage {
-            Some(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_))) => Some(storage.clone()),
+        let unstable = facts.places.iter().filter_map(|access| {
+            match &access.place.root {
+                PlaceRoot::Storage(storage) if matches!(access.intent,
+                    AccessIntent::Write | AccessIntent::ExposeRawAddress
+                    | AccessIntent::Borrow(ScalarReferenceMutability::Mutable)) => Some(storage),
+                _ => None,
+            }
+        }).chain(observed.moved_storage.iter().filter_map(|row| match &row.place.root {
+            PlaceRoot::Storage(storage) => Some(storage),
             _ => None,
-        }
-    };
-    let storage = direct_storage(left)?;
-    if direct_storage(right)? != storage || left.protocol != right.protocol {
+        })).chain(facts.closures.iter().flat_map(|row| &row.construction.cells)
+            .filter(|cell| cell.owner == facts.root).map(|cell| &cell.storage)).collect();
+        Self { installs, unstable }
+    }
+}
+
+fn lexical_allocator_version(
+    facts: &LocalOriginFacts,
+    selections: &AllocatorSelections<'_>,
+    topology: &Topology,
+    selection: &AllocatorSelection,
+) -> Option<AllocatorVersion> {
+    if selection.via_checked_reference || selection.projection.is_some() {
         return None;
     }
-    let mut installations = facts.bindings.iter().enumerate().filter(|(_, binding)| binding.storage == storage);
-    let (binding, site) = installations.next()?;
+    let Some(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_))) = &selection.storage
+        else { return None; };
+    let binding = selections.installs.get(storage).copied().flatten()?;
+    let site = &facts.bindings[binding];
+    if site.success_edge.is_some() || !site.initializes_value {
+        return None;
+    }
     let exit = site.lexical_exit?;
-    if installations.next().is_some() || site.success_edge.is_some() || !site.initializes_value {
-        return None;
-    }
-    let left_at = *facts.points.get(&SemanticFlowPoint::Execute(left.operand))?;
-    let right_at = *facts.points.get(&SemanticFlowPoint::Execute(right.operand))?;
+    let at = *facts.points.get(&SemanticFlowPoint::Execute(selection.operand))?;
     // A write, move, escaped pointer, or shared lexical cell can replace
-    // the value supplying callable fields. Do not infer a version from
-    // the slot name in any of these cases.
-    let writes = |access: &super::ownership_prepare::AccessOccurrence| {
-        matches!(&access.place.root, PlaceRoot::Storage(candidate) if *candidate == storage)
-            && matches!(access.intent, AccessIntent::Write | AccessIntent::ExposeRawAddress
-                | AccessIntent::Borrow(ScalarReferenceMutability::Mutable))
-    };
-    if facts.places.iter().any(writes)
-        || observed.moved_storage.iter().any(|row|
-            matches!(&row.place.root, PlaceRoot::Storage(candidate) if *candidate == storage))
-        || facts.closures.iter().any(|closure| closure.construction.cells.iter()
-            .any(|cell| cell.owner == facts.root && cell.storage == storage))
-    {
-        return None;
-    }
-    // The earlier operation and the later one belong to one activation.
-    // Do not identify allocations born at the same source site in
-    // different loop iterations or across a lexical exit.
-    if topology.reachable_avoiding(topology.entry, left_at, &[site.install])
-        || topology.reachable_avoiding(topology.entry, right_at, &[left_at])
-        || !topology.reachable_avoiding(left_at, right_at, &[site.install, exit])
-        || topology.reaches_after_cut(left_at, right_at, &[site.install, exit])
+    // the value supplying callable fields. Compare actual stable versions,
+    // never an allocator's type or its variable spelling.
+    if selections.unstable.contains(storage)
+        || topology.reachable_avoiding(topology.entry, at, &[site.install])
+        || !topology.reachable_avoiding(site.install, at, &[exit])
     {
         return None;
     }
     Some(AllocatorVersion { binding, installed_at: site.install })
 }
 
-/// A selected region release and a candidate binding/share use the
-/// same lexical allocator version. This does not classify whether the
-/// object materialized or whether any dependent loan is still live.
+/// A qualifier does not by itself cause physical allocation. It records
+/// the member that would belong to this version if actually acquired.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum RegionSubject {
     Binding(usize),
     QualifiedField(usize),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct MatchingRegionOwner {
-    pub(super) operation: usize,
-    pub(super) subject: RegionSubject,
-    pub(super) instance: AllocatorVersion,
-}
-
-/// One region owner proof must cover all matched members/operations
-/// of a lexical allocator version. Never emit one free_all per member.
+/// One proof per local allocator version, even when no qualified member
+/// is acquired, or a member only exists on one path. Do not multiply
+/// free_all by the count of members.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct RegionDemand {
+    pub(super) members: BTreeSet<RegionSubject>,
     pub(super) members_by_discharge: BTreeMap<usize, BTreeSet<RegionSubject>>,
     pub(super) without_individual_release: bool,
 }
 
-pub(super) fn region_demands(
-    facts: &LocalOriginFacts,
-    matched: &[MatchingRegionOwner],
-) -> BTreeMap<AllocatorVersion, RegionDemand> {
-    let mut result = BTreeMap::<AllocatorVersion, RegionDemand>::new();
-    for row in matched {
-        let allocator = match row.subject {
-            RegionSubject::Binding(index) => facts.bindings[index].allocator.as_ref(),
-            RegionSubject::QualifiedField(index) => Some(&facts.qualified_fields[index].allocator),
-        };
-        let Some(allocator) = allocator else { continue; };
-        let region = result.entry(row.instance).or_default();
-        region.members_by_discharge.entry(row.operation).or_default().insert(row.subject);
-        region.without_individual_release |= allocator.protocol.free.is_none();
-    }
-    result
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct RegionInventory {
+    pub(super) demands: BTreeMap<AllocatorVersion, RegionDemand>,
+    pub(super) by_discharge: BTreeMap<usize, AllocatorVersion>,
+    pub(super) unknown_releases: BTreeSet<usize>,
+    pub(super) unknown_members: BTreeSet<RegionSubject>,
 }
 
-pub(super) fn matching_region_owners(
-    facts: &LocalOriginFacts,
-    observed: &BodyObservations,
-) -> Vec<MatchingRegionOwner> {
-    fn storage(selection: &AllocatorSelection) -> Option<&SemanticStorageFact> {
-        match &selection.storage {
-            Some(PlaceRoot::Storage(storage)) => Some(storage),
-            _ => None,
-        }
-    }
-    if facts.region_releases.is_empty() {
-        return Vec::new();
-    }
-    let topology = Topology::prepared(&facts.graph);
-    let mut qualified = HashMap::<_, Vec<_>>::new();
+pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservations) -> RegionInventory {
+    let mut inventory = RegionInventory::default();
     let receivers = facts.bindings.iter().enumerate().filter_map(|(index, site)|
         site.allocator.as_ref().map(|allocator| (RegionSubject::Binding(index), allocator)))
         .chain(facts.qualified_fields.iter().enumerate().map(|(index, site)|
-            (RegionSubject::QualifiedField(index), &site.allocator)));
-    for (subject, allocator) in receivers {
-        if let Some(storage) = storage(allocator) {
-            qualified.entry(storage).or_default().push((subject, allocator));
-        }
-    }
-    let mut matches = Vec::new();
+            (RegionSubject::QualifiedField(index), &site.allocator)))
+        .filter(|(_, allocator)| allocator.protocol.free_all.is_some());
+    let topology = Topology::prepared(&facts.graph);
     let reachable = topology.reachable_points();
+    let selections = AllocatorSelections::new(facts, observed);
+    let mut acquisitions = BTreeMap::<AllocatorVersion, Vec<(RegionSubject, Point)>>::new();
+    let incoming = (!facts.region_releases.is_empty()).then(|| topology.incoming());
+    for (subject, allocator) in receivers {
+        let Some(at) = facts.points.get(&SemanticFlowPoint::Execute(allocator.operand)).copied()
+            else { inventory.unknown_members.insert(subject); continue; };
+        if !reachable[at.0] { continue; }
+        let Some(version) = lexical_allocator_version(facts, &selections, &topology, allocator)
+            else { inventory.unknown_members.insert(subject); continue; };
+        let demand = inventory.demands.entry(version).or_default();
+        demand.members.insert(subject);
+        demand.without_individual_release |= allocator.protocol.free.is_none();
+        acquisitions.entry(version).or_default().push((subject, at));
+    }
     for (operation, event) in facts.resource_observations.iter().enumerate() {
-        if !reachable[event.point.0] { continue; }
-        let Some(selector) = event.region_selection.and_then(|index| facts.region_releases.get(index)) else {
-            continue;
-        };
-        let Some(candidates) = storage(selector).and_then(|storage| qualified.get(storage)) else {
-            continue;
-        };
-        for &(subject, birth) in candidates {
-            if let Some(instance) = same_lexical_allocator_version(facts, observed, &topology, birth, selector) {
-                matches.push(MatchingRegionOwner { operation, subject, instance });
-            }
+        if !reachable[event.point.0] || !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) { continue; }
+        let Some((selector, instance)) = event.region_selection.and_then(|index| facts.region_releases.get(index))
+            .and_then(|selector| Some((selector, lexical_allocator_version(facts, &selections, &topology, selector)?)))
+            else { inventory.unknown_releases.insert(operation); continue; };
+        let Some(exit) = facts.bindings[instance.binding].lexical_exit
+            else { inventory.unknown_releases.insert(operation); continue; };
+        inventory.by_discharge.insert(operation, instance);
+        let demand = inventory.demands.entry(instance).or_default();
+        demand.without_individual_release |= selector.protocol.free.is_none();
+        let version_boundary = [instance.installed_at, exit];
+        let members = demand.members_by_discharge.entry(operation).or_default();
+        if let Some((sites, incoming)) = acquisitions.get(&instance).zip(incoming.as_ref()) {
+            let predecessors = Topology::predecessors_avoiding(incoming, event.point, &version_boundary);
+            // The member need not dominate free_all. A path where the
+            // other arm allocated nothing still discharges this owner.
+            members.extend(sites.iter().filter_map(|&(subject, at)| predecessors[at.0].then_some(subject)));
         }
     }
-    matches
+    inventory
 }
 
 /// Candidate local region proof. Acquisition is supplied by the checked
@@ -717,9 +721,10 @@ pub(super) fn local_region_lifetime(
     facts: &LocalOriginFacts,
     observed: &BodyObservations,
     instance: AllocatorVersion,
-    region: &RegionDemand,
+    inventory: &RegionInventory,
     acquisitions: &[usize],
 ) -> Result<Obligations, PendingRoute> {
+    let region = inventory.demands.get(&instance).ok_or(PendingRoute::UnknownHolder)?;
     let site = facts.bindings.get(instance.binding).ok_or(PendingRoute::UnknownHolder)?;
     if acquisitions.is_empty() || site.install != instance.installed_at
         || !region.without_individual_release
@@ -743,8 +748,10 @@ pub(super) fn local_region_lifetime(
         }
         // An unresolved selector may be this same region. In this local
         // lane, only already matched operations can justify discharge.
-        if !region.members_by_discharge.contains_key(&index) {
-            return Err(PendingRoute::UnresolvedRelease);
+        match inventory.by_discharge.get(&index) {
+            Some(owner) if *owner == instance => {}
+            Some(_) => continue,
+            None => return Err(PendingRoute::UnresolvedRelease),
         }
         let mut traversed = false;
         for row in observed.resource_continuations.iter().filter(|row| row.operation == index) {
@@ -1207,6 +1214,20 @@ mod tests {
 
     fn edge(from: usize, to: usize, effects: Vec<Effect>) -> Edge {
         Edge { from: Point(from), to: Point(to), effects }
+    }
+
+    #[test]
+    fn one_release_point_can_cover_members_on_alternative_paths() {
+        // Structural coverage inside this activation, not a requirement
+        // that either optional acquisition occur on every path.
+        let topology = Topology::from_edges(7, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(2)), (Point(1), Point(3)),
+            (Point(2), Point(4)), (Point(3), Point(4)), (Point(4), Point(5)),
+            (Point(5), Point(6)), (Point(6), Point(1)),
+        ].into_iter());
+        let selected = Topology::predecessors_avoiding(&topology.incoming(), Point(4), &[Point(1), Point(5)]);
+        assert!(selected[2] && selected[3]);
+        assert!(!selected[0] && !selected[5] && !selected[6]);
     }
 
     #[test]

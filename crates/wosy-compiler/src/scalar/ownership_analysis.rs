@@ -11,7 +11,7 @@ use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginF
 use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
 use super::ownership_origins::{Candidate, Loan, Origins, WitnessBirth};
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
-use super::ownership_resources::{self, AllocatorVersion, ArgumentDeparture, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement, Violation};
+use super::ownership_resources::{self, AllocatorVersion, ArgumentDeparture, LocalReleaseRoute, PendingRoute, Placement, RegionInventory, RegionSubject, ReleaseInputs, ScalarPlacement, Violation};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
@@ -24,7 +24,7 @@ pub(super) enum BodyDerivation {
         local: LocalOriginFacts,
         observed: BodyObservations,
         scalar_placements: Vec<ScalarPlacement>,
-        regions: BTreeMap<AllocatorVersion, RegionDemand>,
+        regions: RegionInventory,
         ownership_transfers: Vec<OwnerTransfer>,
         proof_requests: Vec<ProofRequest>,
         satisfied_access_authority: Vec<SatisfiedAccessAuthority>,
@@ -95,6 +95,8 @@ pub(super) enum ProofRequest {
     IndexedRead(SemanticFlowPoint),
     IndexedWrite(SemanticFlowPoint),
     RegionLifetime(AllocatorVersion),
+    RegionReleaseSelection(SemanticFlowPoint),
+    RegionMemberSelection(SemanticFlowPoint),
     CapturedEnvironment { at: SemanticFlowPoint, descriptor_use: usize },
 }
 
@@ -177,7 +179,7 @@ pub(super) struct SatisfiedAccessAuthority {
 fn proof_requests(
     local: &LocalOriginFacts,
     observed: &BodyObservations,
-    regions: &BTreeMap<AllocatorVersion, RegionDemand>,
+    regions: &RegionInventory,
 ) -> (Vec<ProofRequest>, Vec<SatisfiedAccessAuthority>) {
     let mut rows = Vec::new();
     let mut satisfied = Vec::new();
@@ -206,7 +208,18 @@ fn proof_requests(
     }));
     rows.extend(observed.reachable_dynamic_reads.iter().copied().map(ProofRequest::IndexedRead));
     rows.extend(observed.reachable_dynamic_writes.iter().copied().map(ProofRequest::IndexedWrite));
-    rows.extend(regions.keys().copied().map(ProofRequest::RegionLifetime));
+    rows.extend(regions.demands.keys().copied().map(ProofRequest::RegionLifetime));
+    rows.extend(regions.unknown_releases.iter().filter_map(|&index| {
+        let operation = local.resource_observations.get(index)?;
+        Some(ProofRequest::RegionReleaseSelection(local.point_anchors[operation.point.0]))
+    }));
+    rows.extend(regions.unknown_members.iter().filter_map(|subject| {
+        let point = match *subject {
+            RegionSubject::Binding(index) => local.bindings.get(index)?.install,
+            RegionSubject::QualifiedField(index) => local.qualified_fields.get(index)?.at,
+        };
+        Some(ProofRequest::RegionMemberSelection(local.point_anchors[point.0]))
+    }));
     rows.extend(observed.descriptors.iter().enumerate().filter(|(_, use_site)| {
         use super::ownership_closures::DescriptorDemand;
         use_site.includes_unresolved || matches!(use_site.demand,
@@ -920,8 +933,7 @@ pub(super) fn derive_with_runtime_facts(
                     runtime.compare_indexes(&context, IndexComparison { at, left, right })
                 });
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
-                let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
-                let regions = ownership_resources::region_demands(&local, &matching_regions);
+                let regions = ownership_resources::region_demands(&local, &observed);
                 let ownership_transfers = ownership_transfers(&local, &observed);
                 let (proof_requests, satisfied_access_authority) = proof_requests(&local, &observed, &regions);
                 BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, ownership_transfers, proof_requests, satisfied_access_authority }
