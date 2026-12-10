@@ -180,6 +180,57 @@ pub fn watch_evidence(
     Ok(WatchEvidence { rules, files, nodes, fingerprints })
 }
 
+/// One preparation can discover further reached declarations after a
+/// previous value is admitted. Keep earlier observation authority, but
+/// never substitute it for a challenge in another preparation.
+#[cfg(feature = "compiler-kernel")]
+pub struct WatchRounds {
+    preparation: wosy_protocol::Identity,
+    challenge: Option<wosy_protocol::comptime_key::WatchChallenge>,
+    admitted: BTreeMap<wosy_protocol::ComptimeDeclaration, WatchEvidence>,
+}
+
+#[cfg(feature = "compiler-kernel")]
+impl WatchRounds {
+    pub fn new(preparation: wosy_protocol::Identity) -> Self {
+        Self { preparation, challenge: None, admitted: BTreeMap::new() }
+    }
+
+    pub fn request(
+        &mut self, declarations: impl IntoIterator<Item = wosy_protocol::ComptimeDeclaration>,
+    ) -> Result<Option<&wosy_protocol::comptime_key::WatchChallenge>, Error> {
+        if self.challenge.is_some() {
+            return Err(Error::Invalid("previous comptime watch round has not been answered"));
+        }
+        let declarations: std::collections::BTreeSet<_> = declarations.into_iter()
+            .filter(|key| !self.admitted.contains_key(key)).collect();
+        if declarations.is_empty() { return Ok(None); }
+        let challenge = wosy_protocol::comptime_key::WatchChallenge {
+            preparation: self.preparation, declarations: declarations.into_iter().collect(),
+        };
+        challenge.validate()?;
+        self.challenge = Some(challenge);
+        Ok(self.challenge.as_ref())
+    }
+
+    pub fn admit<'a>(
+        &mut self, command: &crate::project_route::CommandPlan,
+        reached: impl IntoIterator<Item = &'a FragmentAnchor>,
+        batch: wosy_protocol::comptime_key::WatchBatch,
+    ) -> Result<(), Error> {
+        let selected = self.challenge.as_ref().ok_or(Error::Invalid("no selected comptime watch challenge"))?;
+        selected.admits(&batch)?;
+        let next = command.admit_comptime_watch_round(reached, batch.reports)?;
+        self.admitted.extend(next);
+        self.challenge = None;
+        Ok(())
+    }
+
+    pub fn evidence(&self, declaration: &wosy_protocol::ComptimeDeclaration) -> Option<&WatchEvidence> {
+        self.admitted.get(declaration)
+    }
+}
+
 /// Canonical compiled evaluator bytes and their compiler encoding identity.
 /// Its outgoing relation is the ABI schema, not the current source
 /// position. A reached invocation associates this node with its own
@@ -783,8 +834,21 @@ mod tests {
         assert!(evidence[&declaration].files.contains_key("owner/table.bin"));
         assert!(plan.admit_comptime_watch_round([&anchor], vec![]).is_err());
         assert!(plan.admit_comptime_watch_round([&anchor], vec![report.clone(), report.clone()]).is_err());
-        let incorrect = WatchReport { observed_rules: fill, ..report };
+        let incorrect = WatchReport { observed_rules: fill, ..report.clone() };
         assert!(matches!(plan.admit_comptime_watch_round([&anchor], vec![incorrect]), Err(Error::ObservationChanged)));
+        let mut rounds = WatchRounds::new(fill);
+        let requested = rounds.request(vec![declaration.clone(), declaration.clone()]).unwrap().unwrap();
+        assert_eq!(requested.declarations, [declaration.clone()]);
+        assert!(rounds.request(vec![declaration.clone()]).is_err());
+        assert!(rounds.admit(&plan, [&anchor], wosy_protocol::comptime_key::WatchBatch {
+            preparation: Identity([5; 32]), reports: vec![report.clone()],
+        }).is_err());
+        assert!(rounds.evidence(&declaration).is_none());
+        rounds.admit(&plan, [&anchor], wosy_protocol::comptime_key::WatchBatch {
+            preparation: fill, reports: vec![report],
+        }).unwrap();
+        assert!(rounds.request(vec![declaration.clone()]).unwrap().is_none());
+        assert_eq!(rounds.evidence(&declaration).unwrap().files, evidence[&declaration].files);
     }
 
     #[cfg(feature = "compiler-kernel")]
