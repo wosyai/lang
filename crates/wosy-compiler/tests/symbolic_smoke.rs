@@ -6535,6 +6535,59 @@ fn a_missing_compile_parameter_observes_its_default_in_the_actual_lexical_frame(
 }
 
 #[test]
+fn an_open_artifact_declaration_does_not_erase_a_closed_parameter_default_observation() {
+    use wosy_compiler::symbolic::{
+        CompileParameterDefaultSite, RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection,
+        observe_runtime_base_artifacts,
+    };
+    struct Missing;
+    impl RuntimeArtifactInputs for Missing {
+        fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            Some(CompileParameterSelection::Absent)
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "default-frontier.w".into(), "r1".into());
+    for (suffix, available) in [
+        (r#"core.declare_artifact("Later");"#, true),
+        (r#"u8 later = core.comp_param("later", 0); later;"#, false),
+    ] {
+        let authored = format!(r#"%%start
+            std = namespace std "bootstrap.w";
+            env = extern wasm "env" {{ u8() read; }};
+            u8 seed = 9;
+            u8 early = core.comp_param("early", core.add_wrapping<u8>(seed, 1));
+            early;
+            u8 a = env.read();
+            u8 b = env.read();
+            u8 combined = a | b;
+            combined;
+            {suffix}
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_utf8_fixture_for(&source, parsed.result.canonical_cst(), ScalarTargetLayout::WASM32);
+        let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
+            profile: "dev".into(), artifact: "Primary".into() };
+        let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection, &mut Missing)
+            else { panic!("ordinary startup"); };
+        assert!(matches!(&run.outcome, RuntimeArtifactDiscovery::Open), "{suffix}");
+        assert!(run.parameter_defaults().is_empty(), "no partial Build input list");
+        let root = Root::ModuleInitialization((&source).into());
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = evaluator.flow(&root) else { panic!("prepared entry"); };
+        let (occurrence, parameter) = flow.edges.iter().filter_map(|edge| match edge.from {
+            SemanticFlowPoint::SelectInvocation { occurrence } =>
+                evaluator.prepared_compile_parameter(&root, occurrence, &[]).map(|param| (occurrence, param)),
+            _ => None,
+        }).find(|(_, param)| param.name == "early").expect("the exact authored default");
+        let receipt = run.parameter_default_at(CompileParameterDefaultSite {
+            root: &root, occurrence, type_arguments: &[], expected: &parameter.expected, location: &parameter.location,
+        });
+        assert_eq!(receipt.is_some(), available, "{suffix}");
+    }
+}
+
+#[test]
 fn a_check_narrow_is_not_a_compile_time_default_input() {
     struct Missing;
     impl RegionInputs for Missing {

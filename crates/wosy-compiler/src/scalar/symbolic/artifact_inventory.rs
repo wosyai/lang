@@ -9,8 +9,9 @@ use super::{
 };
 use super::evaluate::EvalPurpose;
 use super::super::{
-    PreparedScalarProject, SemanticExecutionAddress, SemanticFlowPoint, SemanticLookup, SemanticMaterialization,
-    SemanticModuleId, SemanticReads, SemanticType,
+    CoreOperationId, PreparedScalarProject, SemanticExecutionAddress, SemanticFlowPoint,
+    SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticModuleId, SemanticNode,
+    SemanticReads, SemanticType,
 };
 use std::sync::Arc;
 
@@ -92,12 +93,16 @@ impl RuntimeArtifactObservation {
 
     /// The list is empty unless the ordinary producer classified its own
     /// executable space. No Check outcome can populate this collection.
-    pub fn parameter_defaults(&self) -> &[RuntimeResolvedParameterDefault] { &self.parameter_defaults }
+    pub fn parameter_defaults(&self) -> &[RuntimeResolvedParameterDefault] {
+        if matches!(self.outcome, RuntimeArtifactDiscovery::Complete(_)) { &self.parameter_defaults }
+        else { &[] }
+    }
 
     pub fn parameter_default_at(&self, site: CompileParameterDefaultSite<'_>)
         -> Option<CompiledParameterDefaultReceipt>
     {
-        if !matches!(self.outcome, RuntimeArtifactDiscovery::Complete(_)) { return None; }
+        // The default frontier is certified independently; an unrelated
+        // declaration may still block publishing the Build inventory.
         let observed = self.parameter_defaults.iter().find(|row| matches_default(row, &site))?;
         Some(CompiledParameterDefaultReceipt {
             selection: self.selection.clone(), observed: observed.clone(), prepared: Arc::clone(&self.prepared),
@@ -155,13 +160,17 @@ pub fn observe_runtime_base_artifacts(
         SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
         SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
     };
+    let (complete_artifact_cone, complete_default_cone) =
+        if execution.pending.is_empty() { (true, true) }
+        else { projection_closure_beyond_pending(&mut evaluator, &entry, &execution) };
+    let defaults_uniform = execution.parameter_defaults_are_uniform();
+    let has_observed_disposition = !execution.pending.is_empty()
+        || !execution.returns.is_empty() || !execution.terminal_paths.is_empty();
     let outcome = if !execution.parameter_diagnostics.is_empty() {
         RuntimeArtifactDiscovery::InvalidConfiguration(std::mem::take(&mut execution.parameter_diagnostics))
     } else if let Some(((root, occurrence), _)) = execution.declared_artifacts.iter().find(|(_, name)| name.is_none()) {
         RuntimeArtifactDiscovery::NonUniform { root: root.clone(), occurrence: *occurrence }
-    } else if !execution.parameter_defaults_are_uniform()
-        || (execution.pending.is_empty() && execution.returns.is_empty() && execution.terminal_paths.is_empty())
-        || (!execution.pending.is_empty() && !inventory_is_independent_of_pending(&mut evaluator, &entry, &execution))
+    } else if !defaults_uniform || !has_observed_disposition || !complete_artifact_cone
     {
         RuntimeArtifactDiscovery::Open
     } else {
@@ -174,33 +183,33 @@ pub fn observe_runtime_base_artifacts(
             None => RuntimeArtifactDiscovery::Open,
         }
     };
-        let parameter_defaults = if matches!(outcome, RuntimeArtifactDiscovery::Complete(_)) {
+        let parameter_defaults = if complete_default_cone && defaults_uniform && has_observed_disposition
+        && matches!(outcome, RuntimeArtifactDiscovery::Complete(_) | RuntimeArtifactDiscovery::Open)
+    {
         execution.resolved_parameter_defaults.into_values().flatten().collect()
     } else { Vec::new() };
     SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults,
         prepared: Arc::clone(prepared.live_snapshot_token()), reads: evaluator.take_reads() })
 }
 
-/// Completeness of the Build-side projection, not of the program's
-/// execution. A pending arithmetic value in the entry's own frame cannot
-/// mutate a past declaration, and it cannot select a later declaration or
-/// compile parameter if no structurally possible continuation can do so.
-/// A pending child may return to a different frame: this local rule never
-/// discards it, a deferred cycle, a dispatch, or an unknown call.
-fn inventory_is_independent_of_pending(
+/// Independently classify the artifact/default producers in the shared
+/// ordinary future cone. Unknown calls stay outside both certifications.
+/// A typed declaration itself cannot read another parameter; evaluation
+/// of its arguments is still covered by the same control-flow scan.
+fn projection_closure_beyond_pending(
     evaluator: &mut PreparedExecution<'_>, entry: &SemanticExecutionAddress, execution: &ExecutionPartition,
-) -> bool {
+) -> (bool, bool) {
+    const OPEN: (bool, bool) = (false, false);
     if !execution.deferred_cycles.is_empty() || execution.pending.iter().any(|row| &row.root != entry)
         || execution.calls.iter().enumerate().any(|(row, child)|
             !execution.completed_call(row, child.activation.id()).is_some_and(|completion| !completion.open))
     {
-        return false;
+        return OPEN;
     }
-    let SemanticLookup::Found(graph) = evaluator.graph(entry) else { return false; };
-    let Some(points) = graph.future_points(execution.pending.iter().map(|row| row.point)) else { return false; };
-    // Reuse the indexed graph authority, retaining its stable successor
-    // order for semantic reads and consulting even unknown branch sides.
+    let SemanticLookup::Found(graph) = evaluator.graph(entry) else { return OPEN; };
+    let Some(points) = graph.future_points(execution.pending.iter().map(|row| row.point)) else { return OPEN; };
     let mut classified = 0;
+    let mut artifacts_closed = true;
     for point in graph.entry_points().filter(|point| points.contains(point)) {
         classified += 1;
         if evaluator.flow_point_stays_in_frame(entry, point) { continue; }
@@ -212,7 +221,17 @@ fn inventory_is_independent_of_pending(
                 continue;
             }
         }
-        return false;
+        if let SemanticFlowPoint::SelectInvocation { occurrence }
+            | SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)) = point
+        {
+            if matches!(evaluator.invocation(entry, occurrence), SemanticLookup::Found(invocation)
+                if invocation.target == SemanticInvocationTarget::Core(CoreOperationId::DeclareArtifact))
+            {
+                artifacts_closed = false;
+                continue;
+            }
+        }
+        return OPEN;
     }
-    classified == points.len()
+    if classified == points.len() { (artifacts_closed, true) } else { OPEN }
 }
