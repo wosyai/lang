@@ -4307,6 +4307,8 @@ mod ownership_effects;
 #[cfg(test)]
 mod ownership_environment;
 #[cfg(test)]
+mod ownership_emission;
+#[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]
 mod ownership_origins;
