@@ -3,12 +3,14 @@
 //! This artifact is intentionally not a Build acceptance certificate.
 
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
-use super::ownership_flow::{self, BodyObservations, LocalOriginFacts, LoweringError, ProjectedArgumentDemand, ProjectedReturnDemand};
+use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
+    ProjectedArgumentDemand, ProjectedReturnDemand};
+use super::ownership_origins::{Loan, Point};
 use super::ownership_prepare::{IndexComparison, IndexRelation};
 use super::ownership_resources::{self, MatchingRegionOwner, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
-use super::{PreparedScalarProject, SemanticFlowPoint, SemanticNode, SemanticReads};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowPoint, SemanticNode, SemanticReads, SemanticStorageFact};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) enum BodyDerivation {
@@ -29,6 +31,47 @@ pub(super) struct OwnershipDerivation {
     pub(super) bodies: BTreeMap<Context, BodyDerivation>,
     pub(super) returns: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
     pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
+}
+
+/// A source-facing address, independent of the dense loan/point table
+/// used by a particular derivation. Occurrence sites still belong to
+/// this Prepare snapshot: persistence must re-anchor them using real
+/// occurrence correspondences, not compare transient ordinals as IDs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum OriginPort {
+    Borrow { issued: SemanticFlowPoint },
+    Formal { position: usize, path: Vec<super::ownership_subplaces::Segment> },
+    Capture(SemanticCaptureFact),
+    Module(SemanticStorageFact),
+    InvocationOutput { selected: SemanticFlowPoint, executed: SemanticFlowPoint,
+        position: usize, path: Vec<super::ownership_subplaces::Segment> },
+}
+
+impl LocalOriginFacts {
+    pub(super) fn origin_ports(&self) -> BTreeMap<Loan, OriginPort> {
+        let points = self.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<Point, _>>();
+        let local = self.sites.iter().map(|site|
+            (site.loan, OriginPort::Borrow { issued: points[&site.creation] }));
+        let input = self.incoming_loans.iter().map(|input| {
+            let origin = match &input.source {
+                IncomingSource::Parameter { position, .. } =>
+                    OriginPort::Formal { position: *position, path: Vec::new() },
+                IncomingSource::ProjectedParameter(port) =>
+                    OriginPort::Formal { position: port.position, path: port.suffix.clone() },
+                IncomingSource::Capture(cell) => OriginPort::Capture(cell.clone()),
+                IncomingSource::Module { storage, .. } => OriginPort::Module(storage.clone()),
+            };
+            (input.loan, origin)
+        });
+        let invoked = self.call_loans.iter().map(|port| {
+            let call = &self.calls[port.invocation].invocation;
+            (port.loan, OriginPort::InvocationOutput {
+                selected: call.selection, executed: call.execution,
+                position: port.output, path: port.projection.clone().unwrap_or_default(),
+            })
+        });
+        local.chain(input).chain(invoked).collect()
+    }
 }
 
 /// Derive ownership only for the authoritative selected contexts. An

@@ -316,6 +316,9 @@ Pair(Pair) carry = fn(input) { input };
                 && matches!(input.suffix.as_slice(), [Segment::Field { name, .. }] if name == "right")
         )).expect("only the selected formal field");
         assert_eq!(local.projected_formal_inputs.len(), 1);
+        assert!(matches!(&local.origin_ports()[&input.loan],
+            crate::scalar::ownership_analysis::OriginPort::Formal { position: 0, path }
+            if matches!(path.as_slice(), [Segment::Field { name, .. }] if name == "right")));
         assert_eq!(analysis.projected_returns.len(), 1);
         assert_eq!(analysis.returns[&(caller, 0)], BTreeSet::from([SummarySource::ProjectedFormal(input.loan)]));
     }
