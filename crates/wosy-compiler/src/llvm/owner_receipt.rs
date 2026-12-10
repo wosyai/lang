@@ -584,6 +584,7 @@ pub(super) struct BoundProjectedMaterialization<'ctx> {
     allocated: ownership::MaterializedNamedBinding<'ctx>,
     allocation_type: ScalarType,
     captured_allocator: bool,
+    presence: crate::scalar::OwnerResultPresence,
 }
 
 #[cfg(test)]
@@ -605,7 +606,7 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
         }
         Ok(Self {
             output: selected.output, allocated: actual, allocation_type: slot.ty.clone(),
-            captured_allocator: selected.captured_allocator,
+            captured_allocator: selected.captured_allocator, presence: selected.presence,
         })
     }
 }
@@ -838,25 +839,33 @@ pub(super) fn publish_projected_owner<'ctx, 'module>(
     original: BoundProjectedMaterialization<'ctx>,
 ) -> Result<(), String> {
     let BoundProjectedMaterialization {
-        output, allocated: materialized, allocation_type, captured_allocator,
+        output, allocated: materialized, allocation_type, captured_allocator, presence,
     } = original;
     let Some(BoundOwnerResultSlot::Projected { owner: receipt, backing: projected }) =
         state.return_owner_slots.get(&output)
         else { return Err("projected backing has no complete selected owner slot".into()); };
     let (receipt, projected) = (*receipt, ProjectedBackingSlot::from_output_parameter(projected.pointer()));
-    let presence = state.builder.build_load(context.bool_type(), materialized.live, "published_backing_live")
+    let write_payload = |state: &mut EmitState<'ctx, 'module>| -> Result<(), String> {
+        let typed_retirement = projected_backing_retirement(context, state, &allocation_type, captured_allocator)?;
+        projected.write_live_backing(context, state.builder, materialized.storage.pointer, typed_retirement)?;
+        OwnerReceipt::write_release(context, state.builder, receipt, materialized.storage.release)?;
+        state.builder.build_store(materialized.live, context.bool_type().const_zero()).map_err(builder_error)?;
+        Ok(())
+    };
+    if presence == crate::scalar::OwnerResultPresence::OnEveryNormalReturn {
+        state.return_owner_flags.insert(output, context.bool_type().const_int(1, false));
+        return write_payload(state);
+    }
+    let live = state.builder.build_load(context.bool_type(), materialized.live, "published_backing_live")
         .map_err(builder_error)?.into_int_value();
-    state.return_owner_flags.insert(output, presence);
+    state.return_owner_flags.insert(output, live);
     let block = state.builder.get_insert_block().ok_or("projected publication outside a block")?;
     let function = block.get_parent().ok_or("projected publication outside a callable")?;
     let transfer = context.append_basic_block(function, "publish_original_backing");
     let done = context.append_basic_block(function, "published_original_backing");
-    state.builder.build_conditional_branch(presence, transfer, done).map_err(builder_error)?;
+    state.builder.build_conditional_branch(live, transfer, done).map_err(builder_error)?;
     state.builder.position_at_end(transfer);
-    let typed_retirement = projected_backing_retirement(context, state, &allocation_type, captured_allocator)?;
-    projected.write_live_backing(context, state.builder, materialized.storage.pointer, typed_retirement)?;
-    OwnerReceipt::write_release(context, state.builder, receipt, materialized.storage.release)?;
-    state.builder.build_store(materialized.live, context.bool_type().const_zero()).map_err(builder_error)?;
+    write_payload(state)?;
     state.builder.build_unconditional_branch(done).map_err(builder_error)?;
     state.builder.position_at_end(done);
     Ok(())

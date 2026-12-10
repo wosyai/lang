@@ -72,7 +72,7 @@ struct Packet { u8 prefix; u32 payload; }
             Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(&plan),
         ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
         let ir = partition.into_text();
-        assert!(ir.contains("publish_original_backing"), "{target:?}: {ir}");
+        assert!(!ir.contains("published_backing_live"), "must not retest the producer’s unconditional owner");
         assert!(ir.contains("returned_backing_field"), "{target:?}: {ir}");
         assert!(!ir.contains("return_result_is_null"), "{target:?}: {ir}");
     }

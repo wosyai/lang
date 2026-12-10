@@ -96,6 +96,7 @@ pub(crate) struct ProjectedOwnerSite<'a> {
     installed: SemanticFlowPoint,
     receiver: usize,
     pub(crate) captured_allocator: bool,
+    pub(crate) presence: OwnerResultPresence,
 }
 
 impl ProjectedOwnerSite<'_> {
@@ -283,6 +284,8 @@ impl OwnerResultAbi<'_> {
             prepared: self.prepared, callee: &self.callee,
             output, installed: *installed, receiver: *receiver,
             captured_allocator: lane.returned_allocator.is_some(),
+            presence: if lane.owns_on_all_normal_returns { OwnerResultPresence::OnEveryNormalReturn }
+                else { OwnerResultPresence::SelectedByReceipt },
         })
     }
 
