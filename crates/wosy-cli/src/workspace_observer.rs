@@ -30,6 +30,7 @@ pub struct SelectedFile {
 pub enum ObservationError {
     State(wosy_project::incremental_state::Error),
     Io(io::Error),
+    Superseded,
     Parse { source: SourceIdentity, diagnostics: Vec<SyntaxError> },
 }
 
@@ -44,6 +45,7 @@ impl fmt::Display for ObservationError {
         match self {
             Self::State(error) => error.fmt(f),
             Self::Io(error) => error.fmt(f),
+            Self::Superseded => write!(f, "a concurrent revision or acknowledgement replaced the CST observation"),
             Self::Parse { source, diagnostics } =>
                 write!(f, "{}: {} source syntax diagnostics", source.path, diagnostics.len()),
         }
@@ -68,7 +70,18 @@ pub fn observe_base_sources(
     projection: Projection,
     files: impl IntoIterator<Item = SelectedFile>,
 ) -> Result<Observation, ObservationError> {
-    let base = state.current(worktree)?.and_then(|revision| revision.delta_base);
+    let mut selected = BTreeMap::new();
+    for file in files {
+        let raw = Identity(*blake3::hash(file.text.as_bytes()).as_bytes());
+        let context = syntax_context(&inputs, &file.comment_categories);
+        let key = (file.package, file.path.clone());
+        if selected.insert(key, (file, raw, context)).is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "resolver supplied one file twice").into());
+        }
+    }
+    let input = raw_input(&inputs, &selected)?;
+    let mut local = state.begin_cst_observation(worktree, input)?;
+    let base = local.delta_base;
     let catalog = if let Some(root) = base { state.accepted_files(worktree, root)? } else { Vec::new() };
     let pending: BTreeMap<_, _> = state.observed_files(worktree)?.into_iter().map(|file|
         ((Identity(file.package), file.path.clone()), file)).collect();
@@ -76,10 +89,7 @@ pub fn observe_base_sources(
     let mut source = SourcePlan::new(base.map(Identity), catalog, limit)?;
     let mut parsed = 0;
     let mut reused = 0;
-    for file in files {
-        let digest = blake3::hash(file.text.as_bytes());
-        let context = syntax_context(&inputs, &file.comment_categories);
-        let raw = Identity(*digest.as_bytes());
+    for (file, raw, context) in selected.into_values() {
         if source.accept_if_unchanged(file.package, &file.path, raw, context)? {
             reused += 1;
             continue;
@@ -93,7 +103,7 @@ pub fn observe_base_sources(
             }
         }
         let provenance = SourceIdentity::new(
-            file.project_name, file.package_name, file.path, digest.to_hex().to_string(),
+            file.project_name, file.package_name, file.path, blake3::Hash::from_bytes(raw.0).to_hex().to_string(),
         );
         let parse = wosy_syntax::parse(provenance.clone(), file.text, &file.comment_categories);
         if !parse.errors.is_empty() {
@@ -103,13 +113,9 @@ pub fn observe_base_sources(
         parsed += 1;
     }
     let source = source.complete();
-    let observed = workspace_roots(&inputs, &source)?;
-    let local = state.observe(worktree, observed)?;
+    local.roots = workspace_roots(input, &source);
     if !state.stage_observed_files(worktree, &local, source.selected_files())? {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "a newer revision replaced this observation").into());
-    }
-    if local.delta_base != base {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "a newer acknowledgement changed the observed CST base").into());
+        return Err(ObservationError::Superseded);
     }
     let wire = WorkspaceRevision {
         event: Identity(local.event_id()),
@@ -133,30 +139,40 @@ fn syntax_context(inputs: &Inputs, categories: &[String]) -> Identity {
     Identity(*hash.finalize().as_bytes())
 }
 
-fn workspace_roots(inputs: &Inputs, source: &SourcePlan) -> io::Result<SourceRoots> {
+fn raw_input(
+    inputs: &Inputs, selected: &BTreeMap<(Identity, String), (SelectedFile, Identity, Identity)>,
+) -> io::Result<[u8; 32]> {
     let mut observed = blake3::Hasher::new_derive_key("Wosy observed workspace inputs v1");
-    let mut executable = blake3::Hasher::new_derive_key("Wosy local executable CST catalog v1");
-    let mut annotations = blake3::Hasher::new_derive_key("Wosy local annotation CST catalog v1");
     for id in [inputs.project_config, inputs.dependencies, inputs.grammar, inputs.lowering, inputs.profile] {
         observed.update(&id.0);
     }
     sized(&mut observed, &serde_json::to_vec(&inputs.git).map_err(io::Error::other)?);
     observed.update(&inputs.statement_limit.to_be_bytes());
+    for ((package, path), (_, bytes, context)) in selected {
+        observed.update(&package.0);
+        sized(&mut observed, path.as_bytes());
+        observed.update(&bytes.0);
+        observed.update(&context.0);
+    }
+    Ok(*observed.finalize().as_bytes())
+}
+
+fn workspace_roots(input: [u8; 32], source: &SourcePlan) -> SourceRoots {
+    let mut executable = blake3::Hasher::new_derive_key("Wosy local executable CST catalog v1");
+    let mut annotations = blake3::Hasher::new_derive_key("Wosy local annotation CST catalog v1");
     for file in source.selected_files() {
-        for hash in [&mut observed, &mut executable, &mut annotations] {
+        for hash in [&mut executable, &mut annotations] {
             hash.update(&file.package);
             sized(hash, file.path.as_bytes());
         }
-        observed.update(&file.raw_content);
-        observed.update(&file.syntax_context);
         executable.update(&file.executable);
         annotations.update(&file.annotations);
     }
-    Ok(SourceRoots {
-        input: *observed.finalize().as_bytes(),
+    SourceRoots {
+        input,
         executable: *executable.finalize().as_bytes(),
         annotations: *annotations.finalize().as_bytes(),
-    })
+    }
 }
 
 #[cfg(test)]

@@ -53,9 +53,17 @@ where
             tokio::time::sleep(command.retry_interval).await;
         }
         let (inputs, files) = resolve()?;
-        let observation = observe_base_sources(
+        let observation = match observe_base_sources(
             &mut state, &cst, command.worktree, inputs, command.projection, files,
-        )?;
+        ) {
+            Ok(observation) => observation,
+            Err(ObservationError::Superseded) => {
+                last_retry = io::Error::new(io::ErrorKind::Interrupted,
+                    "another command changed the selected CST observation or daemon base");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let event = observation.request.wire.event;
         let revision = observation.request.local.clone();
         parsed_files = parsed_files.saturating_add(observation.parsed);

@@ -203,6 +203,33 @@ impl ClientState {
         Ok(Revision { lineage, event, roots, daemon_root: None, delta_base })
     }
 
+    /// Raw input observation precedes syntax. An invalid revision between
+    /// two equal valid files still ends the previous occurrence continuity.
+    /// The known daemon base is retained separately for structural deltas.
+    pub fn begin_cst_observation(&mut self, worktree: &str, input: Identity) -> Result<Revision, Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = tx.query_row(SELECT, params![worktree], read_revision).optional()?;
+        if let Some(old) = previous.as_ref().filter(|item| item.roots.input == input) {
+            return Ok(old.clone());
+        }
+        let (lineage, event, delta_base) = match previous {
+            Some(old) => (old.lineage, old.event.checked_add(1).ok_or(Error::Exhausted)?, old.delta_base),
+            None => (Uuid::now_v7().to_string(), 1, None),
+        };
+        let roots = SourceRoots { input, executable: [0; 32], annotations: [0; 32] };
+        tx.execute(
+            "INSERT INTO incremental_worktree_v1
+             (name,lineage,event,input,executable,annotations,daemon_root,delta_base)
+             VALUES (?1,?2,?3,?4,?5,?6,NULL,?7)
+             ON CONFLICT(name) DO UPDATE SET
+             event=excluded.event,input=excluded.input,executable=excluded.executable,
+             annotations=excluded.annotations,daemon_root=NULL",
+            params![worktree, &lineage, event, &input, &roots.executable, &roots.annotations, &delta_base],
+        )?;
+        tx.commit()?;
+        Ok(Revision { lineage, event, roots, daemon_root: None, delta_base })
+    }
+
     /// Store a transport result only if its request still concerns the same
     /// observation. A late result cannot attach to newer equal-content bytes.
     pub fn acknowledge(
@@ -323,7 +350,15 @@ impl ClientState {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(current) = tx.query_row(SELECT, params![worktree], read_revision).optional()?
             else { return Ok(false); };
-        if current.event_id() != revision.event_id() { return Ok(false); }
+        if current.event_id() != revision.event_id() || current.delta_base != revision.delta_base
+            || current.roots.input != revision.roots.input
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE incremental_worktree_v1 SET executable=?2,annotations=?3 WHERE name=?1",
+            params![worktree, &revision.roots.executable, &revision.roots.annotations],
+        )?;
         let mut stale = {
             let mut query = tx.prepare("SELECT package,path FROM incremental_observed_file_v1 WHERE workspace=?1")?;
             let keys = query.query_map(params![worktree], |row| Ok((row.get::<_, Identity>(0)?, row.get::<_, String>(1)?)))?;
