@@ -6362,6 +6362,15 @@ impl PreparedExecution<'_> {
                     Bin::Greater => Relation::Gt, Bin::GreaterEqual => Relation::Ge,
                     _ => unreachable!("comparison operator"),
                 };
+                if matches!(relation, Relation::Eq | Relation::Ne) {
+                    if let (address @ Value::Place(place), Value::Null)
+                        | (Value::Null, address @ Value::Place(place)) = (left, right)
+                    {
+                        if observed_pointer_operand(address, memory) && indexed_address_is_in_range(place, path, memory) {
+                            return Some(vec![Value::Bool(Condition::Constant(relation == Relation::Ne))]);
+                        }
+                    }
+                }
                 if matches!(relation, Relation::Eq | Relation::Ne)
                     && super::raw::disjoint_live_addresses(path, memory, left, right)
                 {
@@ -7106,6 +7115,28 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
     // Opaque operands only enable the comparison, not address use.
     match value { Value::Null | Value::OpaqueRawPointer(_) | Value::OpaqueCheckedReference(_) => true,
         Value::Place(place) => live(place, memory), _ => false }
+}
+
+/// A typed index is not inherently a non-null address.  Check the actual
+/// frozen array descriptor and both logical bounds without reading the
+/// selected element or assuming the authored std helper's condition.
+fn indexed_address_is_in_range(place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>) -> bool {
+    let SymbolicPlace::Index { source, index } = place else { return false; };
+    let extent = match observe_place(source, memory) {
+        Some(Value::Array(array)) => ArrayIndex::from(array.length()),
+        Some(Value::SparseArray(array)) => array.extent.clone(),
+        Some(Value::ReboundArray(array)) => {
+            let Some(Value::RawAllocation(backing)) = initialized_cell(&array.allocation, memory) else { return false; };
+            if !backing.backing_range_for_value(path, &array.address, &array.extent.value(), &array.layout)
+                .is_some_and(|present| path.fact(&present) == ConditionFact::AlwaysTrue) { return false; }
+            array.extent.clone()
+        }
+        _ => return false,
+    };
+    index.against_constant(path, &num_bigint::BigInt::ZERO, Relation::Ge)
+        .is_some_and(|lower| path.fact(&lower) == ConditionFact::AlwaysTrue)
+        && index.condition(path, &extent, Relation::Lt)
+            .is_some_and(|upper| path.fact(&upper) == ConditionFact::AlwaysTrue)
 }
 
 fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option<&'a Value> {

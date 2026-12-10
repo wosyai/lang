@@ -466,63 +466,81 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
     assert_eq!(output.stderr, "patched fixed aggregate extent");
 }
 
-#[test]
-fn fixed_authored_index_routes_do_not_bypass_the_real_policy_for_an_in_range_index() {
+fn assert_fixed_authored_index_policy(label: &str, body: &str) {
     use wosy_compiler::{SemanticAuthoredIndexUse as Origin, SemanticCheckedAccessSite, StdlibPolicySource};
     use wosy_compiler::symbolic::ObservedCallSite;
-    for (label, body) in [
-        ("read", "u8[2] values = [3, 7]; values[coordinate] == 7"),
-        ("write", "u8[2] values = [3, 7]; values[coordinate] = 9; core.array_len(&values) == 2"),
-        ("address", "u8[2] values = [3, 7]; &values[coordinate] != null"),
-        ("call", "u8()[2] handlers = [fn() { 3 }, fn() { 7 }]; handlers[coordinate]() == 7"),
-    ] {
-        for patched in [false, true] {
-            let source = SourceIdentity::new("project".into(), "fixture".into(), format!("fixed-{label}-access.w"), "r1".into());
-            let authored = format!("%%start bool() probe = fn {{ u64 coordinate = 1; {body} }}; probe(); %%end");
-            let parsed = parse_source(source.clone(), authored.into(), &[]);
-            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-            let prepared = prepare_scalar_project(
-                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
-                vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
-            ).unwrap_or_else(|error| panic!("{label}: {:?}", error.diagnostics));
-            let mut policy = include_str!("../../../stdlib/src/checked_access.w").to_owned();
-            if patched {
-                policy = policy.replace("core.require(index < count,", "core.require(index < count && index != 1,")
-                    .replace("checked index outside its extent", "selected fixed policy rejected one");
-            }
-            let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
-                identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
-                text: policy, comment_categories: Vec::new(), used: Default::default(),
-            }).expect("actual std policy");
-            let mut engine = PreparedExecution::new(&prepared);
-            let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
-                else { panic!("selected main flow"); };
-            let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
-            assert!(run.pending.is_empty(), "{label}/{patched}: {:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
-            let [call] = run.calls.iter().filter(|call| matches!(call.site, ObservedCallSite::CheckedAccess { .. })).collect::<Vec<_>>()[..]
-                else { panic!("one selected policy visit: {label}/{patched}"); };
-            let ObservedCallSite::CheckedAccess { occurrence } = call.site else { unreachable!() };
-            let SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedAuthoredExtent {
-                length: 2, author, ..
-            })) = prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
-                root: call.caller.clone(), occurrence, type_arguments: Vec::new(),
-            }) else { panic!("selected fixed offset"); };
-            assert!(matches!((label, author.origin),
-                ("read", Origin::IndexedRead { .. }) | ("write", Origin::BlockAssignment { .. }) |
-                ("address", Origin::CheckedAddress { .. }) | ("call", Origin::IndexedCall { .. })));
-            if patched {
-                let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
-                    else { panic!("actual patched guard rejected the index"); };
-                assert_eq!(output.stderr, "selected fixed policy rejected one");
-            } else {
-                assert!(run.contract_failures.is_empty());
-                let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
-                    target.template.function.name == "probe")).expect("actual call");
-                assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
-                    && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
-            }
+    for patched in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), format!("fixed-{label}-access.w"), "r1".into());
+        let authored = format!("%%start bool() probe = fn {{ u64 coordinate = 1; {body} }}; probe(); %%end");
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{label}: {:?}", error.diagnostics));
+        let mut policy = include_str!("../../../stdlib/src/checked_access.w").to_owned();
+        if patched {
+            policy = policy.replace("core.require(index < count,", "core.require(index < count && index != 1,")
+                .replace("checked index outside its extent", "selected fixed policy rejected one");
+        }
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: policy, comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty(), "{label}/{patched}: {:?}", run.pending.iter().map(|row| {
+            let operation = match row.point {
+                wosy_compiler::SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) =>
+                    Some(engine.operation(&row.root, ordinal)), _ => None,
+            };
+            (&row.root, row.point, operation)
+        }).collect::<Vec<_>>());
+        let [call] = run.calls.iter().filter(|call| matches!(call.site, ObservedCallSite::CheckedAccess { .. })).collect::<Vec<_>>()[..]
+            else { panic!("one selected policy visit: {label}/{patched}"); };
+        let ObservedCallSite::CheckedAccess { occurrence } = call.site else { unreachable!() };
+        let SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedAuthoredExtent {
+            length: 2, author, ..
+        })) = prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
+            root: call.caller.clone(), occurrence, type_arguments: Vec::new(),
+        }) else { panic!("selected fixed offset"); };
+        assert!(matches!((label, author.origin),
+            ("read", Origin::IndexedRead { .. }) | ("write", Origin::BlockAssignment { .. }) |
+            ("address", Origin::CheckedAddress { .. }) | ("call", Origin::IndexedCall { .. })));
+        if patched {
+            let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+                else { panic!("actual patched guard rejected the index"); };
+            assert_eq!(output.stderr, "selected fixed policy rejected one");
+        } else {
+            assert!(run.contract_failures.is_empty());
+            let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+                target.template.function.name == "probe")).expect("actual call");
+            assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+                && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
         }
     }
+}
+
+#[test]
+fn fixed_indexed_read_uses_the_selected_policy() {
+    assert_fixed_authored_index_policy("read", "u8[2] values = [3, 7]; values[coordinate] == 7");
+}
+
+#[test]
+fn fixed_scalar_assignment_uses_the_selected_policy() {
+    assert_fixed_authored_index_policy("write", "u8[2] values = [3, 7]; values[coordinate] = 9; core.array_len(&values) == 2");
+}
+
+#[test]
+fn fixed_indexed_address_uses_the_selected_policy() {
+    assert_fixed_authored_index_policy("address", "u8[2] values = [3, 7]; &values[coordinate] != null");
+}
+
+#[test]
+fn fixed_indexed_call_uses_the_selected_policy() {
+    assert_fixed_authored_index_policy("call", "u8()[2] handlers = [fn() { 3 }, fn() { 7 }]; handlers[coordinate]() == 7");
 }
 
 #[test]
