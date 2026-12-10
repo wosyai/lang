@@ -783,6 +783,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_dirty_pin_cannot_overwrite_a_newer_daemon_selection() {
+        use retention::PinUpdate;
+        use wosy_protocol::AutomaticPin;
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let cas = CasStore::open(&dir.0.join("cas"), &graph).unwrap();
+        let who = Retainer::from_authenticated([7; 32]);
+        let (first, nodes) = seed(1);
+        let first = graph.publish(&first, nodes).await.unwrap();
+        let (second, _) = seed(2);
+        let second = graph.publish(&second, []).await.unwrap();
+        graph.renew_lease(who, LeaseId([1; 32]), first, 30).await.unwrap();
+        graph.renew_lease(who, LeaseId([2; 32]), second, 30).await.unwrap();
+        let dirty = AutomaticPin::DirtyWorktree { worktree: "project".into() };
+        assert!(matches!(graph.set_automatic_pin(who, &dirty, None, Some(first.wire()), &cas, 1)
+            .await.unwrap(), PinUpdate::Retained));
+        assert!(matches!(graph.set_automatic_pin(who, &dirty, Some(first.wire()), Some(second.wire()), &cas, 2)
+            .await.unwrap(), PinUpdate::Retained));
+        assert!(matches!(graph.set_automatic_pin(who, &dirty, Some(first.wire()), None, &cas, 3)
+            .await.unwrap(), PinUpdate::Changed(Some(selected)) if selected == second));
+        let branch = AutomaticPin::LatestBuild { branch: "main".into() };
+        assert!(graph.set_automatic_pin(who, &branch, None, Some(second.wire()), &cas, 3).await.is_err());
+        assert_eq!(graph.pins(who).unwrap(), vec![("automatic/dirty/project".to_owned(), second)]);
+        assert!(!retention::explicit_pin_name("automatic/dirty/project"));
+        assert!(!retention::explicit_pin_name("artifact/package/binary"));
+        assert!(matches!(graph.set_automatic_pin(who, &dirty, Some(second.wire()), None, &cas, 4)
+            .await.unwrap(), PinUpdate::Retained));
+        assert!(graph.pins(who).unwrap().is_empty());
+        graph.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cas_reclamation_respects_uploads_and_graph_ownership() {
         let dir = Temp::new();
         let graph = GraphStore::open(&dir.0.join("graph"), 1_048_576, 1_048_576).await.unwrap();
