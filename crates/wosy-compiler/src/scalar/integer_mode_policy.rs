@@ -16,6 +16,7 @@ pub(crate) fn binary_policy(operation: BinaryOperator) -> Option<(IntegerArithme
         BinaryOperator::IntegerMode(kind, mode) => Some((kind, mode)),
         BinaryOperator::Add => Some((Kind::Add, Mode::Checked)),
         BinaryOperator::Subtract => Some((Kind::Subtract, Mode::Checked)),
+        BinaryOperator::Multiply => Some((Kind::Multiply, Mode::Checked)),
         BinaryOperator::Divide => Some((Kind::Divide, Mode::Checked)),
         BinaryOperator::Remainder => Some((Kind::Remainder, Mode::Checked)),
         BinaryOperator::ShiftLeft => Some((Kind::ShiftLeft, Mode::Checked)),
@@ -53,9 +54,8 @@ impl ModeHelper {
         kind: IntegerArithmeticKind,
         mode: IntegerArithmeticMode,
     ) -> Result<Self, String> {
-        if (mode == IntegerArithmeticMode::Checked && kind == IntegerArithmeticKind::Multiply)
-            || (mode != IntegerArithmeticMode::Checked
-                && matches!(kind, IntegerArithmeticKind::ShiftLeft | IntegerArithmeticKind::ShiftRight))
+        if mode != IntegerArithmeticMode::Checked
+            && matches!(kind, IntegerArithmeticKind::ShiftLeft | IntegerArithmeticKind::ShiftRight)
         {
             return Err("no integer policy for this operator and mode".into());
         }
@@ -128,6 +128,8 @@ impl ModeHelper {
             (Subtract, Checked, false) => ("checked_sub_unsigned", 0),
             (Add, Checked, true) => ("checked_add_signed", 0),
             (Subtract, Checked, true) => ("checked_sub_signed", 0),
+            (Multiply, Checked, false) => ("checked_mul_unsigned", 1),
+            (Multiply, Checked, true) => ("checked_mul_signed", 2),
             (Divide, Checked, false) => ("checked_div_unsigned", 0),
             (Divide, Checked, true) => ("checked_div_signed", 1),
             (Remainder, Checked, false) => ("checked_rem_unsigned", 0),

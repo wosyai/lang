@@ -413,3 +413,75 @@ u8(u8, u8) wrap_add = fn(left, right) { core.add_wrapping<u8>(left, right) };
         assert!(!ir.contains(" ashr ") && !ir.contains("wrong shift"));
     }
 }
+
+#[test]
+fn regular_multiplication_uses_the_selected_std_only_as_a_check_contract() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let effective = include_str!("../../../stdlib/src/integer_modes.w");
+    let patched = effective.replace("right == 0 || left <= core.div_trunc<u8>(maximum, right), {",
+        "right == 0 || (left < 2 && left <= core.div_trunc<u8>(maximum, right)), {");
+    assert_ne!(effective, patched);
+    let note = "integer multiplication overflows";
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (signed_left, signed_right, unsigned_left, std, fails) in [
+            ("-12", "4", "7", effective, false),
+            ("-128", "-1", "7", effective, true),
+            ("-12", "4", "75", effective, true),
+            ("-12", "4", "7", patched.as_str(), true),
+        ] {
+            let source = SourceIdentity::new("project".into(), "fixture".into(), "mul.w".into(), "r1".into());
+            let authored = format!(r#"%%start
+                i8(i8, i8) multiply_signed = fn(left, right) {{ left * right }};
+                u8(u8, u8) multiply_unsigned = fn(left, right) {{ left * right }};
+                i8 signed_value = multiply_signed({signed_left}, {signed_right});
+                u8 unsigned_value = multiply_unsigned({unsigned_left}, 8);
+                signed_value;
+                unsigned_value;
+                %%end"#);
+            let parsed = parse_source(source.clone(), authored, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let policy = StdlibPolicySource {
+                identity: SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "mul-policy".into()),
+                text: std.into(), comment_categories: Vec::new(), used: AtomicBool::new(false),
+            };
+            let prepared = prepare_scalar_project(vec![
+                (derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])
+            ], vec![source.clone()], ScalarPreparationInputs { target_layout: target })
+                .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+                .with_effective_integer_policy(&policy).expect("prepare selected authored multiplication");
+            let mut execution = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(roots) = execution.check_roots(
+                &(&source).into(), RootCoverage::MainFlowOnly, &mut NoDemands,
+            ) else { panic!("real startup"); };
+            let verdict = execution.finish_closed_contracts(&roots).unwrap();
+            if fails {
+                let Some(ClosedContracts::FirstViolation(output)) = verdict else { panic!("{verdict:?}"); };
+                assert_eq!(output.stderr, note);
+            } else {
+                assert_eq!(verdict, Some(ClosedContracts::NoViolation));
+            }
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_cli_artifact_llvm(&build, false, None, ResolvedStdlibPolicies::default())
+                .expect("ordinary Build independent of Check").to_text();
+            for kind in ["i8", "u8"] {
+                let helper = format!("__wosy_std_integer_mode_checked_mul_{kind}_policy");
+                let encoded: String = helper.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+                let suffix = format!("__{encoded}(");
+                let header = ir.lines().find(|line| line.starts_with("define") && line.contains(&suffix))
+                    .unwrap_or_else(|| panic!("no multiplication helper {helper} in {ir}"));
+                let body = ir.split_once(header).and_then(|(_, body)| body.split_once('}'))
+                    .expect("selected multiplication body").0;
+                assert!(body.contains(" mul i8"), "{body}");
+                assert!(!body.contains("icmp ") && !body.contains("br i1") && !body.contains("div "), "{body}");
+            }
+            assert!(!ir.contains(note));
+        }
+    }
+}

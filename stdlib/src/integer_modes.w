@@ -82,6 +82,35 @@ i8(i8, i8) checked_sub_signed = fn(left, right) {
     result
 };
 
+u8(u8, u8, u8) checked_mul_unsigned = fn(left, right, maximum) {
+    core.require(right == 0 || left <= core.div_trunc<u8>(maximum, right), {
+        .stdout = "";
+        .stderr = "integer multiplication overflows";
+        .code = 1;
+        .files = [];
+    });
+    core.mul_wrapping<u8>(left, right)
+};
+
+i8(i8, i8, i8, i8) checked_mul_signed = fn(left, right, minimum, maximum) {
+    core.require(if (left == 0 || right == 0) { true }
+        else {
+            if (left > 0) {
+                if (right > 0) { left <= core.div_trunc<i8>(maximum, right) }
+                else { right >= core.div_trunc<i8>(minimum, left) }
+            } else {
+                if (right > 0) { left >= core.div_trunc<i8>(minimum, right) }
+                else { left >= core.div_trunc<i8>(maximum, right) }
+            }
+        }, {
+        .stdout = "";
+        .stderr = "integer multiplication overflows";
+        .code = 1;
+        .files = [];
+    });
+    core.mul_wrapping<i8>(left, right)
+};
+
 u8(u8, u8) checked_div_unsigned = fn(left, right) {
     core.require(right != 0, {
         .stdout = "";
