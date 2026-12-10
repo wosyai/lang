@@ -4417,3 +4417,50 @@ fn authored_runtime_array_state_keeps_initialized_lanes_and_separates_distinct_s
     assert!(matches!(states, SelectedValue::ArrayAlternatives(values)
         if values.len() == 2 && values[0].len() == 1 && values[1].len() == 2));
 }
+
+#[test]
+fn finite_normal_dyadic_expansion_retains_exact_bits_and_original_cut() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "normal-expansion.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f64(f64) expand = fn(input) {
+            if (input >= 1.0 && input <= 4.0) { input * 8.0 } else { 8.0 }
+        };
+        bool(f64) related = fn(input) {
+            if (input >= 1.0 && input <= 4.0) {
+                (expand(input) > 16.0) == (input > 2.0)
+            } else {
+                if (input >= -4.0 && input <= -1.0) {
+                    f64 result = input / 0.125;
+                    ((result < -16.0) == (input < -2.0)) &&
+                        (((result * -1.0) > 16.0) == (input < -2.0))
+                } else { true }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("related"))
+        else { panic!("prepared caller"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("expand"))
+        else { panic!("prepared expansion"); };
+    let rows = run.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let export = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &rows).unwrap();
+    assert!(matches!(export.value, wosy_compiler::symbolic::SelectedValue::FiniteScalar {
+        order: wosy_compiler::symbolic::FiniteOrder::F64, intervals,
+    } if matches!(&intervals[..], [band]
+        if band.low == (8.0_f64.to_bits() ^ (1_u64 << 63)).into()
+        && band.high == (32.0_f64.to_bits() ^ (1_u64 << 63)).into())));
+}

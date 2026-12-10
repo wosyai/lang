@@ -19,10 +19,21 @@ enum FloatMapping {
     Direct(CoreOperationId),
     NarrowThenWiden,
     PowerOfTwoScaleDown { factor: u64 },
+    PowerOfTwoScaleUp { factor: u64, divide: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Directed { Lower, Nearest, Identity, Upper }
+
+fn positive_power_of_two(value: f64) -> bool {
+    if !value.is_finite() || value <= 0.0 { return false; }
+    // f64 represents every f32 factor exactly. A normal power has
+    // zero mantissa and a subnormal power one set bit.
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    if exponent == 0 { fraction.is_power_of_two() } else { fraction == 0 }
+}
 
 impl FloatProjection {
     pub(super) fn new(path: &PathCondition, input: &Value, operation: CoreOperationId,
@@ -53,14 +64,7 @@ impl FloatProjection {
             (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(*bits),
             _ => return None,
         };
-        if !value.is_finite() || value <= 0.0 { return None; }
-        // f64 represents every f32 factor exactly. A positive normal
-        // power has zero mantissa; a subnormal power has one set bit.
-        let bits = value.to_bits();
-        let exponent = (bits >> 52) & 0x7ff;
-        let fraction = bits & 0x000f_ffff_ffff_ffff;
-        let exact_power = if exponent == 0 { fraction.is_power_of_two() } else { fraction == 0 };
-        if !exact_power { return None; }
+        if !positive_power_of_two(value) { return None; }
         let reduced = match operation {
             BinaryOperator::Multiply if value <= 1.0 => value,
             BinaryOperator::Divide if value >= 1.0 => value.recip(),
@@ -73,6 +77,40 @@ impl FloatProjection {
         };
         let image = Self { source_rank: Arc::new(source_rank), source, result: source,
             mapping: FloatMapping::PowerOfTwoScaleDown { factor } };
+        image.rank_bounds(path)?;
+        Some(image)
+    }
+
+    /// On a finite normal band a positive dyadic expansion changes
+    /// only exponents, not significands. The output ranks are exactly
+    /// contiguous there. Never claim this over a subnormal band or when
+    /// the authored arithmetic can produce a non-finite endpoint.
+    pub(super) fn scale_up_normal(path: &PathCondition, input: &Value, factor: &Value,
+                                 operation: BinaryOperator) -> Option<Self> {
+        let (source, source_rank) = FiniteOrder::rank_expression(input)?;
+        let (factor_bits, factor_value, lower_positive, upper_negative) = match (source, factor) {
+            (FiniteOrder::F32, Value::Float32(bits)) =>
+                (u64::from(*bits), f64::from(f32::from_bits(*bits)), Value::Float32(f32::MIN_POSITIVE.to_bits()),
+                    Value::Float32((-f32::MIN_POSITIVE).to_bits())),
+            (FiniteOrder::F64, Value::Float64(bits)) =>
+                (*bits, f64::from_bits(*bits), Value::Float64(f64::MIN_POSITIVE.to_bits()),
+                    Value::Float64((-f64::MIN_POSITIVE).to_bits())),
+            _ => return None,
+        };
+        if !positive_power_of_two(factor_value) { return None; }
+        let divide = match operation {
+            BinaryOperator::Multiply if factor_value > 1.0 => false,
+            BinaryOperator::Divide if factor_value < 1.0 => true,
+            _ => return None,
+        };
+        let (_, normal_above) = FiniteOrder::observe(&lower_positive)?;
+        let (_, normal_below) = FiniteOrder::observe(&upper_negative)?;
+        let known = super::pure::integer_bounds(path, &source_rank)?;
+        if &known.low? < normal_above.exact_constant()? && &known.high? > normal_below.exact_constant()? {
+            return None;
+        }
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+            mapping: FloatMapping::PowerOfTwoScaleUp { factor: factor_bits, divide } };
         image.rank_bounds(path)?;
         Some(image)
     }
@@ -151,14 +189,17 @@ impl FloatProjection {
         let point = super::machine_scalar::finite_float_operation;
         match self.mapping {
             FloatMapping::Direct(op) => point(op, self.result, &input),
-            FloatMapping::PowerOfTwoScaleDown { factor } => {
+            FloatMapping::PowerOfTwoScaleDown { factor }
+            | FloatMapping::PowerOfTwoScaleUp { factor, .. } => {
+                let operation = if matches!(self.mapping, FloatMapping::PowerOfTwoScaleUp { divide: true, .. }) {
+                    BinaryOperator::Divide
+                } else { BinaryOperator::Multiply };
                 let factor = match self.source {
                     FiniteOrder::F32 => Value::Float32(u32::try_from(factor).ok()?),
                     FiniteOrder::F64 => Value::Float64(factor),
                     FiniteOrder::Char => return None,
                 };
-                super::machine_scalar::finite_float_binary(&PathCondition::default(), BinaryOperator::Multiply,
-                    &input, &factor)
+                super::machine_scalar::finite_float_binary(&PathCondition::default(), operation, &input, &factor)
             }
             FloatMapping::NarrowThenWiden => point(CoreOperationId::FloatExtend, FiniteOrder::F64,
                 &point(CoreOperationId::FloatTrunc, FiniteOrder::F32, &input)?),
@@ -185,7 +226,7 @@ impl FloatProjection {
 
     pub(super) fn has_contiguous_result_ranks(&self) -> bool {
         matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
-            | FloatMapping::PowerOfTwoScaleDown { .. })
+            | FloatMapping::PowerOfTwoScaleDown { .. } | FloatMapping::PowerOfTwoScaleUp { .. })
     }
 
     pub(super) fn below_output_rank(&self, path: &PathCondition, rank: u64) -> Option<Condition> {

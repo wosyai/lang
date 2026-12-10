@@ -465,17 +465,21 @@ pub(super) fn finite_float_binary(path: &PathCondition, operation: BinaryOperato
         Subtract if is_bits(&exact_r, 0.0) => return Some(left.clone()),
         Multiply if is_bits(&exact_l, 1.0) => return Some(right.clone()),
         Multiply | Divide if is_bits(&exact_r, 1.0) => return Some(left.clone()),
+        Multiply if is_bits(&exact_l, -1.0) => return FiniteOrder::reflect(path, right),
+        Multiply | Divide if is_bits(&exact_r, -1.0) => return FiniteOrder::reflect(path, left),
         _ => (),
     }
     if matches!(operation, Multiply | Divide) {
         if let Some(factor) = exact_r.as_ref() {
-            if let Some(image) = super::FloatProjection::scale_down(path, left, factor, operation) {
+            if let Some(image) = super::FloatProjection::scale_down(path, left, factor, operation)
+                .or_else(|| super::FloatProjection::scale_up_normal(path, left, factor, operation)) {
                 return Some(Value::FloatProjection(image));
             }
         }
         if operation == Multiply {
             if let Some(factor) = exact_l.as_ref() {
-                if let Some(image) = super::FloatProjection::scale_down(path, right, factor, operation) {
+                if let Some(image) = super::FloatProjection::scale_down(path, right, factor, operation)
+                    .or_else(|| super::FloatProjection::scale_up_normal(path, right, factor, operation)) {
                     return Some(Value::FloatProjection(image));
                 }
             }
