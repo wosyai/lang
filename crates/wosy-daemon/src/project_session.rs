@@ -6,7 +6,7 @@ use crate::{
     graph::{CasStore, Error, GraphStore, LeaseGrant, Node, NodeId},
     prepare::{PreparationRequest, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
     project_route::{BuildEnvironment, CommandPlan}, projection::ReadyProjection,
-    session::{AcceptedDraftBatch, CompilerProducers, ComptimeDraft, DraftProgress, DeriveAttempt, ProjectionResult, SelectedComptime}, source_metadata::LanguageAuthority,
+    session::{AcceptedDraftBatch, CompilerProducers, ComptimeDraft, DraftProgress, DraftReadScope, DeriveAttempt, ProjectionResult, SelectedComptime}, source_metadata::LanguageAuthority,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, io, path::{Path, PathBuf}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
@@ -37,8 +37,8 @@ pub trait Engines {
     fn lowered_compiler_rules(&self) -> [u8; 32];
     fn comptime(&mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision)
         -> Result<SelectedComptime, Error>;
-    fn draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan, draft: &ComptimeDraft)
-        -> Result<SelectedComptime, Error>;
+    fn draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan, draft: &ComptimeDraft, scope: DraftReadScope)
+        -> impl std::future::Future<Output = Result<SelectedComptime, Error>>;
     fn validate_draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
         draft: &ComptimeDraft, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
     fn finish_draft(&mut self, store: &GraphStore, command: &CommandPlan,
@@ -101,9 +101,11 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
         self.engines.comptime(store, plan, prepared)
     }
 
-    fn select_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft) -> Result<SelectedComptime, Error> {
+    async fn select_draft_comptime(
+        &mut self, store: &GraphStore, draft: &ComptimeDraft, scope: DraftReadScope,
+    ) -> Result<SelectedComptime, Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
-        self.engines.draft_comptime(store, plan, draft)
+        self.engines.draft_comptime(store, plan, draft, scope).await
     }
 
     fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,

@@ -111,6 +111,14 @@ pub struct ComptimeDraft {
     pub occurrence_context: crate::graph::RevisionEvent,
 }
 
+/// Draft discovery may read its retained source and type facts, using
+/// the daemon-authenticated principal and the current request time.
+#[derive(Clone, Copy)]
+pub struct DraftReadScope {
+    pub principal: Retainer,
+    pub now: u64,
+}
+
 pub use crate::graph::AcceptedDraftBatch;
 
 /// Only the compiler can declare closure. If evaluating one selected
@@ -146,7 +154,8 @@ pub trait CompilerProducers {
 
     /// The same compiler owns demand discovery and emits the reached
     /// evaluator fragments from its typed draft. No separate analyzer.
-    fn select_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft) -> Result<SelectedComptime, Error>;
+    fn select_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft, scope: DraftReadScope)
+        -> impl std::future::Future<Output = Result<SelectedComptime, Error>>;
 
     fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,
         requested: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
@@ -327,7 +336,8 @@ impl<P: CompilerProducers> Session<P> {
                     }
                     Ok(PreparationResponse::ComptimePending { draft, planning, occurrence_context, .. }) => {
                         let draft = ComptimeDraft { snapshot: draft, planning, occurrence_context };
-                        let selected = self.producers.select_draft_comptime(&self.store, &draft)?;
+                        let scope = DraftReadScope { principal: self.principal, now };
+                        let selected = self.producers.select_draft_comptime(&self.store, &draft, scope).await?;
                         self.start_watches(PreparationStage::Draft(draft), selected, base, now, prepared_lease, projection).await
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
