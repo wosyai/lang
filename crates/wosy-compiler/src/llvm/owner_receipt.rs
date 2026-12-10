@@ -316,6 +316,15 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     pub(super) fn transfer_projected_to_empty(
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
     ) -> Result<(), String> {
+        self.transfer_projected_to_empty_with_presence(destination, context, builder,
+            crate::scalar::OwnerResultPresence::SelectedByReceipt)
+    }
+
+    #[cfg(test)]
+    fn transfer_projected_to_empty_with_presence(
+        self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
+        presence: crate::scalar::OwnerResultPresence,
+    ) -> Result<(), String> {
         let (Self::Projected { owner: old, backing }, Self::Projected { owner: new, backing: next }) =
             (self, destination) else { return Err("projected transfer requires matching result shapes".into()); };
         if old == *new {
@@ -327,18 +336,24 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         if backing.pointer() == next.pointer() {
             return Err("different owners cannot share one live backing slot".into());
         }
+        let move_storage = || {
+            let release = OwnerReceipt::read_live_release(context, builder, old)?;
+            backing.forward_live(context, builder, next)?;
+            OwnerReceipt::write_release(context, builder, *new, release)?;
+            OwnerReceipt::write_owned(context, builder, *new, context.bool_type().const_int(1, false))?;
+            OwnerReceipt::write_owned(context, builder, old, context.bool_type().const_zero())
+        };
+        if presence == crate::scalar::OwnerResultPresence::OnEveryNormalReturn {
+            return move_storage();
+        }
         let owns_backing = OwnerReceipt::read_owned(context, builder, old)?;
         let function = builder.get_insert_block().and_then(|block| block.get_parent())
             .ok_or("projected owner transfer outside a function")?;
-        let move_storage = context.append_basic_block(function, "projected_transfer.live");
+        let live = context.append_basic_block(function, "projected_transfer.live");
         let done = context.append_basic_block(function, "projected_transfer.done");
-        builder.build_conditional_branch(owns_backing, move_storage, done).map_err(builder_error)?;
-        builder.position_at_end(move_storage);
-        let release = OwnerReceipt::read_live_release(context, builder, old)?;
-        backing.forward_live(context, builder, next)?;
-        OwnerReceipt::write_release(context, builder, *new, release)?;
-        OwnerReceipt::write_owned(context, builder, *new, context.bool_type().const_int(1, false))?;
-        OwnerReceipt::write_owned(context, builder, old, context.bool_type().const_zero())?;
+        builder.build_conditional_branch(owns_backing, live, done).map_err(builder_error)?;
+        builder.position_at_end(live);
+        move_storage()?;
         builder.build_unconditional_branch(done).map_err(builder_error)?;
         builder.position_at_end(done);
         Ok(())
@@ -460,6 +475,46 @@ pub(super) fn retire_projected_call_at<'ctx>(
         .ok_or("projected call retirement does not belong to this execution edge")?;
     let slot = slots.remove(&lane).ok_or("projected call's original backing was not staged")?;
     slot.retire_unused_projected(context, builder, presence)
+}
+
+#[cfg(test)]
+pub(super) struct InstalledProjectedCall<'ctx> {
+    pub(super) owner_lane: usize,
+    pub(super) presence: crate::scalar::OwnerResultPresence,
+    pub(super) slot: BoundOwnerResultSlot<'ctx>,
+}
+
+#[cfg(test)]
+pub(super) fn move_projected_call_into_binding<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>,
+    published: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
+    prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
+    instance: Option<&crate::SemanticInstanceId>, executed: crate::SemanticFlowPoint,
+    nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
+    receivers: &crate::scalar::ProjectedRetainedReceivers<'_>,
+) -> Result<InstalledProjectedCall<'ctx>, String> {
+    let installed = nodes.semantic_binding_install(binding).ok_or("projected receiving group has no prepared installation")?;
+    let mut group = None;
+    let mut lanes = BTreeSet::new();
+    for receiver in 0..binding.receivers.len() {
+        let Some((lane, owner, presence)) = receivers.bind_receiver(
+            prepared, scope, instance, executed, installed, receiver,
+        ) else { continue; };
+        if !lanes.insert(lane) || group.replace((owner, presence)).is_some_and(|old| old != (owner, presence)) {
+            return Err("inconsistent physical owner in the receiving group".into());
+        }
+    }
+    let (owner_lane, presence) = group.ok_or("binding does not receive this projected owner")?;
+    if lanes.len() != receivers.installed_receiver_count() {
+        return Err("partial receiving group needs per-edge ownership transport".into());
+    }
+    let slot = BoundOwnerResultSlot::Projected {
+        owner: OwnerReceipt::allocate_guarded_slot(context, state)?,
+        backing: ProjectedBackingSlot::allocate(context, state)?,
+    };
+    let source = published.remove(&owner_lane).ok_or("receiving group has no original backing receipt")?;
+    source.transfer_projected_to_empty_with_presence(&slot, context, state.builder, presence)?;
+    Ok(InstalledProjectedCall { owner_lane, presence, slot })
 }
 
 /// The original type is known inside the producing branch, not at the
