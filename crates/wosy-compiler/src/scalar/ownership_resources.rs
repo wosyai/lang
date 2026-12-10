@@ -683,12 +683,39 @@ pub(super) struct RegionDemand {
     pub(super) without_individual_release: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BorrowedRegionMember {
+    pub(super) subject: RegionSubject,
+    pub(super) formal: usize,
+    pub(super) chosen_at: Point,
+    pub(super) region_only: bool,
+}
+
+fn exact_borrowed_allocator_formal(
+    facts: &LocalOriginFacts,
+    selections: &AllocatorSelections<'_>,
+    selector: &AllocatorSelection,
+) -> Option<usize> {
+    if !selector.via_checked_reference || selector.projection.is_some() { return None; }
+    let Some(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position }))) =
+        &selector.storage else { return None; };
+    let SemanticNode::Expression(occurrence) = selector.operand else { return None; };
+    if selections.unstable.contains(storage) { return None; }
+    // Naming a formal is not enough for a projected or computed
+    // allocator. Require the actual frozen value to be this parameter.
+    facts.value_sources.iter().find(|row| row.occurrence == occurrence)
+        .filter(|row| matches!(&row.source,
+            ValueSource::Named(PlaceRoot::Storage(candidate)) if candidate == storage))
+        .map(|_| *position)
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct RegionInventory {
     pub(super) demands: BTreeMap<AllocatorVersion, RegionDemand>,
     pub(super) by_discharge: BTreeMap<usize, AllocatorVersion>,
     pub(super) unknown_releases: BTreeSet<usize>,
     pub(super) unknown_members: BTreeSet<RegionSubject>,
+    pub(super) borrowed_members: Vec<BorrowedRegionMember>,
 }
 
 pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservations) -> RegionInventory {
@@ -707,8 +734,16 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
         let Some(at) = facts.points.get(&SemanticFlowPoint::Execute(allocator.operand)).copied()
             else { inventory.unknown_members.insert(subject); continue; };
         if !reachable[at.0] { continue; }
-        let Some(version) = lexical_allocator_version(facts, &selections, &topology, allocator)
-            else { inventory.unknown_members.insert(subject); continue; };
+        let Some(version) = lexical_allocator_version(facts, &selections, &topology, allocator) else {
+            if let Some(formal) = exact_borrowed_allocator_formal(facts, &selections, allocator) {
+                inventory.borrowed_members.push(BorrowedRegionMember { subject, formal, chosen_at: at,
+                    region_only: allocator.protocol.free.is_none() });
+            }
+            // Candidate caller ownership proves neither disjointness
+            // from this body's local allocators nor release authority.
+            inventory.unknown_members.insert(subject);
+            continue;
+        };
         let demand = inventory.demands.entry(version).or_default();
         demand.members.insert(subject);
         demand.without_individual_release |= allocator.protocol.free.is_none();

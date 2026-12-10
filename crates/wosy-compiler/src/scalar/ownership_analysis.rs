@@ -26,6 +26,7 @@ pub(super) enum BodyDerivation {
         observed: BodyObservations,
         scalar_placements: Vec<ScalarPlacement>,
         regions: RegionInventory,
+        borrowed_region_returns: Vec<BorrowedRegionReturn>,
         ownership_transfers: Vec<OwnerTransfer>,
         environments: Vec<LexicalOwnerPlan>,
         proof_requests: Vec<ProofRequest>,
@@ -359,6 +360,70 @@ pub(super) fn qualified_field_boundaries(
         }).collect::<Result<Vec<_>, OpenReleaseSchedule>>()?;
         Ok(AnchoredQualifiedField { field, incoming_edges, destinations, unresolved_transport: row.open })
     }).collect()
+}
+
+/// A returned member can keep riding a caller-owned allocator
+/// instance. This pairs real output/qualification channels without
+/// implying the callee owns that instance or may discharge it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BorrowedRegionReturn {
+    pub(super) member: ResourcePort,
+    pub(super) allocator_formal: ResourcePort,
+    pub(super) allocator_selection: SemanticFlowPoint,
+    pub(super) region_only: bool,
+    pub(super) output: usize,
+    pub(super) output_path: Vec<super::ownership_subplaces::Segment>,
+    pub(super) checked_address: Option<OriginPort>,
+}
+
+fn borrowed_region_returns(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    regions: &RegionInventory,
+    moved: &[OwnerTransfer],
+) -> Vec<BorrowedRegionReturn> {
+    use super::ownership_subplaces::FieldDestination;
+    let mut results = Vec::new();
+    if regions.borrowed_members.is_empty() { return results; }
+    let ports = local.resource_ports();
+    for row in &regions.borrowed_members {
+        let Some(allocator_formal) = ports.formals.get(row.formal) else { continue; };
+        let origin = local.point_anchors[row.chosen_at.0];
+        let retained = |member: &ResourcePort, output, output_path, checked_address| BorrowedRegionReturn {
+            member: member.clone(), allocator_formal: allocator_formal.clone(),
+            allocator_selection: origin, region_only: row.region_only, output, output_path, checked_address,
+        };
+        match row.subject {
+            RegionSubject::Binding(index) => {
+                let Some((site, member)) = local.bindings.get(index).zip(ports.bindings.get(index))
+                    else { continue; };
+                for (&output, loans) in &observed.returns {
+                    for loan in loans {
+                        let Some(issued) = local.sites.get(loan.0) else { continue; };
+                        if matches!(&issued.place.root, PlaceRoot::Storage(storage) if *storage == site.storage) {
+                            results.push(retained(member, output, Vec::new(), local.origin_ports().get(loan).cloned()));
+                        }
+                    }
+                }
+                for transfer in moved.iter().filter(|edge| edge.from == *member && edge.projection.is_none()) {
+                    if let TransferPort::Return { position } = transfer.to {
+                        results.push(retained(member, position, Vec::new(), None));
+                    }
+                }
+            }
+            RegionSubject::QualifiedField(index) => {
+                let Some((member, route)) = ports.fields.get(index).zip(local.qualified_field_routes.get(index))
+                    else { continue; };
+                if route.open { continue; }
+                for transfer in &route.destinations {
+                    if let FieldDestination::Returned(output) = transfer.destination {
+                        results.push(retained(member, output, transfer.input.suffix.clone(), None));
+                    }
+                }
+            }
+        }
+    }
+    results
 }
 
 /// An actual, reached invocation boundary as represented by Prepare.
@@ -1141,8 +1206,9 @@ pub(super) fn derive_with_runtime_facts(
                 let regions = ownership_resources::region_demands(&local, &observed);
                 let ownership_transfers = ownership_transfers(&local, &observed);
                 let environments = ownership_environment::ownership_environments(&local, &observed);
+                let borrowed_region_returns = borrowed_region_returns(&local, &observed, &regions, &ownership_transfers);
                 let (proof_requests, satisfied_access_authority) = proof_requests(&local, &observed, &regions);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, ownership_transfers, environments, proof_requests, satisfied_access_authority }
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, borrowed_region_returns, ownership_transfers, environments, proof_requests, satisfied_access_authority }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
