@@ -538,6 +538,16 @@ impl InvocationEmission<'_, ProjectedInvocationResult<ReturnedReferenceBoundary>
     }
 }
 
+/// Exact checked outputs forwarded as a unit from an already materialized
+/// result. Neither the relay nor its caller reconstructs an allocation.
+pub(super) struct ProjectedRelay {
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) from_owner_lane: usize,
+    pub(super) to_owner_lane: usize,
+    pub(super) presence: OwnerResultPresence,
+    pub(super) lanes: Vec<(usize, usize)>,
+}
+
 pub(super) struct OwnedArgumentPlacement {
     pub(super) selected: SemanticFlowPoint,
     pub(super) formal: usize,
@@ -982,6 +992,53 @@ impl<'p> OwnershipDerivation<'p> {
         }
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(),
             effects: ProjectedInvocationResult { owner_lane, presence, effects } })
+    }
+
+    pub(super) fn projected_direct_relay(
+        &self, caller: &Context, selected: SemanticFlowPoint, source_lane: usize, abi: &OwnerResultAbi<'_>,
+    ) -> Result<InvocationEmission<'p, ProjectedRelay>, OpenArgumentHandoff> {
+        use super::ownership_transport::TransferTarget;
+        use OpenArgumentHandoff as Open;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
+            else { return Err(Open::OpaqueCall); };
+        let [call] = local.calls.as_slice() else { return Err(Open::OpaqueCall); };
+        if call.invocation.selection != selected || !observed.reachable_calls.contains(&0)
+            || !observed.resources.is_empty()
+        {
+            return Err(Open::OpaqueCall);
+        }
+        let callee = self.unique_observed_callee(caller, 0)?;
+        let (from_owner_lane, presence) = abi.bind_projected_call(self.prepared, &callee, source_lane)
+            .map_err(Open::Callee)?;
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.invocation.execution
+            else { return Err(Open::OpaqueCall); };
+        let maps = abi.bind(self.prepared, &callee).map_err(Open::Callee)?;
+        let group = &maps.get(&from_owner_lane).ok_or(Open::OpaqueCall)?.returned_alias_outputs;
+        let mut targets = BTreeSet::new();
+        let mut lanes = Vec::with_capacity(group.len());
+        let solver = super::ownership_origins::Origins::new(&local.graph);
+        for &lane in group {
+            let mut uses = local.transfers.iter().filter(|row| row.producer == producer && row.projection == lane);
+            let Some(publication) = uses.next() else { return Err(Open::OpaqueCall); };
+            let TransferTarget::Published { output, .. } = publication.target else { return Err(Open::OpaqueCall); };
+            if uses.next().is_some() || publication.commit != local.completion || !targets.insert(output) {
+                return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
+            }
+            let template_loan = local.call_loans.iter().find(|row|
+                row.invocation == 0 && row.output == lane && row.projection.is_none()).ok_or(Open::OpaqueCall)?;
+            let mut exits = local.checked_returns.iter().filter(|(position, _, _)| *position == output);
+            let (_, point, origin) = *exits.next().ok_or(Open::OpaqueCall)?;
+            if exits.next().is_some() || point != local.completion ||
+                !solver.always_carried_by(point, origin, &HashSet::from([template_loan.loan]))
+            {
+                return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
+            }
+            lanes.push((lane, output));
+        }
+        let to_owner_lane = *targets.first().ok_or(Open::OpaqueCall)?;
+        Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects: ProjectedRelay {
+            executed: call.invocation.execution, from_owner_lane, to_owner_lane, presence, lanes,
+        } })
     }
 
     pub(super) fn standard_argument_emission_plan(
