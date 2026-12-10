@@ -4299,6 +4299,9 @@ pub(crate) enum OwnerResultSlot {
     /// Keep the owner receipt and independently store the backing and
     /// its typed retirement. The result pointer is not a release operand.
     Projected,
+    /// Projected runtime-array backing carries extent independently of
+    /// the public reference. A typed drop can visit its real elements.
+    ProjectedArray,
     /// This public result shares the backing receipt of another lane.
     SharedAlias { owner_output: usize },
 }

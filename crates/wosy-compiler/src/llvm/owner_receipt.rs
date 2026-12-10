@@ -182,22 +182,34 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
 /// An optional companion to the whole-object receipt. Only a result
 /// whose prepared ownership plan transports a projected backing needs
 /// this slot. Its two words are the materialized base and typed teardown.
-pub(super) struct ProjectedBackingSlot<'ctx>(PointerValue<'ctx>);
+pub(super) struct ProjectedBackingSlot<'ctx>(PointerValue<'ctx>, bool);
 
 impl<'ctx> ProjectedBackingSlot<'ctx> {
-    fn ty(context: &'ctx Context) -> StructType<'ctx> {
-        context.struct_type(&[context.ptr_type(AddressSpace::default()).into(); 2], false)
+    fn ty(context: &'ctx Context, carries_extent: bool) -> StructType<'ctx> {
+        let pointer = context.ptr_type(AddressSpace::default()).into();
+        if carries_extent {
+            context.struct_type(&[pointer, pointer, context.i64_type().into()], false)
+        } else {
+            context.struct_type(&[pointer, pointer], false)
+        }
     }
 
     pub(super) fn allocate(
         context: &'ctx Context, state: &EmitState<'ctx, '_>,
     ) -> Result<Self, String> {
-        entry_alloca(state, Self::ty(context).into(), "returned_original_backing").map(Self)
+        Self::allocate_shape(context, state, false)
+    }
+
+    fn allocate_shape(
+        context: &'ctx Context, state: &EmitState<'ctx, '_>, carries_extent: bool,
+    ) -> Result<Self, String> {
+        entry_alloca(state, Self::ty(context, carries_extent).into(), "returned_original_backing")
+            .map(|pointer| Self(pointer, carries_extent))
     }
 
     /// The parameter was reserved from the same prepared output plan as
     /// the caller's slot; it must never be an authored checked argument.
-    pub(super) fn from_output_parameter(pointer: PointerValue<'ctx>) -> Self { Self(pointer) }
+    pub(super) fn from_output_parameter(pointer: PointerValue<'ctx>) -> Self { Self(pointer, false) }
 
     pub(super) fn pointer(&self) -> PointerValue<'ctx> { self.0 }
 
@@ -207,8 +219,9 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
     pub(super) fn forward_live(
         &self, context: &'ctx Context, builder: &Builder<'ctx>, destination: &Self,
     ) -> Result<(), String> {
+        if self.1 != destination.1 { return Err("projected backing receipt extent shape mismatch".into()); }
         if self.0 != destination.0 {
-            let raw = builder.build_load(Self::ty(context), self.0, "forwarded_original_backing")
+            let raw = builder.build_load(Self::ty(context, self.1), self.0, "forwarded_original_backing")
                 .map_err(builder_error)?;
             builder.build_store(destination.0, raw).map_err(builder_error)?;
         }
@@ -220,11 +233,43 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         &self, context: &'ctx Context, builder: &Builder<'ctx>,
         backing: PointerValue<'ctx>, routine: FunctionValue<'ctx>,
     ) -> Result<(), String> {
-        let ty = Self::ty(context);
-        for (i, value) in [backing, routine.as_global_value().as_pointer_value()].into_iter().enumerate() {
-            let address = builder.build_struct_gep(ty, self.0, i as u32, "returned_backing_field")
-                .map_err(builder_error)?;
-            builder.build_store(address, value).map_err(builder_error)?;
+        self.write_backing_fields(context, builder, backing, routine, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_live_array(
+        &self, context: &'ctx Context, builder: &Builder<'ctx>, backing: PointerValue<'ctx>,
+        extent: inkwell::values::IntValue<'ctx>, routine: FunctionValue<'ctx>,
+    ) -> Result<(), String> {
+        self.write_backing_fields(context, builder, backing, routine, Some(extent))
+    }
+
+    #[cfg(test)]
+    fn retirement_type(&self, context: &'ctx Context) -> inkwell::types::FunctionType<'ctx> {
+        let pointer = context.ptr_type(AddressSpace::default());
+        if self.1 {
+            context.void_type().fn_type(&[pointer.into(), context.i64_type().into(),
+                pointer.into(), pointer.into(), pointer.into()], false)
+        } else {
+            context.void_type().fn_type(&[pointer.into(); 4], false)
+        }
+    }
+
+    #[cfg(test)]
+    fn write_backing_fields(
+        &self, context: &'ctx Context, builder: &Builder<'ctx>, backing: PointerValue<'ctx>,
+        routine: FunctionValue<'ctx>, extent: Option<inkwell::values::IntValue<'ctx>>,
+    ) -> Result<(), String> {
+        if self.1 != extent.is_some() || routine.get_type() != self.retirement_type(context) {
+            return Err("returned backing extent or teardown signature does not match its receipt".into());
+        }
+        let ty = Self::ty(context, self.1);
+        let address = |index| builder.build_struct_gep(ty, self.0, index, "returned_backing_field")
+            .map_err(builder_error);
+        builder.build_store(address(0)?, backing).map_err(builder_error)?;
+        builder.build_store(address(1)?, routine.as_global_value().as_pointer_value()).map_err(builder_error)?;
+        if let Some(extent) = extent {
+            builder.build_store(address(2)?, extent).map_err(builder_error)?;
         }
         Ok(())
     }
@@ -236,17 +281,24 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         &self, context: &'ctx Context, builder: &Builder<'ctx>,
         release: runtime_array::AllocatorRelease<'ctx>,
     ) -> Result<(), String> {
-        let value = builder.build_load(Self::ty(context), self.0, "returned_original_allocation")
+        let value = builder.build_load(Self::ty(context, self.1), self.0, "returned_original_allocation")
             .map_err(builder_error)?.into_struct_value();
         let base = builder.build_extract_value(value, 0, "returned_allocation_base")
             .map_err(builder_error)?.into_pointer_value();
         let routine = builder.build_extract_value(value, 1, "returned_backing_drop")
             .map_err(builder_error)?.into_pointer_value();
-        let pointer = context.ptr_type(AddressSpace::default());
-        let signature = context.void_type().fn_type(&[pointer.into(); 4], false);
-        builder.build_indirect_call(signature, routine,
-            &[base.into(), release.code.into(), release.environment.into(), release.drop_view.into()], "")
-            .map_err(builder_error)?;
+        let signature = self.retirement_type(context);
+        if self.1 {
+            let extent = builder.build_extract_value(value, 2, "returned_array_extent")
+                .map_err(builder_error)?.into_int_value();
+            builder.build_indirect_call(signature, routine,
+                &[base.into(), extent.into(), release.code.into(), release.environment.into(), release.drop_view.into()], "")
+                .map_err(builder_error)?;
+        } else {
+            builder.build_indirect_call(signature, routine,
+                &[base.into(), release.code.into(), release.environment.into(), release.drop_view.into()], "")
+                .map_err(builder_error)?;
+        }
         Ok(())
     }
 }
@@ -284,7 +336,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         match shape {
             Shape::ExistingResult | Shape::SharedAlias { .. } => {}
             Shape::Whole => parameters.push(pointer.into()),
-            Shape::Projected => {
+            Shape::Projected | Shape::ProjectedArray => {
                 parameters.push(pointer.into());
                 parameters.push(pointer.into());
             }
@@ -301,13 +353,13 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
         if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
-        let owner = if shape == Shape::Projected {
+        let owner = if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
             OwnerReceipt::allocate_guarded_slot(context, state)?
         } else {
             OwnerReceipt::allocate_slot(context, state, whole_name)?
         };
-        let slot = if shape == Shape::Projected {
-            Self::Projected { owner, backing: ProjectedBackingSlot::allocate(context, state)? }
+        let slot = if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
+            Self::Projected { owner, backing: ProjectedBackingSlot::allocate_shape(context, state, shape == Shape::ProjectedArray)? }
         } else {
             Self::Whole(owner)
         };
@@ -337,6 +389,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
             crate::scalar::OwnerResultPresence::OnEveryNormalReturn => Ok(context.bool_type().const_int(1, false)),
             crate::scalar::OwnerResultPresence::SelectedByReceipt => OwnerReceipt::read_owned(context, builder, old),
         };
+        if backing.1 != next.1 { return Err("projected owner layouts have different backing extent shapes".into()); }
         if old == *new {
             if backing.pointer() != next.pointer() {
                 return Err("the owner parameter and backing parameter must move as one receipt".into());
@@ -415,8 +468,8 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
             Ok(pointer)
         };
         let owner = next()?;
-        if shape == Shape::Projected {
-            let backing = ProjectedBackingSlot::from_output_parameter(next()?);
+        if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
+            let backing = ProjectedBackingSlot(next()?, shape == Shape::ProjectedArray);
             Ok(Some(Self::Projected { owner, backing }))
         } else {
             Ok(Some(Self::Whole(owner)))
@@ -463,7 +516,7 @@ pub(super) fn ordered_transport_slots<'ctx>(
                 }
             }
             Shape::ExistingResult => {}
-            Shape::Whole | Shape::Projected => {
+            Shape::Whole | Shape::Projected | Shape::ProjectedArray => {
                 let slot = transport(output, shape)?.ok_or("owned result has no physical transport")?;
                 if slots.insert(output, slot).is_some() {
                     return Err("return ownership ABI contains a second result binding".into());
@@ -538,11 +591,14 @@ pub(super) fn move_projected_call_into_binding<'ctx>(
     if lanes.len() != receivers.installed_receiver_count() {
         return Err("partial receiving group needs per-edge ownership transport".into());
     }
+    let source = published.remove(&owner_lane).ok_or("receiving group has no original backing receipt")?;
+    let BoundOwnerResultSlot::Projected { backing, .. } = &source else {
+        return Err("receiving group has no projected backing".into());
+    };
     let slot = BoundOwnerResultSlot::Projected {
         owner: OwnerReceipt::allocate_guarded_slot(context, state)?,
-        backing: ProjectedBackingSlot::allocate(context, state)?,
+        backing: ProjectedBackingSlot::allocate_shape(context, state, backing.1)?,
     };
-    let source = published.remove(&owner_lane).ok_or("receiving group has no original backing receipt")?;
     source.transfer_projected_to_empty_with_presence(&slot, context, state.builder, presence)?;
     Ok(InstalledProjectedCall { owner_lane, presence, slot })
 }
@@ -1427,7 +1483,7 @@ pub(super) fn publish_projected_owner<'ctx, 'module>(
     let Some(BoundOwnerResultSlot::Projected { owner: receipt, backing: projected }) =
         state.return_owner_slots.get(&output)
         else { return Err("projected backing has no complete selected owner slot".into()); };
-    let (receipt, projected) = (*receipt, ProjectedBackingSlot::from_output_parameter(projected.pointer()));
+    let (receipt, projected) = (*receipt, ProjectedBackingSlot(projected.0, projected.1));
     let write_payload = |state: &mut EmitState<'ctx, 'module>| -> Result<(), String> {
         let typed_retirement = projected_backing_retirement(context, state, &allocation_type, captured_allocator)?;
         projected.write_live_backing(context, state.builder, materialized.storage.pointer, typed_retirement)?;
@@ -1550,6 +1606,34 @@ mod projected_backing_tests {
         assert_eq!(backing.pointer(), callable.get_nth_param(2).unwrap().into_pointer_value());
         assert_eq!(position, 3);
         assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::Whole).is_err());
+    }
+
+    #[test]
+    fn only_array_backing_carries_extent_in_retirement_signature() {
+        use crate::scalar::OwnerResultSlot as Shape;
+        let context = Context::create();
+        let module = context.create_module("array_backing_extent");
+        let builder = context.create_builder();
+        let pointer = context.ptr_type(AddressSpace::default());
+        let function = module.add_function("move_array", context.void_type().fn_type(&[pointer.into(); 4], false), None);
+        let mut cursor = 0;
+        let from = BoundOwnerResultSlot::receive(function, &mut cursor, Shape::ProjectedArray).unwrap().unwrap();
+        let incompatible = BoundOwnerResultSlot::receive(function, &mut cursor, Shape::Projected).unwrap().unwrap();
+        builder.position_at_end(context.append_basic_block(function, "entry"));
+        let BoundOwnerResultSlot::Projected { backing, .. } = &from else { panic!("array backing"); };
+        let typed_drop = module.add_function("typed_array_drop", backing.retirement_type(&context), None);
+        let regular_drop = module.add_function("typed_regular_drop",
+            context.void_type().fn_type(&[pointer.into(); 4], false), None);
+        let extent = context.i64_type().const_int(3, false);
+        let data = pointer.const_null(); // IR shape only; this fixture does not execute.
+        assert!(backing.write_live_array(&context, &builder, data, extent, regular_drop).is_err());
+        backing.write_live_array(&context, &builder, data, extent, typed_drop).unwrap();
+        let release = runtime_array::AllocatorRelease { code: data, environment: data, drop_view: data };
+        backing.retire_live(&context, &builder, release).unwrap();
+        assert!(from.transfer_projected_to_empty(&incompatible, &context, &builder).is_err());
+        builder.build_return(None).unwrap();
+        module.verify().unwrap();
+        assert!(module.print_to_string().to_string().contains("i64 %returned_array_extent"));
     }
 
     #[test]
