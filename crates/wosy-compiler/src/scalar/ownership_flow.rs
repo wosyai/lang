@@ -566,9 +566,6 @@ pub(super) fn lower_local_origins(
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
         let (tag, ty, _) = ownership_prepare::operation(session, root, ordinal)?;
-        if matches!(tag, SemanticOperation::Assign(_)) {
-            return Err(LoweringError::UnsupportedReferenceTransport);
-        }
         if !matches!(ty, SemanticType::CheckedReference { .. }) {
             continue;
         }
@@ -577,7 +574,14 @@ pub(super) fn lower_local_origins(
             SemanticOperation::CheckedAddress(_) | SemanticOperation::InvokeName | SemanticOperation::InvokePlace => (),
             SemanticOperation::SelectValue | SemanticOperation::Block | SemanticOperation::Match =>
                 merge_reference_output(session, root, &access.flow, &incoming, &mut lower, ordinal)?,
-            SemanticOperation::ReadName => {
+            SemanticOperation::ReadName | SemanticOperation::ReadMember => {
+                if tag == SemanticOperation::ReadMember && matches!(
+                    ownership_prepare::projected_member(session, root, ordinal)?,
+                    Some(super::SemanticProjection::Field { .. })
+                ) {
+                    lower.unresolved.insert(destination);
+                    continue;
+                }
                 let storage = ownership_prepare::read(session, SemanticQuery::Storage {
                     root: root.clone(), ordinal,
                 })?;
@@ -1172,8 +1176,9 @@ fn resource_continuations(
                 for (index, binding) in facts.bindings.iter().enumerate() {
                     let Some(allocator) = &binding.allocator else { continue; };
                     let Some(storage) = &allocator.storage else { continue; };
-                    if selected.and_then(|operand| operand.storage.as_ref()) == Some(storage)
-                        || possible_roots.contains(&storage)
+                    if allocator.projection.is_none() && (selected.filter(|row| row.projection.is_none())
+                        .and_then(|operand| operand.storage.as_ref()) == Some(storage)
+                        || possible_roots.contains(&storage))
                     {
                         bindings.insert(index);
                     }

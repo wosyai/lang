@@ -71,6 +71,7 @@ pub(super) fn callable<'a>(
         Member::Lexical { binding, .. } | Member::RawLexical { binding, .. } =>
             local_or_capture(body, binding, symbols),
         Member::ModuleField { receiver, .. } => module(receiver),
+        Member::QualifiedModuleValue(origin) => module(origin),
         _ => None,
     }
 }

@@ -18,6 +18,7 @@ pub enum SemanticQuery {
     Operation { root: SemanticExecutionAddress, ordinal: usize },
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
     Projection { root: SemanticExecutionAddress, ordinal: usize },
+    LiteralField { root: SemanticExecutionAddress, ordinal: usize },
     Storage { root: SemanticExecutionAddress, ordinal: usize },
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
@@ -30,6 +31,7 @@ pub enum SemanticQuery {
     TransferPolicy { root: SemanticExecutionAddress, ordinal: usize },
     ClosureSites(SemanticExecutionAddress),
     ClosureCaptures(SemanticExecutionAddress),
+    ValueProjection { root: SemanticExecutionAddress, ordinal: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -381,6 +383,24 @@ impl<'a> Execution<'a> {
         }
     }
 
+    fn literal_field(&self, ordinal: usize) -> Option<SemanticProjection> {
+        let id = self.structure().0.literal_fields.get(&reference::OccurrenceOrdinal(ordinal))?;
+        match self {
+            Self::Body(body) => projection::field(body.symbols, body.project, id),
+            Self::Initialization(init) => projection::field(init.symbols, init.project, id),
+            Self::Closure(closure) => projection::field(closure.symbols, closure.project, id),
+        }
+    }
+
+    fn value_projection(&self, ordinal: usize) -> Option<SemanticProjection> {
+        match self {
+            Self::Body(body) => projection::callable_value(body.prepared, body.symbols, body.project, ordinal),
+            Self::Initialization(init) => projection::initialization_value(init, ordinal),
+            Self::Closure(closure) =>
+                projection::callable_value(closure.body, closure.symbols, closure.project, ordinal),
+        }
+    }
+
     fn storage(&self, ordinal: reference::OccurrenceOrdinal) -> Option<SemanticStorage<'a>> {
         match self {
             Self::Body(body) => storage::callable(body.prepared, body.symbols, ordinal),
@@ -618,6 +638,12 @@ fn compare_query(
                     _ => SemanticLookup::Absent,
                 }
             }),
+        SemanticQuery::LiteralField { root, ordinal } => execution(prepared, root)
+            .bind(|body| body.literal_field(*ordinal).map(SemanticFact::Projection)
+                .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
+        SemanticQuery::ValueProjection { root, ordinal } => execution(prepared, root)
+            .bind(|body| body.value_projection(*ordinal).map(SemanticFact::Projection)
+                .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
         SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 let key = reference::OccurrenceOrdinal(*ordinal);

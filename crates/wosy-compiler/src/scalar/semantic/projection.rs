@@ -42,8 +42,15 @@ pub(super) fn from_structure(
     structure: &reference::OccurrenceStructure, index: &SemanticModuleIndex,
     project: &ScalarProject, ordinal: reference::OccurrenceOrdinal,
 ) -> Option<SemanticProjection> {
+    structural_projection(structure, index, project, ordinal, true)
+}
+
+fn structural_projection(
+    structure: &reference::OccurrenceStructure, index: &SemanticModuleIndex,
+    project: &ScalarProject, ordinal: reference::OccurrenceOrdinal, include_literal: bool,
+) -> Option<SemanticProjection> {
     if let Some(id) = structure.value_fields.get(&ordinal)
-        .or_else(|| structure.literal_fields.get(&ordinal))
+        .or_else(|| include_literal.then(|| structure.literal_fields.get(&ordinal)).flatten())
         .or_else(|| structure.place_fields.get(&ordinal))
     {
         return field(index, project, id);
@@ -66,9 +73,23 @@ pub(super) fn callable(
     body: &reference::FunctionCallSites, index: &SemanticModuleIndex,
     project: &ScalarProject, ordinal: usize,
 ) -> Option<SemanticProjection> {
+    callable_projection(body, index, project, ordinal, true)
+}
+
+pub(super) fn callable_value(
+    body: &reference::FunctionCallSites, index: &SemanticModuleIndex,
+    project: &ScalarProject, ordinal: usize,
+) -> Option<SemanticProjection> {
+    callable_projection(body, index, project, ordinal, false)
+}
+
+fn callable_projection(
+    body: &reference::FunctionCallSites, index: &SemanticModuleIndex,
+    project: &ScalarProject, ordinal: usize, include_literal: bool,
+) -> Option<SemanticProjection> {
     use reference::PreparedMemberIdentity as Member;
     let key = reference::OccurrenceOrdinal(ordinal);
-    from_structure(&body.structure, index, project, key).or_else(|| {
+    structural_projection(&body.structure, index, project, key, include_literal).or_else(|| {
         match body.semantic_member(key)? {
             Member::Lexical { field, .. } => member_field(index, project, field, false),
             Member::RawLexical { field, .. } => member_field(index, project, field, true),
@@ -80,8 +101,18 @@ pub(super) fn callable(
 }
 
 pub(super) fn initialization(init: &SemanticInitialization<'_>, ordinal: usize) -> Option<SemanticProjection> {
+    initializer_projection(init, ordinal, true)
+}
+
+pub(super) fn initialization_value(init: &SemanticInitialization<'_>, ordinal: usize) -> Option<SemanticProjection> {
+    initializer_projection(init, ordinal, false)
+}
+
+fn initializer_projection(
+    init: &SemanticInitialization<'_>, ordinal: usize, include_literal: bool,
+) -> Option<SemanticProjection> {
     let key = reference::OccurrenceOrdinal(ordinal);
-    from_structure(&init.topology.structure, init.symbols, init.project, key).or_else(|| {
+    structural_projection(&init.topology.structure, init.symbols, init.project, key, include_literal).or_else(|| {
         match init.topology.identities.members.get(&key)? {
             control::InitializationMember::Field { field: id, through_raw_pointer, .. } =>
                 member_field(init.symbols, init.project, id, *through_raw_pointer),

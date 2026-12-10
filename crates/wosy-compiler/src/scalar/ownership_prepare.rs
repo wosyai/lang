@@ -373,6 +373,7 @@ fn fallible_materializations(
 pub(super) struct AllocatorSelection {
     pub(super) operand: SemanticNode,
     pub(super) storage: Option<PlaceRoot>,
+    pub(super) projection: Option<SemanticProjection>,
     pub(super) protocol: SemanticAllocatorProtocol,
     pub(super) via_checked_reference: bool,
 }
@@ -396,7 +397,7 @@ fn allocator_at(
     require_named: bool,
 ) -> Result<AllocatorSelection, MissingPlaceFact> {
     let SemanticNode::Expression(ordinal) = operand else { return Err(MissingPlaceFact::InvalidShape); };
-    let (_, ty, _) = operation(session, root, ordinal)?;
+    let (tag, ty, _) = operation(session, root, ordinal)?;
     let (instance, via_checked_reference) = match &ty {
         SemanticType::CheckedReference { inner, .. } => (inner.as_ref(), true),
         ordinary => (ordinary, false),
@@ -416,7 +417,10 @@ fn allocator_at(
         SemanticLookup::AmbiguousModule => return Err(MissingPlaceFact::Ambiguous),
         _ => return Err(MissingPlaceFact::InvalidShape),
     };
-    Ok(AllocatorSelection { operand, storage, protocol, via_checked_reference })
+    let projection = if matches!(tag, SemanticOperation::ReadMember | SemanticOperation::ProjectField) {
+        projected_member(session, root, ordinal)?
+    } else { None };
+    Ok(AllocatorSelection { operand, storage, projection, protocol, via_checked_reference })
 }
 
 fn canonical_storage(
@@ -457,7 +461,7 @@ fn field_qualifiers(
             return Err(MissingPlaceFact::InvalidShape);
         };
         let SemanticFact::Projection(field @ SemanticProjection::Field { .. }) =
-            read(session, SemanticQuery::Projection { root: root.clone(), ordinal: *value })?
+            read(session, SemanticQuery::LiteralField { root: root.clone(), ordinal: *value })?
         else {
             return Err(MissingPlaceFact::InvalidShape);
         };
@@ -489,6 +493,19 @@ pub(super) struct ValueTransport {
     pub(super) policy: CopyPolicy,
 }
 
+pub(super) fn projected_member(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    ordinal: usize,
+) -> Result<Option<SemanticProjection>, MissingPlaceFact> {
+    match session.read(SemanticQuery::ValueProjection { root: root.clone(), ordinal }) {
+        SemanticLookup::Found(SemanticFact::Projection(projection)) => Ok(Some(projection)),
+        SemanticLookup::Absent | SemanticLookup::Unavailable => Ok(None),
+        SemanticLookup::AmbiguousModule => Err(MissingPlaceFact::Ambiguous),
+        _ => Err(MissingPlaceFact::InvalidShape),
+    }
+}
+
 fn inspect_value_transport(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
@@ -498,15 +515,27 @@ fn inspect_value_transport(
 ) -> Result<Option<ValueTransport>, MissingPlaceFact> {
     let node = SemanticNode::Expression(ordinal);
     let source = match tag {
-        SemanticOperation::ReadName | SemanticOperation::ReadMember =>
-            match session.read(SemanticQuery::Storage { root: root.clone(), ordinal }) {
-                SemanticLookup::Found(SemanticFact::Storage(storage)) =>
+        SemanticOperation::ReadName | SemanticOperation::ReadMember => {
+            let projection = if tag == SemanticOperation::ReadMember {
+                projected_member(session, root, ordinal)?
+            } else { None };
+            match (projection, session.read(SemanticQuery::Storage { root: root.clone(), ordinal })) {
+                (Some(field @ SemanticProjection::Field { raw_receiver: false, .. }),
+                 SemanticLookup::Found(SemanticFact::Storage(storage))) => {
+                    ValueSource::Place(PreparedPlace { owner: root.clone(),
+                        root: canonical_storage(session, root, storage)?,
+                        steps: vec![PlaceStep::Field(field)], ty: ty.clone(),
+                    })
+                }
+                (_, SemanticLookup::AmbiguousModule) => return Err(MissingPlaceFact::Ambiguous),
+                (Some(SemanticProjection::Field { .. }), _) => ValueSource::UnresolvedStorage,
+                (Some(_), _) | (None, SemanticLookup::Absent) => ValueSource::Evaluation,
+                (None, SemanticLookup::Found(SemanticFact::Storage(storage))) =>
                     ValueSource::Named(canonical_storage(session, root, storage)?),
-                SemanticLookup::Absent => ValueSource::Evaluation,
-                SemanticLookup::Unavailable => ValueSource::UnresolvedStorage,
-                SemanticLookup::AmbiguousModule => return Err(MissingPlaceFact::Ambiguous),
+                (None, SemanticLookup::Unavailable) => ValueSource::UnresolvedStorage,
                 _ => return Err(MissingPlaceFact::InvalidShape),
-            },
+            }
+        }
         SemanticOperation::LoadPlace | SemanticOperation::LoadIndexedPlace => {
             let SemanticNode::Place(place) = child(session, root, node, SemanticOperandRole::ExpressionPlace)?
             else { return Err(MissingPlaceFact::InvalidShape); };
@@ -514,7 +543,7 @@ fn inspect_value_transport(
         }
         SemanticOperation::ProjectField => {
             let receiver = child(session, root, node, SemanticOperandRole::ValueFieldReceiver)?;
-            let SemanticFact::Projection(projection) = read(session, SemanticQuery::Projection {
+            let SemanticFact::Projection(projection) = read(session, SemanticQuery::ValueProjection {
                 root: root.clone(), ordinal,
             })? else { return Err(MissingPlaceFact::InvalidShape); };
             ValueSource::Projection { receiver, projection }
