@@ -1,7 +1,7 @@
 //! Physical byte coordinates resolved from a typed element selection. A
 //! symbolic element coordinate remains symbolic even when its stride is not 1.
 
-use super::{Condition, Difference, IntegerBounds, PathCondition, Relation, Term, Value};
+use super::{ArrayIndex, Condition, Difference, IntegerBounds, PathCondition, Relation, Term, Value};
 use num_bigint::BigInt;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -189,16 +189,24 @@ impl RawByteAddress {
     /// Recover the element index for an address proved to be aligned to
     /// this precise aggregate's first byte. This is relative geometry, not
     /// an inferred base address or a guessed division of symbolic bytes.
-    pub(super) fn relative_element(&self, base: &Self, path: &PathCondition, stride: u64) -> Option<Term> {
+    pub(super) fn relative_element(&self, base: &Self, path: &PathCondition, stride: u64) -> Option<ArrayIndex> {
         if stride == 0 { return None; }
         let divisor = BigInt::from(stride);
         if let Some(exact) = singleton(self.difference_bounds(base, path)) {
-            return (&exact % &divisor == BigInt::ZERO).then(|| Term::constant(exact / divisor));
+            return (&exact % &divisor == BigInt::ZERO).then(|| Term::constant(exact / divisor).into());
         }
         let (difference, scale, bias) = self.difference_or_bounds(base, path).ok()?;
-        if scale != divisor || &bias % &divisor != BigInt::ZERO { return None; }
-        let origin = singleton(path.integers().bounds(&difference.right))?;
-        Some(difference.left.translate(bias / divisor - origin))
+        if &scale % &divisor != BigInt::ZERO || &bias % &divisor != BigInt::ZERO { return None; }
+        let scaled = super::ScaledInteger {
+            term: difference, scale: scale / &divisor, bias: bias / divisor,
+        };
+        if scaled.scale == BigInt::from(1_u8) {
+            if let Some(right) = singleton(path.integers().bounds(&scaled.term.right)) {
+                return Some(scaled.term.left.translate(&scaled.bias - right).into());
+            }
+            return Some(ArrayIndex::Relative(scaled.term.translate(scaled.bias)));
+        }
+        Some(ArrayIndex::Strided(scaled))
     }
 
     pub(super) fn compare(&self, other: &Self, path: &PathCondition, relation: Relation) -> Option<Condition> {

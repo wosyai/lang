@@ -160,6 +160,7 @@ fn list_item(values: &Values, index: usize) -> Result<Values, AuthoredOutputErro
             Value::Array(array) => {
                 let read = array.project(path, &index);
                 if !read.outside.is_empty() { return Err(Error::InvalidShape); }
+                if !read.unresolved.is_empty() { return Err(Error::StateNotRefined); }
                 read.values
             }
             Value::SparseArray(array) => array.cells.read(path, &index).into_iter().map(|(path, cell)| match cell {

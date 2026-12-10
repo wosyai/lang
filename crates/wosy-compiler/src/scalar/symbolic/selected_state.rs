@@ -222,7 +222,7 @@ impl PreparedExecution<'_> {
                     let mut candidates = Vec::new();
                     for (path, array) in &arrays {
                         let selected = array.project(path, &index);
-                        if !selected.outside.is_empty() { return None; }
+                        if !selected.outside.is_empty() || !selected.unresolved.is_empty() { return None; }
                         candidates.extend(selected.values);
                     }
                     selected.push(self.select_state(element, &candidates)?);

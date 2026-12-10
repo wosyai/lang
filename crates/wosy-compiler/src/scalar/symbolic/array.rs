@@ -1,7 +1,7 @@
 //! Pure value projection of a fully initialized array literal. General array
 //! storage is separate from this immutable authored input.
 
-use super::{ArrayCells, ArrayIndex, ArrayInstance, Condition, Difference, PathCondition, Relation, Term, Value};
+use super::{ArrayCells, ArrayIndex, ArrayInstance, PathCondition, Relation, Term, Value};
 use super::cells::{ArrayInitial, HistoryRead, WriteHistory};
 use std::sync::Arc;
 
@@ -24,17 +24,6 @@ impl SparseArray {
     pub(super) fn complete_input(instance: ArrayInstance, element: super::super::SemanticType, extent: Term) -> Self {
         Self { extent: extent.into(), cells: ArrayCells::with_initial(instance, element, ArrayInitial::CompleteInput) }
     }
-}
-
-pub(crate) fn within_length(index: &Term, length: Term) -> Condition {
-    Condition::And(
-        Box::new(Condition::Compare(
-            Difference::new(index.clone(), Term::constant(0)), Relation::Ge,
-        )),
-        Box::new(Condition::Compare(
-            Difference::new(index.clone(), length), Relation::Lt,
-        )),
-    )
 }
 
 #[derive(Default)]
@@ -106,7 +95,7 @@ impl InitializedArray {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::symbolic::{ConditionFact, Variable};
+    use crate::symbolic::{Condition, ConditionFact, Difference, Variable};
 
     #[test]
     fn an_overlaid_write_does_not_modify_the_initial_snapshot() {

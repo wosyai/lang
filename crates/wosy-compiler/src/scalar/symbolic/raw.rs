@@ -1,7 +1,7 @@
 //! Raw allocation identity and byte ranges. Allocation choices and writes
 //! occur in the uninterrupted interpreter, not in proof observations.
 
-use super::{CellState, Condition, Difference, EvaluationIds, IntegerType, Memory,
+use super::{CellState, Condition, EvaluationIds, IntegerType, Memory,
     PathCondition, PreparedExecution, RawByteAddress, Relation, SymbolicPlace, SymbolicRecord, Term, Value};
 use super::super::{CoreOperationId as Core, ScalarByteOrder, ScalarLayout, SemanticExecutionAddress as Root,
     ScalarTargetLayout, SemanticDefinition, SemanticLayout, SemanticLookup, SemanticNominalId, SemanticNominalKind,
@@ -236,7 +236,7 @@ impl RawAllocation {
             }
             if write.ty != element || write.width != stride { return None; }
             let index = write.offset.relative_element(offset, path, stride)?;
-            let range = super::array::within_length(&index, Term::constant(length));
+            let range = index.within(path, &Term::constant(length))?;
             if path.fact(&range) != AlwaysTrue { return None; }
             overlays.push((index, write.value.clone()));
         }
@@ -262,13 +262,13 @@ impl RawAllocation {
                     if &array.cells.element == ty && stored_layout == layout {
                         if let Some((index, inside)) = offset.relative_element(&write.offset, &state, layout.size)
                             .and_then(|index| {
-                                let inside = super::ArrayIndex::from(index.clone()).within_extent(&state, &array.extent)?;
+                                let inside = index.within_extent(&state, &array.extent)?;
                                 Some((index, inside))
                             })
                         {
                             older.extend(state.refine(&inside, false));
                             for admissible in state.refine(&inside, true) {
-                                for (condition, content) in array.cells.read(&admissible, &index) {
+                                for (condition, content) in array.cells.read_index(&admissible, &index) {
                                     match content {
                                         super::CellContent::Known(value) => exact.push((condition, value)),
                                         super::CellContent::Unwritten { .. } | super::CellContent::Unresolved => open.push(condition),
@@ -601,7 +601,7 @@ fn project_stored_array_element(
         || u64::try_from(array.authored_length()).ok()? != *length
     { return None; }
     let index = offset.relative_element(write.offset, path, layout.size)?;
-    let projected = array.project(path, &index);
+    let projected = array.project_index(path, &index);
     // A newer whole-array write shadows the older history. If the lane
     // cannot be projected over every inside state, it cannot borrow bytes.
     if !path.uncovered_by(projected.values.iter().map(|(state, _)| state).chain(&projected.outside)).is_empty() {
@@ -693,9 +693,7 @@ pub(super) fn allocation_requests(path: &PathCondition, extent: &RawByteAddress,
     Some(outcomes)
 }
 
-pub(super) fn compare(left: Term, right: Term, relation: Relation) -> Condition {
-    Condition::Compare(Difference::new(left, right), relation)
-}
+
 
 #[cfg(test)]
 mod tests {

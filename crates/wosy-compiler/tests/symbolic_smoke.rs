@@ -4250,3 +4250,61 @@ fn sparse_runtime_extent_retains_its_affine_relation_to_the_accessed_lane() {
     assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn exact_scaled_generator_lane_recovers_from_its_real_typed_backing() {
+    struct ObserveExactFactory;
+    impl RegionInputs for ObserveExactFactory {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "affine-backed-generator.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        u64(u64) factory = fn(index) { index };
+        bool(u64) checked = fn(input) {
+            if (input > 1000) { true } else {
+                u64 at = core.mul_wrapping<u64>(input, 2);
+                u64 extent = core.add_wrapping<u64>(at, 1);
+                *?u8 backing = null;
+                Allocator heap = {
+                    .alloc = fn(size, align) { unsafe {
+                        backing = core.alloc(size, align, core.global_region());
+                        backing
+                    } },
+                    .free_all = fn { unsafe { core.free(backing, core.global_region()); }; },
+                };
+                $heap u64[] generated =? [factory; extent];
+                bool ok = if (&generated == null) { backing == null } else { unsafe {
+                    bool exact = core.array_len(&generated) == extent && generated[at] == at;
+                    core.invalidate(&generated);
+                    exact
+                } };
+                core.free_all(heap);
+                ok
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "checked".into(),
+    }).result else { panic!("typed safe generated array extent"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, arg) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+    let SemanticLookup::Found(execution) = eval.partition_callable_with_inputs(
+        &body.template_id().unwrap().clone().into(), path,
+        Arc::from([RegionInput::Ready(Value::Integer(arg))]), &mut ObserveExactFactory)
+        else { panic!("actual prepared evaluator"); };
+    assert!(execution.pending.is_empty(), "{:?}", execution.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!execution.returns.is_empty() && execution.contract_failures.is_empty());
+    assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
