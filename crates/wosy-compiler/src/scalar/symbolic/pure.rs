@@ -100,7 +100,7 @@ impl PureOp {
                 one(Value::Integer(wrap_constant(ty, value)))
             },
             (FloatBinary(operation), [left, right]) =>
-                one(super::machine_scalar::finite_float_binary(path, *operation, left, right)?),
+                super::machine_scalar::finite_float_partition(path, *operation, left, right),
             (NegateFloat, [value]) => one(super::FiniteOrder::reflect(path, value)?),
             (And, [Value::Bool(left), Value::Bool(right)]) =>
                 one(Value::Bool(Condition::And(Box::new(left.clone()), Box::new(right.clone())))),

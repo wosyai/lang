@@ -4530,3 +4530,34 @@ fn finite_subnormal_expansion_retains_only_its_exact_ieee_rank_stride() {
         if matches!(&intervals[..], [i] if i.low == 4.into() && i.high == 7.into())));
 
 }
+
+#[test]
+fn finite_zero_arithmetic_partitions_original_sign_bits_without_sampling() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "symbolic-zero-arithmetic.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f32) check = fn(input) {
+            u32 sign = 2147483648;
+            u32 original = core.bitcast<u32>(input);
+            u32 added = core.bitcast<u32>(input + 0.0);
+            u32 multiplied = core.bitcast<u32>(input * -0.0);
+            u32 reflected = core.bitcast<u32>(-0.0 - input);
+            bool exact_addition = if (original == sign) { added == 0 } else { added == original };
+            bool exact_product = if (original >= sign) { multiplied == 0 } else { multiplied == sign };
+            exact_addition && exact_product && reflected == core.bitcast<u32>(-input)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "check".into(),
+    }).result else { panic!("typed signed-zero contract"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared exact F32 domain"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

@@ -421,18 +421,77 @@ pub(super) fn finite_float_operation(operation: CoreOperationId, result: FiniteO
 }
 
 
+/// Exact path partitions for identities whose result depends on the
+/// representation of zero, not only its numeric equality.
+pub(super) fn finite_float_partition(
+    path: &PathCondition, operation: BinaryOperator, left: &Value, right: &Value,
+) -> Option<super::PurePartition> {
+    use BinaryOperator::{Add, Multiply, Subtract};
+    let order = FiniteOrder::of(left)?;
+    if FiniteOrder::of(right)? != order || order == FiniteOrder::Char { return None; }
+    let zero = |negative| match order {
+        FiniteOrder::F32 => Some(Value::Float32(if negative { 1_u32 << 31 } else { 0 })),
+        FiniteOrder::F64 => Some(Value::Float64(if negative { 1_u64 << 63 } else { 0 })),
+        FiniteOrder::Char => None,
+    };
+    let exact_left = exact_scalar(path, left);
+    let exact_right = exact_scalar(path, right);
+    let exact_zero = |value: &Option<Value>| match value.as_ref()? {
+        Value::Float32(0) | Value::Float64(0) => Some(false),
+        Value::Float32(0x8000_0000) | Value::Float64(0x8000_0000_0000_0000) => Some(true),
+        _ => None,
+    };
+    let zero_to_positive = match operation {
+        Add if exact_zero(&exact_left) == Some(false) => Some(right),
+        Add if exact_zero(&exact_right) == Some(false) => Some(left),
+        Subtract if exact_zero(&exact_right) == Some(true) => Some(left),
+        _ => None,
+    };
+    let partition = |values| Some(super::PurePartition { values, arithmetic_violation: vec![] });
+    if let Some(input) = zero_to_positive {
+        let negative_zero = FiniteOrder::same_representation(path, input, &zero(true)?)?;
+        let mut values: Vec<_> = path.refine(&negative_zero, true).into_iter()
+            .map(|row| Some((row, zero(false)?))).collect::<Option<_>>()?;
+        values.extend(path.refine(&negative_zero, false).into_iter().map(|row| (row, input.clone())));
+        return partition(values);
+    }
+    if operation == Multiply {
+        let operand = exact_zero(&exact_left).map(|sign| (sign, right))
+            .or_else(|| exact_zero(&exact_right).map(|sign| (sign, left)));
+        if let Some((negative_factor, input)) = operand {
+            let negative = Condition::Or(
+                Box::new(FiniteOrder::compare(path, input, &zero(false)?, Relation::Lt)?),
+                Box::new(FiniteOrder::same_representation(path, input, &zero(true)?)?),
+            );
+            let mut values = Vec::new();
+            for negative_input in [false, true] {
+                let output = zero(negative_input ^ negative_factor)?;
+                values.extend(path.refine(&negative, negative_input).into_iter()
+                    .map(|row| (row, output.clone())));
+            }
+            return partition(values);
+        }
+    }
+    partition(vec![(path.clone(), finite_float_binary_at(path, operation, left, right, order, exact_left, exact_right)?)])
+}
+
 /// Mechanical finite IEEE arithmetic. Constants use their actual width;
 /// identities are only applied when they preserve representation, not
 /// just numeric equality. Undefined/nonfinite results are never values.
 pub(super) fn finite_float_binary(path: &PathCondition, operation: BinaryOperator,
                                   left: &Value, right: &Value) -> Option<Value>
 {
-    use BinaryOperator::*;
-    use Relation::Ne;
     let order = FiniteOrder::of(left)?;
     if FiniteOrder::of(right)? != order || order == FiniteOrder::Char { return None; }
-    let exact_l = exact_scalar(path, left);
-    let exact_r = exact_scalar(path, right);
+    finite_float_binary_at(path, operation, left, right, order, exact_scalar(path, left), exact_scalar(path, right))
+}
+
+fn finite_float_binary_at(path: &PathCondition, operation: BinaryOperator,
+                          left: &Value, right: &Value, order: FiniteOrder,
+                          exact_l: Option<Value>, exact_r: Option<Value>) -> Option<Value>
+{
+    use BinaryOperator::*;
+    use Relation::Ne;
     macro_rules! evaluate_at_width {
         ($l:expr, $r:expr, $kind:ident) => {{
             let value = match operation {
@@ -463,6 +522,7 @@ pub(super) fn finite_float_binary(path: &PathCondition, operation: BinaryOperato
         Add if is_bits(&exact_l, -0.0) => return Some(right.clone()),
         Add if is_bits(&exact_r, -0.0) => return Some(left.clone()),
         Subtract if is_bits(&exact_r, 0.0) => return Some(left.clone()),
+        Subtract if is_bits(&exact_l, -0.0) => return FiniteOrder::reflect(path, right),
         Multiply if is_bits(&exact_l, 1.0) => return Some(right.clone()),
         Multiply | Divide if is_bits(&exact_r, 1.0) => return Some(left.clone()),
         Multiply if is_bits(&exact_l, -1.0) => return FiniteOrder::reflect(path, right),
