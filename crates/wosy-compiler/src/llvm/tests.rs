@@ -62,7 +62,7 @@ fn render_prepared_partition(
         super::GenericInitializerInput::PreparedRows(prepared, &build),
         &|reservations| build.aggregate(reservations),
         &|module, item, arm, _| build.reference_cfg(module, item, arm),
-        Some(&build), super::PartitionMetadata::ResolvedFull(policies), &[], plans,
+        Some(&build), super::PartitionMetadata::ResolvedFull(policies), &[], plans, None,
     )?;
     Ok(partition.into_text())
 }

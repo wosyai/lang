@@ -291,6 +291,21 @@ impl<'ctx> StorageBindings<'ctx> {
     }
 }
 
+/// Runtime evidence belongs to the same checked activation as lowering.
+type PreparedBooleanExclusions = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), BTreeMap<usize, u8>>;
+
+fn runtime_bool_exclusions(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> PreparedBooleanExclusions {
+    let mut result = PreparedBooleanExclusions::new();
+    for (scope, instance, edge, _) in transport.runtime_unreachable_edges() {
+        let crate::SemanticFlowGuard::Boolean { condition, value } = edge.guard else { continue; };
+        if edge.from == crate::SemanticFlowPoint::Leave(crate::SemanticNode::Expression(condition)) {
+            *result.entry((scope.clone(), instance.cloned())).or_default().entry(condition).or_default() |=
+                if value { 2 } else { 1 };
+        }
+    }
+    result
+}
+
 struct EmitState<'ctx, 'module> {
     prepared_render: bool,
     generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
@@ -298,6 +313,7 @@ struct EmitState<'ctx, 'module> {
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
+    runtime_booleans: Option<&'module BTreeMap<usize, u8>>,
     scalar_value_entry: bool,
     scalar_value_forward: Option<(usize, FunctionValue<'ctx>)>,
     scalar_value_startup: Option<&'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>>,
@@ -1392,12 +1408,14 @@ pub(crate) fn emit_prepared_owner_transport(
     let definitions = transport.rows().map_err(|issue| issue.to_string())?.into_iter().map(|row|
         owner_receipt::ProjectedProducerDefinition::from_prepared_row(prepared, row)).collect::<Vec<_>>();
     let definitions = definitions.iter().collect::<Vec<_>>();
+    let exclusions = runtime_bool_exclusions(transport);
     emit_project_llvm_inner(
         prepared.project(), &|module| prepared.initialization_region(module),
         GenericInitializerInput::PreparedRows(prepared, validation),
         &|reservations| validation.aggregate(reservations),
         &|module, item, arm, _| validation.reference_cfg(module, item, arm),
         Some(validation), PartitionMetadata::CliExternsOnly(stdlib), &exports, &definitions,
+        (!exclusions.is_empty()).then_some(&exclusions),
     )
 }
 
@@ -1417,7 +1435,7 @@ fn emit_project_llvm<'a>(
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     emit_project_llvm_inner(project, initialization_region, generic_input, close_aggregates, reference_cfg,
-        project_build, metadata, exports, &[])
+        project_build, metadata, exports, &[], None)
 }
 
 fn emit_project_llvm_inner<'a>(
@@ -1435,6 +1453,7 @@ fn emit_project_llvm_inner<'a>(
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
     projected_definitions: &[&'a owner_receipt::ProjectedProducerDefinition<'a>],
+    runtime_exclusions: Option<&'a PreparedBooleanExclusions>,
 ) -> Result<LlvmPartition, String> {
     let mut projected = owner_receipt::ProjectedPartition::new(project, projected_definitions)?;
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
@@ -1897,18 +1916,36 @@ fn emit_project_llvm_inner<'a>(
             Some(nodes) if original && arm.is_none() => projected.lexical((ordinal, item), nodes)?,
             _ => HashMap::new(),
         };
+        let runtime_activation = runtime_exclusions.and_then(|_| {
+            let prepared = project_build?.prepared();
+            let template = prepared.bind_emission_template(ordinal, item, arm)?;
+            let instance = if template.generic_arity == 0 { None } else {
+                Some(prepared.bind_emission_instance(ordinal, item, arm, substitutions_by_symbol.get(name)?)?)
+            };
+            Some((template, instance))
+        });
+        let lexical_site = |child| nodes.as_ref()?.semantic_closure_site(child);
+        let lexical_choice = |path: &[crate::SemanticClosureSite]| {
+            let (template, instance) = runtime_activation.as_ref()?;
+            runtime_exclusions?.get(&(crate::SemanticExecutionAddress::Closure {
+                root: crate::SemanticLexicalRoot::Callable(template.clone()), path: path.to_vec(),
+            }, instance.clone()))
+        };
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
                 projected_children: Some(&projected_children),
-            }.reserve(name, nodes.lexical_constructions()))
+            }.reserve_with_runtime(name, nodes.lexical_constructions(), runtime_activation.as_ref()
+                .map(|_| (&lexical_site as _, &lexical_choice as _))))
             .transpose()?;
         let mut projected_child_callers = projected.lexical_caller_bodies(
             (ordinal, item, arm), (!(original && arm.is_none())).then_some(name.as_str()),
             nodes.as_ref(), lexical.as_ref(),
         )?;
+        let runtime_booleans = runtime_activation.as_ref().and_then(|(template, instance)|
+            runtime_exclusions?.get(&(crate::SemanticExecutionAddress::Callable(template.clone()), instance.clone())));
         emit_project_function(
             prepared_render,
             aggregates.body(ordinal, item, arm),
@@ -1918,6 +1955,7 @@ fn emit_project_llvm_inner<'a>(
                 if original && arm.is_none() { projected.callers((ordinal, item)).to_vec() }
                     else { projected.specialized_callers(name).to_vec() },
             ),
+            runtime_booleans,
             &context,
             &builder,
             &functions,
@@ -1952,6 +1990,7 @@ fn emit_project_llvm_inner<'a>(
             emit_project_function(
                 prepared_render, None, Some((entry, forwarding)),
                 (None, Vec::new()),
+                runtime_booleans,
                 &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, function.into(),
                 substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
@@ -1971,6 +2010,7 @@ fn emit_project_llvm_inner<'a>(
                         projected_children.get(&std::ptr::from_ref(child.occurrence.body())).copied(),
                         projected_child_callers.remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default(),
                     ),
+                    child.runtime_booleans,
                     &context,
                     &builder,
                     &functions,
@@ -2016,13 +2056,20 @@ fn emit_project_llvm_inner<'a>(
                 }
                 continue;
             }
+            let startup_lexical_site = |child| nodes.semantic_closure_site(child);
+            let startup_lexical_choice = |path: &[crate::SemanticClosureSite]| runtime_exclusions?.get(&(
+                crate::SemanticExecutionAddress::Closure {
+                    root: crate::SemanticLexicalRoot::ModuleInitialization((&source_module.source).into()),
+                    path: path.to_vec(),
+                }, None));
             let prepared = closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
                 structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: None,
                 projected_children: None,
-            }.reserve(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions())?;
+            }.reserve_with_runtime(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions(),
+                runtime_exclusions.map(|_| (&startup_lexical_site as _, &startup_lexical_choice as _)))?;
             startup_promotions.merge(&prepared.promotions)?;
             startup_child_cases[position] = projected.startup_lexical_caller_bodies(ordinal, nodes, &prepared)?;
             startup[position] = Some(prepared);
@@ -2038,6 +2085,7 @@ fn emit_project_llvm_inner<'a>(
             emit_project_function(
                 prepared_render, None, None, (None, startup_child_cases[position]
                     .remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default()),
+                child.runtime_booleans,
                 &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
@@ -2056,6 +2104,7 @@ fn emit_project_llvm_inner<'a>(
         prepared_render,
         !exports.is_empty(),
         projected.startup,
+        runtime_exclusions,
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
         &startup_scalar_values,
@@ -3721,6 +3770,7 @@ fn emit_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        runtime_booleans: None,
         projected_producer: None,
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
@@ -3949,6 +3999,7 @@ fn emit_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        runtime_booleans: None,
         projected_producer: None,
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
@@ -4065,6 +4116,7 @@ fn emit_project_function<'ctx, 'module>(
         Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
         Vec<owner_receipt::ProjectedCallerCase<'module>>,
     ),
+    runtime_booleans: Option<&'module BTreeMap<usize, u8>>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -4170,6 +4222,7 @@ fn emit_project_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        runtime_booleans,
         projected_producer: projected_definition.map(|definition| definition.bind_body(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
@@ -4372,6 +4425,7 @@ fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
     projected_startup: HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
+    runtime_exclusions: Option<&'module PreparedBooleanExclusions>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
@@ -4447,6 +4501,7 @@ fn emit_project_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        runtime_booleans: None,
         projected_producer: None,
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
@@ -4485,6 +4540,7 @@ fn emit_project_main<'ctx, 'module>(
         startup_entries,
         &mut initialized,
         &projected_startup,
+        runtime_exclusions,
     )?;
     if projected_startup.keys().any(|source| names.positions.get(source).is_none_or(|&position| !initialized[position])) {
         return Err("an initializer ownership plan did not execute its prepared module".into());
@@ -4578,6 +4634,7 @@ fn initialize_project_module<'ctx, 'module>(
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     initialized: &mut [bool],
     projected_startup: &HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
+    runtime_exclusions: Option<&'module PreparedBooleanExclusions>,
 ) -> Result<(), String> {
     let module = modules[position];
     let region = regions[position];
@@ -4592,6 +4649,10 @@ fn initialize_project_module<'ctx, 'module>(
     let previous_aggregate = std::mem::replace(&mut state.initializer_aggregate,
         aggregates.initializer(&module.source).map(aggregate_transfer::InitializerEmitter::new));
     let previous_nodes = state.initializer_nodes;
+    let previous_runtime_booleans = state.runtime_booleans;
+    state.runtime_booleans = runtime_exclusions.and_then(|exclusions| exclusions.get(&(
+        crate::SemanticExecutionAddress::ModuleInitialization((&module.source).into()), None,
+    )));
     let previous_scalar_values = state.scalar_value_initializer;
     state.scalar_value_initializer = state.scalar_value_startup.and_then(|rules| rules.get(&module.source));
     state.initializer_nodes = initializer_nodes.map(|nodes| &nodes[position]);
@@ -4642,6 +4703,7 @@ fn initialize_project_module<'ctx, 'module>(
                     startup_entries,
                     initialized,
                     projected_startup,
+                    runtime_exclusions,
                 )?;
             }
             (ModuleInitializationStepKind::BindingInitialization, ScalarItem::Binding(binding)) => {
@@ -4717,6 +4779,7 @@ fn initialize_project_module<'ctx, 'module>(
     aggregate_transfer::finish_initializer(state)?;
     state.initializer_aggregate = previous_aggregate;
     state.initializer_nodes = previous_nodes;
+    state.runtime_booleans = previous_runtime_booleans;
     state.scalar_value_initializer = previous_scalar_values;
     state.lexical_entries = previous_entries;
     if let (Some(previous), Some(lifetime)) = (previous_declaring, state.capture_lifetimes.as_mut()) {

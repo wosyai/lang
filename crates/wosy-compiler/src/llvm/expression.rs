@@ -1006,7 +1006,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             else_branch,
             ..
         } => {
+            let choice = proved_boolean_choice(state, condition);
             let condition = emit_project_expression(context, state, condition, module, modules)?;
+            if let Some(taken) = choice {
+                take_basic(condition)?.into_int_value();
+                return emit_project_block(context, state, if taken { then_branch } else { else_branch }, module, modules);
+            }
             emit_project_if(
                 context,
                 state,
@@ -1022,7 +1027,13 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             then_branch,
             ..
         } => {
+            let choice = proved_boolean_choice(state, condition);
             let condition = emit_project_expression(context, state, condition, module, modules)?;
+            if let Some(taken) = choice {
+                take_basic(condition)?.into_int_value();
+                if taken { emit_project_block(context, state, then_branch, module, modules)?; }
+                return Ok(EmitValue::Unit);
+            }
             emit_project_unit_if(context, state, condition, then_branch, module, modules)
         }
         ScalarExpression::Block(block) => {
@@ -3948,6 +3959,18 @@ pub(super) fn emit_ordered_branch_outputs<'ctx, 'module>(
     })
 }
 
+fn proved_boolean_choice(state: &EmitState<'_, '_>, condition: &ScalarExpression) -> Option<bool> {
+    let occurrence = match state.body_call_nodes {
+        Some(nodes) => nodes.expression_ordinal(condition)?,
+        None => state.initializer_nodes?.expression_ordinal(condition)?,
+    };
+    match state.runtime_booleans?.get(&occurrence).copied()? {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
 fn emit_ordered_branch<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -3956,7 +3979,11 @@ fn emit_ordered_branch<'ctx, 'module>(
     emit_arm: impl Fn(&mut EmitState<'ctx, 'module>, &ScalarBlock) -> Result<EmitValue<'ctx>, String>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let ScalarExpression::If { condition, then_branch, else_branch, .. } = expression {
+        let choice = proved_boolean_choice(state, condition);
         let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
+        if let Some(taken) = choice {
+            return emit_arm(state, if taken { then_branch } else { else_branch });
+        }
         return emit_if_value(context, state, condition, then_branch, else_branch, emit_arm);
     }
     let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {

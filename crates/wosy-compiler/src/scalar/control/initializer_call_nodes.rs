@@ -16,6 +16,7 @@ mod initializer_facts_tests;
 
 pub(crate) struct InitializerCallNodes<'a> {
     semantic_bindings: HashMap<*const ScalarBinding, BlockPosition>,
+    semantic_expressions: HashMap<*const ScalarExpression, OccurrenceOrdinal>,
     semantic_assignments: HashMap<*const crate::ScalarAssignment, super::super::SemanticFlowPoint>,
     semantic_blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     source: &'a SourceIdentity,
@@ -120,6 +121,7 @@ impl<'a> InitializerCallNodes<'a> {
         };
         let mut nodes = Self {
             semantic_bindings: HashMap::new(),
+            semantic_expressions: HashMap::new(),
             semantic_assignments: HashMap::new(),
             semantic_blocks: HashMap::new(),
             source: &region.source,
@@ -283,6 +285,7 @@ impl<'a> InitializerCallNodes<'a> {
             .into_iter().filter_map(|(key, occurrence)|
                 imported.get(&occurrence).map(|site| (key, *site))).collect();
         nodes.semantic_bindings = proof.bindings;
+        nodes.semantic_expressions = proof.expressions;
         nodes.semantic_assignments = proof.assignments;
         nodes.semantic_blocks = proof.blocks;
         nodes.lexical_constructions = proof.lexical_constructions;
@@ -328,6 +331,10 @@ impl<'a> InitializerCallNodes<'a> {
         operand: &ScalarExpression,
     ) -> Option<&'a ScalarType> {
         self.integer_conversion_sources.get(&std::ptr::from_ref(operand)).copied()
+    }
+
+    pub(crate) fn expression_ordinal(&self, expression: &ScalarExpression) -> Option<usize> {
+        self.semantic_expressions.get(&std::ptr::from_ref(expression)).map(|row| row.0)
     }
 
     pub(crate) fn semantic_binding_install(&self, binding: &ScalarBinding) -> Option<super::super::SemanticFlowPoint> {

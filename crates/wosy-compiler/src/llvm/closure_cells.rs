@@ -537,6 +537,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
 }
 
 pub(super) struct CheckedLexicalBody<'ctx, 'body> {
+    pub(super) runtime_booleans: Option<&'body BTreeMap<usize, u8>>,
     pub(super) occurrence: crate::scalar::control::AuthoredLexicalOccurrence<'body>,
     pub(super) nodes: CallableBodyCallNodes<'body>,
     pub(super) cfg: &'body ScalarReferenceCfg,
@@ -626,15 +627,28 @@ pub(super) enum LexicalReservationOwner {
     Initializer,
 }
 
+type RuntimeLexicalBinding<'query, 'body> = (
+    &'query dyn Fn(crate::scalar::control::AuthoredLexicalOccurrence<'body>) -> Option<crate::SemanticClosureSite>,
+    &'query dyn Fn(&[crate::SemanticClosureSite]) -> Option<&'body BTreeMap<usize, u8>>,
+);
+
 impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
     pub(super) fn reserve(
         &self,
         name: &str,
         occurrences: &[crate::scalar::control::AuthoredLexicalOccurrence<'body>],
     ) -> Result<PreparedLexicalEmission<'ctx, 'body>, String> {
+        self.reserve_with_runtime(name, occurrences, None)
+    }
+
+    pub(super) fn reserve_with_runtime(
+        &self, name: &str, occurrences: &[crate::scalar::control::AuthoredLexicalOccurrence<'body>],
+        runtime: Option<RuntimeLexicalBinding<'_, 'body>>,
+    ) -> Result<PreparedLexicalEmission<'ctx, 'body>, String> {
         let mut bodies = Vec::new();
         let mut promotions = CapturePromotionIndex::default();
-        let entries = self.reserve_inner(name, occurrences, &mut Vec::new(), &mut bodies, &mut promotions)?;
+        let entries = self.reserve_inner(name, occurrences, &mut Vec::new(), &mut bodies, &mut promotions,
+            runtime, &mut Vec::new())?;
         Ok(PreparedLexicalEmission { entries, bodies, promotions })
     }
 
@@ -645,6 +659,8 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
         path: &mut Vec<wosy_syntax::ByteSpan>,
         bodies: &mut Vec<CheckedLexicalBody<'ctx, 'body>>,
         promotions: &mut CapturePromotionIndex,
+        runtime: Option<RuntimeLexicalBinding<'_, 'body>>,
+        semantic_path: &mut Vec<crate::SemanticClosureSite>,
     ) -> Result<LexicalEntries<'ctx, 'body>, String> {
         let mut entries = LexicalEntries::new(name);
         for &occurrence in occurrences {
@@ -683,8 +699,17 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
                     .map(|plan| plan.lanes.as_slice()),
             )?;
             let child_name = input.entry.get_name().to_str().map_err(|error| error.to_string())?;
-            let children = self.reserve_inner(child_name, bound.nodes.lexical_constructions(), path, bodies, promotions)?;
+            let semantic_site = runtime.and_then(|(site, _)| site(occurrence));
+            if let Some(site) = semantic_site { semantic_path.push(site); }
+            let child_site = |child| bound.nodes.semantic_closure_site(child);
+            let nested_runtime: Option<RuntimeLexicalBinding<'_, 'body>> = runtime.and_then(|(_, query)|
+                semantic_site.map(|_| (&child_site as &dyn Fn(_) -> _, query)));
+            let runtime_booleans = nested_runtime.and_then(|(_, query)| query(semantic_path));
+            let children = self.reserve_inner(child_name, bound.nodes.lexical_constructions(), path, bodies, promotions,
+                nested_runtime, semantic_path)?;
+            if semantic_site.is_some() { semantic_path.pop(); }
             bodies.push(CheckedLexicalBody {
+                runtime_booleans,
                 occurrence,
                 nodes: bound.nodes,
                 cfg,
