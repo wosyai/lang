@@ -24,6 +24,7 @@ pub enum SemanticFlowPoint {
     /// Qualified contextual array storage is acquired before literal
     /// elements, or after the evaluated factory and extent for a generator.
     MaterializeQualifiedArray { value: usize },
+    PublishQualifiedArray { value: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -334,5 +335,27 @@ pub(super) fn graph(
         push(previous, end, Guard::Next);
     }
     let root = Node::Block(structure.root.0);
+    // A fixed-array widening evaluates the source first. Keep its ordinary
+    // Leave for actual value/return arrivals, then acquire and publish the
+    // widened value before the enclosing operand can proceed.
+    let widened = qualified_array_context(structure, occurrences).keys().copied()
+        .filter(|value| qualified_fixed_widening(structure, occurrences, *value).is_some())
+        .collect::<BTreeSet<_>>();
+    if !widened.is_empty() {
+        for edge in &mut edges {
+            if let Point::Leave(Node::Expression(value)) = edge.from {
+                if widened.contains(&value) { edge.from = Point::PublishQualifiedArray { value }; }
+            }
+        }
+        for value in widened {
+            let enter = Point::MaterializeQualifiedArray { value };
+            edges.extend([
+                SemanticFlowEdge { from: Point::Leave(Node::Expression(value)), to: enter, guard: Guard::Next },
+                SemanticFlowEdge { from: enter, to: Point::PublishQualifiedArray { value },
+                    guard: Guard::Materialized { success: true } },
+                SemanticFlowEdge { from: enter, to: Point::Terminal, guard: Guard::Materialized { success: false } },
+            ]);
+        }
+    }
     SemanticFlow { entry: Point::Enter(root), completion: Point::Leave(root), edges }
 }

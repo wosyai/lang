@@ -193,6 +193,7 @@ pub struct SemanticQualifiedArrayField {
     pub allocator_type: SemanticType,
     pub projection: SemanticProjection,
     pub element: SemanticType,
+    pub widened_length: Option<u64>,
 }
 
 /// A guard demanded by this exact prepared place, independent of its
@@ -732,7 +733,7 @@ impl<'a> Execution<'a> {
             return SemanticLookup::Unavailable;
         }
         SemanticLookup::Found(SemanticQualifiedArrayField { authored_initializer, literal, position, allocator: SemanticNode::Expression(allocator),
-            allocator_type, projection, element: *element })
+            allocator_type, projection, element: *element, widened_length: super::qualified_fixed_widening(structure, occurrences, value) })
     }
 
     fn checked_access_site(
@@ -771,7 +772,8 @@ impl<'a> Execution<'a> {
                 _ => SemanticLookup::Unavailable,
             };
         }
-        if occurrences.get(ordinal).is_some_and(|row| matches!(row.operation, Op::GenerateArray | Op::ConstructArray))
+        if (occurrences.get(ordinal).is_some_and(|row| matches!(row.operation, Op::GenerateArray | Op::ConstructArray))
+            || super::qualified_fixed_widening(structure, occurrences, ordinal).is_some())
             && super::qualified_array_context(structure, occurrences).contains_key(&ordinal)
         {
             return self.qualified_array_field(prepared, ordinal, arguments).bind(|field| match field.allocator_type {
