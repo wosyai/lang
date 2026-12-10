@@ -202,6 +202,7 @@ pub struct DiagnosticLabel {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
+    pub variant: Identity,
     pub key: Identity,
     pub partition: Identity,
     pub codegen: Identity,

@@ -27,6 +27,7 @@ pub struct BuildRecord {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ArtifactSelection {
+    pub variant: wosy_protocol::Identity,
     pub key: wosy_protocol::Identity,
     pub codegen: wosy_protocol::Identity,
     pub partition: wosy_protocol::Identity,

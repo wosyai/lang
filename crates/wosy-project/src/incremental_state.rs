@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS incremental_file_base_v3 (
     syntax_context BLOB NOT NULL,
     PRIMARY KEY (workspace, package, path)
 );
+CREATE TABLE IF NOT EXISTS incremental_artifact_v1 (
+    worktree TEXT NOT NULL,
+    variant BLOB NOT NULL,
+    graph_key BLOB NOT NULL,
+    codegen BLOB NOT NULL,
+    partition BLOB NOT NULL,
+    binary BLOB NOT NULL,
+    PRIMARY KEY(worktree,variant)
+);
 CREATE TABLE IF NOT EXISTS incremental_explicit_pin_v1 (
     name TEXT PRIMARY KEY,
     root BLOB NOT NULL
@@ -112,6 +121,15 @@ pub struct FileRoots {
     pub statements: i64,
     pub raw_content: Identity,
     pub syntax_context: Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactSelection {
+    pub variant: Identity,
+    pub graph_key: Identity,
+    pub codegen: Identity,
+    pub partition: Identity,
+    pub binary: Identity,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -244,6 +262,33 @@ impl ClientState {
         publish(root, &files)?;
         tx.commit()?;
         Ok(true)
+    }
+
+    pub fn artifact_selection(&self, worktree: &str, variant: Identity) -> Result<Option<ArtifactSelection>, Error> {
+        Ok(self.db.query_row(
+            "SELECT graph_key,codegen,partition,binary FROM incremental_artifact_v1
+             WHERE worktree=?1 AND variant=?2", params![worktree, &variant], |row| Ok(ArtifactSelection {
+                variant, graph_key: row.get(0)?, codegen: row.get(1)?, partition: row.get(2)?, binary: row.get(3)?,
+            })).optional()?)
+    }
+
+    /// The external builder may have run long enough for a different source
+    /// revision to become active. Do not silently select an obsolete binary.
+    pub fn remember_artifact(
+        &mut self, worktree: &str, revision: &Revision, root: Identity, selected: &ArtifactSelection,
+    ) -> Result<bool, Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO incremental_artifact_v1 (worktree,variant,graph_key,codegen,partition,binary)
+             SELECT ?1,?2,?3,?4,?5,?6 FROM incremental_worktree_v1
+             WHERE name=?1 AND lineage=?7 AND event=?8 AND daemon_root=?9
+             ON CONFLICT(worktree,variant) DO UPDATE SET graph_key=excluded.graph_key,
+             codegen=excluded.codegen, partition=excluded.partition,binary=excluded.binary",
+            params![worktree, &selected.variant, &selected.graph_key, &selected.codegen,
+                &selected.partition, &selected.binary, &revision.lineage, revision.event, &root],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
     }
 
     /// The daemon has lost an eventual publication after recovery. Resubmit

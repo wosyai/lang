@@ -1,12 +1,31 @@
 //! The compiled artifact selected by the client is independently indexed by
 //! code-producing inputs and by the full signed provenance requested now.
 use std::{fs, io::{self, Read}, path::Path};
+use wosy_project::incremental_state::{ArtifactSelection, ClientState, Revision};
 use wosy_protocol::{Artifact, Identity};
 
 pub struct LocalArtifact {
     pub binary: Identity,
     pub codegen: Identity,
     pub partition: Identity,
+}
+
+impl From<ArtifactSelection> for LocalArtifact {
+    fn from(row: ArtifactSelection) -> Self {
+        Self { binary: Identity(row.binary), codegen: Identity(row.codegen), partition: Identity(row.partition) }
+    }
+}
+
+pub fn remember(
+    state: &mut ClientState, worktree: &str, revision: &Revision, root: Identity,
+    artifact: &Artifact, verified_binary: Identity,
+) -> io::Result<()> {
+    let selection = ArtifactSelection { variant: artifact.variant.0, graph_key: artifact.key.0,
+        codegen: artifact.codegen.0, partition: artifact.partition.0, binary: verified_binary.0 };
+    if !state.remember_artifact(worktree, revision, root.0, &selection).map_err(io::Error::other)? {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Build result was superseded before artifact selection"));
+    }
+    Ok(())
 }
 
 pub enum Selection<'a> {

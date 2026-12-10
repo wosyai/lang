@@ -34,6 +34,12 @@ impl ArtifactInputs {
         Ok(ArtifactKey(*hash.finalize().as_bytes()))
     }
 
+    pub fn variant_identity(&self) -> Result<wosy_protocol::Identity, Error> {
+        let mut hash = blake3::Hasher::new_derive_key("Wosy declared artifact variant v1");
+        hash.update(&serde_json::to_vec(&(&self.target, &self.artifact, &self.profile))?);
+        Ok(wosy_protocol::Identity(*hash.finalize().as_bytes()))
+    }
+
     /// Code generation compares only inputs that can change the binary.
     /// Source revision and lock/patch receipts stay in the signed full key.
     pub fn codegen_identity(&self) -> Result<wosy_protocol::Identity, Error> {
