@@ -463,6 +463,57 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
 }
 
 #[test]
+fn qualified_array_fields_use_their_exact_allocator_operand_and_nominal_field() {
+    use wosy_compiler::SemanticFlowPoint;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-field-inputs.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        struct Packet { u8[] low; u8[] high; u8[] ordinary; }
+        bool(Allocator, *Allocator) probe = fn(first, second) {
+            Packet packet = { $first .low = [7, 9]; $second .high = [2, 3]; .ordinary = [1, 5]; };
+            packet.low[0] == 7 && packet.high[0] == 2 && packet.ordinary[0] == 1
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "probe".into(),
+    }).result else { panic!("typed probe"); };
+    let root = Root::Callable(body.template_id().unwrap().clone());
+    let mut queries = prepared.semantic_queries();
+    let SemanticLookup::Found(SemanticFact::Flow(flow)) = queries.read(SemanticQuery::Flow(root.clone()))
+        else { panic!("exact flow"); };
+    let points = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| match point {
+        SemanticFlowPoint::Enter(SemanticNode::Expression(value)) => Some(value),
+        _ => None,
+    }).collect::<std::collections::BTreeSet<_>>();
+    let mut seen = Vec::new();
+    for value in points {
+        let outcome = queries.read(SemanticQuery::QualifiedArrayField {
+            root: root.clone(), value, type_arguments: Vec::new(),
+        });
+        let SemanticLookup::Found(SemanticFact::QualifiedArrayField(row)) = outcome else {
+            assert!(matches!(outcome, SemanticLookup::Absent), "unexpected field lookup: {outcome:?}");
+            continue;
+        };
+        let wosy_compiler::SemanticProjection::Field { owner, name, .. } = row.projection
+            else { panic!("nominal field"); };
+        assert_eq!(owner.name, "Packet");
+        assert_eq!(row.element, SemanticType::Primitive(SemanticPrimitive::U8));
+        seen.push((row.literal, name, row.allocator,
+            matches!(row.allocator_type, SemanticType::CheckedReference { .. })));
+    }
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_ne!(seen[0].2, seen[1].2);
+    assert_eq!((&*seen[0].1, seen[0].3), ("low", false));
+    assert_eq!((&*seen[1].1, seen[1].3), ("high", true));
+}
+
+#[test]
 fn nested_index_paths_retain_their_exact_author_even_when_place_shapes_match() {
     use wosy_compiler::{SemanticAuthoredIndexUse as Origin, SemanticFlowPoint};
     let source = SourceIdentity::new("project".into(), "fixture".into(), "authored-index-paths.w".into(), "r1".into());
