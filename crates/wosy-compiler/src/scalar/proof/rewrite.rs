@@ -85,6 +85,18 @@ fn fill(
             terminated: terminated.clone(),
             expressions: expressions.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
+        F::BindShape { binder, receivers, origin, fallible, allocated, operands } => F::BindShape {
+            binder: *binder, receivers: receivers.clone(), origin: origin.clone(), fallible: *fallible, allocated: *allocated,
+            operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
+        },
+        F::AssignShape { operator, targets, values } => F::AssignShape {
+            operator: *operator,
+            targets: targets.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
+            values: values.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
+        },
+        F::PlaceField { name, resolved, receiver } => F::PlaceField {
+            name: name.clone(), resolved: resolved.clone(), receiver: Box::new(fill(receiver, replacement, terms, seen)?),
+        },
         F::StructFields { names, operands } => F::StructFields {
             names: names.clone(),
             operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
@@ -211,8 +223,26 @@ fn same_shape_in_scope(
             scoped.push((*a, *b));
             same_shape_in_scope(x, y, terms, &scoped)
         }
-        (F::ExpressionBlock { terminated: a, expressions: lhs }, F::ExpressionBlock { terminated: b, expressions: rhs }) =>
-            a == b && equal_operands(lhs, rhs),
+        (F::ExpressionBlock { terminated: a, expressions: lhs }, F::ExpressionBlock { terminated: b, expressions: rhs }) => {
+            if a != b || lhs.len() != rhs.len() { return false; }
+            let mut local = binders.to_vec();
+            for (left, right) in lhs.iter().zip(rhs) {
+                if !same_shape_in_scope(left, right, terms, &local) { return false; }
+                if let (F::BindShape { binder: a, .. }, F::BindShape { binder: b, .. }) = (&left.form, &right.form) {
+                    local.push((*a, *b));
+                }
+            }
+            true
+        }
+        (F::BindShape { receivers: a, origin: ao, fallible: af, allocated: aa, operands: lhs, .. },
+         F::BindShape { receivers: b, origin: bo, fallible: bf, allocated: ba, operands: rhs, .. }) =>
+            a == b && ao == bo && af == bf && aa == ba && equal_operands(lhs, rhs),
+        (F::AssignShape { operator: a, targets: lhs, values: lv },
+         F::AssignShape { operator: b, targets: rhs, values: rv }) =>
+            a == b && equal_operands(lhs, rhs) && equal_operands(lv, rv),
+        (F::PlaceField { name: a, resolved: ai, receiver: r },
+         F::PlaceField { name: b, resolved: bi, receiver: s }) =>
+            a == b && ai == bi && same_shape_in_scope(r, s, terms, binders),
         (F::StructFields { names: a, operands: lhs }, F::StructFields { names: b, operands: rhs }) =>
             a == b && equal_operands(lhs, rhs),
         (F::Apply { operation: a, operands: lhs }, F::Apply { operation: b, operands: rhs }) =>

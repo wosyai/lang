@@ -9,9 +9,9 @@ use wosy_syntax::WosyLanguage;
 use super::*;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
-    ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability, ScalarOverloadSelection,
+    ScalarAssignment, ScalarBinding, ScalarBindingOutput, ScalarBindingOutputOrigin, ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability, ScalarOverloadSelection,
     is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
-    ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarPlace, scalar_place_target_span, span_of,
+    ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarFieldReference, ScalarPlace, ScalarStructFieldId, scalar_place_target_span, span_of,
 };
 use super::super::inference::PreparationOccurrenceTyping;
 use super::super::typecheck::{match_enum_access, match_payload_type};
@@ -21,7 +21,7 @@ use super::super::resolution::{resolve_expression_types_project, resolve_type_in
 struct Scope {
     types: BTreeMap<String, ScalarType>,
     parameters: BTreeMap<String, PreparedProofInput>,
-    /// Match-expression pattern slots used only for rewrite occurrence
+    /// Lexical declaration/pattern slots used only for rewrite occurrence
     /// comparison, not parameters of the prepared execution region.
     lexical_reads: BTreeMap<String, (ByteSpan, usize)>,
     enclosing_proof: Option<ByteSpan>,
@@ -160,6 +160,16 @@ pub enum ProofTypedForm {
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
     ReadMember { receiver: String, name: String, enum_tag: Option<u32> },
     ExpressionBlock { terminated: Vec<bool>, expressions: Vec<ProofTypedNode> },
+    BindShape {
+        binder: ByteSpan,
+        receivers: Vec<(String, ScalarType, bool, bool)>,
+        origin: ScalarBindingOutputOrigin,
+        fallible: bool,
+        allocated: bool,
+        operands: Vec<ProofTypedNode>,
+    },
+    AssignShape { operator: Option<BinaryOperator>, targets: Vec<ProofTypedNode>, values: Vec<ProofTypedNode> },
+    PlaceField { name: Option<String>, resolved: Option<ScalarStructFieldId>, receiver: Box<ProofTypedNode> },
     MatchShape { scrutinee: Box<ProofTypedNode>, arms: Vec<ProofTypedNode> },
     MatchArmShape { binder: ByteSpan, variant: String, tag: Option<u32>, names: Vec<String>, body: Box<ProofTypedNode> },
     StructFields { names: Vec<(String, bool)>, operands: Vec<ProofTypedNode> },
@@ -191,6 +201,15 @@ fn projected_place(
     let span = shifted(scalar_place_target_span(place), base);
     let form = match place {
         ScalarPlace::Name { name, .. } => scoped_read(scope, name),
+        ScalarPlace::Field { base: receiver, field, .. } => {
+            let (name, resolved) = match field {
+                ScalarFieldReference::Unresolved { name, .. } => (Some(name.clone()), None),
+                ScalarFieldReference::Resolved(id) => (None, Some(id.clone())),
+            };
+            ProofTypedForm::PlaceField { name, resolved,
+                receiver: Box::new(projected_place(receiver, occurrence, scope, special, base)?),
+            }
+        }
         ScalarPlace::Dereference { pointer, raw_explicit, .. } => ProofTypedForm::Dereference {
             pointer: Box::new(form_for(pointer, occurrence, scope, special, base)), raw_explicit: *raw_explicit,
         },
@@ -198,21 +217,65 @@ fn projected_place(
             array: Box::new(projected_place(array, occurrence, scope, special, base)?),
             index: Box::new(form_for(index, occurrence, scope, special, base)),
         },
-        _ => return None,
     };
     Some(ProofTypedNode { span, ty, form })
+}
+
+fn assignment_form(
+    assignment: &ScalarAssignment, occurrence: &PreparationOccurrenceTyping, scope: &Scope,
+    special: &HashMap<String, ProofLogicalBinding>, base: u32,
+) -> Option<ProofTypedForm> {
+    let targets = assignment.targets.iter().map(|target|
+        projected_place(&target.place, occurrence, scope, special, base)).collect::<Option<Vec<_>>>()?;
+    let values = assignment.values.iter().map(|value| form_for(value, occurrence, scope, special, base)).collect();
+    Some(ProofTypedForm::AssignShape { operator: assignment.compound.as_ref().map(|compound| compound.operator), targets, values })
+}
+
+fn binding_form(
+    binding: &ScalarBinding, occurrence: &PreparationOccurrenceTyping, scope: &mut Scope,
+    special: &HashMap<String, ProofLogicalBinding>, base: u32,
+) -> ProofTypedNode {
+    let binder = shifted(binding.span, base);
+    let mut operands = Vec::new();
+    for (position, receiver) in binding.receivers.iter().enumerate() {
+        for control in receiver.allocator.iter().chain(&receiver.allocation_length) {
+            operands.push(form_for(control, occurrence, scope, special, base));
+        }
+        if let ScalarBindingOutput::Evaluate(value) = binding.output_source(position) {
+            operands.push(form_for(value, occurrence, scope, special, base));
+        }
+    }
+    // Receivers are not visible in their own initializer. The typed binding
+    // installs all slots together at the ordinary block sequence point.
+    for (position, receiver) in binding.receivers.iter().enumerate() {
+        if receiver.name != "_" {
+            scope.parameters.remove(&receiver.name);
+            scope.lexical_reads.insert(receiver.name.clone(), (binder, position));
+        }
+    }
+    ProofTypedNode { span: binder, ty: None, form: ProofTypedForm::BindShape {
+        binder,
+        receivers: binding.receivers.iter().map(|receiver|
+            (receiver.name.clone(), receiver.ty.clone(), receiver.allocator.is_some(), receiver.allocation_length.is_some())
+        ).collect(),
+        origin: binding.output_origin.clone(), fallible: binding.fallible_allocation_span.is_some(),
+        allocated: binding.is_allocation, operands,
+    } }
 }
 
 fn block_form(
     block: &ScalarBlock, occurrence: &PreparationOccurrenceTyping, scope: &Scope,
     special: &HashMap<String, ProofLogicalBinding>, base: u32,
 ) -> ProofTypedNode {
-    // Only blocks whose prepared children are ordinary expressions can
-    // use this selector. Declarations/assignments retain distinct
-    // scopes and cannot be erased by source-only comparison.
+    let mut local = scope.clone();
     let expressions = block.items.iter().map(|item| match item {
-        ScalarBlockItem::Expression(expr) => Some(form_for(expr, occurrence, scope, special, base)),
-        _ => None,
+        ScalarBlockItem::Expression(expr) => Some(form_for(expr, occurrence, &local, special, base)),
+        ScalarBlockItem::LocalBinding(binding) => Some(binding_form(binding, occurrence, &mut local, special, base)),
+        ScalarBlockItem::Assignment(assignment) => Some(ProofTypedNode {
+            span: shifted(assignment.span, base), ty: None,
+            form: assignment_form(assignment, occurrence, &local, special, base)?,
+        }),
+        ScalarBlockItem::LocalFunction(_) => None,
     }).collect::<Option<Vec<_>>>();
     let form = expressions.map_or(ProofTypedForm::Structured(SemanticOperation::Block), |expressions|
         ProofTypedForm::ExpressionBlock { terminated: block.terminated_items.clone(), expressions }
@@ -270,6 +333,8 @@ fn form_for(
                     block_form(then_branch, occurrence, scope, special, base)],
             },
             ScalarExpression::Block(block) => block_form(block, occurrence, scope, special, base).form,
+            ScalarExpression::Assignment(assignment) => assignment_form(assignment, occurrence, scope, special, base)
+                .unwrap_or_else(|| ProofTypedForm::Structured(SemanticOperation::expression(expression))),
             ScalarExpression::StructLiteral { fields, .. } => ProofTypedForm::StructFields {
                 names: fields.iter().map(|field| (field.name.clone(), field.allocator.is_some())).collect(),
                 operands: fields.iter().flat_map(|field| field.allocator.iter().chain(std::iter::once(&field.value)))

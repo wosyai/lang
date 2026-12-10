@@ -117,6 +117,13 @@ pub trait ProofEngine {
         occurrence: &Self::Rewrite,
     ) -> Result<Self::Goal, Self::Failure>;
 
+    /// Authorize transport of the selected goal on this exact state.
+    /// Surface equality alone is not substitutivity, e.g. a context can
+    /// observe the representation of two numerically equal values.
+    fn validate_rewrite_transport(
+        &mut self, state: &Self::State, current: &Self::Goal, rewritten: &Self::Goal,
+    ) -> Result<(), Self::Failure>;
+
     /// Return the remaining obligations (domain and predicate) for this
     /// witness. The kernel proves each as a separate obligation.
     fn witness_obligations(
@@ -217,16 +224,14 @@ fn run<E: ProofEngine>(
                 ProofRule::Rewrite { equality, occurrence } => {
                     let states = engine.establish_states(state, equality).map_err(failure)?;
                     if states.is_empty() { return Err(missing_partition(step.span)); }
-                    let goal = match goal {
-                        GoalState::Open(current) => GoalState::Open(
-                            engine.rewrite(&current, equality, occurrence).map_err(failure)?,
-                        ),
-                        GoalState::Established => return Err(ProofFailure {
-                            span: step.span,
-                            reason: ProofFailureKind::NoOutstandingGoal,
-                        }),
+                    let GoalState::Open(current) = goal else {
+                        return Err(ProofFailure { span: step.span, reason: ProofFailureKind::NoOutstandingGoal });
                     };
-                    next.extend(states.into_iter().map(|state| Branch { state, goal: goal.clone() }));
+                    let rewritten = engine.rewrite(&current, equality, occurrence).map_err(failure)?;
+                    for state in states {
+                        engine.validate_rewrite_transport(&state, &current, &rewritten).map_err(failure)?;
+                        next.push(Branch { state, goal: GoalState::Open(rewritten.clone()) });
+                    }
                 }
                 ProofRule::Witness(value) => {
                     let GoalState::Open(current) = &goal else {
@@ -354,6 +359,12 @@ mod tests {
             (*current == selected).then_some(new).ok_or("no matching occurrence")
         }
 
+        fn validate_rewrite_transport(
+            &mut self, state: &Self::State, _: &Self::Goal, _: &Self::Goal,
+        ) -> Result<(), Self::Failure> {
+            (!state.contains("distinguished")).then_some(()).ok_or("non-substitutive equality")
+        }
+
         fn witness_obligations(
             &mut self, _: &Self::State, current: &Self::Goal, value: &Self::Witness,
         ) -> Result<(Self::Goal, Self::Goal), Self::Failure> {
@@ -382,6 +393,14 @@ mod tests {
             verify_returning_states(&mut Facts, [passes, fails], GOAL, &[]),
             Err(ProofFailure { span: GOAL, reason: ProofFailureKind::Goal("bound") }),
         );
+    }
+
+    #[test]
+    fn an_established_equality_does_not_authorize_observably_different_rewrite() {
+        let state = BTreeSet::from(["equal", "new", "distinguished"]);
+        let steps = [ProofStep { span: STEP, rule: ProofRule::Rewrite { equality: "equal", occurrence: ("old", "new") } }];
+        assert_eq!(verify_returning_states(&mut Facts, [(state, "old")], GOAL, &steps),
+            Err(ProofFailure { span: STEP, reason: ProofFailureKind::Goal("non-substitutive equality") }));
     }
 
     #[test]

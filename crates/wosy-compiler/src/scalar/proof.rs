@@ -474,6 +474,35 @@ ensures ((if (input == 0) { out } else { out }) == input)
     }
 
     #[test]
+    fn rewrite_in_a_lexical_initializer_preserves_the_following_assignment_target() {
+        let prepared = prepare_text(r#"%%start
+u8(u8) echo = fn(v) { v };
+proof local_rewrite for echo(input) -> (out)
+ensures ({ u8 local = input; local = core.add_wrapping(local, 1); local == core.add_wrapping(out, 1) })
+{
+    core.rewrite(input == out, { u8 local = _; local = core.add_wrapping(local, 1); local == core.add_wrapping(out, 1) });
+}
+%%end"#).unwrap();
+        let binding = &prepared.typed_proof_bindings()[0];
+        let plan = binding.plan.as_ref().unwrap();
+        let [step] = plan.steps.as_slice() else { panic!("expected rewrite step"); };
+        let PreparedProofRule::Rewrite { equality, context } = step.rule else { panic!("not a rewrite"); };
+        let (after, side) = select_prepared_rewrite(
+            &binding.terms[plan.conclusion].graph,
+            &binding.terms[equality].graph,
+            &binding.terms[context].graph,
+            &binding.terms,
+        ).unwrap();
+        assert_eq!(side, RewriteOperand::Right);
+        let ProofTypedForm::ExpressionBlock { expressions, .. } = after.form else { panic!("missing block"); };
+        let [declaration, assignment, _] = expressions.as_slice() else { panic!("missing lexical sequence"); };
+        let ProofTypedForm::BindShape { binder, operands, .. } = &declaration.form else { panic!("missing binding"); };
+        let ProofTypedForm::AssignShape { targets, .. } = &assignment.form else { panic!("missing assignment"); };
+        assert!(matches!(operands[0].form, ProofTypedForm::Bound(PreparedProofInput::CallOutput(0))));
+        assert!(matches!(targets[0].form, ProofTypedForm::LexicalRead { binder: target, position: 0 } if target == *binder));
+    }
+
+    #[test]
     fn rewrite_retains_match_branch_binding_when_the_other_arm_contains_the_hole() {
         let prepared = prepare_text(r#"%%start
 enum Mark { chosen(u8); other(u8); }
