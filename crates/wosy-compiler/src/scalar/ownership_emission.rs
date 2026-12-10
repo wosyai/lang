@@ -1,10 +1,11 @@
 //! Typed projection of validated local allocation obligations for the
 //! emitter. No AST inspection, source-span lookup, analyzer fallback,
 //! or authored release replay belongs here.
-use super::ownership_analysis::{self, AnchoredRelease, BodyDerivation, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
+use super::ownership_analysis::{self, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
+    OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
 use super::ownership_resources::{PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{PreparedScalarProject, SemanticFlowEdge, SemanticFlowPoint};
+use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget};
 use std::collections::{BTreeSet, HashMap};
 
 /// An authoritative physical placement proposed for a typed receiver.
@@ -19,6 +20,30 @@ pub(super) enum LocalPlacement {
 pub(super) struct LocalStoragePlan {
     pub(super) receiver: ResourcePort,
     pub(super) placement: LocalPlacement,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DiscardedResultPlacement {
+    pub(super) selected: SemanticFlowPoint,
+    pub(super) output: usize,
+    pub(super) allocation_in_callee: LocalStoragePlan,
+}
+
+/// Presence of a returned backing belongs to the actual producing
+/// specialization. A discard request cannot use a similarly shaped
+/// resource from another body or falling-through call occurrence.
+pub(super) struct DiscardEmissionPlan<'p> {
+    prepared: &'p PreparedScalarProject,
+    caller: Context,
+    boundary: DiscardedReferenceBoundary,
+}
+
+impl DiscardEmissionPlan<'_> {
+    pub(super) fn bind(&self, prepared: &PreparedScalarProject, caller: &Context)
+        -> Option<&DiscardedReferenceBoundary>
+    {
+        (std::ptr::eq(self.prepared, prepared) && &self.caller == caller).then_some(&self.boundary)
+    }
 }
 
 /// Keep each proven schedule and its precise control partition. Order
@@ -62,6 +87,43 @@ impl BoundLocalEmission<'_, '_> {
 }
 
 impl<'p> OwnershipDerivation<'p> {
+    pub(super) fn discard_emission_plan(
+        &self,
+        caller: &Context,
+        request: &DiscardedResultPlacement,
+    ) -> Result<DiscardEmissionPlan<'p>, OpenArgumentHandoff> {
+        use OpenArgumentHandoff as Open;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
+            else { return Err(Open::OpaqueCall); };
+        let mut selected = observed.reachable_calls.iter().filter_map(|&index| {
+            let call = &local.calls[index].invocation;
+            (call.selection == request.selected).then_some(call)
+        });
+        let call = selected.next().ok_or(Open::OpaqueCall)?;
+        if selected.next().is_some() { return Err(Open::OpaqueCall); }
+        let SemanticInvocationTarget::Instance(id) = &call.call.target else { return Err(Open::OpaqueCall); };
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+            (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
+        let Some(BodyDerivation::Observed { local: body, .. }) = self.bodies.get(&callee)
+            else { return Err(Open::OpaqueCall); };
+        let unavailable = || Open::Callee(OpenReleaseSchedule::MissingAnchor);
+        let LocalPlacement::Owned(edge) = request.allocation_in_callee.placement else { return Err(unavailable()); };
+        let mut bindings = body.resource_ports().bindings.iter().enumerate().filter_map(|(index, port)|
+            (port == &request.allocation_in_callee.receiver).then_some(index));
+        let receiver = bindings.next().ok_or_else(unavailable)?;
+        if bindings.next().is_some() { return Err(unavailable()); }
+        let mut materialization = body.graph.edges.iter().enumerate().filter_map(|(index, row)| (
+            !body.graph.impossible.contains(&index) && body.point_anchors[row.from.0] == edge.from
+                && body.point_anchors[row.to.0] == edge.to && body.edge_guards[index] == edge.guard
+        ).then_some(index));
+        let materialized = materialization.next().ok_or_else(unavailable)?;
+        if materialization.next().is_some() { return Err(unavailable()); }
+        let boundary = self.standard_discarded_returned_reference(caller, request.selected, request.output,
+            Placement { receiver, materialization: materialized })?;
+        Ok(DiscardEmissionPlan { prepared: self.prepared, caller: caller.clone(), boundary })
+    }
+
+
     /// Plan only the local automatic route. Formal/result transfers,
     /// promoted cells, custom fields and regional releases have their
     /// own typed route and are not implicitly accepted or discarded.
