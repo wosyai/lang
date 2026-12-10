@@ -86,7 +86,7 @@ pub(super) struct OwnerResultAbi<'p> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum OwnerResultSlot {
+pub(crate) enum OwnerResultSlot {
     /// Standard, unconditional owner; the result remains the allocation.
     ExistingResult,
     /// An actual liveness or captured allocator receipt is needed.

@@ -4311,6 +4311,8 @@ mod ownership_environment;
 #[cfg(test)]
 mod ownership_emission;
 #[cfg(test)]
+pub(crate) use ownership_emission::OwnerResultSlot;
+#[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]
 mod ownership_origins;

@@ -213,6 +213,59 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
     }
 }
 
+#[cfg(test)]
+pub(super) enum BoundOwnerResultSlot<'ctx> {
+    Whole(PointerValue<'ctx>),
+    Projected { owner: PointerValue<'ctx>, backing: ProjectedBackingSlot<'ctx> },
+}
+
+#[cfg(test)]
+impl<'ctx> BoundOwnerResultSlot<'ctx> {
+    /// Stage exactly the hidden shape declared by the producing instance.
+    /// ExistingResult carries no ABI argument. For a projected result,
+    /// both pointers follow the normal result ABI in output-lane order.
+    pub(super) fn stage(
+        context: &'ctx Context, state: &EmitState<'ctx, '_>,
+        shape: crate::scalar::OwnerResultSlot, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
+    ) -> Result<Option<Self>, String> {
+        use crate::scalar::OwnerResultSlot as Shape;
+        if shape == Shape::ExistingResult { return Ok(None); }
+        let owner = OwnerReceipt::allocate_slot(context, state, "selected_returned_owner")?;
+        arguments.push(owner.into());
+        if shape == Shape::Projected {
+            let backing = ProjectedBackingSlot::allocate(context, state)?;
+            arguments.push(backing.pointer().into());
+            Ok(Some(Self::Projected { owner, backing }))
+        } else {
+            Ok(Some(Self::Whole(owner)))
+        }
+    }
+
+    /// Bind the same shape on the producing body. An absent or mismatched
+    /// hidden parameter is not a permission to use the public address.
+    pub(super) fn receive(
+        function: FunctionValue<'ctx>, index: &mut u32, shape: crate::scalar::OwnerResultSlot,
+    ) -> Result<Option<Self>, String> {
+        use crate::scalar::OwnerResultSlot as Shape;
+        if shape == Shape::ExistingResult { return Ok(None); }
+        let mut next = || {
+            let param = function.get_nth_param(*index)
+                .ok_or("missing prepared ownership ABI parameter")?;
+            let BasicValueEnum::PointerValue(pointer) = param
+                else { return Err("prepared ownership ABI parameter is not a pointer"); };
+            *index += 1;
+            Ok(pointer)
+        };
+        let owner = next()?;
+        if shape == Shape::Projected {
+            let backing = ProjectedBackingSlot::from_output_parameter(next()?);
+            Ok(Some(Self::Projected { owner, backing }))
+        } else {
+            Ok(Some(Self::Whole(owner)))
+        }
+    }
+}
+
 /// The original type is known inside the producing branch, not at the
 /// consumer of a checked reference. Encode its retirement as callable LLVM
 /// code without storing heap metadata, recomputing the base from the result,
@@ -329,6 +382,29 @@ pub(super) fn dependent_standard_release<'ctx>(
 #[cfg(test)]
 mod projected_backing_tests {
     use super::*;
+
+    #[test]
+    fn producer_receives_only_the_hidden_parameters_its_shape_selected() {
+        use crate::scalar::OwnerResultSlot as Shape;
+        let context = Context::create();
+        let module = context.create_module("ownership_abi_shape");
+        let pointer = context.ptr_type(AddressSpace::default());
+        let callable = module.add_function("selected", context.void_type().fn_type(&[pointer.into(); 3], false), None);
+        let mut position = 0;
+        assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::ExistingResult).unwrap().is_none());
+        assert_eq!(position, 0);
+        let Some(BoundOwnerResultSlot::Whole(whole)) =
+            BoundOwnerResultSlot::receive(callable, &mut position, Shape::Whole).unwrap()
+            else { panic!("one whole-owner pointer"); };
+        assert_eq!(whole, callable.get_nth_param(0).unwrap().into_pointer_value());
+        let Some(BoundOwnerResultSlot::Projected { owner, backing }) =
+            BoundOwnerResultSlot::receive(callable, &mut position, Shape::Projected).unwrap()
+            else { panic!("two independent projected-owner pointers"); };
+        assert_eq!(owner, callable.get_nth_param(1).unwrap().into_pointer_value());
+        assert_eq!(backing.pointer(), callable.get_nth_param(2).unwrap().into_pointer_value());
+        assert_eq!(position, 3);
+        assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::Whole).is_err());
+    }
 
     #[test]
     fn receipt_forwards_the_allocation_not_the_public_reference() {
