@@ -93,7 +93,7 @@ pub(super) struct JointWitness {
     pub(super) trace: Vec<usize>,
 }
 
-type JointState = (Point, Option<Origin>, Option<Origin>);
+type JointState = (Point, Option<Origin>, Option<Origin>, bool);
 
 fn predecessor_origins(
     edge: &Edge,
@@ -117,8 +117,8 @@ fn predecessor_for(
     // source remains live as an ancestor, but is not the grant used by
     // the newly produced reference. No second CFG is needed.
     let overrides = grants_only && edge.issues.iter().any(|issue| Some(issue.origin) == goal);
-    let inherited = if !discharged && !overrides && assignment.is_none() { goal } else { None };
-    let sources = assignment.filter(|_| !discharged && !overrides).into_iter().flat_map(|row| &row.sources);
+    let inherited = if !overrides && assignment.is_none() { goal } else { None };
+    let sources = assignment.filter(|_| !overrides).into_iter().flat_map(|row| &row.sources);
     discharged.then_some(None).into_iter()
         .chain(inherited.map(Some))
         .chain(sources.map(|&origin| Some(origin)))
@@ -338,7 +338,7 @@ impl<'a> Origins<'a> {
         left: (Origin, Loan),
         right: (Origin, Loan),
     ) -> bool {
-        self.reaches_jointly(point, left, right, false, None).is_some()
+        self.reaches_jointly(point, left, right, false, false, None).is_some()
     }
 
     pub(super) fn reaches_with_grant(
@@ -347,7 +347,7 @@ impl<'a> Origins<'a> {
         live: (Origin, Loan),
         accessed: (Origin, Loan),
     ) -> bool {
-        self.reaches_jointly(point, live, accessed, true, None).is_some()
+        self.reaches_jointly(point, live, accessed, true, false, None).is_some()
     }
 
     pub(super) fn witness_for_grant(
@@ -356,9 +356,9 @@ impl<'a> Origins<'a> {
         live: (Origin, Loan),
         accessed: (Origin, Loan),
     ) -> Option<JointWitness> {
-        let finish = (point, Some(live.0), Some(accessed.0));
+        let finish = (point, Some(live.0), Some(accessed.0), false);
         let mut links = HashMap::new();
-        let start = self.reaches_jointly(point, live, accessed, true, Some(&mut links))?;
+        let start = self.reaches_jointly(point, live, accessed, true, false, Some(&mut links))?;
         let mut prior = start;
         let mut trace = Vec::new();
         while prior != finish {
@@ -369,35 +369,50 @@ impl<'a> Origins<'a> {
         Some(JointWitness { start: start.0, trace })
     }
 
+    /// A repeated static loan label may designate two distinct dynamic
+    /// issuances. Absence of that paired path, not absence of a loop in
+    /// the surrounding body, is the point-sensitive identity proof.
+    pub(super) fn different_generation(
+        &mut self,
+        point: Point,
+        live: Origin,
+        accessed: Origin,
+        label: Loan,
+    ) -> bool {
+        self.reaches_jointly(point, (live, label), (accessed, label), true, true, None).is_some()
+    }
+
     fn reaches_jointly(
         &mut self,
         point: Point,
         left: (Origin, Loan),
         right: (Origin, Loan),
         grants_only: bool,
+        distinct_generation: bool,
         mut witness: Option<&mut HashMap<JointState, (JointState, usize)>>,
     ) -> Option<JointState> {
         if !self.reachable[point.0] {
             return None;
         }
-        let finish = (point, Some(left.0), Some(right.0));
+        let finish = (point, Some(left.0), Some(right.0), false);
         let mut work = vec![finish];
         let mut visited = HashSet::new();
-        while let Some(state @ (point, a, b)) = work.pop() {
+        while let Some(state @ (point, a, b, split)) = work.pop() {
             if a.is_some_and(|origin| !self.global[origin.0].contains(&left.1))
                 || b.is_some_and(|origin| !self.global[origin.0].contains(&right.1))
-                || !visited.insert((point, a, b))
+                || !visited.insert(state)
             {
                 continue;
             }
             self.stats.joint_point_origins_examined += 1;
             if a.is_none() && b.is_none() {
-                return Some(state);
+                if !distinct_generation || split { return Some(state); }
+                continue;
             }
             if point == self.graph.entry {
                 let offered = |goal: Option<Origin>, loan: Loan| goal.is_none() || self.graph.incoming_loans.iter()
                     .any(|issue| issue.loan == loan && Some(issue.origin) == goal);
-                if offered(a, left.1) && offered(b, right.1) {
+                if offered(a, left.1) && offered(b, right.1) && (!distinct_generation || split) {
                     return Some(state);
                 }
             }
@@ -408,7 +423,8 @@ impl<'a> Origins<'a> {
                 }
                 for a in predecessor_origins(edge, a, left.1) {
                     for b in predecessor_for(edge, b, right.1, grants_only) {
-                        let previous = (edge.from, a, b);
+                        let split = split || (distinct_generation && (a.is_none() != b.is_none()));
+                        let previous = (edge.from, a, b, split);
                         if let Some(links) = witness.as_deref_mut() {
                             if previous == finish || links.contains_key(&previous) {
                                 continue;
@@ -506,6 +522,29 @@ mod tests {
 
     fn observe(point: usize, origin: usize, loan: usize) -> Candidate {
         Candidate { point: Point(point), origin: Origin(origin), loan: Loan(loan) }
+    }
+
+    #[test]
+    fn joint_reachability_distinguishes_old_and_current_generations_of_one_site() {
+        let latest = Origin(0);
+        let stored = Origin(1);
+        let label = Loan(0);
+        let birth = || vec![Issuance { origin: latest, loan: label }];
+        let reset = || vec![Assignment { destination: latest, sources: vec![] }];
+        let graph = Graph {
+            points: 4, origins: 2, entry: Point(0),
+            impossible: Default::default(), incoming_loans: vec![],
+            edges: vec![
+                edge(0, 1, reset(), birth()),
+                edge(1, 2, vec![Assignment { destination: stored, sources: vec![latest] }], vec![]),
+                edge(2, 1, reset(), birth()),
+                edge(1, 3, vec![], vec![]),
+            ],
+            uses: vec![(Point(3), latest), (Point(3), stored)],
+        };
+        let mut solver = Origins::new(&graph);
+        assert!(solver.different_generation(Point(3), stored, latest, label));
+        assert!(!solver.different_generation(Point(3), latest, latest, label));
     }
 
     #[test]

@@ -223,7 +223,8 @@ pub(super) fn refine_conflicts(
             let direct_authority = (grants == [loan] && grants_requested_access
                 && facts.sites.get(loan.0).is_some_and(|site|
                     (!probe.needs_exclusive || site.mode == ScalarReferenceMutability::Mutable)
-                        && !solver.can_reissue(site.creation)
+                        && (!solver.can_reissue(site.creation) || origins.iter().all(|&source|
+                            !solver.different_generation(probe.point, source, operand, loan)))
                 )).then_some(loan);
             let reborrow_authority = match grants.as_slice() {
                 [grant] if *grant != loan && grants_requested_access
