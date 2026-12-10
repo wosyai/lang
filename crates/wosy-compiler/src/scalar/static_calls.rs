@@ -524,11 +524,17 @@ fn finish_project_validation(
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BuildLayoutAuthority {
+    Ordinary,
+    PreparedOwnerTransport,
+}
+
 pub struct ScalarBuildValidation<'a> {
     prepared: &'a PreparedScalarProject,
     results: reference::ProjectReferenceResults,
     diagnostics: Vec<Diagnostic>,
-    owner_transport_only: bool,
+    layout_authority: BuildLayoutAuthority,
 }
 
 impl<'a> ScalarBuildValidation<'a> {
@@ -545,7 +551,9 @@ impl<'a> ScalarBuildValidation<'a> {
         &self.diagnostics
     }
 
-    pub(crate) fn owner_transport_only(&self) -> bool { self.owner_transport_only }
+    pub(crate) fn owner_transport_only(&self) -> bool {
+        self.layout_authority == BuildLayoutAuthority::PreparedOwnerTransport
+    }
 
     pub(crate) fn checked_self_tail_forwarding(
         &self,
@@ -649,7 +657,10 @@ impl<'a> ScalarBuildValidation<'a> {
 }
 
 pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
-    analyze_scalar_build_layout(prepared, &std::collections::HashSet::new())
+    let results = reference::analyze_project_references_with_call_points(
+        &prepared.project.modules, &prepared.calls, true,
+    );
+    build_layout_result(prepared, results, BuildLayoutAuthority::Ordinary)
 }
 
 pub(crate) fn analyze_scalar_build_for_owner_transport<'p>(
@@ -658,16 +669,19 @@ pub(crate) fn analyze_scalar_build_for_owner_transport<'p>(
 ) -> Result<ScalarBuildValidation<'p>, String> {
     let transported = origins.exact_keys(prepared)
         .ok_or("lexical owner layout input belongs to another Prepare snapshot")?;
-    Ok(analyze_scalar_build_layout(prepared, transported))
-}
-
-fn analyze_scalar_build_layout<'p>(
-    prepared: &'p PreparedScalarProject,
-    transported: &std::collections::HashSet<(SourceIdentity, ByteSpan, usize)>,
-) -> ScalarBuildValidation<'p> {
     let results = reference::analyze_project_references_for_transport(
         &prepared.project.modules, &prepared.calls, true, transported,
     );
+    // "No lexical adapters needed" is not permission to hand the
+    // experimental layout to an emitter that ignores Ownership rows.
+    Ok(build_layout_result(prepared, results, BuildLayoutAuthority::PreparedOwnerTransport))
+}
+
+fn build_layout_result(
+    prepared: &PreparedScalarProject,
+    results: reference::ProjectReferenceResults,
+    layout_authority: BuildLayoutAuthority,
+) -> ScalarBuildValidation<'_> {
     let diagnostics = results
         .errors()
         .iter()
@@ -677,7 +691,7 @@ fn analyze_scalar_build_layout<'p>(
         prepared,
         results,
         diagnostics,
-        owner_transport_only: !transported.is_empty(),
+        layout_authority,
     }
 }
 
