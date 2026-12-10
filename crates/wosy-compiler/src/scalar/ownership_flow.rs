@@ -1413,6 +1413,31 @@ u8() inspect = fn {
         assert_eq!(lane(result), [1]);
     }
 
+    #[test]
+    fn build_inventory_does_not_invent_an_instantiation_for_a_generic_template() {
+        use crate::scalar::{SemanticPrimitive, SemanticQuery};
+        let (prepared, selected) = prepare(r#"
+generic T;
+T(T) identity = fn(value) { value };
+u8() inspect = fn { 7 };
+"#);
+        let base = super::super::ownership_contexts::build_roots(&prepared, []).expect("ordinary Build bodies");
+        assert!(base.contexts.iter().any(|context| context.scope == selected && context.instance.is_none()));
+        assert!(base.contexts.iter().any(|context| matches!(context.scope, SemanticExecutionAddress::ModuleInitialization(_))));
+        assert!(base.contexts.iter().all(|context| context.instance.is_none()));
+        let SemanticExecutionAddress::Callable(main) = selected else { panic!("ordinary selected function"); };
+        let id = SemanticBodyId { module: main.function.module.clone(), name: "identity".into() };
+        assert!(base.inventory.receipts().any(|receipt| receipt.query == SemanticQuery::CallableTemplates(id.clone())));
+        let super::super::SemanticLookup::Found(declarations) = prepared.semantic_templates(&id).result
+            else { panic!("declared generic callable"); };
+        let [template] = declarations.as_slice() else { panic!("one generic template"); };
+        let instance = template.id.instance(vec![SemanticType::Primitive(SemanticPrimitive::U8)]).unwrap();
+        let exported = Context::validated(&SemanticExecutionAddress::Callable(template.id.clone()), Some(&instance)).unwrap();
+        let expanded = super::super::ownership_contexts::build_roots(&prepared, [exported.clone()]).unwrap();
+        assert!(expanded.contexts.contains(&exported));
+        assert_eq!(expanded.contexts.len(), base.contexts.len() + 1);
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();
