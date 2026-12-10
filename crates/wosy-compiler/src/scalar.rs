@@ -1117,6 +1117,7 @@ enum ScalarTypeIdentity {
 
 #[derive(Clone, Debug, PartialEq)]
 struct ScalarBlockIdentity {
+    compile_time: Option<String>,
     items: Vec<ScalarBlockItemIdentity>,
     final_output_values: Vec<(usize, ScalarTypeIdentity, ScalarExpressionIdentity)>,
     unsafe_context: bool,
@@ -1342,6 +1343,7 @@ fn scalar_type_identity(ty: &ScalarType) -> ScalarTypeIdentity {
 
 fn scalar_block_identity(block: &ScalarBlock) -> ScalarBlockIdentity {
     ScalarBlockIdentity {
+        compile_time: block.compile_time.as_ref().map(|site| site.identifier.clone()),
         items: block
             .items
             .iter()

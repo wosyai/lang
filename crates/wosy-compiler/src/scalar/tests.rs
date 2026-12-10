@@ -11529,6 +11529,12 @@ fn unresolved_compile_time_fragment_is_never_a_runtime_scalar_expression() {
     let syntax = cst.root.descendants().find(|node| node.kind() == SyntaxKind::ComptimeExpr).unwrap();
     let body = derive_scalar_comptime_body(&syntax).unwrap();
     assert_eq!(body.compile_time.as_ref().unwrap().identifier, "fixture");
+    let mut runtime = body.clone();
+    runtime.compile_time = None;
+    assert_ne!(scalar_block_identity(&body), scalar_block_identity(&runtime));
+    let mut renamed = body.clone();
+    renamed.compile_time.as_mut().unwrap().identifier = "different".into();
+    assert_ne!(scalar_block_identity(&body), scalar_block_identity(&renamed));
     assert!(matches!(body.final_expressions().next(),
         Some((ScalarExpression::Integer { value, .. }, _)) if value == &BigInt::from(42)));
     let validation = validate_text(text);
