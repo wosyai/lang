@@ -787,7 +787,8 @@ fn compare_query(
                 SemanticLookup::Found(SemanticFact::EffectiveIntegerPolicySource(scope.source().clone()))),
         SemanticQuery::PackageCallables { project, package } => {
             let modules = prepared.project().modules.iter().filter(|module|
-                module.source.project == *project && module.source.package == *package);
+                module.source.project == *project && module.source.package == *package
+                    && !prepared.is_runtime_policy_companion(&module.source));
             let functions = modules.flat_map(|module| module.items.iter().filter_map(move |item| {
                 let ScalarItem::Function(function) = item else { return None; };
                 Some(SemanticBodyId { module: (&module.source).into(), name: function.name.clone() })

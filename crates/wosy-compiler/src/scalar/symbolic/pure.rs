@@ -150,12 +150,16 @@ impl PureOp {
                 };
                 one(Value::Bool(if *op == Relation::Eq { same } else { Condition::Not(Box::new(same)) }))
             }
-            (AddChecked(ty) | SubChecked(ty) | AddWrapping(ty) | SubWrapping(ty), [left, right])
-                if matches!(left, Value::ScaledInteger(_)) || matches!(right, Value::ScaledInteger(_)) =>
-            {
+            (AddChecked(ty) | SubChecked(ty) | AddWrapping(ty) | SubWrapping(ty), [left, right]) => {
                 let subtract = matches!(self, SubChecked(_) | SubWrapping(_));
+                let wraps = matches!(self, AddWrapping(_) | SubWrapping(_));
+                let ordinary = if subtract { difference(path, left, right) } else { sum(path, left, right) };
+                if let Some(arithmetic) = ordinary {
+                    return if wraps { wrap_difference(ty, path, arithmetic) }
+                        else { Some(checked_difference(ty, path, arithmetic)) };
+                }
                 let scaled = combine_scaled(path, left, right, subtract)?;
-                if matches!(self, AddWrapping(_) | SubWrapping(_)) { return wrap_scaled(ty, path, scaled); }
+                if wraps { return wrap_scaled(ty, path, scaled); }
                 let invalid = Condition::Or(
                     Box::new(scaled.compare_to(ty.low(), Relation::Lt)),
                     Box::new(scaled.compare_to(ty.high(), Relation::Gt)),
@@ -166,28 +170,6 @@ impl PureOp {
                     arithmetic_violation: path.refine(&invalid, true),
                 })
             }
-            (AddChecked(ty), [Value::Integer(left), Value::Integer(right)]) => {
-                if let Some(displacement) = exact(path, right) {
-                    Some(checked(ty, path, left.translate(displacement)))
-                } else {
-                    Some(checked(ty, path, right.translate(exact(path, left)?)))
-                }
-            }
-            (AddChecked(ty), [left, right]) =>
-                Some(checked_difference(ty, path, sum(path, left, right)?)),
-            (SubChecked(ty), [left, right]) =>
-                Some(checked_difference(ty, path, difference(path, left, right)?)),
-            (AddWrapping(ty), [Value::Integer(left), Value::Integer(right)]) => {
-                let added = if let Some(displacement) = exact(path, right) {
-                    ty.wrapping_translation(path, left, displacement)?
-                } else {
-                    ty.wrapping_translation(path, right, exact(path, left)?)?
-                };
-                Some(wrapping(added))
-            }
-            (AddWrapping(ty), [left, right]) => wrap_difference(ty, path, sum(path, left, right)?),
-            (SubWrapping(ty), [left, right]) =>
-                wrap_difference(ty, path, difference(path, left, right)?),
             (MulWrapping(ty), [left, right]) => {
                 let (factor, other) = exact_integer_value(path, left).map(|factor| (factor, right))
                     .or_else(|| exact_integer_value(path, right).map(|factor| (factor, left)))?;
@@ -513,25 +495,51 @@ pub(super) fn difference_value(path: &PathCondition, difference: &Difference) ->
 }
 
 fn combine_scaled(path: &PathCondition, left: &Value, right: &Value, subtract: bool) -> Option<ScaledInteger> {
-    match (left, right) {
-        (Value::ScaledInteger(a), Value::ScaledInteger(b)) if a.term == b.term => {
-            let b = if subtract { b.negated() } else { b.clone() };
-            Some(ScaledInteger { term: a.term.clone(), scale: &a.scale + b.scale, bias: &a.bias + b.bias })
+    fn affine(value: &Value) -> Option<ScaledInteger> {
+        match value {
+            Value::ScaledInteger(value) => Some(value.clone()),
+            _ => Some(ScaledInteger { term: as_difference(value)?, scale: 1.into(), bias: 0.into() }),
         }
-        (Value::ScaledInteger(scaled), other) => {
-            let offset = exact_integer_value(path, other)?;
-            Some(scaled.translated(if subtract { -offset } else { offset }))
-        }
-        (other, Value::ScaledInteger(scaled)) => {
-            let offset = exact_integer_value(path, other)?;
-            let scaled = if subtract { scaled.negated() } else { scaled.clone() };
-            Some(scaled.translated(offset))
-        }
-        _ => None,
     }
+    let left_exact = exact_integer_value(path, left);
+    let right_exact = exact_integer_value(path, right);
+    let lhs = affine(left)?;
+    let rhs = affine(right)?;
+    let rhs = if subtract { rhs.negated() } else { rhs };
+    if let Some(offset) = right_exact {
+        return Some(lhs.translated(if subtract { -offset } else { offset }));
+    }
+    if let Some(offset) = left_exact { return Some(rhs.translated(offset)); }
+
+    // Express the second coordinate in terms of the first only when each
+    // DBM difference is a singleton. Equal ranges alone do not correlate
+    // two inputs; e.g. independent u8 variables cannot be treated as 2*x.
+    let exact_delta = |a: &Term, b: &Term| {
+        exact_integer_value(path, &Value::IntegerDifference(Difference::new(a.clone(), b.clone())))
+    };
+    let shift = |base: &Difference| -> Option<BigInt> {
+        Some(exact_delta(&rhs.term.left, &base.left)? - exact_delta(&rhs.term.right, &base.right)?)
+    };
+    let (scale, bias) = if let Some(delta) = shift(&lhs.term) {
+        (&lhs.scale + &rhs.scale, &lhs.bias + &rhs.bias + &rhs.scale * delta)
+    } else {
+        let delta = shift(&lhs.term.negate())?;
+        (&lhs.scale - &rhs.scale, &lhs.bias + &rhs.bias + &rhs.scale * delta)
+    };
+    Some(ScaledInteger { term: lhs.term, scale, bias })
 }
 
-fn wrap_scaled(ty: &IntegerType, path: &PathCondition, scaled: ScaledInteger) -> Option<PurePartition> {
+fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger) -> Option<PurePartition> {
+    let cardinality = ty.high() - ty.low() + 1_u8;
+    // A coefficient or offset shift by the machine period preserves the
+    // value for every integral input. Normalize before counting bands:
+    // e.g. (2^128 - 1) * x is exactly -x mod 2^128, not 2^128 bands.
+    let centered = |value: &BigInt| {
+        let residue = ((value % &cardinality) + &cardinality) % &cardinality;
+        if &residue * 2_u8 > cardinality { residue - &cardinality } else { residue }
+    };
+    scaled.scale = centered(&scaled.scale);
+    scaled.bias = centered(&scaled.bias);
     let bounds = scaled.bounds(path);
     let first = bounds.low?;
     let last = bounds.high?;
@@ -550,7 +558,6 @@ fn wrap_scaled(ty: &IntegerType, path: &PathCondition, scaled: ScaledInteger) ->
     }
     // A proved single modular boundary can be split without enumerating
     // inputs. More general periodic relations need a stronger domain.
-    let cardinality = ty.high() - ty.low() + 1_u8;
     if &low_shift - high_shift != cardinality { return None; }
     let before = low_band.compare_to(ty.high(), Relation::Le);
     let high_band = low_band.translated(-cardinality);
@@ -628,28 +635,6 @@ fn wrap_constant(ty: &IntegerType, value: BigInt) -> Term {
     let width = ty.high() - ty.low() + BigInt::from(1);
     let unsigned = ((value - ty.low()) % &width + &width) % &width;
     Term::constant(unsigned + ty.low())
-}
-
-fn checked(ty: &IntegerType, path: &PathCondition, outcome: Term) -> PurePartition {
-    let fits = Condition::And(
-        Box::new(Condition::Compare(
-            Difference::new(outcome.clone(), Term::constant(ty.low().clone())), Relation::Ge,
-        )),
-        Box::new(Condition::Compare(
-            Difference::new(outcome.clone(), Term::constant(ty.high().clone())), Relation::Le,
-        )),
-    );
-    PurePartition {
-        values: path.refine(&fits, true).into_iter().map(|path| (path, Value::Integer(outcome.clone()))).collect(),
-        arithmetic_violation: path.refine(&fits, false),
-    }
-}
-
-fn wrapping(outcomes: Vec<(PathCondition, Term)>) -> PurePartition {
-    PurePartition {
-        values: outcomes.into_iter().map(|(path, term)| (path, Value::Integer(term))).collect(),
-        arithmetic_violation: vec![],
-    }
 }
 
 #[cfg(test)]

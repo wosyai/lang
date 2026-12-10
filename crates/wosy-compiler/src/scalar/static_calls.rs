@@ -353,6 +353,14 @@ impl PreparedScalarProject {
         std::iter::once(first).chain(origins).find_map(|mode| mode.occurrence(range))
     }
 
+    pub(super) fn is_runtime_policy_companion(&self, source: &SourceIdentity) -> bool {
+        self.integer_mode_bindings.as_ref().is_some_and(|bindings| {
+            // Every ordinary mode in this accepted Prepare uses the same
+            // generated module; proof-only capsules are never in the project.
+            bindings.values().next().is_some_and(|binding| &binding.generated == source)
+        })
+    }
+
     pub(super) fn check_integer_policies(&self) -> Option<&super::integer_mode_policy::CheckIntegerPolicies> {
         self.check_integer_policies.as_ref()
     }

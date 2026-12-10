@@ -40,6 +40,11 @@ fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
         ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
         let prepared = prepared.with_effective_integer_policy(&policy).expect("use concrete requests from Prepare");
         assert!(policy.used.swap(false, Ordering::Relaxed));
+        let inventory = prepared.semantic_queries().read(wosy_compiler::SemanticQuery::PackageCallables {
+            project: "project".into(), package: "std".into(),
+        });
+        assert!(matches!(inventory, wosy_compiler::SemanticLookup::Found(wosy_compiler::SemanticFact::PackageCallables(rows))
+            if rows.len() == 1 && rows[0].name == "wrap_add"));
         let validation = analyze_scalar_build(&prepared);
         assert!(validation.diagnostics().is_empty(), "{:?}", validation.diagnostics());
         let ir = emit_scalar_build_cli_artifact_llvm(&validation, true, None, ResolvedStdlibPolicies::default())

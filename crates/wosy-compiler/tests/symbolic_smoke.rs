@@ -2022,6 +2022,49 @@ fn scaled_wrapping_crosses_one_boundary_without_losing_residue() {
 }
 
 #[test]
+fn addition_preserves_a_proved_affine_relationship_between_distinct_inputs() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U8).unwrap();
+    let left = Term::variable(Variable(601));
+    let right = Term::variable(Variable(602));
+    let independent = PathCondition::default().constrain_integer(&left, 0, 253).unwrap()
+        .constrain_integer(&right, 2, 255).unwrap();
+    let relation = PureOp::CompareIntegers(Relation::Eq).transfer(&independent, &[
+        Value::Integer(left.translate(2)), Value::Integer(right.clone()),
+    ]).unwrap();
+    let [(_, Value::Bool(relation))] = relation.values.as_slice() else { panic!("exact equality"); };
+    let [related]: [PathCondition; 1] = independent.refine(relation, true).try_into().ok().expect("one correlated domain");
+    let args = [Value::Integer(left), Value::Integer(right)];
+    assert!(PureOp::AddWrapping(ty.clone()).transfer(&independent, &args).is_none());
+    let output = PureOp::AddWrapping(ty.clone()).transfer(&related, &args).expect("typed correlation");
+    assert_eq!(output.values.len(), 2);
+    for (path, actual) in output.values {
+        let residue = PureOp::Remainder(ty.clone()).transfer(&path, &[
+            actual, Value::Integer(Term::constant(2)),
+        ]).expect("even results across wrap");
+        assert!(matches!(residue.values.as_slice(), [(_, Value::Integer(term))]
+            if term.exact_constant().is_some_and(|n| n == &num_bigint::BigInt::ZERO)));
+    }
+}
+
+#[test]
+fn multiplication_normalizes_a_wide_modular_coefficient_before_refining() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
+    let term = Term::variable(Variable(603));
+    let path = PathCondition::default().constrain_integer(&term, 0, u128::MAX).unwrap();
+    let original = Value::Integer(term);
+    let product = PureOp::MulWrapping(ty.clone()).transfer(&path, &[
+        original.clone(), Value::Integer(Term::constant(u128::MAX)),
+    ]).expect("max unsigned coefficient is modular negation");
+    assert_eq!(product.values.len(), 2);
+    for (path, product) in product.values {
+        let identity = PureOp::AddWrapping(ty.clone()).transfer(&path, &[original.clone(), product])
+            .expect("modular additive inverse");
+        assert!(matches!(identity.values.as_slice(), [(_, Value::Integer(value))]
+            if value.exact_constant() == Some(&num_bigint::BigInt::ZERO)));
+    }
+}
+
+#[test]
 fn authored_numeric_output_preserves_the_observed_stride() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "strided-witness.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
