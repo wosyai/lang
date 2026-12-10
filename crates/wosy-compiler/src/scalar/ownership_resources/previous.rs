@@ -3,7 +3,19 @@
 //! replacement's storage and never emits a release itself.
 
 use super::*;
+use super::super::ownership_flow::ResourceProvenance;
 use super::super::ownership_transport::OldValueDiscard;
+
+fn proven_independent_target(facts: &LocalOriginFacts, trace: &ResourceProvenance, source: &Path) -> bool {
+    !trace.incomplete && trace.external.is_empty() && !trace.roots.is_empty()
+        && trace.roots.iter().all(|loan| {
+            if let Some(projected) = trace.projected_roots.get(loan) {
+                return projected.storage_root().is_some() && !projected.overlaps(source);
+            }
+            trace.exact_binding_roots.get(loan).and_then(|&index| facts.bindings.get(index))
+                .is_some_and(|binding| !Path::stored(&binding.storage).overlaps(source))
+        })
+}
 
 pub(in crate::scalar) fn discarded_previous(
     input: &mut ReleaseInputs<'_>,
@@ -42,8 +54,13 @@ pub(in crate::scalar) fn discarded_previous(
                 || matches_storage(&row.place.root) && row.intent == AccessIntent::Write
                     && (at != discard.overwritten || !row.place.steps.is_empty()))
         })
-        || observed.resources.iter().any(|(event, _)| input.solver.is_reachable(event.point)
-            && !matches!(event.intent, ResourceIntent::AllocateRaw { .. }))
+        || observed.resources.iter().any(|(event, trace)| input.solver.is_reachable(event.point)
+            && match event.intent {
+                ResourceIntent::AllocateRaw { .. } => false,
+                ResourceIntent::ReleaseChecked { .. } | ResourceIntent::Invalidate { .. } =>
+                    trace.as_ref().is_none_or(|trace| !proven_independent_target(facts, trace, &discard.source)),
+                _ => true,
+            })
         || observed.environment_cells.iter().any(|cell| cell.cell.owner == facts.root && cell.cell.storage == site.storage)
     {
         return Err(PendingRoute::UnresolvedTransport);
