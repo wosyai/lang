@@ -41,10 +41,13 @@ impl IndexResolutions {
                 _ => None,
             }));
         }
+        if literals.is_empty() { return false; }
         let mut changed = false;
+        let reachable = local.topology().reachable_points();
         let pending = local.dynamic_references.iter().map(|row| (row.at, row.indices.as_slice()))
             .chain(local.dynamic_writes.iter().map(|row| (row.at, row.indices.as_slice())));
         for (at, indices) in pending {
+            if !local.points.get(&at).is_some_and(|point| reachable[point.0]) { continue; }
             for &index in indices {
                 let captured = SemanticFlowPoint::Leave(index);
                 if !matches!(index, SemanticNode::Expression(_)) || !local.points.contains_key(&captured)
