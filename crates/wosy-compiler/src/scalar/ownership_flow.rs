@@ -933,9 +933,14 @@ fn refine_conflicts(
     };
     let operand_candidates = checked.map(|operand| solver.candidate_loans(probe.point, operand).collect::<Vec<_>>());
     candidates.into_iter().filter_map(|(loan, mut origins)| {
-        let overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |site|
-            ownership_prepare::relate_direct_places(probe.place, &site.place,
-                |left, right| compare_indexes(probe.point, left, right)));
+        let overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |site| {
+            // A producer occurrence in a loop may denote a previous
+            // iteration's frozen index. A fact at the current access
+            // cannot substitute for that older value.
+            let reissued = solver.can_reissue(site.creation);
+            ownership_prepare::relate_direct_places(probe.place, &site.place, |left, right|
+                if reissued { IndexRelation::Unknown } else { compare_indexes(probe.point, left, right) })
+        });
         if overlap == PlaceRelation::Disjoint {
             return None;
         }
