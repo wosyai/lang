@@ -760,14 +760,14 @@ mod tests {
         let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
         let invocations = [Identity([7; 32]), Identity([8; 32])];
         let mut expected: Vec<_> = invocations.iter().map(|&fragment|
-            ExpectedInvocation { fragment, inputs: input.clone(), retained: Some(value.clone()) }).collect();
+            ExpectedInvocation { fragment, inputs: input.clone(), retained: Some(std::sync::Arc::new(value.clone())) }).collect();
         // More than one leaf and an independent keyed specialization for
         // each extra invocation. The ranking query does not load the rest.
         for id in 10..30 {
             let specialized = ComptimeInputs { specialize: [id; 32], ..input.clone() };
             expected.push(ExpectedInvocation {
                 fragment: Identity([id; 32]),
-                retained: Some(ComptimeValue { evaluated_key: specialized.key().unwrap(), value: vec![id] }),
+                retained: Some(std::sync::Arc::new(ComptimeValue { evaluated_key: specialized.key().unwrap(), value: vec![id] })),
                 inputs: specialized,
             });
         }
@@ -805,9 +805,10 @@ mod tests {
             expected_inputs: request.inputs.key().unwrap().wire(),
         }).collect();
         crate::comptime::retain_selected_prior(&read, &mut expected, &mut missing).await.unwrap();
-        assert_eq!(expected[0].retained, Some(value.clone()));
+        assert_eq!(expected[0].retained.as_deref(), Some(&value));
         assert_eq!(expected[1].retained, None);
-        assert_eq!(expected[2].retained, Some(value.clone()));
+        assert_eq!(expected[2].retained.as_deref(), Some(&value));
+        assert!(std::sync::Arc::ptr_eq(expected[0].retained.as_ref().unwrap(), expected[2].retained.as_ref().unwrap()));
         assert_eq!(missing.iter().map(|fragment| fragment.fragment).collect::<Vec<_>>(), [Identity([5; 32])]);
         assert!(accepted.get(invocations[0], specialization, &changed).is_none());
         assert!(accepted.reusable_value(&changed).unwrap().is_none());

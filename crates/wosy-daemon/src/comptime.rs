@@ -339,24 +339,10 @@ const RESULT_VALUE_PREFIX: &[u8] = b"WCV1\0";
 /// without becoming the same occurrence or losing either binding.
 type Invocation = ([u8; 32], [u8; 32]);
 
-fn result_root(results: impl IntoIterator<Item = (Invocation, ComptimeKey, Node)>) -> Result<(Node, Vec<Node>), Error> {
-    let mut bindings = BTreeMap::new();
-    let mut values: BTreeMap<[u8; 32], (NodeId, Node)> = BTreeMap::new();
-    for (invocation, key, value) in results {
-        let id = value.id()?;
-        if value.kind() != NodeKind::Comptime {
-            return Err(Error::Invalid("non-comptime node in result set"));
-        }
-        match values.entry(key.0) {
-            std::collections::btree_map::Entry::Occupied(entry) if entry.get().0 != id =>
-                return Err(Error::Invalid("one comptime evaluator context returned different values")),
-            std::collections::btree_map::Entry::Occupied(_) => {}
-            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert((id, value)); }
-        }
-        if bindings.insert(invocation, (key, id)).is_some() {
-            return Err(Error::Invalid("duplicate comptime invocation binding"));
-        }
-    }
+fn result_root(
+    bindings: BTreeMap<Invocation, (ComptimeKey, NodeId)>,
+    values: BTreeMap<[u8; 32], (NodeId, Node)>,
+) -> Result<(Node, Vec<Node>), Error> {
     let mut edges = Vec::new();
     let mut nodes = Vec::new();
     edges.extend(rank::build(&values, &mut nodes)?);
@@ -463,7 +449,7 @@ impl AcceptedComptime {
 pub struct ExpectedInvocation {
     pub fragment: wosy_protocol::Identity,
     pub inputs: ComptimeInputs,
-    pub retained: Option<ComptimeValue>,
+    pub retained: Option<std::sync::Arc<ComptimeValue>>,
 }
 
 /// Rebind exact retained values to new requested invocations. The caller
@@ -482,7 +468,7 @@ pub(crate) async fn retain_selected_prior(
             Entry::Occupied(found) => found.into_mut(),
             Entry::Vacant(open) => {
                 let rank = AcceptedComptime::rank(graph, &invocation.inputs).await?;
-                open.insert((&invocation.inputs, rank))
+                open.insert((&invocation.inputs, rank.map(std::sync::Arc::new)))
             }
         };
         if *typed_inputs != &invocation.inputs {
@@ -510,17 +496,18 @@ pub fn accept_results(
             return Err(Error::Invalid("unexpected or duplicate comptime result"));
         }
     }
-    let mut verified = Vec::new();
+    let mut bindings = BTreeMap::new();
+    let mut verified = BTreeMap::<[u8; 32], (NodeId, Node, ComptimeInputs, std::sync::Arc<ComptimeValue>)>::new();
     for mut request in expected {
         let key = request.inputs.key()?;
         let invocation = (request.fragment.0, request.inputs.specialize);
         let sent = supplied.remove(&invocation);
         let value = match (request.retained.take(), sent) {
             (Some(value), None) => value,
-            (None, Some(value)) => ComptimeValue {
+            (None, Some(value)) => std::sync::Arc::new(ComptimeValue {
                 evaluated_key: ComptimeKey(value.effective_inputs.0),
                 value: value.value,
-            },
+            }),
             (Some(_), Some(_)) => return Err(Error::Invalid("client supplied a retained comptime invocation")),
             (None, None) => return Err(Error::Invalid("missing comptime result for selected invocation")),
         };
@@ -528,12 +515,29 @@ pub fn accept_results(
             return Err(Error::Invalid("comptime result came from a different input context"));
         }
         validate(&request, &value)?;
-        verified.push((invocation, key, value.verify(&request.inputs)?));
+        let id = match verified.entry(key.0) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let (id, _, inputs, prior_value) = entry.get();
+                if inputs != &request.inputs || &**prior_value != &*value {
+                    return Err(Error::Invalid("one comptime evaluator context returned different values"));
+                }
+                *id
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let node = value.verify(&request.inputs)?;
+                let id = node.id()?;
+                entry.insert((id, node, request.inputs, value));
+                id
+            }
+        };
+        if bindings.insert(invocation, (key, id)).is_some() {
+            return Err(Error::Invalid("duplicate comptime invocation binding"));
+        }
     }
     if !supplied.is_empty() {
         return Err(Error::Invalid("client supplied an invocation that Prepare did not request"));
     }
-    result_root(verified)
+    result_root(bindings, verified.into_iter().map(|(key, (id, node, _, _))| (key, (id, node))).collect())
 }
 
 /// Retain evaluator results under the exact authenticated draft that
@@ -680,9 +684,9 @@ mod tests {
             retained,
         };
         let (cold, _) = accept_results(preparation, vec![expectation(None)], vec![submitted.clone()], one_byte).unwrap();
-        let (warm, _) = accept_results(preparation, vec![expectation(Some(ComptimeValue {
+        let (warm, _) = accept_results(preparation, vec![expectation(Some(std::sync::Arc::new(ComptimeValue {
             evaluated_key: key, value: vec![42],
-        }))], vec![], one_byte).unwrap();
+        })))], vec![], one_byte).unwrap();
         assert_eq!(cold.id().unwrap(), warm.id().unwrap());
         let wrong_context = ComptimeResult { effective_inputs: Identity([3; 32]), ..submitted };
         assert!(accept_results(preparation, vec![expectation(None)], vec![wrong_context], one_byte).is_err());
@@ -695,7 +699,7 @@ mod tests {
         let input = inputs();
         let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
         let invocation = |site, value: ComptimeValue| ExpectedInvocation {
-            fragment: Identity([site; 32]), inputs: input.clone(), retained: Some(value),
+            fragment: Identity([site; 32]), inputs: input.clone(), retained: Some(std::sync::Arc::new(value)),
         };
         let (one, _) = accept_results(preparation, vec![invocation(8, value.clone())], vec![], one_byte).unwrap();
         let (two, nodes) = accept_results(preparation, vec![
