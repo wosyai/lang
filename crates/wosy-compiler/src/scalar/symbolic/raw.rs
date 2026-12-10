@@ -161,8 +161,11 @@ impl RawAllocation {
                     let field_values = if field.ty == SemanticType::Primitive(SemanticPrimitive::Unit) && layout.size == 0 {
                         Some((vec![(path.clone(), Value::Unit)], Vec::new()))
                     } else {
-                        self.read_projected(&path, &address, &field.ty, layout, |written, value, delta|
-                            project_stored_record(evaluator, self.target, written, value, delta, &field.ty, layout.size))
+                        // The field itself may be a value aggregate with a
+                        // newer overlay on just one of its descendants. Use
+                        // the same raw history at that field's prepared type
+                        // and geometry; never make an independent value copy.
+                        self.read_in_context(evaluator, &path, &address, &field.ty, layout)
                     };
                     let Some((mut read, open)) = field_values else { unresolved.push(path); continue; };
                     unresolved.extend(open);

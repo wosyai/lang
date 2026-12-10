@@ -2803,3 +2803,41 @@ fn selected_match_receipts_keep_the_installed_borrowed_payload_in_the_same_row()
         assert_eq!(observer.0.iter().filter(|(id, _)| row.observations.has_operand_observation(id)).count(), 1);
     }
 }
+
+#[test]
+fn nested_record_reconstruction_preserves_the_real_raw_field_overlay() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "nested-raw-record.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Header { u8 code; u32 count; }
+        struct Envelope { u8 version; Header info; u8 tail; }
+        bool() overlay_read = fn {
+            unsafe {
+                *?u8 raw = core.alloc(core.size_of<Envelope>(), core.align_of<Envelope>(), core.global_region());
+                if (raw == null) { true } else {
+                    *?Envelope view = core.pointer_cast<*?Envelope>(raw);
+                    Envelope initial = {.version = 9; .info = {.code = 19; .count = 305419896;}; .tail = 7;};
+                    core.store<Envelope>(view, initial);
+                    *?Header nested = &?(*view).info;
+                    core.store<u32>(&?(*nested).count, 31);
+                    Envelope updated = core.load<Envelope>(view);
+                    core.free(raw, core.global_region());
+                    updated.version == 9 && updated.info.code == 19 && updated.info.count == 31 && updated.tail == 7
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "overlay_read".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+}
