@@ -254,6 +254,61 @@ fn authored_generic_state_uses_the_actual_substitution_or_its_parametric_type() 
 }
 
 #[test]
+fn runtime_array_access_observes_the_selected_std_requirement_before_any_element_read() {
+    use wosy_compiler::StdlibPolicySource;
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for (index, patched, require) in [(2, false, true), (4, true, true), (4, false, false)] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "extent-access.w".into(), "r1".into());
+        let authored = format!(r#"%%start
+            bool(u64) probe = fn(count) {{
+                if (count == 3) {{
+                    u8[count] observed;
+                    observed[{index}] == observed[{index}]
+                }} else {{ true }}
+            }};
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let policy_source = SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into());
+        let policy = include_str!("../../../stdlib/src/checked_access.w");
+        let legacy = r#"%%start
+            unit(*?u8) check_non_null_address = fn(address) { if (address == null) { core.system_panic(); }; };
+            unit(u64, u64) check_index_in_extent = fn(index, count) { if (index >= count) { core.system_panic(); }; };
+        %%end"#;
+        let text = if require && patched { policy.replace("checked index outside its extent", "patched extent obligation") }
+            else if require { policy.into() } else { legacy.into() };
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: policy_source.clone(), text, comment_categories: Vec::new(), used: Default::default(),
+        }).expect("real selected policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+            else { panic!("prepared ordinary body"); };
+        let work = roots.additional.iter().find(|root| root.template.function.name == "probe").unwrap();
+        let [context] = work.contexts.as_slice() else { panic!("one root entry context"); };
+        let SemanticLookup::Found(run) = &context.execution else { panic!("real entered context"); };
+        assert!(run.calls.iter().any(|call| matches!(call.site, ObservedCallSite::CheckedAccess { .. })));
+        if index == 2 {
+            assert!(run.pending.is_empty() && run.contract_failures.is_empty());
+            assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+                if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+        } else if require {
+            let [failure] = run.contract_failures.as_slice() else { panic!("real authored policy failure"); };
+            assert!(matches!(&failure.root, Root::Callable(template) if template.function.module.path == policy_source.path));
+            let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+                else { panic!("failure from the selected source"); };
+            assert_eq!(output.stderr, "patched extent obligation");
+        } else {
+            assert!(!run.pending.is_empty() && run.contract_failures.is_empty());
+            assert!(engine.finish_closed_contracts(&roots).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
 fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {

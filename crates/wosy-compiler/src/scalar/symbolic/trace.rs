@@ -31,6 +31,8 @@ pub enum TraceStep {
     AllocationCall { caller: SemanticExecutionAddress, block: usize, item: usize,
         target: SemanticExecutionAddress, type_arguments: Arc<[SemanticType]> },
     AllocationReturn { caller: SemanticExecutionAddress, block: usize, item: usize },
+    CheckedAccessCall { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
+    CheckedAccessReturn { caller: SemanticExecutionAddress, occurrence: usize },
     External { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticSymbolId },
     LexicalCall { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticExecutionAddress,
         type_arguments: Arc<[SemanticType]> },

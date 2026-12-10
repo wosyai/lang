@@ -114,6 +114,14 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub(super) fn effective_checked_access_policy(&mut self)
+        -> SemanticLookup<super::super::SemanticCheckedAccessPolicy>
+    {
+        only(self.reads.read(SemanticQuery::EffectiveCheckedAccessPolicy), |fact| match fact {
+            SemanticFact::EffectiveCheckedAccessPolicy(policy) => Some(policy), _ => None,
+        })
+    }
+
     pub(super) fn selected_integer_mode(
         &mut self, root: &SemanticExecutionAddress, ordinal: usize, type_arguments: &[SemanticType],
     ) -> SemanticLookup<super::super::SemanticInstanceId> {

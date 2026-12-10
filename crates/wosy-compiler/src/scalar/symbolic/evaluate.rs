@@ -1085,6 +1085,7 @@ enum Resume {
     Call { occurrence: usize, activation: ActivationId },
     Compound { site: SemanticAssignmentSite, lane: usize, activation: ActivationId },
     Allocation { block: usize, item: usize, resume: Point, activation: ActivationId },
+    CheckedAccess { occurrence: usize, activation: ActivationId },
     Initialization { resume: Point },
 }
 
@@ -1227,6 +1228,8 @@ struct Frame {
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
     expression_install: Option<FrozenAssignment>,
+    checked_access_after: Option<usize>,
+    access_requirement_satisfied: bool,
     materialized: BTreeMap<(usize, usize), bool>,
     allocator_returns: BTreeMap<(usize, usize), Value>,
     raw_array_initializers: BTreeMap<(usize, usize), RawArrayInitialization>,
@@ -1246,7 +1249,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, checked_access_after: None, access_requirement_satisfied: false, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -1259,7 +1262,7 @@ impl Frame {
     /// state is conservatively ineligible, not discarded or called equal.
     fn repeats_default_frame(&self, earlier: &Self, path: &PathCondition) -> bool {
         let simple = |frame: &Self| frame.demand_count == 0 && !frame.has_capture_demands
-            && frame.expression_install.is_none()
+            && frame.expression_install.is_none() && frame.checked_access_after.is_none()
             && frame.materialized.is_empty() && frame.allocator_returns.is_empty()
             && frame.raw_array_initializers.is_empty() && frame.raw_object_initializers.is_empty()
             && frame.allocator_release.is_empty() && frame.release_on_return.is_empty()
@@ -1387,7 +1390,7 @@ fn repeat_inputs_are_stable(state: &Arrival, activation: &ActivationId) -> bool 
 
 fn active_activation(state: &Arrival) -> Option<&ActivationId> {
     state.frames.iter().rev().find_map(|frame| match &frame.returns_to {
-        Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. }) => Some(activation),
+        Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. } | Resume::CheckedAccess { activation, .. }) => Some(activation),
         _ => None,
     })
 }
@@ -1427,6 +1430,7 @@ pub enum ObservedCallSite {
     Expression(usize),
     Compound { site: SemanticAssignmentSite, lane: usize, destination: usize },
     Allocation { block: usize, item: usize, allocator_operand: usize },
+    CheckedAccess { occurrence: usize },
 }
 
 impl ObservedCallSite {
@@ -1434,7 +1438,7 @@ impl ObservedCallSite {
     /// expression invocation selector.
     pub fn source_ordinal(self) -> usize {
         match self {
-            Self::Expression(occurrence) => occurrence,
+            Self::Expression(occurrence) | Self::CheckedAccess { occurrence } => occurrence,
             Self::Compound { destination, .. } => destination,
             Self::Allocation { allocator_operand, .. } => allocator_operand,
         }
@@ -1653,6 +1657,11 @@ impl ExecutionPartition {
                     type_arguments: target.type_arguments().into() },
                 Resume::Allocation { block, item,
                     resume: selected.resume_at.unwrap_or(Point::MaterializeBinding { block, item }), activation: id.clone() },
+            ),
+            ObservedCallSite::CheckedAccess { occurrence } => (
+                TraceStep::CheckedAccessCall { caller: root.clone(), occurrence,
+                    target: target.nominal().expect("prepared checked-access ABI is nominal").clone() },
+                Resume::CheckedAccess { occurrence, activation: id.clone() },
             ),
             ObservedCallSite::Expression(_) => unreachable!("ordinary invocations use the observed expression"),
         };
@@ -2814,6 +2823,31 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                 }
+                if let Point::Leave(Node::Place(occurrence)) = point {
+                    if frame.checked_access_after == Some(occurrence) {
+                        frame.checked_access_after = None;
+                    } else if self.prepared.checked_access_policy().is_some() {
+                        if let Some(request) = self.runtime_array_access(root, occurrence, frame, &state.memory) {
+                            let ready = request.and_then(|arguments| {
+                                let SemanticLookup::Found(binding) = self.effective_checked_access_policy()
+                                    else { return None; };
+                                let callee = binding.in_extent;
+                                let target = ActivationTarget::Nominal(callee.clone());
+                                if state.frames.iter().any(|frame| frame.instance.as_ref() == Some(&target)) { return None; }
+                                let SemanticLookup::Found(graph) = self.graph(&target.root()) else { return None; };
+                                Some(ImplicitCall { site: ObservedCallSite::CheckedAccess { occurrence },
+                                    graph, callee: SelectedCallee::Nominal(callee.clone()),
+                                    selector: SemanticInvocationTarget::Instance(callee), arguments, resume_at: None })
+                            });
+                            if let Some(call) = ready {
+                                result.start_implicit(work, state, current_activation.as_ref(), ids, call);
+                            } else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            }
+                            break 'step;
+                        }
+                    }
+                }
                 if let Point::Leave(node @ Node::Expression(occurrence)) = point {
                     if resolver.wants_operand_observation(root, occurrence) {
                         if let (Some(outputs), SemanticLookup::Found(rows)) =
@@ -3364,6 +3398,9 @@ impl PreparedExecution<'_> {
                         next.initialized = entry.initialized.clone();
                         let owner = next.frames.last_mut().expect("analysis continuation");
                         owner.locals = entry.locals.clone();
+                        if kind == Contract::Require && matches!(owner.returns_to, Some(Resume::CheckedAccess { .. })) {
+                            owner.access_requirement_satisfied = true;
+                        }
                         owner.contracts.remove(&occurrence);
                         owner.values.insert(Node::Expression(occurrence), vec![Value::Unit]);
                         work.schedule((success.to, next), current_activation.as_ref());
@@ -3821,7 +3858,10 @@ impl PreparedExecution<'_> {
                                     break 'step;
                                 }
                                 if operation == CoreOperationId::SystemPanic && args.is_empty() {
-                                    if in_analysis_argument {
+                                    let unclassified_access = !purpose.erases_analysis_contracts() && state.frames.iter().any(|frame|
+                                        matches!(frame.returns_to, Some(Resume::CheckedAccess { .. }))
+                                            && !frame.access_requirement_satisfied);
+                                    if in_analysis_argument || unclassified_access {
                                         result.pending.push(PendingExecution { root: root.clone(), point,
                                             path: state.path, trace: state.trace });
                                     } else {
@@ -4083,7 +4123,7 @@ impl PreparedExecution<'_> {
                         // failure, or a certified repeated state.
                         if let Some(prior) = prior {
                             let previous = match &prior.returns_to {
-                                Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. }) => Some(activation.clone()),
+                                Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. } | Resume::CheckedAccess { activation, .. }) => Some(activation.clone()),
                                 _ => result.root_call.as_ref().map(|call| call.activation.id().clone()),
                             };
                             let same_arguments = args.len() == prior.arguments.len()
@@ -4454,6 +4494,26 @@ impl PreparedExecution<'_> {
                             };
                             parent.allocator_returns.insert((block, item), value.clone());
                             state.trace.push(TraceStep::AllocationReturn { caller: parent.graph.root().clone(), block, item });
+                            let row = result.call_returns.len();
+                            result.call_returns.push(ReturningState {
+                                activation: activation.clone(), outputs,
+                                memory: state.memory.clone(), path: state.path.clone(),
+                                observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                            });
+                            work.returned(&activation, row, (destination, state));
+                        }
+                        Some(Resume::CheckedAccess { occurrence, activation }) => {
+                            let destination = Point::Leave(Node::Place(occurrence));
+                            if !matches!(outputs.as_slice(), [Value::Unit])
+                                || (!purpose.erases_analysis_contracts() && !returned.access_requirement_satisfied)
+                            {
+                                result.pending.push(PendingExecution { root: root.clone(), point,
+                                    trace: state.trace, path: state.path });
+                                break 'step;
+                            }
+                            let parent = state.frames.last_mut().expect("checked-access caller");
+                            parent.checked_access_after = Some(occurrence);
+                            state.trace.push(TraceStep::CheckedAccessReturn { caller: parent.graph.root().clone(), occurrence });
                             let row = result.call_returns.len();
                             result.call_returns.push(ReturningState {
                                 activation: activation.clone(), outputs,
@@ -4875,6 +4935,35 @@ impl PreparedExecution<'_> {
                 _ => None,
             }
         })())
+    }
+
+    /// Resolve the exact runtime-array guard at the same prepared
+    /// place where LLVM takes the descriptor's data and extent. This
+    /// neither evaluates the index again nor creates an array element.
+    fn runtime_array_access(
+        &mut self, root: &Root, occurrence: usize, frame: &Frame, memory: &Memory<Value>,
+    ) -> Option<Option<Vec<Value>>> {
+        let node = Node::Place(occurrence);
+        let SemanticLookup::Found(op) = self.operation(root, occurrence) else { return None; };
+        if op.operation != Op::IndexedPlace { return None; }
+        let SemanticLookup::Found(operands) = self.operands(root, node) else { return Some(None); };
+        let Some(base) = operands.iter().find(|operand| operand.role == Role::PlaceBase) else { return Some(None); };
+        let (Node::Expression(base) | Node::Place(base)) = base.child else { return Some(None); };
+        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+        let SemanticLookup::Found(base) = self.operation(root, base) else { return Some(None); };
+        let Some(ty) = base.ty.substitute_arguments(arguments) else { return Some(None); };
+        let SemanticType::RuntimeArray { element } = ty else { return None; };
+        let args = (|| {
+            let Value::Place(SymbolicPlace::Index { source, index }) = one(&frame.values, node)? else { return None; };
+            let extent = match observe_place(source, memory)? {
+                Value::Array(array) => Value::Integer(array.length()),
+                Value::SparseArray(array) if array.cells.element == *element => array.extent.value(),
+                Value::ReboundArray(array) if array.element == *element => array.extent.value(),
+                _ => return None,
+            };
+            Some(vec![index.value(), extent])
+        })();
+        Some(args)
     }
 
     fn read_at(
