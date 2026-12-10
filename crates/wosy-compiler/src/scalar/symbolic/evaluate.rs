@@ -1243,6 +1243,7 @@ struct Frame {
     allocator_release: BTreeMap<AllocatorSlot, SelectedCallee>,
     qualified_array_backings: BTreeMap<usize, RawArrayInitialization>,
     qualified_array_commits: BTreeMap<usize, ArrayInstance>,
+    qualified_widen_entries: BTreeMap<usize, Memory<Value>>,
     release_on_return: BTreeMap<usize, ReleasedDescriptor>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
@@ -1257,7 +1258,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, checked_access_after: None, access_requirement_satisfied: false, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), qualified_array_backings: BTreeMap::new(), qualified_array_commits: Default::default(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, checked_access_after: None, access_requirement_satisfied: false, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), qualified_array_backings: BTreeMap::new(), qualified_array_commits: Default::default(), qualified_widen_entries: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -1273,7 +1274,8 @@ impl Frame {
             && frame.expression_install.is_none() && frame.checked_access_after.is_none()
             && frame.materialized.is_empty() && frame.allocator_returns.is_empty()
             && frame.raw_array_initializers.is_empty() && frame.raw_object_initializers.is_empty()
-            && frame.allocator_release.is_empty() && frame.qualified_array_backings.is_empty() && frame.release_on_return.is_empty()
+            && frame.allocator_release.is_empty() && frame.qualified_array_backings.is_empty() && frame.qualified_widen_entries.is_empty()
+            && frame.release_on_return.is_empty()
             && frame.match_views.is_empty() && frame.generations.is_empty() && frame.selected.is_empty();
         if !simple(self) || !simple(earlier) || !Arc::ptr_eq(&self.graph, &earlier.graph)
             || self.instance != earlier.instance || self.locals != earlier.locals
@@ -2845,9 +2847,11 @@ impl PreparedExecution<'_> {
                     let qualified = self.is_qualified_array_field_value(root, value);
                     if qualified != Some(false) {
                         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
-                        let routable = qualified == Some(true) && matches!(self.operation(root, value),
+                        let widest = graph.successors(Point::Leave(Node::Expression(value))).iter().any(|edge|
+                            edge.to == (Point::MaterializeQualifiedArray { value }) && edge.guard == Guard::Next);
+                        let routable = qualified == Some(true) && (widest || matches!(self.operation(root, value),
                             SemanticLookup::Found(operation) if matches!(operation.operation,
-                                Op::GenerateArray | Op::ConstructArray | Op::SelectValue | Op::Match | Op::Block));
+                                Op::GenerateArray | Op::ConstructArray | Op::SelectValue | Op::Match | Op::Block)));
                         let site = if routable { self.qualified_array_field(root, value, arguments) }
                             else { SemanticLookup::Unavailable };
                         let SemanticLookup::Found(field) = site else {
@@ -2910,7 +2914,12 @@ impl PreparedExecution<'_> {
                         }
                     }
                 }
-                if let Point::Leave(node @ Node::Expression(occurrence)) = point {
+                let published_expression = match point {
+                    Point::Leave(node @ Node::Expression(occurrence)) => Some((node, occurrence)),
+                    Point::PublishQualifiedArray { value } => Some((Node::Expression(value), value)),
+                    _ => None,
+                };
+                if let Some((node, occurrence)) = published_expression {
                     if let Some(backing) = frame.qualified_array_backings.remove(&occurrence) {
                         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         let SemanticLookup::Found(field) = self.qualified_array_field(root, occurrence, arguments) else {
@@ -2927,7 +2936,9 @@ impl PreparedExecution<'_> {
                         frame.qualified_array_commits.insert(field.authored_initializer, generation);
                         frame.values.insert(node, vec![installed]);
                     }
-                    if resolver.wants_operand_observation(root, occurrence) {
+                    let awaits_widening = matches!(point, Point::Leave(_)) && graph.successors(point).iter().any(|edge|
+                        edge.to == (Point::MaterializeQualifiedArray { value: occurrence }));
+                    if !awaits_widening && resolver.wants_operand_observation(root, occurrence) {
                         if let (Some(outputs), SemanticLookup::Found(rows)) =
                             (frame.values.get(&node), self.operands(root, node))
                         {
@@ -3210,6 +3221,25 @@ impl PreparedExecution<'_> {
                                 let next = elements.first().map_or(Point::Execute(value_node), |(_, child)| Point::Enter(*child));
                                 (ArrayIndex::from(Term::constant(length)), RawArrayPayload::Literal { ty, layout }, next)
                             }
+                            _ if field.widened_length.is_some() => {
+                                let length = field.widened_length?;
+                                let ty = operation.ty.substitute_arguments(arguments)?;
+                                let SemanticType::Array { element, length: checked } = &ty else { return None; };
+                                if element.as_ref() != &field.element || *checked != length { return None; }
+                                let extent = ArrayIndex::from(Term::constant(length));
+                                let payload = match one(&frame.values, value_node)? {
+                                    Value::Array(array) if array.length() == Term::constant(length) => {
+                                        let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
+                                        RawArrayPayload::Literal { ty, layout }
+                                    }
+                                    Value::SparseArray(array) if array.cells.element == field.element
+                                        && array.extent.condition(&state.path, &extent, Relation::Eq)
+                                            .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue) =>
+                                        RawArrayPayload::Generated,
+                                    _ => return None,
+                                };
+                                (extent, payload, Point::PublishQualifiedArray { value })
+                            }
                             _ => return None,
                         };
                         let mut leaf = &field.element;
@@ -3228,14 +3258,20 @@ impl PreparedExecution<'_> {
                         result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                         break 'step;
                     };
+                    if field.widened_length.is_some() && !frame.allocator_returns.contains_key(&slot) {
+                        frame.qualified_widen_entries.entry(value).or_insert_with(|| state.memory.clone());
+                    }
                     if let Some(returned) = frame.allocator_returns.remove(&slot) {
                         let release = frame.allocator_release.remove(&slot);
+                        let copy_entry = frame.qualified_widen_entries.remove(&value);
                         let edge = match returned {
                             Value::Null => failure,
                             Value::Place(SymbolicPlace::Raw { allocation, offset })
-                                if matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
-                                    if data.backing_range_for_value(&state.path, &offset, &extent.value(), &layout)
-                                        .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue)) =>
+                                if (field.widened_length.is_none() || copy_entry.as_ref()
+                                    .is_some_and(|entry| state.memory.preserves_entry_cells(entry)))
+                                    && matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
+                                        if data.backing_range_for_value(&state.path, &offset, &extent.value(), &layout)
+                                            .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue)) =>
                             {
                                 frame.qualified_array_backings.insert(value, RawArrayInitialization {
                                     view: ReboundArray { generation: ids.array_instance(), extent,
