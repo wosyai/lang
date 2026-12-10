@@ -667,6 +667,24 @@ pub struct RegionOperandObservation<'a> {
     pub outputs: &'a [Value],
 }
 
+/// Observation of a particular entered match case, after the selected
+/// payload slots were installed in that frame. It carries no new facts
+/// and does not re-observe the source place.
+pub struct RegionMatchObservation<'a> {
+    pub id: &'a OperandObservationId,
+    pub root: &'a Root,
+    pub edge: SemanticFlowEdge,
+    pub owner: &'a SemanticNominalId,
+    pub tag: u32,
+    pub source: Option<&'a SymbolicPlace>,
+    pub bindings: &'a [(SemanticLocalSlot, CellId)],
+    pub activation: Option<&'a ActivationId>,
+    pub path: &'a PathCondition,
+    pub trace: &'a PathTrace,
+    pub memory: &'a Memory<Value>,
+    pub observations: &'a PlaceObservations,
+}
+
 pub struct RegionInputOutcome {
     pub path: PathCondition,
     pub value: Value,
@@ -745,6 +763,12 @@ pub trait RegionInputs {
     /// Called after the authored operation has already produced its outputs.
     /// This observer can record the same values; it cannot replace them.
     fn observe_operands(&mut self, _: RegionOperandObservation<'_>) {}
+
+    fn wants_match_observation(&self, _: &Root, _: usize) -> bool { false }
+
+    /// Observe only a feasible, chosen case with all prepared bindings
+    /// already installed. This callback cannot select an alternative case.
+    fn observe_match(&mut self, _: RegionMatchObservation<'_>) {}
 
     /// Proof diagnostics share the compiler source/label protocol. A
     /// resolver that only supplies values cannot declare proof coverage.
@@ -3574,7 +3598,9 @@ impl PreparedExecution<'_> {
                         if edge.guard != Guard::Next {
                             split.trace.push(TraceStep::Branch { root: root.clone(), edge });
                         }
-                        if self.bind_match_arm(root, edge, &mut split, ids) {
+                        if self.bind_match_arm(root, edge, &mut split, ids, resolver,
+                            current_activation.as_ref().or_else(|| result.root_call.as_ref().map(|call| call.activation.id())))
+                        {
                             work.schedule((edge.to, split), current_activation.as_ref());
                         } else {
                             result.pending.push(PendingExecution { root: root.clone(), trace: split.trace, point: edge.to, path: split.path });
@@ -3584,7 +3610,9 @@ impl PreparedExecution<'_> {
                     if last.guard != Guard::Next {
                         state.trace.push(TraceStep::Branch { root: root.clone(), edge: last });
                     }
-                    if self.bind_match_arm(root, last, &mut state, ids) {
+                    if self.bind_match_arm(root, last, &mut state, ids, resolver,
+                        current_activation.as_ref().or_else(|| result.root_call.as_ref().map(|call| call.activation.id())))
+                    {
                         work.schedule((last.to, state), current_activation.as_ref());
                     } else {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point: last.to, path: state.path });
@@ -3760,11 +3788,15 @@ impl PreparedExecution<'_> {
         Some(seen.into_keys().collect())
     }
 
-    fn bind_match_arm(&mut self, root: &Root, edge: SemanticFlowEdge, state: &mut Arrival, ids: &mut EvaluationIds) -> bool {
+    fn bind_match_arm(
+        &mut self, root: &Root, edge: SemanticFlowEdge, state: &mut Arrival, ids: &mut EvaluationIds,
+        resolver: &mut dyn RegionInputs, activation: Option<&ActivationId>,
+    ) -> bool {
         let Guard::Match { scrutinee, tag, .. } = edge.guard else { return true; };
         let Point::Enter(Node::Block(block)) = edge.to else { return false; };
         let SemanticLookup::Found(slots) = self.match_payload(root, block) else { return false; };
-        if tag.is_none() { return slots.is_empty(); }
+        let observe = resolver.wants_match_observation(root, block);
+        if tag.is_none() && (!observe || !slots.is_empty()) { return slots.is_empty(); }
         let frame = state.frames.last_mut().expect("pattern frame");
         let Some(value) = match_view(frame, scrutinee).cloned() else { return false; };
         let address = match one(&frame.values, Node::Expression(scrutinee)) {
@@ -3772,6 +3804,7 @@ impl PreparedExecution<'_> {
             Some(Value::Enumeration(_)) => None,
             _ => return false,
         };
+        let mut bindings = observe.then(|| Vec::with_capacity(slots.len()));
         for slot in slots {
             let SemanticLocalSlot::Pattern { position, .. } = slot else { return false; };
             let Some(operand) = value.payload.get(position) else { return false; };
@@ -3783,7 +3816,17 @@ impl PreparedExecution<'_> {
             };
             let cell = state.memory.reserve(ids);
             if !state.memory.write(ids, &cell, binding) { return false; }
+            if let Some(bindings) = &mut bindings { bindings.push((slot, cell.clone())); }
             Arc::make_mut(&mut frame.locals).insert(slot, cell);
+        }
+        if let Some(bindings) = bindings {
+            let id = ids.operand_observation();
+            Arc::make_mut(&mut state.operand_receipts).insert(id.clone());
+            resolver.observe_match(RegionMatchObservation {
+                id: &id, root, edge, owner: &value.owner, tag: value.tag, source: address.as_ref(),
+                bindings: &bindings, activation, path: &state.path, trace: &state.trace, memory: &state.memory,
+                observations: &PlaceObservations::capture(state),
+            });
         }
         true
     }

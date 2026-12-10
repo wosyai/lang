@@ -2747,3 +2747,59 @@ fn rebinding_replaces_the_address_without_discarding_the_allocator_owner() {
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn selected_match_receipts_keep_the_installed_borrowed_payload_in_the_same_row() {
+    use wosy_compiler::symbolic::{CellState, OperandObservationId, RegionMatchObservation, SymbolicPlace};
+    #[derive(Default)]
+    struct CaseObserver(Vec<(OperandObservationId, u32)>);
+    impl RegionInputs for CaseObserver {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn wants_match_observation(&self, _: &Root, _: usize) -> bool { true }
+        fn observe_match(&mut self, matched: RegionMatchObservation<'_>) {
+            assert_eq!(matched.owner.name, "Mark");
+            let [(_, cell)] = matched.bindings else { panic!("one typed payload"); };
+            let Some(CellState::Initialized(Value::Place(SymbolicPlace::Payload {
+                source, owner, tag, position,
+            }))) = matched.memory.observe(cell).map(|cell| cell.state) else { panic!("borrowed payload location"); };
+            assert_eq!(owner, matched.owner);
+            assert_eq!(*tag, matched.tag);
+            assert_eq!(*position, 0);
+            assert!(matches!((source.as_ref(), matched.source),
+                (SymbolicPlace::Cell(actual), Some(SymbolicPlace::Cell(original))) if actual == original));
+            assert!(matched.observations.has_operand_observation(matched.id));
+            self.0.push((matched.id.clone(), matched.tag));
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "match-receipt.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        enum Mark { low(u8); high(u8); }
+        u8(u8) inspected = fn(value) {
+            Mark item = if (value < 10) { Mark::low(value) } else { Mark::high(value) };
+            match (&item) {
+                low(payload) { *payload }
+                high(payload) { *payload }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "inspected".into(),
+    }).result else { panic!("typed match root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let mut observer = CaseObserver::default();
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable_with_inputs(body.template_id().unwrap(), &mut observer)
+        else { panic!("actual inspected flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(observer.0.len(), 2);
+    assert_ne!(observer.0[0].1, observer.0[1].1);
+    assert_eq!(run.returns.len(), 2);
+    for row in &run.returns {
+        assert_eq!(observer.0.iter().filter(|(id, _)| row.observations.has_operand_observation(id)).count(), 1);
+    }
+}
