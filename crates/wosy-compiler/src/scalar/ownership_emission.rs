@@ -46,6 +46,26 @@ impl DiscardEmissionPlan<'_> {
     }
 }
 
+/// The saved backing and physical placement must both originate in this
+/// Prepare snapshot. The new slot value is deliberately not an input.
+pub(super) struct PreviousEmissionPlan<'p> {
+    prepared: &'p PreparedScalarProject,
+    context: Context,
+    rows: Vec<AnchoredRelease>,
+}
+
+impl PreviousEmissionPlan<'_> {
+    pub(super) fn bind(&self, prepared: &PreparedScalarProject, context: &Context)
+        -> Result<&[AnchoredRelease], OpenReleaseSchedule>
+    {
+        if std::ptr::eq(self.prepared, prepared) && &self.context == context {
+            Ok(&self.rows)
+        } else {
+            Err(OpenReleaseSchedule::MissingAnchor)
+        }
+    }
+}
+
 /// Keep each proven schedule and its precise control partition. Order
 /// between independent resources is not re-derived by this projection.
 pub(super) struct LocalEmissionPlan<'p> {
@@ -123,6 +143,38 @@ impl<'p> OwnershipDerivation<'p> {
         Ok(DiscardEmissionPlan { prepared: self.prepared, caller: caller.clone(), boundary })
     }
 
+
+    pub(super) fn previous_emission_plan(
+        &self,
+        context: &Context,
+        allocation: &LocalStoragePlan,
+        saved: &ResourcePort,
+    ) -> Result<PreviousEmissionPlan<'p>, OpenReleaseSchedule> {
+        use OpenReleaseSchedule::MissingAnchor;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context)
+            else { return Err(MissingAnchor); };
+        let (LocalPlacement::Owned(edge), ResourcePort::PreviousBacking { snapshot, storage }) =
+            (allocation.placement, saved) else { return Err(MissingAnchor); };
+        let ports = local.resource_ports();
+        let mut bindings = ports.bindings.iter().enumerate().filter(|(_, port)| *port == &allocation.receiver);
+        let (receiver, _) = bindings.next().ok_or(MissingAnchor)?;
+        if bindings.next().is_some() || &local.bindings[receiver].storage != storage {
+            return Err(MissingAnchor);
+        }
+        let mut edges = local.graph.edges.iter().enumerate().filter(|&(index, row)|
+            !local.graph.impossible.contains(&index) && local.point_anchors[row.from.0] == edge.from
+            && local.point_anchors[row.to.0] == edge.to && local.edge_guards[index] == edge.guard);
+        let (materialization, _) = edges.next().ok_or(MissingAnchor)?;
+        if edges.next().is_some() { return Err(MissingAnchor); }
+        let mut discards = local.old_value_discards.iter().filter(|discard|
+            local.point_anchors.get(discard.previous.0) == Some(snapshot)
+            && discard.source == super::ownership_subplaces::Path::stored(storage));
+        let discard = discards.next().ok_or(MissingAnchor)?;
+        if discards.next().is_some() { return Err(MissingAnchor); }
+        let rows = ownership_analysis::discarded_previous_owner_schedule(local, observed,
+            Placement { receiver, materialization }, discard)?;
+        Ok(PreviousEmissionPlan { prepared: self.prepared, context: context.clone(), rows })
+    }
 
     /// Plan only the local automatic route. Formal/result transfers,
     /// promoted cells, custom fields and regional releases have their
