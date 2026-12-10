@@ -730,7 +730,7 @@ impl SemanticAssignment {
         Self {
             compound: assignment.compound,
             evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
-            outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            outputs: assignment.produced_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
             destinations: assignment.destinations().map(|row| row.destination.0).collect(),
             resume: (continuation.block.0, continuation.item),
         }

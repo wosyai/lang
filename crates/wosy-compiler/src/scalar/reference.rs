@@ -11,7 +11,7 @@ use super::control::{
     ModuleInitializationTopology, ShortCircuitRegion, SyntheticOccurrence,
 };
 use super::control::{
-    AssignmentEvaluation, AssignmentGroup, AssignmentProjection, AssignmentReplacement,
+    AssignmentEvaluation, AssignmentGroup, AssignmentReplacement,
     AssignmentSlot, BindingDefinition, CallablePointFacts, FrozenInstall, ScalarDescriptorCandidates, ScalarDescriptorInstall,
 };
 use super::inference::CheckedMember;
@@ -4705,9 +4705,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             .and_then(|outputs| outputs.first()).copied()
                             .unwrap_or_else(|| self.cursor.expect("evaluated assignment output"));
                         self.move_value(value, scope, evaluation.expression)?;
-                        let produces_values = self.call_sites.checked_call_signatures.get(&evaluation.expression)
-                            .is_none_or(|signature| !signature.outputs.outputs.is_empty());
-                        if produces_values && values.len() < assignment.targets.len() {
+                        if evaluation.output_count != 0 && values.len() < assignment.targets.len() {
                             values.push((result, rhs_point));
                         }
                         for projection in group.projected_outputs().filter(|projection| projection.producer == *evaluation) {
@@ -10122,11 +10120,11 @@ impl StructuralWalker<'_, '_> {
                     evaluations.push(AssignmentEvaluation {
                         position: output,
                         expression,
+                        output_count: 0,
                     });
                 }
                 let mut remaining = assignment.targets.len();
-                let mut projections = Vec::new();
-                for (producer, expression) in evaluations.iter().zip(&assignment.values) {
+                for (producer, expression) in evaluations.iter_mut().zip(&assignment.values) {
                     let lanes = match expression {
                         ScalarExpression::Assignment(previous) => previous.targets.len(),
                         ScalarExpression::Match { .. } | ScalarExpression::If { .. } => self.structure.conditional_output_projections
@@ -10140,7 +10138,7 @@ impl StructuralWalker<'_, '_> {
                             }),
                         _ => 1,
                     }.min(remaining);
-                    projections.extend((1..lanes).map(|output| AssignmentProjection { producer: *producer, output }));
+                    producer.output_count = lanes;
                     remaining -= lanes;
                 }
                 let mut module_outputs = match &mut self.mode {
@@ -10285,7 +10283,6 @@ impl StructuralWalker<'_, '_> {
                             assignment.span,
                             assignment.compound.as_ref().map(|compound| compound.operator),
                             evaluations,
-                            projections,
                             slots,
                             BlockPosition {
                                 block: ordinal,
