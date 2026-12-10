@@ -6,7 +6,7 @@ use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRelease, Bod
 use super::ownership_flow::LocalOriginFacts;
 use super::ownership_resources::{FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget};
+use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget, SemanticProjection};
 use std::collections::{BTreeSet, HashMap};
 
 impl LocalOriginFacts {
@@ -85,15 +85,29 @@ impl PreviousEmissionPlan<'_> {
 pub(super) struct QualifiedFieldEmissionPlan<'p> {
     prepared: &'p PreparedScalarProject,
     context: Context,
+    allocator: FieldAllocatorReceipt,
     rows: Vec<AnchoredFieldRelease>,
+}
+
+/// The storage placement captures this actual selected callback. The
+/// release can never fetch a replacement allocator from the same slot.
+pub(super) struct FieldAllocatorReceipt {
+    pub(super) sampled_at: SemanticFlowPoint,
+    pub(super) acquired: SemanticFlowEdge,
+    pub(super) callback: SemanticProjection,
+}
+
+pub(super) struct BoundQualifiedFieldEmission<'a> {
+    pub(super) allocator: &'a FieldAllocatorReceipt,
+    pub(super) releases: &'a [AnchoredFieldRelease],
 }
 
 impl QualifiedFieldEmissionPlan<'_> {
     pub(super) fn bind(&self, prepared: &PreparedScalarProject, context: &Context)
-        -> Result<&[AnchoredFieldRelease], OpenReleaseSchedule>
+        -> Result<BoundQualifiedFieldEmission<'_>, OpenReleaseSchedule>
     {
         if std::ptr::eq(self.prepared, prepared) && &self.context == context {
-            Ok(&self.rows)
+            Ok(BoundQualifiedFieldEmission { allocator: &self.allocator, releases: &self.rows })
         } else {
             Err(OpenReleaseSchedule::MissingAnchor)
         }
@@ -217,9 +231,20 @@ impl<'p> OwnershipDerivation<'p> {
         let qualification = fields.next().ok_or(MissingAnchor)?;
         if fields.next().is_some() { return Err(MissingAnchor); }
         let materialization = local.find_emission_edge(edge)?;
+        let field = local.qualified_fields.get(qualification).ok_or(MissingAnchor)?;
+        let sampled_at = SemanticFlowPoint::Leave(field.allocator.operand);
+        let &sample = local.points.get(&sampled_at).ok_or(MissingAnchor)?;
+        let birth = local.graph.edges[materialization].from;
+        if !local.topology().reachable_points()[sample.0]
+            || local.topology().reachable_avoiding(local.graph.entry, birth, &[sample])
+        {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        }
+        let callback = field.allocator.protocol.free.clone().ok_or(MissingAnchor)?;
+        let allocator = FieldAllocatorReceipt { sampled_at, acquired: edge, callback };
         let rows = ownership_analysis::local_qualified_field_schedule(local, observed,
             &[FieldPlacement { qualification, materialization }]).pop().ok_or(MissingAnchor)??;
-        Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), rows })
+        Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), allocator, rows })
     }
 
     /// Plan only the local automatic route. Formal/result transfers,
