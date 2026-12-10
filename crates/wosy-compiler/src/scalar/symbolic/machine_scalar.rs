@@ -281,6 +281,14 @@ pub(super) fn transfer(
             _ => None,
         };
     }
+    if let Value::RoundedIntegerFloat(image) = value {
+        return match operation {
+            FloatTrunc | FloatExtend => Some(Value::RoundedIntegerFloat(image.into_format(float_order(*primitive)?, path)?)),
+            FloatFloor | FloatCeil | FloatRoundNearest
+                if float_order(*primitive)? == image.order() => Some(value.clone()),
+            _ => None,
+        };
+    }
     // For monotonically ordered IEEE and integer conversions, identical
     // *representations* at the endpoints certify every value in between.
     // The exact transfer still owns poison/range checks; this does not

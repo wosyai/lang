@@ -66,24 +66,71 @@ impl IntegerFloat {
 #[derive(Clone, Debug)]
 pub struct RoundedIntegerFloat {
     order: FiniteOrder,
+    rounding: IntegerRounding,
     integer: Arc<Value>,
 }
 
+/// After any F32 rounding, widening to F64 and truncating back cannot
+/// lose more precision. A prior F64 rounding before the first F32
+/// conversion, on the other hand, must not be simplified away.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntegerRounding { F32, F64, F64ThenF32 }
+
 impl RoundedIntegerFloat {
     pub(super) fn new(order: FiniteOrder, path: &PathCondition, integer: &Value) -> Option<Self> {
-        let bounds = super::pure::integer_bounds(path, integer)?;
-        float_from_integer(order, &bounds.low?)?;
-        float_from_integer(order, &bounds.high?)?;
-        Some(Self { order, integer: Arc::new(integer.clone()) })
+        let rounding = match order { FiniteOrder::F32 => IntegerRounding::F32,
+            FiniteOrder::F64 => IntegerRounding::F64, FiniteOrder::Char => return None };
+        let image = Self { order, rounding, integer: Arc::new(integer.clone()) };
+        image.finite_on(path).then_some(image)
     }
 
     pub(super) fn order(&self) -> FiniteOrder { self.order }
     pub(super) fn integer(&self) -> &Value { &self.integer }
 
+    pub(super) fn lattice(&self) -> FiniteOrder {
+        match self.rounding {
+            IntegerRounding::F32 | IntegerRounding::F64ThenF32 => FiniteOrder::F32,
+            IntegerRounding::F64 => FiniteOrder::F64,
+        }
+    }
+
+    pub(super) fn into_format(&self, order: FiniteOrder, path: &PathCondition) -> Option<Self> {
+        if order == FiniteOrder::Char { return None; }
+        let rounding = if self.rounding == IntegerRounding::F64 && order == FiniteOrder::F32 {
+            IntegerRounding::F64ThenF32
+        } else { self.rounding };
+        let image = Self { order, rounding, integer: Arc::clone(&self.integer) };
+        image.finite_on(path).then_some(image)
+    }
+
+    pub(super) fn at(&self, integer: &BigInt) -> Option<Value> {
+        let rounded = match self.rounding {
+            IntegerRounding::F32 => float_from_integer(FiniteOrder::F32, integer)?,
+            IntegerRounding::F64 => float_from_integer(FiniteOrder::F64, integer)?,
+            IntegerRounding::F64ThenF32 => {
+                let Value::Float64(bits) = float_from_integer(FiniteOrder::F64, integer)? else { return None; };
+                let result = f64::from_bits(bits) as f32;
+                if !result.is_finite() { return None; }
+                Value::Float32(result.to_bits())
+            }
+        };
+        match (self.order, rounded) {
+            (FiniteOrder::F64, Value::Float32(bits)) =>
+                Some(Value::Float64(f64::from(f32::from_bits(bits)).to_bits())),
+            (FiniteOrder::F32, value @ Value::Float32(_)) | (FiniteOrder::F64, value @ Value::Float64(_)) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn finite_on(&self, path: &PathCondition) -> bool {
+        super::pure::integer_bounds(path, &self.integer).and_then(|bounds|
+            Some((self.at(&bounds.low?)?, self.at(&bounds.high?)?))).is_some()
+    }
+
     pub(super) fn exact(&self, path: &PathCondition) -> Option<Value> {
         let bounds = super::pure::integer_bounds(path, &self.integer)?;
-        let first = float_from_integer(self.order, &bounds.low?)?;
-        let last = float_from_integer(self.order, &bounds.high?)?;
+        let first = self.at(&bounds.low?)?;
+        let last = self.at(&bounds.high?)?;
         match (&first, &last) {
             (Value::Float32(a), Value::Float32(b)) if a == b => Some(first),
             (Value::Float64(a), Value::Float64(b)) if a == b => Some(first),
@@ -99,7 +146,7 @@ impl RoundedIntegerFloat {
         // reaches target. Each iteration halves an exact integer interval.
         while lo < hi {
             let mid = &lo + ((&hi - &lo) >> 1_u8);
-            let number = match float_from_integer(self.order, &mid)? {
+            let number = match self.at(&mid)? {
                 Value::Float32(bits) => f64::from(f32::from_bits(bits)),
                 Value::Float64(bits) => f64::from_bits(bits),
                 _ => return None,
@@ -193,7 +240,8 @@ pub(super) fn compare_rounded_integer(
     path: &PathCondition, left: &Value, right: &Value, relation: Relation, representation: bool,
 ) -> Option<Condition> {
     let (image, other, relation) = match (left, right) {
-        (Value::RoundedIntegerFloat(a), Value::RoundedIntegerFloat(b)) if a.order == b.order => {
+        (Value::RoundedIntegerFloat(a), Value::RoundedIntegerFloat(b))
+            if a.order == b.order && a.rounding == b.rounding => {
             if super::pure::integer_comparison(path, &a.integer, &b.integer, Relation::Eq)
                 .is_some_and(|equal| path.fact(&equal) == super::ConditionFact::AlwaysTrue)
             {
