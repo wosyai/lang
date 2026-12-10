@@ -1,14 +1,16 @@
 //! Root publication, retention changes and active graph readers are excluded
-//! for the sweep. Evict root entries before reclaiming dependencies, and
-//! reclaim parents before children so a crash cannot leave dangling nodes.
+//! for bounded retirement batches. Orphan work is persisted as root and
+//! parent references disappear; the live graph is never buffered or marked.
 use super::{
-    adjacency, key, load, reverse, Error, GraphStore, NodeId, SnapshotId,
+    adjacency, key, load, prefix_end, Error, GraphStore, NodeId, SnapshotId,
     IN, INTERN, NODE, OUT, ROOT,
 };
 use super::jobs::{priority_key, Job, JobStatus, JOB};
 use super::retention::{recorded_authority, CasStore, Lease, LEASE, PIN};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
+
+const ORPHAN: u8 = 14;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Collection {
@@ -30,19 +32,15 @@ impl GraphStore {
             else { return Ok(Collection::Deferred); };
         let Some(jobs) = namespace(&tx, JOB, max_buffered_records.saturating_sub(pins.len() + leases.len()))?
             else { return Ok(Collection::Deferred); };
-        let mut budget = max_buffered_records.saturating_sub(pins.len() + leases.len() + jobs.len());
+        let allowance = max_buffered_records.saturating_sub(pins.len() + leases.len() + jobs.len());
         let mut roots = BTreeSet::new();
-        let mut metadata = Vec::new();
+        let mut expired = Vec::new();
         for (_, bytes) in pins { roots.insert(serde_json::from_slice::<SnapshotId>(&bytes)?.0); }
         for (key, bytes) in leases {
             let lease: Lease = serde_json::from_slice(&bytes)?;
             if lease.expires_unix_millis > now_unix_millis { roots.insert(lease.root.0); }
-            else {
-                metadata.push(recorded_authority(lease.root, &key)?);
-                metadata.push(key);
-            }
+            else { expired.push((key, lease.root)); }
         }
-        let mut retained_jobs = Vec::new();
         let jobs = jobs.into_iter().map(|(key, bytes)| {
             Ok((key, serde_json::from_slice::<Job>(&bytes)?))
         }).collect::<Result<Vec<_>, Error>>()?;
@@ -51,70 +49,68 @@ impl GraphStore {
         for (_, job) in &jobs {
             if live(job) { roots.extend(job.consumers.iter().map(|root| root.0)); }
         }
+        let mut protected_jobs = BTreeSet::new();
+        let mut retired_jobs = Vec::new();
         for (key, job) in jobs {
             if live(&job) || job.consumers.iter().any(|root| roots.contains(&root.0)) {
-                retained_jobs.extend(job.request.inputs);
-                if let JobStatus::Complete(node) = job.status { retained_jobs.push(node); }
+                protected_jobs.extend(job.request.inputs);
+                if let JobStatus::Complete(node) = job.status { protected_jobs.insert(node); }
             } else {
-                if job.status == JobStatus::Queued {
-                    metadata.push(priority_key(job.priority, job.request.id()?));
-                }
-                metadata.push(key);
+                retired_jobs.push((key, job));
             }
         }
-        let mut marked = BTreeSet::new();
-        let mut pending: Vec<_> = roots.iter().copied().chain(retained_jobs).collect();
-        while let Some(id) = pending.pop() {
-            if marked.insert(id) {
-                if budget == 0 { return Ok(Collection::Deferred); }
-                budget -= 1;
-                pending.extend(load(&tx, id)?.edges().iter().map(|edge| edge.to));
-            }
-        }
-        let Some(all_roots) = namespace(&tx, ROOT, budget)? else { return Ok(Collection::Deferred); };
-        let root_keys = all_roots.into_iter().filter_map(|(key, id)| {
-            let id: [u8; 32] = match id.try_into() { Ok(id) => id, Err(_) => return Some(Err(Error::Invalid("bad root index"))) };
-            (!roots.contains(&NodeId(id))).then_some(Ok(key))
-        }).collect::<Result<Vec<_>, Error>>()?;
-        budget = budget.saturating_sub(root_keys.len());
-        let mut unreachable = BTreeMap::new();
-        let mut iter = tx.range(vec![NODE], vec![NODE + 1])?;
-        iter.seek_first()?;
-        while iter.valid() {
-            let key = iter.key().user_key();
-            let id = NodeId(key.get(1..).and_then(|bytes| bytes.try_into().ok())
-                .ok_or(Error::Invalid("bad node index"))?);
-            if !marked.contains(&id) {
-                if budget == 0 { return Ok(Collection::Deferred); }
-                budget -= 1;
-                unreachable.insert(id, reverse(&tx, id)?.len());
-            }
-            iter.next()?;
-        }
-        drop(iter);
-        let mut ready: VecDeque<_> = unreachable.iter().filter_map(|(&id, &n)| (n == 0).then_some(id)).collect();
-        let mut order = Vec::new();
-        while let Some(id) = ready.pop_front() {
-            for edge in load(&tx, id)?.edges() {
-                if let Some(count) = unreachable.get_mut(&edge.to) {
-                    *count = count.checked_sub(1).ok_or(Error::Invalid("invalid reverse adjacency"))?;
-                    if *count == 0 { ready.push_back(edge.to); }
-                }
-            }
-            order.push(id);
-        }
-        if order.len() != unreachable.len() { return Err(Error::Invalid("unreachable graph is not closed for reclamation")); }
+        let unretained = evictable_roots(&tx, &roots, allowance)?;
         drop(tx);
 
-        for keys in root_keys.chunks(256).chain(metadata.chunks(256)) {
+        for batch in expired.chunks(256) {
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
-            for key in keys { tx.delete(key)?; }
+            for (index, root) in batch {
+                tx.delete(recorded_authority(*root, index)?)?;
+                tx.delete(index.clone())?;
+            }
             tx.commit().await?;
         }
-        for ids in order.chunks(256) {
+        for (index, job) in retired_jobs {
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
-            for &id in ids {
-                let node = load(&tx, id)?;
+            if job.status == JobStatus::Queued {
+                tx.delete(priority_key(job.priority, job.request.id()?))?;
+            }
+            for id in job.request.inputs { tx.set(key(ORPHAN, id), Vec::new())?; }
+            if let JobStatus::Complete(node) = job.status { tx.set(key(ORPHAN, node), Vec::new())?; }
+            tx.delete(index)?;
+            tx.commit().await?;
+        }
+        for batch in unretained.chunks(256) {
+            let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
+            for &root in batch {
+                tx.delete(key(ROOT, root))?;
+                tx.set(key(ORPHAN, root), Vec::new())?;
+            }
+            tx.commit().await?;
+        }
+
+        let mut remaining = allowance;
+        let mut reclaimed = 0;
+        while remaining > 0 {
+            let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
+            let candidates = candidate_ids(&tx, remaining.min(256))?;
+            if candidates.is_empty() { break; }
+            remaining -= candidates.len();
+            let mut removable = Vec::new();
+            for &id in &candidates {
+                if protected_jobs.contains(&id) || tx.get(key(ROOT, id))?.is_some() || has_parent(&tx, id)? {
+                    continue;
+                }
+                if tx.get_for_update(key(NODE, id))?.is_some() {
+                    removable.push((id, load(&tx, id)?));
+                }
+            }
+            // Release examined queue entries before enqueuing children of
+            // removed nodes. A child appearing in this same batch cannot lose
+            // the last-parent notification during the transaction.
+            for id in candidates { tx.delete(key(ORPHAN, id))?; }
+            reclaimed += removable.len();
+            for (id, node) in removable {
                 tx.delete(key(NODE, id))?;
                 tx.delete(key(INTERN, id))?;
                 super::packages::remove(&mut tx, id, &node)?;
@@ -123,11 +119,12 @@ impl GraphStore {
                 for &edge in node.edges() {
                     tx.delete(adjacency(OUT, id, edge, edge.to))?;
                     tx.delete(adjacency(IN, edge.to, edge, id))?;
+                    tx.set(key(ORPHAN, edge.to), Vec::new())?;
                 }
             }
             tx.commit().await?;
         }
-        Ok(Collection::Swept { roots_evicted: root_keys.len(), nodes_reclaimed: order.len() })
+        Ok(Collection::Swept { roots_evicted: unretained.len(), nodes_reclaimed: reclaimed })
     }
     /// Call after graph collection. All still present graph nodes with blob
     /// edges and all uploads retain their bytes. Unknown directory entries
@@ -152,6 +149,42 @@ impl GraphStore {
         Ok(Some(cas.sweep(&reachable)?))
     }
 
+}
+
+fn queue_id(bytes: &[u8]) -> Result<NodeId, Error> {
+    Ok(NodeId(bytes.get(1..).and_then(|tail| tail.try_into().ok())
+        .ok_or(Error::Invalid("maintenance index is not a graph identity"))?))
+}
+
+fn candidate_ids(tx: &Transaction, maximum: usize) -> Result<Vec<NodeId>, Error> {
+    let mut iter = tx.range(vec![ORPHAN], vec![ORPHAN + 1])?;
+    iter.seek_first()?;
+    let mut ids = Vec::new();
+    while iter.valid() && ids.len() < maximum {
+        ids.push(queue_id(iter.key().user_key())?);
+        iter.next()?;
+    }
+    Ok(ids)
+}
+
+fn evictable_roots(tx: &Transaction, retained: &BTreeSet<NodeId>, maximum: usize) -> Result<Vec<NodeId>, Error> {
+    let mut iter = tx.range(vec![ROOT], vec![ROOT + 1])?;
+    iter.seek_first()?;
+    let mut ids = Vec::new();
+    while iter.valid() && ids.len() < maximum {
+        let id = queue_id(iter.key().user_key())?;
+        if !retained.contains(&id) { ids.push(id); }
+        iter.next()?;
+    }
+    Ok(ids)
+}
+
+fn has_parent(tx: &Transaction, target: NodeId) -> Result<bool, Error> {
+    let start = key(IN, target);
+    let end = prefix_end(&start);
+    let mut iter = tx.range(start, end)?;
+    iter.seek_first()?;
+    Ok(iter.valid())
 }
 
 fn namespace(tx: &Transaction, tag: u8, capacity: usize) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>, Error> {
