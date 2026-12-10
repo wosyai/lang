@@ -284,8 +284,12 @@ fn encode_observations(observations: &[Observation], dependencies: &mut Vec<Edge
         let slot = u32::try_from(slot).map_err(|_| Error::Invalid("dependency index exceeds format"))?;
         let (receipt, fact) = observation.graph_nodes()?;
         dependencies.push(Edge { kind: EdgeKind::Uses, slot, to: receipt.id()? });
+        if let Some(fact) = fact {
+            let id = receipt.edge(EdgeKind::DerivedFrom, 0)
+                .ok_or(Error::Invalid("typed fact missing its produced receipt edge"))?.to;
+            facts.entry(id).or_insert(fact);
+        }
         nodes.push(receipt);
-        if let Some(fact) = fact { facts.entry(fact.id()?).or_insert(fact); }
     }
     nodes.extend(facts.into_values());
     Ok(nodes)
