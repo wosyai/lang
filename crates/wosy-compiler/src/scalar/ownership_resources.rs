@@ -58,6 +58,9 @@ pub(super) enum Effect {
     Materialize(Holder),
     /// Receive backing already allocated by a selected callee.
     AcquireTransferred(Holder),
+    /// The callee supplied an actual optional owner receipt. This is a
+    /// dataflow choice, not a new pointer test and not an allocation.
+    AcquireTransferredIfPresent(Holder),
     Move { from: Holder, to: Holder },
     /// Projection of a validated move onto one allocation. Other
     /// allocations may occupy that slot along other control-flow paths.
@@ -320,6 +323,7 @@ fn step(
     use State as S;
     use Violation as V;
     let next = match effect {
+        E::AcquireTransferredIfPresent(_) => unreachable!("optional receipt selected before a concrete step"),
         E::Materialize(owner) | E::AcquireTransferred(owner) => match state {
             S::Owned(_) | S::Rebound { .. } | S::Borrowed => return Err(V::OverwriteUndischargedOwner),
             S::Unmaterialized | S::Discharged | S::Transferred => S::Owned(owner),
@@ -522,35 +526,53 @@ fn validate_with<'a>(
     let mut without_handoff = BTreeSet::new();
     let mut queue = VecDeque::from([(topology.entry, entry_state)]);
     while let Some((point, state)) = queue.pop_front() {
-        'edge: for &index in topology.outgoing(point) {
-            let mut advanced = state;
-            for (action, effect) in actions(index).iter().copied().enumerate() {
-                match step(policy, advanced, effect) {
-                    Ok((next, release)) => {
-                        if let Some(holder) = release {
-                            facts.release.insert(ScopedRelease { edge: index, action, holder });
-                        } else if let Effect::EndScope(holder) = effect {
-                            without_release.insert(ScopedRelease { edge: index, action, holder });
-                        }
-                        if let Effect::TransferToCaller(holder) | Effect::PublishIfOwned(holder) = effect {
-                            let action = ScopedHandoff { edge: index, action, holder };
-                            if advanced.owner() == Some(holder) && next == State::Transferred {
-                                facts.handoffs.insert(action);
-                            } else {
-                                without_handoff.insert(action);
+        for &index in topology.outgoing(point) {
+            let row = actions(index);
+            let mut optional = row.iter().enumerate().filter_map(|(index, effect)|
+                matches!(effect, Effect::AcquireTransferredIfPresent(_)).then_some(index));
+            let optional_index = optional.next();
+            // The overlay represents one physical backing, and one call
+            // receipt determines its arrival on the typed continuation.
+            if let Some(action) = optional.next() {
+                facts.edge_issues.insert(EdgeIssue { edge: index, action, problem: Violation::OverwriteUndischargedOwner });
+                continue;
+            }
+            let arrivals: &[bool] = if optional_index.is_some() { &[false, true] } else { &[true] };
+            'arrival: for &present in arrivals {
+                let mut advanced = state;
+                for (action, effect) in row.iter().copied().enumerate() {
+                    let effect = match effect {
+                        Effect::AcquireTransferredIfPresent(owner) if present => Effect::AcquireTransferred(owner),
+                        Effect::AcquireTransferredIfPresent(_) => Effect::Observe,
+                        _ => effect,
+                    };
+                    match step(policy, advanced, effect) {
+                        Ok((next, release)) => {
+                            if let Some(holder) = release {
+                                facts.release.insert(ScopedRelease { edge: index, action, holder });
+                            } else if let Effect::EndScope(holder) = effect {
+                                without_release.insert(ScopedRelease { edge: index, action, holder });
                             }
+                            if let Effect::TransferToCaller(holder) | Effect::PublishIfOwned(holder) = effect {
+                                let action = ScopedHandoff { edge: index, action, holder };
+                                if advanced.owner() == Some(holder) && next == State::Transferred {
+                                    facts.handoffs.insert(action);
+                                } else {
+                                    without_handoff.insert(action);
+                                }
+                            }
+                            advanced = next;
                         }
-                        advanced = next;
-                    }
-                    Err(problem) => {
-                        facts.edge_issues.insert(EdgeIssue { edge: index, action, problem });
-                        continue 'edge;
+                        Err(problem) => {
+                            facts.edge_issues.insert(EdgeIssue { edge: index, action, problem });
+                            continue 'arrival;
+                        }
                     }
                 }
-            }
-            let destination = topology.destinations[index];
-            if facts.at.entry(destination).or_default().insert(advanced) {
-                queue.push_back((destination, advanced));
+                let destination = topology.destinations[index];
+                if facts.at.entry(destination).or_default().insert(advanced) {
+                    queue.push_back((destination, advanced));
+                }
             }
         }
     }
@@ -586,6 +608,15 @@ fn validate_with<'a>(
                 let mut partition = BTreeSet::new();
                 let mut exact = true;
                 for &(predecessor, from) in incoming.at(source) {
+                    if facts.at.get(&from).is_none_or(BTreeSet::is_empty) { continue; }
+                    if actions(predecessor).iter().chain(&actions(edge)[..action]).any(|effect|
+                        matches!(effect, Effect::AcquireTransferredIfPresent(_)))
+                    {
+                        // An ordinary predecessor is not itself a proof of
+                        // the result receipt's boolean value.
+                        exact = false;
+                        break;
+                    }
                     let mut states = facts.at.get(&from).into_iter().flatten().copied().filter_map(|state| {
                         let entered = advance(state, actions(predecessor))?;
                         let prior = advance(entered, &actions(edge)[..action])?;
@@ -2096,6 +2127,24 @@ mod tests {
 
     fn edge(from: usize, to: usize, effects: Vec<Effect>) -> Edge {
         Edge { from: Point(from), to: Point(to), effects }
+    }
+
+    #[test]
+    fn a_call_receipt_is_not_an_unconditional_predecessor() {
+        let owner = Holder(0);
+        let topology = Topology::from_edges(3, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(2)),
+        ].into_iter());
+        let overlay = BTreeMap::from([
+            (0, vec![Effect::AcquireTransferredIfPresent(owner)]),
+            (1, vec![Effect::EndScope(owner)]),
+        ]);
+        let facts = validate_anchored(&topology, State::Unmaterialized, ReleasePolicy::Individual, &[Point(2)], &overlay);
+        assert!(facts.edge_issues.is_empty() && facts.exit_issues.is_empty());
+        assert_eq!(facts.at[&Point(1)], BTreeSet::from([State::Unmaterialized, State::Owned(owner)]));
+        let obligation = ScopedRelease { edge: 1, action: 0, holder: owner };
+        assert_eq!(facts.conditional_release, BTreeSet::from([obligation]));
+        assert!(!facts.release_predecessors.contains_key(&obligation));
     }
 
     #[test]
