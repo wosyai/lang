@@ -1165,12 +1165,7 @@ fn resource_continuations(
     if resources.is_empty() {
         return Vec::new();
     }
-    let mut endpoints = HashMap::<_, Vec<_>>::new();
-    for (index, edge) in facts.graph.edges.iter().enumerate() {
-        if !facts.graph.impossible.contains(&index) {
-            endpoints.entry(edge.from).or_default().push((index, edge.to));
-        }
-    }
+    let topology = facts.topology();
     let mut result = Vec::new();
     let roots = binding_root_index(facts);
     let mut resolved = BTreeMap::new();
@@ -1214,7 +1209,8 @@ fn resource_continuations(
             _ => !trace.as_ref().is_some_and(|trace| !trace.incomplete && trace.external.is_empty()
                 && trace.roots.len() == trace.exact_binding_roots.len() + trace.projected_roots.len()),
         };
-        for &(edge, successor) in endpoints.get(&event.point).into_iter().flatten() {
+        for &edge in topology.outgoing(event.point) {
+            let successor = facts.graph.edges[edge].to;
             let reachable = solver.candidates_at(successor).collect::<Vec<_>>();
             let live_after = reachable.into_iter().filter_map(|(loan, origin)|
                 solver.reaches_via(edge, origin, loan).then_some(loan)).collect::<BTreeSet<_>>();
@@ -1270,6 +1266,14 @@ pub(super) struct BodyObservations {
 /// observations are not an acceptance verdict: incoming authority and
 /// reached allocation state are handled by subsequent consumers.
 impl BodyObservations {
+    /// The producer groups all continuation rows in authored operation
+    /// order. Use that ordered range without copying a second index.
+    pub(super) fn continuations_at(&self, operation: usize) -> impl Iterator<Item = &ResourceContinuation> {
+        let rows = &self.resource_continuations;
+        let start = rows.partition_point(|row| row.operation < operation);
+        rows[start..].iter().take_while(move |row| row.operation == operation)
+    }
+
     fn pass_is_confined(&self, pass: Option<(SemanticFlowPoint, usize)>, cell: &SemanticCaptureFact) -> bool {
         let Some((selected, position)) = pass else { return false; };
         self.confined_passes.get(&(selected, position)).is_some_and(|row| row.cells.contains(cell))

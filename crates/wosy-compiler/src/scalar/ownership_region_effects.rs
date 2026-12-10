@@ -52,7 +52,7 @@ impl OwnershipDerivation<'_> {
         for (&operation, &argument) in &regions.borrowed_discharges {
             if argument != position { continue; }
             let mut found_edge = false;
-            for continuation in observed.resource_continuations.iter().filter(|row| row.operation == operation) {
+            for continuation in observed.continuations_at(operation) {
                 found_edge = true;
                 counted.entry(continuation.edge).and_modify(|rows| {
                     *rows = rows.iter().map(|&count| count.then(EffectCount::Once)).collect();

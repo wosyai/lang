@@ -1253,7 +1253,7 @@ pub(super) fn local_region_lifetime(
             Some(_) | None => return Err(PendingRoute::UnresolvedRelease),
         }
         let mut traversed = false;
-        for row in observed.resource_continuations.iter().filter(|row| row.operation == index) {
+        for row in observed.continuations_at(index) {
             traversed = true;
             let all_local_nonmembers = row.live_after.iter().copied()
                 .all(|loan| known_free_continuation(loan, &mut solver));
@@ -1497,7 +1497,7 @@ pub(super) fn local_qualified_field_release(
         {
             return Err(PendingRoute::UnresolvedRelease);
         }
-        let mut continuations = observed.resource_continuations.iter().filter(|row| row.operation == operation);
+        let mut continuations = observed.continuations_at(operation);
         let Some(first) = continuations.next() else { return Err(PendingRoute::UnresolvedRelease); };
         if std::iter::once(first).chain(continuations).any(|row| row.live_after.iter().copied().any(|loan|
             dependent(loan) || super::ownership_conflicts::resolved_loan_place(facts, &mut input.solver, loan)
@@ -1976,7 +1976,7 @@ fn route_owner(
         {
             return Err(PendingRoute::UnresolvedRelease);
         }
-        let mut continuations = observed.resource_continuations.iter().filter(|row| row.operation == operation);
+        let mut continuations = observed.continuations_at(operation);
         let Some(first) = continuations.next() else { return Err(PendingRoute::UnresolvedRelease); };
         if std::iter::once(first).chain(continuations).any(|row|
             row.unknown_selector || !row.candidates_for_changed_owner.is_empty()
