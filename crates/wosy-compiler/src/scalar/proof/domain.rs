@@ -48,27 +48,53 @@ pub fn restrict_proof_domain<E: ProofDomainEngine>(
     restrict_plan(engine, plan, &binding.quantified, returned)
 }
 
+pub(super) fn partition_proof_domain<E: ProofDomainEngine>(
+    engine: &mut E, binding: &TypedProofForBinding, returned: E::State,
+    unresolved: impl Fn(&E::Failure) -> bool,
+) -> Result<(Vec<E::State>, Option<ProofDomainFailure<E::Failure>>), ProofDomainFailure<E::Failure>> {
+    let plan = binding.plan.as_ref().ok_or(ProofDomainFailure::NotPrepared)?;
+    let mut deferred = None;
+    let states = restrict_plan_with(engine, plan, &binding.quantified, returned, |error| {
+        if matches!(&error, ProofDomainFailure::Engine { failure, .. } if unresolved(failure)) {
+            if deferred.is_none() { deferred = Some(error); }
+            Ok(())
+        } else { Err(error) }
+    })?;
+    Ok((states, deferred))
+}
+
 fn restrict_plan<E: ProofDomainEngine>(
     engine: &mut E, plan: &PreparedProofPlan, quantifiers: &[ScalarType], returned: E::State,
+) -> Result<Vec<E::State>, ProofDomainFailure<E::Failure>> {
+    restrict_plan_with(engine, plan, quantifiers, returned, Err)
+}
+
+fn restrict_plan_with<E: ProofDomainEngine>(
+    engine: &mut E, plan: &PreparedProofPlan, quantifiers: &[ScalarType], returned: E::State,
+    mut on_error: impl FnMut(ProofDomainFailure<E::Failure>) -> Result<(), ProofDomainFailure<E::Failure>>,
 ) -> Result<Vec<E::State>, ProofDomainFailure<E::Failure>> {
     if plan.universal_domains.len() != quantifiers.len() {
         return Err(ProofDomainFailure::NotPrepared);
     }
     let mut states = if let Some(condition) = plan.applicability {
-        engine.restrict(returned, condition, ProofReadPhase::CallEntry)
-            .map_err(|failure| ProofDomainFailure::Engine { term: Some(condition), failure })?
+        match engine.restrict(returned, condition, ProofReadPhase::CallEntry) {
+            Ok(states) => states,
+            Err(failure) => { on_error(ProofDomainFailure::Engine { term: Some(condition), failure })?; Vec::new() }
+        }
     } else { vec![returned] };
     for (ordinal, (ty, condition)) in quantifiers.iter().zip(&plan.universal_domains).enumerate() {
         let mut partition = Vec::new();
         for state in states {
-            let bound = engine.bind_universal(state, ordinal, ty)
-                .map_err(|failure| ProofDomainFailure::Engine { term: None, failure })?;
+            let bound = match engine.bind_universal(state, ordinal, ty) {
+                Ok(bound) => bound,
+                Err(failure) => { on_error(ProofDomainFailure::Engine { term: None, failure })?; continue; }
+            };
             for symbolic in bound {
                 if let Some(condition) = *condition {
-                    partition.extend(
-                        engine.restrict(symbolic, condition, ProofReadPhase::CallReturn)
-                            .map_err(|failure| ProofDomainFailure::Engine { term: Some(condition), failure })?,
-                    );
+                    match engine.restrict(symbolic, condition, ProofReadPhase::CallReturn) {
+                        Ok(admitted) => partition.extend(admitted),
+                        Err(failure) => on_error(ProofDomainFailure::Engine { term: Some(condition), failure })?,
+                    }
                 } else {
                     partition.push(symbolic);
                 }

@@ -38,6 +38,15 @@ pub trait PreparedProofEngine: ProofEngine {
     fn applicable_returns(
         &mut self, state: Self::State, plan: &PreparedProofPlan,
     ) -> Result<Vec<Self::State>, Self::Failure>;
+
+    /// A deferred domain row neither authorizes a theorem nor makes the
+    /// already admissible sibling rows disappear. The optional failure is
+    /// returned if all closed rows verify; never publish their partial proof.
+    fn applicable_partition(
+        &mut self, state: Self::State, plan: &PreparedProofPlan,
+    ) -> Result<(Vec<Self::State>, Option<Self::Failure>), Self::Failure> {
+        self.applicable_returns(state, plan).map(|states| (states, None))
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -90,15 +99,20 @@ pub fn verify_prepared_returning<E: PreparedProofEngine>(
     let conclusion: ByteSpan = binding.terms[plan.conclusion].span;
     let rule_steps = bind_rules(engine, &plan.steps);
     let mut applicable = Vec::new();
+    let mut deferred_domain = None;
     for returned in returns {
         if &returned.activation != activation {
             return Err(PreparedProofFailure::DifferentActivation);
         }
-        for state in engine.applicable_returns(returned.state, plan).map_err(PreparedProofFailure::Domain)? {
-            applicable.push((state, engine.term(plan.conclusion)));
-        }
+        let (states, deferred) = engine.applicable_partition(returned.state, plan)
+            .map_err(PreparedProofFailure::Domain)?;
+        if deferred_domain.is_none() { deferred_domain = deferred; }
+        applicable.extend(states.into_iter().map(|state| (state, engine.term(plan.conclusion))));
     }
-    verify_returning_states(engine, applicable, conclusion, &rule_steps).map_err(PreparedProofFailure::Step)
+    let derived = verify_returning_states(engine, applicable, conclusion, &rule_steps)
+        .map_err(PreparedProofFailure::Step)?;
+    if let Some(failure) = deferred_domain { return Err(PreparedProofFailure::Domain(failure)); }
+    Ok(derived)
 }
 
 #[cfg(test)]
@@ -108,7 +122,8 @@ mod tests {
 
     /// Driver-isolation fixture. It declares which node is known; it does
     /// not interpret source, evaluate expressions, or model runtime effects.
-    struct KnownNode;
+    #[derive(Default)]
+    struct KnownNode { defer_state: Option<usize> }
 
     impl ProofEngine for KnownNode {
         type Goal = usize;
@@ -151,6 +166,13 @@ mod tests {
         fn applicable_returns(&mut self, state: usize, _: &PreparedProofPlan) -> Result<Vec<usize>, Self::Failure> {
             Ok(vec![state])
         }
+
+        fn applicable_partition(&mut self, state: usize, _: &PreparedProofPlan)
+            -> Result<(Vec<usize>, Option<Self::Failure>), Self::Failure>
+        {
+            if self.defer_state == Some(state) { Ok((Vec::new(), Some("domain is still open"))) }
+            else { Ok((vec![state], None)) }
+        }
     }
 
     fn prepare_example() -> crate::PreparedScalarProject {
@@ -170,10 +192,10 @@ mod tests {
         let prepared = prepare_example();
         let binding = &prepared.typed_proof_bindings()[0];
         assert!(matches!(verify_prepared_returning(
-            &mut KnownNode, binding, &"call-1", ReturnClosure::RefinementPending, [],
+            &mut KnownNode::default(), binding, &"call-1", ReturnClosure::RefinementPending, [],
         ), Err(PreparedProofFailure::OpenSymbolicPartition)));
         assert!(verify_prepared_returning(
-            &mut KnownNode, binding, &"call-1", ReturnClosure::Closed, [],
+            &mut KnownNode::default(), binding, &"call-1", ReturnClosure::Closed, [],
         ).unwrap().is_none());
     }
 
@@ -183,12 +205,30 @@ mod tests {
         let binding = &prepared.typed_proof_bindings()[0];
         let state = binding.plan.as_ref().unwrap().conclusion;
         assert!(matches!(verify_prepared_returning(
-            &mut KnownNode, binding, &"call-1", ReturnClosure::Closed,
+            &mut KnownNode::default(), binding, &"call-1", ReturnClosure::Closed,
             [ObservedReturn { activation: "call-2", state }],
         ), Err(PreparedProofFailure::DifferentActivation)));
         assert!(verify_prepared_returning(
-            &mut KnownNode, binding, &"call-1", ReturnClosure::Closed,
+            &mut KnownNode::default(), binding, &"call-1", ReturnClosure::Closed,
             [ObservedReturn { activation: "call-1", state }],
         ).unwrap().is_some());
     }
+
+    #[test]
+    fn deferred_domains_allow_real_refutations_but_never_partial_certificates() {
+        let prepared = prepare_example();
+        let binding = &prepared.typed_proof_bindings()[0];
+        let conclusion = binding.plan.as_ref().unwrap().conclusion;
+        let row = |state| ObservedReturn { activation: "call-1", state };
+        let mut engine = KnownNode { defer_state: Some(conclusion + 1) };
+        assert!(matches!(verify_prepared_returning(
+            &mut engine, binding, &"call-1", ReturnClosure::Closed,
+            [row(conclusion + 1), row(conclusion + 2)],
+        ), Err(PreparedProofFailure::Step(_))));
+        assert!(matches!(verify_prepared_returning(
+            &mut engine, binding, &"call-1", ReturnClosure::Closed,
+            [row(conclusion + 1), row(conclusion)],
+        ), Err(PreparedProofFailure::Domain("domain is still open"))));
+    }
+
 }
