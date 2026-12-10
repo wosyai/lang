@@ -235,7 +235,13 @@ impl PreparedExecution<'_> {
             };
             return Ok((Some(CheckVerdict::Failure(CheckFailure::Authored(output))), span));
         }
-        if !roots.is_closed() || resolver.has_open_check_obligations() { return Ok((None, None)); }
+        let open_parametric_proof = roots.partitions().filter_map(|run| run.root_call.as_ref()).any(|root| {
+            matches!(root.activation.target, super::ActivationTarget::ParametricRoot { .. })
+                && !resolver.parametric_proof_obligations_closed(root)
+        });
+        if !roots.is_closed() || resolver.has_open_check_obligations() || open_parametric_proof {
+            return Ok((None, None));
+        }
         if !roots.belongs_to(self.prepared) { return Err(AuthoredOutputError::MismatchedPreparedSnapshot); }
         Ok((Some(CheckVerdict::Success), None))
     }

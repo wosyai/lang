@@ -397,6 +397,9 @@ fn insert<V>(tree: &Link<V>, id: CellId, version: CellVersion, state: Arc<CellSt
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActivationTarget {
     Nominal(SemanticInstanceId),
+    /// The domain of an unused generic template, not a monomorphic call.
+    /// Its binders are the template's opaque formal types, never guessed types.
+    ParametricRoot { template: super::super::SemanticTemplateId, type_arguments: Arc<[SemanticType]> },
     External { symbol: SemanticSymbolId, link: SemanticExternLink },
     Lexical {
         root: SemanticExecutionAddress,
@@ -418,12 +421,13 @@ impl From<SemanticInstanceId> for ActivationTarget {
 
 impl ActivationTarget {
     pub fn nominal(&self) -> Option<&SemanticInstanceId> {
-        match self { Self::Nominal(instance) => Some(instance), Self::External { .. } | Self::Lexical { .. } => None }
+        match self { Self::Nominal(instance) => Some(instance), Self::ParametricRoot { .. } | Self::External { .. } | Self::Lexical { .. } => None }
     }
 
     pub fn root(&self) -> SemanticExecutionAddress {
         match self {
             Self::Nominal(instance) => instance.template.clone().into(),
+            Self::ParametricRoot { template, .. } => template.clone().into(),
             Self::External { symbol, .. } => SemanticExecutionAddress::External(symbol.clone()),
             Self::Lexical { root, .. } => root.clone(),
         }
@@ -433,7 +437,7 @@ impl ActivationTarget {
         match self {
             Self::Nominal(instance) => &instance.type_arguments,
             Self::External { .. } => &[],
-            Self::Lexical { type_arguments, .. } => type_arguments,
+            Self::Lexical { type_arguments, .. } | Self::ParametricRoot { type_arguments, .. } => type_arguments,
         }
     }
 }

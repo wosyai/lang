@@ -23,6 +23,9 @@ pub enum Value {
     /// storage. Its symbol fixes this observation's nullability, not a
     /// particular address, distinct allocation, or permission to read it.
     OpaqueRawPointer(GeneratedSymbol),
+    /// An arbitrary value whose type is universally quantified. It has
+    /// identity for transport only: two different IDs need not be unequal.
+    Parametric { parameter: usize, origin: GeneratedSymbol },
     GlobalRegion,
     /// Logical identity only, not a cache key or encoded wire value.
     ArtifactId(Arc<str>),
@@ -418,6 +421,8 @@ impl PathCondition {
             use Value::*;
             match (left, right) {
                 (Unit, Unit) | (Null, Null) | (GlobalRegion, GlobalRegion) => (),
+                (Parametric { parameter: ty, origin: a }, Parametric { parameter: other, origin: b })
+                    if ty == other && a == b => (),
                 (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
                 | (Null | Place(_), OpaqueRawPointer(_))
                     if entails(PureOp::ComparePointers(Relation::Eq), left, right) => (),
@@ -773,6 +778,11 @@ pub trait RegionInputs {
 
     fn has_open_check_obligations(&self) -> bool { true }
 
+    /// A genuinely parametric root is not a concrete proof instance.
+    /// The observer must establish absence or closure of its attached
+    /// proof obligations for this exact root context before Check success.
+    fn parametric_proof_obligations_closed(&self, _: &RootCall) -> bool { false }
+
     /// All states of a child activation are now classified. This is before
     /// its first caller continuation is released. An open
     /// activation cannot be used as a verified summary.
@@ -823,6 +833,7 @@ pub trait RegionInputs {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum EvalPurpose {
     Check,
+    ParametricRoot,
     SummaryProbe,
     RuntimeObservation,
     SnapshotObservation,
@@ -1359,7 +1370,7 @@ impl PreparedExecution<'_> {
     pub(super) fn partition_symbolic_from(
         &mut self, template: &SemanticTemplateId, startup: Option<&ClosedReturn>, ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
-        if template.generic_arity != 0 { return SemanticLookup::Unavailable; }
+        let purpose = if template.generic_arity == 0 { EvalPurpose::Check } else { EvalPurpose::ParametricRoot };
         let SemanticType::Callable { parameters, .. } = &template.signature
             else { return SemanticLookup::Unavailable; };
         let (mut path, memory, observations) = match startup {
@@ -1374,7 +1385,7 @@ impl PreparedExecution<'_> {
             arguments.push(value);
             path = next;
         }
-        self.evaluate(&Root::Callable(template.clone()), path, ready_inputs(&arguments), ids,
+        self.evaluate_with_purpose(purpose, &Root::Callable(template.clone()), path, ready_inputs(&arguments), ids,
             memory, observations, resolver)
     }
 
@@ -1382,7 +1393,7 @@ impl PreparedExecution<'_> {
         &mut self, template: &SemanticTemplateId, startup: Option<&ClosedReturn>, ids: &mut EvaluationIds,
         resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<Vec<ExecutionPartition>> {
-        if template.generic_arity != 0 { return SemanticLookup::Unavailable; }
+        let purpose = if template.generic_arity == 0 { EvalPurpose::Check } else { EvalPurpose::ParametricRoot };
         let SemanticType::Callable { parameters, .. } = &template.signature
             else { return SemanticLookup::Unavailable; };
         let (path, memory, observations) = match startup {
@@ -1393,7 +1404,8 @@ impl PreparedExecution<'_> {
         let root = Root::Callable(template.clone());
         let mut contexts = Vec::with_capacity(inputs.len());
         for (path, arguments) in inputs {
-            match self.evaluate(&root, path, ready_inputs(&arguments), ids, memory.clone(), observations.clone(), resolver) {
+            match self.evaluate_with_purpose(purpose, &root, path, ready_inputs(&arguments), ids,
+                memory.clone(), observations.clone(), resolver) {
                 SemanticLookup::Found(result) => contexts.push(result),
                 SemanticLookup::Absent => return SemanticLookup::Absent,
                 SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
@@ -1900,6 +1912,14 @@ impl PreparedExecution<'_> {
             (_, Some((target, symbol))) if target.root() == *root =>
                 Some((target, Some(SemanticInvocationTarget::Symbol(symbol)))),
             (_, Some(_)) => return SemanticLookup::Unavailable,
+            (Root::Callable(template), None)
+                if purpose == EvalPurpose::ParametricRoot && explicit_instance.is_none() && template.generic_arity != 0 =>
+            {
+                Some((ActivationTarget::ParametricRoot {
+                    template: template.clone(),
+                    type_arguments: (0..template.generic_arity).map(SemanticType::TypeParameter).collect(),
+                }, None))
+            }
             (Root::Callable(template), None) => explicit_instance.cloned().or_else(|| template.instance(vec![]))
                 .map(|instance| (ActivationTarget::from(instance), None)),
             (_, None) => None,
@@ -3348,6 +3368,7 @@ impl PreparedExecution<'_> {
                                 caller: root.clone(), occurrence: ordinal, target: instance.clone(),
                             },
                             ActivationTarget::External { .. } => unreachable!("external target is scheduled by its ABI boundary"),
+                            ActivationTarget::ParametricRoot { .. } => unreachable!("parametric roots are not invocation targets"),
                             ActivationTarget::Lexical { root: target, type_arguments, .. } => TraceStep::LexicalCall {
                                 caller: root.clone(), occurrence: ordinal, target: target.clone(),
                                 type_arguments: Arc::clone(type_arguments),
@@ -3630,7 +3651,7 @@ impl PreparedExecution<'_> {
                 let placement = result.register_completion(group.completion);
                 let completion = &result.call_completions[placement];
                 let boundary = ids.input_boundary();
-                let refinements = if matches!(purpose, EvalPurpose::Check | EvalPurpose::ProofConditioned) {
+                let refinements = if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot | EvalPurpose::ProofConditioned) {
                     resolver.call_completed(self, &result, completion, ids)
                 } else {
                     Vec::new()
@@ -3688,7 +3709,7 @@ impl PreparedExecution<'_> {
                 settled = work.finish(group.parent, open, terminating);
             }
         }
-        if purpose == EvalPurpose::Check {
+        if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot) {
             if let Some(root) = &result.root_call {
                 resolver.root_completed(self, &result, root, ids);
             }
@@ -4898,6 +4919,9 @@ pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut Eva
     match ty {
         SemanticType::Primitive(primitive) => bind_scalar(*primitive, path, || ids.next()),
         SemanticType::RawPointer(_) => Some((path.clone(), Value::OpaqueRawPointer(ids.next()))),
+        SemanticType::TypeParameter(parameter) => Some((path.clone(), Value::Parametric {
+            parameter: *parameter, origin: ids.next(),
+        })),
         _ => None,
     }
 }

@@ -2939,3 +2939,47 @@ fn distinct_live_raw_allocations_compare_distinct_at_their_interior_bytes() {
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn package_check_reads_unused_parametric_templates_without_guessing_concrete_types() {
+    use wosy_compiler::symbolic::ActivationTarget;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-root.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        T(T) identity = fn(value) {
+            core.require(true, {.stdout = ""; .stderr = ""; .code = 1; .files = [];});
+            value
+        };
+        generic T;
+        u64(T) needs_layout = fn(_) { core.size_of<T>() };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("authoritative package"); };
+    let generic = |name| {
+        let root = roots.additional.iter().find(|entry| entry.template.function.name == name)
+            .expect("unused template appears as its own root");
+        let [context] = root.contexts.as_slice() else { panic!("one startup context"); };
+        let SemanticLookup::Found(partition) = &context.execution else { panic!("actual parametric execution"); };
+        partition
+    };
+    let identity = generic("identity");
+    let root = identity.root_call.as_ref().expect("root activation");
+    assert!(matches!(&root.activation.target, ActivationTarget::ParametricRoot { template, type_arguments }
+        if template.generic_arity == 1 && &type_arguments[..] == [SemanticType::TypeParameter(0)]));
+    let [formal @ Value::Parametric { parameter: 0, .. }] = &root.activation.arguments[..]
+        else { panic!("one opaque universally typed input"); };
+    assert!(identity.pending.is_empty(), "{:?}", identity.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    let [row] = &identity.returns[..] else { panic!("identity returns once"); };
+    assert!(matches!(&row.outputs[..], [output] if row.path.same_observed_value(formal, output)));
+    assert!(identity.contract_failures.is_empty());
+    // This operation demands layout. No particular primitive's size is
+    // attributed to the unresolved type or treated as a complete proof.
+    assert!(!generic("needs_layout").pending.is_empty());
+    assert!(!roots.is_closed());
+}
