@@ -1019,10 +1019,16 @@ pub(super) fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<Sema
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AnchoredFieldRelease {
     pub(super) field: ResourcePort,
-    pub(super) storage: super::ownership_subplaces::Path,
+    pub(super) holder: FieldBackingHolder,
     pub(super) edge: SemanticFlowEdge,
     pub(super) order: usize,
     pub(super) predecessor_partition: Option<Vec<SemanticFlowEdge>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum FieldBackingHolder {
+    Installed(super::ownership_subplaces::Path),
+    Saved { snapshot: SemanticFlowPoint, source: super::ownership_subplaces::Path },
 }
 
 pub(super) fn local_qualified_field_schedule(
@@ -1044,8 +1050,14 @@ pub(super) fn local_qualified_field_schedule(
                 let partition = proof.obligations.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
                 Some(partition.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<Vec<_>, _>>()?)
             } else { None };
-            let storage = proof.holders.get(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
-            Ok(AnchoredFieldRelease { field: field.clone(), storage,
+            let holder = if let Some((point, source)) = proof.snapshots.get(&row.holder) {
+                FieldBackingHolder::Saved { snapshot: *local.point_anchors.get(point.0)
+                    .ok_or(OpenReleaseSchedule::MissingAnchor)?, source: source.clone() }
+            } else {
+                FieldBackingHolder::Installed(proof.holders.get(row.holder.0)
+                    .ok_or(OpenReleaseSchedule::MissingAnchor)?.clone())
+            };
+            Ok(AnchoredFieldRelease { field: field.clone(), holder,
                 edge: edge_anchor(local, row.edge)?, order: row.action, predecessor_partition })
         }).collect::<Result<Vec<_>, _>>()
     }).collect()

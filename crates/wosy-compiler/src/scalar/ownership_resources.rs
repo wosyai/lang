@@ -1282,6 +1282,7 @@ impl<'a> ReleaseInputs<'a> {
 /// determines its release operation.
 pub(super) struct LocalFieldRelease {
     pub(super) holders: Vec<Path>,
+    pub(super) snapshots: BTreeMap<Holder, (Point, Path)>,
     pub(super) obligations: Obligations,
     pub(super) live_terminal_owner: bool,
 }
@@ -1333,6 +1334,18 @@ pub(super) fn local_qualified_field_release(
     };
     let dependent = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0)
         .is_some_and(|borrow| overlaps(&borrow.place));
+    // Only a statically matched whole projection may release the saved
+    // field receipt. An overlapping parent or unknown index does not
+    // identify the backing the assignment actually replaced.
+    let discarded = facts.old_value_discards.iter().filter(|discard| holders.contains_key(&discard.source)
+        && input.solver.is_reachable(discard.previous) && input.solver.is_reachable(discard.discarded))
+        .collect::<Vec<_>>();
+    let mut saved_at = HashMap::new();
+    for discard in &discarded {
+        if saved_at.insert((discard.previous, &discard.source), ()).is_some() {
+            return Err(PendingRoute::UnresolvedTransport);
+        }
+    }
     let covered_exchange_write = |row: &super::ownership_prepare::AccessOccurrence| {
         if row.intent != AccessIntent::Write { return false; }
         let Some(path) = place_path(&row.place) else { return false; };
@@ -1340,6 +1353,7 @@ pub(super) fn local_qualified_field_release(
         transfers.installed.iter().any(|movement|
             (movement.permutation.is_some() && movement.installed == at && movement.to.overlaps(&path))
             || (movement.retained_overwrite == Some(at) && movement.from.overlaps(&path)))
+            || discarded.iter().any(|discard| discard.overwritten == at && discard.source == path)
     };
     if facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress | AccessIntent::Write)
             && overlaps(&row.place) && input.solver.is_reachable(facts.points[&row.point])
@@ -1427,6 +1441,15 @@ pub(super) fn local_qualified_field_release(
             from: handoff, to: holders[&movement.to],
         });
     }
+    let mut snapshots = BTreeMap::new();
+    for (index, discard) in discarded.into_iter().enumerate() {
+        let saved = Holder(temporary.0 + transfers.installed.len() + index + 1);
+        snapshots.insert(saved, (discard.previous, discard.source.clone()));
+        stage.entry(discard.previous).or_default().push(Effect::ProjectMove {
+            from: holders[&discard.source], to: saved,
+        });
+        stage.entry(discard.discarded).or_default().push(Effect::EndScope(saved));
+    }
     let mut effects = BTreeMap::<usize, Vec<Effect>>::new();
     effects.entry(placement.materialization).or_default().push(Effect::Materialize(temporary));
     for (edge, step) in facts.graph.edges.iter().enumerate() {
@@ -1452,7 +1475,7 @@ pub(super) fn local_qualified_field_release(
     }
     let live_terminal_owner = facts.terminal.and_then(|point| obligations.at.get(&point))
         .is_some_and(|rows| rows.iter().any(|state| state.owner().is_some()));
-    Ok(LocalFieldRelease { holders: transfers.holders, obligations, live_terminal_owner })
+    Ok(LocalFieldRelease { holders: transfers.holders, snapshots, obligations, live_terminal_owner })
 }
 
 /// Schedule one already-materialized backing received into an exact
