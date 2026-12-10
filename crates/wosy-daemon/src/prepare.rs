@@ -417,6 +417,51 @@ mod tests {
         assert_eq!((after_gap.files_rederived, after_gap.files_reused), (0, 2));
         assert!(!after_gap.typed_is_resident());
         assert_ne!(after_gap.occurrence_context, same_inputs.occurrence_context);
+
+        use crate::canonical_build::{BuildAttempt, Variant};
+        use crate::graph::{CasStore, JobClaim};
+        use crate::projection::{admit_projection, restore_projection, RestoredProjection};
+        use wosy_protocol::{Outcome, Projection, Response};
+
+        let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
+        let snapshot = store.snapshot(after_gap.snapshot).unwrap().unwrap();
+        // The fixture has no comptime syntax; this is its actual empty
+        // invocation set, not a substitute for any Symbolic/Proof producer.
+        let (comptime, _) = crate::comptime::accept_results(after_gap.snapshot.wire(), vec![], vec![]).unwrap();
+        let values = comptime.id().unwrap();
+        let target = Node::new(NodeKind::TargetInput, b"native output fixture".to_vec(), vec![]).unwrap();
+        let build_inputs = target.id().unwrap();
+        let scope = scope(6);
+        let version = [17; 32];
+        let ready = admit_projection(&store, snapshot, scope.derive_inputs, Projection::Build,
+            Some(version), after_gap.occurrence_context, values, vec![comptime]).await.unwrap();
+        let claim = JobClaim { worker_event: [9; 32], expires_unix_millis: 900 };
+        assert!(store.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
+        let emitted = crate::canonical_build::complete(&store, &cas, &after_gap, BuildAttempt {
+            ready: &ready, grant: scope.result, claim, now_unix_millis: 520, producer: version,
+        }, vec![Variant {
+            artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
+            backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
+            builder: [7; 32], builder_arguments: vec![], root_exports: None,
+            stdlib: wosy_compiler::ResolvedStdlibPolicies { checked_access: None, integer_modes: None },
+            patches: vec![], comptime_values: values, build_inputs, parameters: Default::default(),
+            maximum_ir_bytes: 1_048_576,
+        }], vec![target]).await.unwrap();
+        assert_eq!(emitted.outcome, Outcome::Accepted);
+        let [artifact] = emitted.artifacts.as_slice() else { panic!("one real partition expected"); };
+        let first = crate::partition::read(&store, &cas, principal, 530, crate::partition::Selection {
+            root: emitted.root.wire(), artifact: artifact.key, partition: artifact.partition,
+            offset: 0, bytes: 1024,
+        }).await.unwrap();
+        assert!(matches!(first, Response::PartitionChunk { total_bytes, bytes, .. }
+            if total_bytes > 0 && !bytes.is_empty()));
+        let restore_grant = LeaseGrant { principal, lease: LeaseId([70; 32]), expires_unix_millis: 1000 };
+        let Some(RestoredProjection::Build(_, restored)) =
+            restore_projection(&store, &ready, restore_grant, 540).await.unwrap() else {
+            panic!("the retained real Build partition was not reused")
+        };
+        assert_eq!(restored.artifacts[0].partition, artifact.partition);
+
         store.close().await.unwrap();
     }
 }
