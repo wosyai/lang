@@ -297,9 +297,9 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
 
 fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Option<SelectedValue> {
     let intervals = values.iter().map(|(path, value)| {
-        let (actual, rank) = FiniteOrder::observe(value)?;
+        let (actual, rank) = FiniteOrder::rank_expression(value)?;
         if actual != order { return None; }
-        let bounds = path.integers().bounds(&rank);
+        let bounds = super::pure::integer_bounds(path, &rank)?;
         Some(IntegerInterval { low: bounds.low?, high: bounds.high? })
     }).collect::<Option<Vec<_>>>()?;
     Some(SelectedValue::FiniteScalar { order, intervals: disjoint(intervals) })

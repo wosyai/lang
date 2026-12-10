@@ -38,6 +38,73 @@ impl FiniteOrder {
         Some((order, Term::constant(rank)))
     }
 
+    // Flipping the IEEE sign bit exchanges the ascending positive and
+    // descending negative encodings: rank(-x) is mask - rank(x).
+    // In particular the adjacent zero ranks are exchanged, not merged.
+    fn reflection_center(self) -> Option<u64> {
+        match self { Self::F32 => Some(u64::from(u32::MAX)), Self::F64 => Some(u64::MAX), Self::Char => None }
+    }
+
+    pub(super) fn constrain_origin(self, value: &Value) -> Option<Term> {
+        match value {
+            Value::ReflectedFloat { order, original_rank } if *order == self =>
+                self.reflection_center().map(|_| original_rank.clone()),
+            _ => {
+                let (actual, rank) = Self::observe(value)?;
+                (actual == self).then_some(rank)
+            }
+        }
+    }
+
+    pub(super) fn rank_expression(value: &Value) -> Option<(Self, Value)> {
+        match value {
+            Value::ReflectedFloat { order, original_rank } => Some((*order, Value::IntegerDifference(
+                Difference::new(Term::constant(order.reflection_center()?), original_rank.clone())))),
+            _ => {
+                let (order, rank) = Self::observe(value)?;
+                Some((order, Value::Integer(rank)))
+            }
+        }
+    }
+
+    // A typed conversion must first establish that every possible
+    // rank lies in its target domain. Recover the exact affine orientation.
+    pub(super) fn from_rank_difference(self, path: &PathCondition, rank: &Difference) -> Option<Value> {
+        match super::pure::difference_value(path, rank) {
+            Value::Integer(rank) => Some(Value::OrderedScalar { order: self, rank }),
+            Value::IntegerDifference(rank) => {
+                let center = num_bigint::BigInt::from(self.reflection_center()?);
+                let shift = center - rank.left.exact_constant()?;
+                Some(Value::ReflectedFloat { order: self, original_rank: rank.right.translate(shift) })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn reflect(path: &PathCondition, value: &Value) -> Option<Value> {
+        if let Some(exact) = super::machine_scalar::exact_scalar(path, value) {
+            return match exact {
+                Value::Float32(bits) => Some(Value::Float32(bits ^ (1 << 31))),
+                Value::Float64(bits) => Some(Value::Float64(bits ^ (1 << 63))),
+                _ => None,
+            };
+        }
+        match value {
+            Value::OrderedScalar { order, rank } if order.reflection_center().is_some() =>
+                Some(Value::ReflectedFloat { order: *order, original_rank: rank.clone() }),
+            Value::ReflectedFloat { order, original_rank } if order.reflection_center().is_some() =>
+                Some(Value::OrderedScalar { order: *order, rank: original_rank.clone() }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn same_representation(path: &PathCondition, left: &Value, right: &Value) -> Option<Condition> {
+        let (order, left) = Self::rank_expression(left)?;
+        let (right_order, right) = Self::rank_expression(right)?;
+        if order != right_order { return None; }
+        super::pure::integer_comparison(path, &left, &right, Relation::Eq)
+    }
+
     pub(super) fn value_at(self, rank: u64) -> Option<Value> {
         let (first, last) = self.domain();
         if rank < first || rank > last { return None; }
@@ -55,33 +122,31 @@ impl FiniteOrder {
         })
     }
 
-    pub(super) fn compare(left: &Value, right: &Value, relation: Relation) -> Option<Condition> {
-        let (order, left) = Self::observe(left)?;
-        let (right_order, right) = Self::observe(right)?;
+    pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation) -> Option<Condition> {
+        let (order, left) = Self::rank_expression(left)?;
+        let (right_order, right) = Self::rank_expression(right)?;
         if order != right_order { return None; }
-        let raw = |relation| Condition::Compare(Difference::new(left.clone(), right.clone()), relation);
+        let cmp = |a: &Value, b: &Value, relation| super::pure::integer_comparison(path, a, b, relation);
+        let raw = cmp(&left, &right, relation)?;
         let zero = match order {
-            Self::Char => return Some(raw(relation)),
+            Self::Char => return Some(raw),
             Self::F32 => 0x8000_0000_u64,
             Self::F64 => 0x8000_0000_0000_0000_u64,
         };
         let and = |a, b| Condition::And(Box::new(a), Box::new(b));
         let or = |a, b| Condition::Or(Box::new(a), Box::new(b));
-        let both_zero = and(
-            Condition::Compare(Difference::new(left.clone(), Term::constant(zero - 1)), Relation::Ge),
-            Condition::Compare(Difference::new(left.clone(), Term::constant(zero)), Relation::Le),
-        );
-        let both_zero = and(both_zero, and(
-            Condition::Compare(Difference::new(right.clone(), Term::constant(zero - 1)), Relation::Ge),
-            Condition::Compare(Difference::new(right.clone(), Term::constant(zero)), Relation::Le),
-        ));
+        let lower = Value::Integer(Term::constant(zero - 1));
+        let upper = Value::Integer(Term::constant(zero));
+        let is_zero = |value: &Value| Some(and(cmp(value, &lower, Relation::Ge)?, cmp(value, &upper, Relation::Le)?));
+        let both_zero = and(is_zero(&left)?, is_zero(&right)?);
         Some(match relation {
-            Relation::Eq => or(raw(Relation::Eq), both_zero),
-            Relation::Ne => Condition::Not(Box::new(or(raw(Relation::Eq), both_zero))),
-            Relation::Lt | Relation::Gt => and(raw(relation), Condition::Not(Box::new(both_zero))),
-            Relation::Le | Relation::Ge => or(raw(relation), both_zero),
+            Relation::Eq => or(raw, both_zero),
+            Relation::Ne | Relation::Lt | Relation::Gt =>
+                and(raw, Condition::Not(Box::new(both_zero))),
+            Relation::Le | Relation::Ge => or(raw, both_zero),
         })
     }
+
 }
 
 #[cfg(test)]
@@ -96,10 +161,10 @@ mod tests {
         let (base, value) = FiniteOrder::F64.bind(&PathCondition::default(), ids.next()).unwrap();
         let negative_zero = Value::Float64((-0.0f64).to_bits());
         let positive_zero = Value::Float64(0.0f64.to_bits());
-        assert_eq!(base.fact(&FiniteOrder::compare(&negative_zero, &positive_zero, Relation::Eq).unwrap()),
+        assert_eq!(base.fact(&FiniteOrder::compare(&base, &negative_zero, &positive_zero, Relation::Eq).unwrap()),
             ConditionFact::AlwaysTrue);
-        let equal = FiniteOrder::compare(&value, &positive_zero, Relation::Eq).unwrap();
-        let left = FiniteOrder::compare(&value, &negative_zero, Relation::Lt).unwrap();
+        let equal = FiniteOrder::compare(&base, &value, &positive_zero, Relation::Eq).unwrap();
+        let left = FiniteOrder::compare(&base, &value, &negative_zero, Relation::Lt).unwrap();
         let (_, rank) = FiniteOrder::observe(&value).unwrap();
         let zero_ranks = base.refine(&equal, true).into_iter().map(|path| {
             assert_eq!(path.fact(&left), ConditionFact::AlwaysFalse);
@@ -119,7 +184,7 @@ mod tests {
         let mut ids = EvaluationIds::default();
         let before = ids.input_boundary();
         let (path, witness) = FiniteOrder::F32.bind(&PathCondition::default(), ids.next()).unwrap();
-        let bounds = FiniteOrder::compare(&witness, &Value::Float32(2.0f32.to_bits()), Relation::Gt).unwrap();
+        let bounds = FiniteOrder::compare(&path, &witness, &Value::Float32(2.0f32.to_bits()), Relation::Gt).unwrap();
         let paths = path.refine(&bounds, true);
         assert!(!paths.is_empty());
         for path in paths {

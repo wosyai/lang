@@ -38,6 +38,7 @@ pub enum Value {
     Float32(u32),
     Float64(u64),
     OrderedScalar { order: FiniteOrder, rank: Term },
+    ReflectedFloat { order: FiniteOrder, original_rank: Term },
     Array(InitializedArray),
     SparseArray(SparseArray),
     ReboundArray(Arc<ReboundArray>),
@@ -390,11 +391,9 @@ impl PathCondition {
                 let partition = op.transfer(self, &[left.clone(), right.clone()])?;
                 match partition.values.as_slice() { [(_, Bool(test))] => Some(test.clone()), _ => None }
             }
-            (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. },
-             Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. }) => {
-                let (left_order, left) = FiniteOrder::observe(left)?;
-                let (right_order, right) = FiniteOrder::observe(right)?;
-                (left_order == right_order).then(|| Condition::Compare(super::Difference::new(left, right), Relation::Eq))
+            (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. },
+             Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. }) => {
+                FiniteOrder::same_representation(self, left, right)
             }
             (ArtifactId(left), ArtifactId(right)) => Some(Condition::Constant(left == right)),
             (Place(left), Place(right)) => left.observed_address_identity(right, self),
@@ -427,12 +426,10 @@ impl PathCondition {
                 (Bool(_), Bool(_)) if entails(PureOp::CompareBooleans(Relation::Eq), left, right) => (),
                 (left, right) if left.is_integer() && right.is_integer()
                     && entails(PureOp::CompareIntegers(Relation::Eq), left, right) => (),
-                (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. },
-                 Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. }) => {
-                    let (Some((l_order, l)), Some((r_order, r))) =
-                        (FiniteOrder::observe(left), FiniteOrder::observe(right)) else { return false; };
-                    if l_order != r_order || self.fact(&Condition::Compare(super::Difference::new(l, r), Relation::Eq))
-                        != ConditionFact::AlwaysTrue { return false; }
+                (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. },
+                 Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. }) => {
+                    let Some(same) = FiniteOrder::same_representation(self, left, right) else { return false; };
+                    if self.fact(&same) != ConditionFact::AlwaysTrue { return false; }
                 }
                 (Enumeration(left), Enumeration(right)) if left.owner == right.owner && left.tag == right.tag
                     && left.payload.len() == right.payload.len() => {
@@ -4711,8 +4708,8 @@ impl PreparedExecution<'_> {
                     (left, right) if left.is_integer() && right.is_integer() =>
                         PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
-                    (Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. },
-                     Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. }) =>
+                    (Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. } | Value::ReflectedFloat { .. },
+                     Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. } | Value::ReflectedFloat { .. }) =>
                         PureOp::CompareScalars(relation),
                     (Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_),
                      Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_))
@@ -5420,6 +5417,7 @@ impl PlaceObservations {
                 Value::Bool(Condition::Generated(symbol)) if boundary.includes(symbol) =>
                     projected = projected.project_input_out(value)?,
                 Value::Integer(term) | Value::OrderedScalar { rank: term, .. }
+                    | Value::ReflectedFloat { original_rank: term, .. }
                     if term.is_binder_since(boundary) =>
                     projected = projected.project_input_out(value)?,
                 _ => return None,

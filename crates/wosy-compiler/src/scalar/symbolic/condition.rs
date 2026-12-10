@@ -73,9 +73,8 @@ impl PathCondition {
             Primitive::F64 => super::FiniteOrder::F64,
             _ => return None,
         };
-        let (order, term) = super::FiniteOrder::observe(value)?;
-        if order != expected { return None; }
-        let (low, high) = order.domain();
+        let term = expected.constrain_origin(value)?;
+        let (low, high) = expected.domain();
         self.constrain_integer(&term, low, high)
     }
 

@@ -98,11 +98,7 @@ impl PureOp {
                 };
                 one(Value::Integer(wrap_constant(ty, value)))
             },
-            (NegateFloat, [value]) => match super::machine_scalar::exact_scalar(path, value)? {
-                Value::Float32(bits) => one(Value::Float32(bits ^ (1 << 31))),
-                Value::Float64(bits) => one(Value::Float64(bits ^ (1 << 63))),
-                _ => None,
-            },
+            (NegateFloat, [value]) => one(super::FiniteOrder::reflect(path, value)?),
             (And, [Value::Bool(left), Value::Bool(right)]) =>
                 one(Value::Bool(Condition::And(Box::new(left.clone()), Box::new(right.clone())))),
             (Or, [Value::Bool(left), Value::Bool(right)]) =>
@@ -110,7 +106,7 @@ impl PureOp {
             (CompareIntegers(op), [left, right]) =>
                 one(Value::Bool(integer_comparison(path, left, right, *op)?)),
             (CompareScalars(rel), [left, right]) =>
-                one(Value::Bool(super::FiniteOrder::compare(left, right, *rel)?)),
+                one(Value::Bool(super::FiniteOrder::compare(path, left, right, *rel)?)),
             (CompareBooleans(op @ (Relation::Eq | Relation::Ne)), [Value::Bool(left), Value::Bool(right)]) => {
                 let and = |a, b| Box::new(Condition::And(Box::new(a), Box::new(b)));
                 let not = |a: &Condition| Condition::Not(Box::new(a.clone()));
@@ -327,7 +323,7 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
     }
 }
 
-fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
+pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
     if matches!(left, Value::ScaledInteger(_)) || matches!(right, Value::ScaledInteger(_)) {
@@ -368,6 +364,9 @@ fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relatio
     }
     if let Some(exact) = difference(path, left, right) {
         return Some(Condition::Compare(exact, relation));
+    }
+    if let Some(exact) = combine_scaled(path, left, right, true) {
+        return Some(exact.compare_to(&BigInt::ZERO, relation));
     }
     let left = as_difference(left)?;
     let right = as_difference(right)?;

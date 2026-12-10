@@ -17,8 +17,8 @@ fn bits(primitive: P) -> Option<u32> {
 }
 
 pub(super) fn exact_scalar(path: &PathCondition, value: &Value) -> Option<Value> {
-    let (order, term) = FiniteOrder::observe(value)?;
-    let bounds = path.integers().bounds(&term);
+    let (order, term) = FiniteOrder::rank_expression(value)?;
+    let bounds = super::pure::integer_bounds(path, &term)?;
     let low = bounds.low?;
     if bounds.high? != low { return None; }
     order.value_at(u64::try_from(low).ok()?)
@@ -160,19 +160,22 @@ pub(super) fn bitcast_partition(
     if let (Some(order), Some(integer)) = (float_order(*source), IntegerType::from_primitive(*target)) {
         let width = bits(*source)?;
         if bits(*target)? != width { return None; }
-        let (observed, rank) = FiniteOrder::observe(value)?;
+        let (observed, rank) = FiniteOrder::rank_expression(value)?;
         if observed != order { return None; }
         let sign = BigInt::from(1) << (width - 1);
-        let negative = Condition::Compare(Difference::new(rank.clone(), Term::constant(sign.clone())), Relation::Lt);
+        let sign_value = Value::Integer(Term::constant(sign.clone()));
+        let negative = super::pure::integer_comparison(path, &rank, &sign_value, Relation::Lt)?;
+        let rank = super::pure::as_difference(&rank)?;
         let top = if integer.low() < &BigInt::ZERO { BigInt::from(-1) } else { (&sign << 1_u32) - 1_u8 };
         let mut rows = Vec::new();
         for lane in path.refine(&negative, true) {
-            let bits = Difference::new(Term::constant(top.clone()), rank.clone());
-            let bits = super::pure::difference_value(&lane, &bits);
+            let bits = super::pure::difference_value(&lane, &rank.negate().translate(top.clone()));
             rows.push((lane, bits));
         }
-        rows.extend(path.refine(&negative, false).into_iter().map(|lane|
-            (lane, Value::Integer(rank.translate(-&sign)))));
+        for lane in path.refine(&negative, false) {
+            let bits = super::pure::difference_value(&lane, &rank.translate(-&sign));
+            rows.push((lane, bits));
+        }
         return Some(rows);
     }
     if let (Some(source_type), Some(order)) = (IntegerType::from_primitive(*source), float_order(*target)) {
@@ -199,8 +202,8 @@ pub(super) fn bitcast_partition(
                     if bounds.low? < BigInt::from(minimum) || bounds.high? > BigInt::from(maximum) {
                         return None; // Some raw bits are nonfinite; no output is fabricated or silently erased.
                     }
-                    let Value::Integer(rank) = super::pure::difference_value(&region, &rank) else { return None; };
-                    rows.push((region, Value::OrderedScalar { order, rank }));
+                    let float = order.from_rank_difference(&region, &rank)?;
+                    rows.push((region, float));
                 }
             }
         }
@@ -267,9 +270,9 @@ pub(super) fn transfer(
         }
         FloatToSintTrunc | FloatToUintTrunc | FloatTrunc | FloatExtend
         | FloatFloor | FloatCeil | FloatRoundNearest => {
-            let (order, rank) = FiniteOrder::observe(value)?;
+            let (order, rank) = FiniteOrder::rank_expression(value)?;
             if !matches!(order, FiniteOrder::F32 | FiniteOrder::F64) { return None; }
-            let bounds = path.integers().bounds(&rank);
+            let bounds = super::pure::integer_bounds(path, &rank)?;
             (order.value_at(u64::try_from(bounds.low?).ok()?)?,
              order.value_at(u64::try_from(bounds.high?).ok()?)?)
         }
@@ -335,8 +338,8 @@ fn transfer_singleton(
                 _ => return None,
             };
             let integral = Condition::Or(
-                Box::new(FiniteOrder::compare(value, &positive, Relation::Ge)?),
-                Box::new(FiniteOrder::compare(value, &negative, Relation::Le)?),
+                Box::new(FiniteOrder::compare(path, value, &positive, Relation::Ge)?),
+                Box::new(FiniteOrder::compare(path, value, &negative, Relation::Le)?),
             );
             (path.fact(&integral) == ConditionFact::AlwaysTrue).then(|| value.clone())
         }

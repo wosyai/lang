@@ -2841,3 +2841,34 @@ fn nested_record_reconstruction_preserves_the_real_raw_field_overlay() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn ieee_negation_and_signed_bits_use_one_origin_across_the_full_finite_domain() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-reflect.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f64) checked = fn(value) {
+            f64 reflected = -value;
+            u64 original = core.bitcast<u64>(value);
+            u64 flipped = core.bitcast<u64>(reflected);
+            u64 roundtrip = core.bitcast<u64>(-reflected);
+            f64 restored = core.bitcast<f64>(flipped);
+            roundtrip == original && flipped == (original ^ 9223372036854775808)
+                && core.bitcast<u64>(restored) == flipped
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "checked".into(),
+    }).result else { panic!("typed float root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual float flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 2);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
