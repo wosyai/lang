@@ -1491,6 +1491,33 @@ u8() inspect = fn { identity(pair()) };
         assert_eq!(local.point_anchors[discarded.commit.0], SemanticFlowPoint::Leave(SemanticNode::Expression(producer)));
     }
 
+    #[test]
+    fn runtime_read_of_an_unconditional_edge_is_only_for_an_exact_call_continuation() {
+        use super::super::ownership_analysis::{derive, BodyDerivation, EdgeEvidence, RuntimeEvidence};
+        let (prepared, root) = prepare("u8() value = fn { 7 }; u8() inspect = fn { value() };");
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&context) else {
+            panic!("well-typed callable body");
+        };
+        let [call] = local.calls.as_slice() else { panic!("one exact invocation"); };
+        let SemanticFlowPoint::Execute(node) = call.invocation.execution else { panic!("call execute point"); };
+        let hints = &analysis.runtime_evidence[&context];
+        let next = hints.iter().filter_map(|row| match row {
+            RuntimeEvidence::Edge { query, relation } if query.guard == crate::scalar::SemanticFlowGuard::Next =>
+                Some((query, relation)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let [(edge, relation)] = next.as_slice() else { panic!("only normal call continuation is queried"); };
+        assert_eq!(edge.from, call.invocation.execution);
+        assert_eq!(edge.to, SemanticFlowPoint::Leave(node));
+        assert_eq!(**relation, EdgeEvidence::Unresolved);
+        assert!(!local.graph.impossible.iter().any(|&index| {
+            let row = &local.graph.edges[index];
+            local.point_anchors[row.from.0] == edge.from && local.point_anchors[row.to.0] == edge.to
+        }));
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();

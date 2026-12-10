@@ -1479,13 +1479,21 @@ pub(super) fn derive_with_runtime_facts(
         );
         if let Ok(local) = &mut local {
             let excluded = impossible.entry(context.clone()).or_insert_with(|| {
+                let calls = local.calls.iter().map(|call| call.invocation.execution)
+                    .collect::<std::collections::HashSet<_>>();
                 local.graph.edges.iter().enumerate().filter_map(|(index, row)| {
-                    let guard = local.edge_guards[index];
-                    if guard == SemanticFlowGuard::Next || local.graph.impossible.contains(&index) {
-                        return None;
-                    }
+                    if local.graph.impossible.contains(&index) { return None; }
                     let edge = SemanticFlowEdge { from: local.point_anchors[row.from.0],
-                        to: local.point_anchors[row.to.0], guard };
+                        to: local.point_anchors[row.to.0], guard: local.edge_guards[index] };
+                    if edge.guard == SemanticFlowGuard::Next {
+                        let SemanticFlowPoint::Execute(node) = edge.from else { return None; };
+                        if !calls.contains(&edge.from) || edge.to != SemanticFlowPoint::Leave(node) {
+                            return None;
+                        }
+                        // Only the normal continuation of this exact
+                        // invocation is eligible for a nonreturn fact.
+                        // Absence of proof keeps the authored edge.
+                    }
                     (runtime.edge(&context, edge) == EdgeEvidence::Impossible).then_some(index)
                 }).collect()
             });
