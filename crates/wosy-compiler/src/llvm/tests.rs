@@ -43,6 +43,41 @@ fn prepare_initializer_test(
 }
 
 #[test]
+fn prepared_projected_producer_publishes_the_original_record_before_scope_cleanup() {
+    let text = r#"%%start
+struct Packet { u8 prefix; u32 payload; }
+*u32() inspect = fn {
+    Packet packet = { .prefix = 3; .payload = 7; };
+    &packet.payload
+};
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let item = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == "inspect")).unwrap();
+        let fixture = crate::scalar::ProjectedBodyFixture::derive(&prepared, 0, item).unwrap();
+        let (shape, site) = fixture.resolved(&prepared).unwrap();
+        assert_eq!(shape, crate::scalar::OwnerResultSlot::Projected);
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: (0, item), scope: &fixture.scope,
+            lanes: vec![(0, shape)], sites: vec![site],
+        };
+        let build = analyze_scalar_build(&prepared);
+        let partition = super::emit_project_llvm_inner(
+            prepared.project(), &|module| prepared.initialization_region(module),
+            super::GenericInitializerInput::PreparedRows(&prepared, &build),
+            &|reservations| build.aggregate(reservations),
+            &|module, item, arm, _| build.reference_cfg(module, item, arm),
+            Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(&plan),
+        ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
+        let ir = partition.into_text();
+        assert!(ir.contains("publish_original_backing"), "{target:?}: {ir}");
+        assert!(ir.contains("returned_backing_field"), "{target:?}: {ir}");
+        assert!(!ir.contains("return_result_is_null"), "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("returned independent runtime arrays of captured callables", include_str!("../../../../tests/fixtures/build/array_factory_order/returned-callable-arrays.w")),

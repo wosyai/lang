@@ -123,6 +123,52 @@ pub(crate) enum OwnerResultPresence {
     SelectedByReceipt,
 }
 
+pub(crate) struct ProjectedBodyFixture<'p> {
+    pub(crate) scope: super::SemanticExecutionAddress,
+    context: Context,
+    abi: OwnerResultAbi<'p>,
+}
+
+impl<'p> ProjectedBodyFixture<'p> {
+    /// Use the real graph and placement result when validating the
+    /// producer codec, not synthetic LLVM arguments or an address cast.
+    pub(crate) fn derive(
+        prepared: &'p PreparedScalarProject, module: usize, item: usize,
+    ) -> Result<Self, String> {
+        Self::derive_projected(prepared, module, item).map_err(|failure| format!("{failure:?}"))
+    }
+
+    fn derive_projected(
+        prepared: &'p PreparedScalarProject, module: usize, item: usize,
+    ) -> Result<Self, OpenReleaseSchedule> {
+        let template = prepared.bind_emission_template(module, item, None)
+            .ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let scope = super::SemanticExecutionAddress::Callable(template);
+        let context = Context::validated(&scope, None).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
+        let analysis = ownership_analysis::derive(prepared, [context.clone()], |_, _|
+            super::ownership_prepare::IndexRelation::Unknown);
+        let Some(BodyDerivation::Observed { local, observed, .. }) = analysis.bodies.get(&context)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let [receiver] = local.bindings.as_slice() else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let [materialization] = local.topology().outgoing(receiver.install)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let projection = ownership_analysis::local_reference_owner_handoff(
+            local, observed, Placement { receiver: 0, materialization: *materialization }, 0)?;
+        let original = projection.original_backing.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let abi = analysis.owner_result_abi(&context, &[OwnerResultPlacement {
+            output: 0,
+            allocation: LocalStoragePlan { receiver: original.resource, placement: LocalPlacement::Owned(original.acquired) },
+        }])?;
+        Ok(Self { scope, context, abi })
+    }
+
+    pub(crate) fn resolved(&self, prepared: &PreparedScalarProject) -> Result<(OwnerResultSlot, ProjectedOwnerSite<'_>), String> {
+        let slot = self.abi.output_slot(prepared, &self.context, 0).map_err(|failure| format!("{failure:?}"))?;
+        let site = self.abi.projected_owner_site(prepared, &self.context, 0).map_err(|failure| format!("{failure:?}"))?;
+        Ok((slot, site))
+    }
+}
+
 impl OwnerResultAbi<'_> {
     pub(super) fn bind(
         &self, prepared: &PreparedScalarProject, callee: &Context,
