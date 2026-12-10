@@ -268,6 +268,57 @@ pub(super) enum PendingRoute {
     DependentLoan,
 }
 
+/// This is about the outer automatic allocation, never an explicit
+/// core.alloc and never an allocator call that survives materialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ScalarPlacement {
+    ValueOnly,
+    NeedsStorageProof,
+}
+
+/// A plain local scalar only needs value semantics if the prepared body
+/// contains no observable use of its address. An unused borrow expression
+/// does not make memory materialize; its initializer is still evaluated.
+pub(super) fn scalar_placement(
+    facts: &LocalOriginFacts,
+    observed: &BodyObservations,
+    receiver: usize,
+) -> ScalarPlacement {
+    let Some(binding) = facts.bindings.get(receiver) else {
+        return ScalarPlacement::NeedsStorageProof;
+    };
+    if !matches!(binding.ty, super::SemanticType::Primitive(_))
+        || !matches!(binding.storage, SemanticStorageFact::Local(_))
+        || !binding.initializes_value
+        || binding.lexical_exit.is_none()
+    {
+        return ScalarPlacement::NeedsStorageProof;
+    }
+    let is_binding = |place: &PlaceRoot|
+        matches!(place, PlaceRoot::Storage(storage) if *storage == binding.storage);
+    if facts.places.iter().any(|access|
+        access.intent == AccessIntent::ExposeRawAddress && is_binding(&access.place.root))
+        || observed.environment_cells.iter().any(|cell|
+            cell.cell.owner == facts.root && cell.cell.storage == binding.storage)
+        || facts.closures.iter().any(|descriptor|
+            descriptor.construction.cells.iter().any(|capture|
+                capture.owner == facts.root && capture.storage == binding.storage))
+    {
+        return ScalarPlacement::NeedsStorageProof;
+    }
+    let physical = facts.sites.iter().filter(|site| is_binding(&site.place.root))
+        .map(|site| site.loan).collect::<BTreeSet<_>>();
+    if !physical.is_empty() {
+        let mut solver = Origins::new(&facts.graph);
+        for &(point, origin) in &facts.graph.uses {
+            if reaching_loans(&mut solver, point, origin).into_iter().any(|loan| physical.contains(&loan)) {
+                return ScalarPlacement::NeedsStorageProof;
+            }
+        }
+    }
+    ScalarPlacement::ValueOnly
+}
+
 /// A candidate backend projection for a fully local route, still separate
 /// from global ownership validation and from the necessity of allocation.
 pub(super) struct LocalReleaseRoute {

@@ -1478,6 +1478,28 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn unused_scalar_address_is_distinct_from_an_observed_address() {
+        use super::super::ownership_resources::{scalar_placement, ScalarPlacement};
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8 unused =? 4;
+    &unused;
+    u8 observed = 5;
+    *u8 alias = &observed;
+    *alias
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared scalar body");
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let [unused, live, _] = facts.bindings.as_slice() else { panic!("expected three bindings"); };
+        assert!(unused.success_edge.is_some());
+        assert!(live.success_edge.is_none());
+        assert_eq!(scalar_placement(&facts, &observed, 0), ScalarPlacement::ValueOnly);
+        assert_eq!(scalar_placement(&facts, &observed, 1), ScalarPlacement::NeedsStorageProof);
+    }
+
+    #[test]
     fn fallible_materialization_keeps_distinct_success_and_failure_edges() {
         let (prepared, root) = prepare(r#"
 u8(u8) emit = fn(value) { value };
