@@ -1,7 +1,7 @@
 //! Persistent cell store and activation snapshots for one symbolic execution.
 //! A new execution owns a new identity space; these IDs are not cache keys.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use num_bigint::BigUint;
 
 use super::super::{SemanticExecutionAddress, SemanticInstanceId, SemanticType};
@@ -71,17 +71,44 @@ pub struct OperandObservationId(GeneratedSymbol);
 #[derive(Debug)]
 pub struct EvaluationIds {
     scope: EvaluationScope,
-    sequence: BigUint,
+    sequence: EvaluationSequence,
+}
+
+#[derive(Debug)]
+enum EvaluationSequence {
+    Local(BigUint),
+    Shared(Arc<Mutex<BigUint>>),
 }
 
 impl Default for EvaluationIds {
-    fn default() -> Self { Self { scope: EvaluationScope(Arc::new(())), sequence: BigUint::ZERO } }
+    fn default() -> Self { Self { scope: EvaluationScope(Arc::new(())), sequence: EvaluationSequence::Local(BigUint::ZERO) } }
 }
 
 impl EvaluationIds {
     pub(crate) fn next(&mut self) -> GeneratedSymbol {
-        self.sequence += 1_u32;
-        GeneratedSymbol { scope: self.scope.clone(), ordinal: self.sequence.clone() }
+        let ordinal = match &mut self.sequence {
+            EvaluationSequence::Local(sequence) => {
+                *sequence += 1_u32;
+                sequence.clone()
+            }
+            EvaluationSequence::Shared(shared) => {
+                let mut sequence = shared.lock().expect("live identity source");
+                *sequence += 1_u32;
+                sequence.clone()
+            }
+        };
+        GeneratedSymbol { scope: self.scope.clone(), ordinal }
+    }
+
+    /// Borrow the actual monotonic stream for a nested verification. This
+    /// never duplicates a counter or creates a new generation namespace.
+    pub fn share_source(&mut self) -> Self {
+        let shared = match &mut self.sequence {
+            EvaluationSequence::Local(local) => Arc::new(Mutex::new(std::mem::take(local))),
+            EvaluationSequence::Shared(shared) => Arc::clone(shared),
+        };
+        self.sequence = EvaluationSequence::Shared(Arc::clone(&shared));
+        Self { scope: self.scope.clone(), sequence: EvaluationSequence::Shared(shared) }
     }
 
     pub(super) fn operand_observation(&mut self) -> OperandObservationId { OperandObservationId(self.next()) }
@@ -91,7 +118,11 @@ impl EvaluationIds {
     }
 
     pub fn input_boundary(&self) -> InputBoundary {
-        InputBoundary { scope: self.scope.clone(), through: self.sequence.clone() }
+        let through = match &self.sequence {
+            EvaluationSequence::Local(local) => local.clone(),
+            EvaluationSequence::Shared(shared) => shared.lock().expect("live identity source").clone(),
+        };
+        InputBoundary { scope: self.scope.clone(), through }
     }
 
     pub fn typed_input(
@@ -401,6 +432,21 @@ pub struct ReturningState<V> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_evaluators_share_one_monotonic_identity_source() {
+        let mut root = super::EvaluationIds::default();
+        let before = root.next();
+        let mut nested = root.share_source();
+        let boundary = nested.input_boundary();
+        let one = nested.next();
+        let two = root.next();
+        assert!(boundary.predates(&before));
+        assert!(boundary.includes(&one) && boundary.includes(&two));
+        assert_ne!(one, two);
+        assert!(two.ordinal > one.ordinal);
+        assert!(two.scope == one.scope && one.scope == before.scope);
+    }
+
     use super::*;
 
     #[test]

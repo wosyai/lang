@@ -158,6 +158,47 @@ impl InitialCells {
                 index: &write.index, value: &write.value })
     }
 
+    pub(super) fn independent_additions<'a>(
+        &'a self, earlier: Option<&Self>, boundary: &super::InputBoundary,
+    ) -> Option<Vec<InitialRead<'a>>> {
+        if !self.extends_independently(earlier, boundary) { return None; }
+        if earlier.is_some_and(|earlier| earlier.memo.history.descended_from(&self.memo.history)) {
+            return Some(vec![]);
+        }
+        let boundary = earlier.and_then(|memo| memo.memo.history.0.as_deref());
+        let mut write = self.memo.history.0.as_deref();
+        let mut additions = vec![];
+        while let Some(row) = write {
+            if boundary.is_some_and(|before| std::ptr::eq(row, before)) { break; }
+            additions.push(InitialRead { instance: &self.memo.instance, element: &self.memo.element,
+                index: &row.index, value: &row.value });
+            write = row.before.as_deref();
+        }
+        additions.reverse();
+        Some(additions)
+    }
+
+    pub(super) fn extends_independently(&self, earlier: Option<&Self>, boundary: &super::InputBoundary) -> bool {
+        if let Some(earlier) = earlier {
+            if self.memo.instance != earlier.memo.instance || self.memo.element != earlier.memo.element {
+                return false;
+            }
+            if earlier.memo.history.descended_from(&self.memo.history) { return true; }
+        }
+        let base = earlier.and_then(|memo| memo.memo.history.0.as_deref());
+        let mut write = self.memo.history.0.as_deref();
+        loop {
+            match (write, base) {
+                (None, None) => return true,
+                (None, Some(_)) => return false,
+                (Some(found), Some(saved)) if std::ptr::eq(found, saved) => return true,
+                (Some(found), _) if (earlier.is_some() || boundary.predates(&self.memo.instance.0))
+                    && found.index.uses_preexisting_inputs(boundary) => write = found.before.as_deref(),
+                _ => return false,
+            }
+        }
+    }
+
     pub(super) fn merge_ancestral(&self, other: &Self) -> Option<Self> {
         if self.memo.instance != other.memo.instance || self.memo.element != other.memo.element { return None; }
         if self.memo.history.descended_from(&other.memo.history) { Some(self.clone()) }

@@ -18,6 +18,7 @@ pub enum Value {
     Bool(Condition),
     Null,
     GlobalRegion,
+    RawAllocation(super::RawAllocation),
     Integer(Term),
     IntegerDifference(super::Difference),
     Char(char),
@@ -122,6 +123,7 @@ type ContractScope = (Root, usize, Option<ActivationId>);
 #[derive(Clone, Debug)]
 pub enum SymbolicPlace {
     Cell(CellId),
+    Raw { allocation: CellId, offset: Term },
     Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
     Index { source: Box<SymbolicPlace>, index: Term },
@@ -237,6 +239,7 @@ impl SymbolicPlace {
             Self::Cell(_) => true,
             // Existence of the base address alone does not close a
             // projection through a potentially out-of-extent index.
+            Self::Raw { .. } => true,
             Self::Field { source, .. } | Self::Payload { source, .. } => source.has_address(),
             Self::Index { .. } | Self::Unbound(_) => false,
         }
@@ -247,6 +250,7 @@ impl SymbolicPlace {
     pub(super) fn same_address(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Cell(a), Self::Cell(b)) => a == b,
+            (Self::Raw { allocation: a, offset: p }, Self::Raw { allocation: b, offset: q }) => a == b && p == q,
             (Self::Field { source: a, owner: a_owner, name: a_name },
              Self::Field { source: b, owner: b_owner, name: b_name }) =>
                 a_owner == b_owner && a_name == b_name && a.same_address(b),
@@ -437,7 +441,7 @@ pub(super) fn ready_inputs(values: &[Value]) -> Arc<[RegionInput]> {
 #[derive(Clone)]
 enum Selected {
     Concrete { callee: SelectedCallee, selector: SemanticInvocationTarget, outputs: Vec<SemanticType> },
-    Core { operation: CoreOperationId, ty: SemanticType, type_arguments: Vec<SemanticType> },
+    Core { operation: CoreOperationId, ty: SemanticType, inputs: Vec<SemanticType>, type_arguments: Vec<SemanticType> },
 }
 
 #[derive(Clone)]
@@ -897,26 +901,25 @@ impl PreparedExecution<'_> {
     /// analysis contracts are erased here: no assumed requirement, proof
     /// refinement, or previously saved Check result is used as evidence.
     pub fn prove_runtime_edge_dead(&mut self, template: &SemanticTemplateId, edge: SemanticFlowEdge) -> bool {
+        self.prove_runtime_edge_dead_at(&template.clone().into(), None, edge)
+    }
+
+    pub fn prove_runtime_edge_dead_at(
+        &mut self, root: &Root, instance: Option<&SemanticInstanceId>, edge: SemanticFlowEdge,
+    ) -> bool {
         if !matches!(edge.guard, Guard::Boolean { .. } | Guard::Match { .. }) { return false; }
-        if template.generic_arity != 0 { return false; }
-        let SemanticType::Callable { parameters, .. } = &template.signature else { return false; };
-        let root = Root::Callable(template.clone());
-        let SemanticLookup::Found(flow) = self.flow(&root) else { return false; };
+        let Some(parameters) = runtime_root_parameters(root, instance) else { return false; };
+        let SemanticLookup::Found(flow) = self.flow(root) else { return false; };
         if !flow.edges.contains(&edge) { return false; }
         let mut ids = EvaluationIds::default();
-        let mut path = PathCondition::default();
-        let mut arguments = Vec::with_capacity(parameters.len());
-        for ty in parameters {
-            let Some((next, arg)) = fresh_typed(ty, &path, &mut ids) else { return false; };
-            path = next;
-            arguments.push(arg);
-        }
-        let SemanticLookup::Found(execution) = self.evaluate_with_purpose(
-            EvalPurpose::RuntimeObservation, &root, path, ready_inputs(&arguments), &mut ids,
-            Memory::default(), PlaceObservations::default(), &mut NoDemands,
+        let Some((path, values)) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)
+            else { return false; };
+        let SemanticLookup::Found(execution) = self.evaluate_core(
+            EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Arc::from([]), None,
         ) else { return false; };
         let visited = |trace: &PathTrace| trace.steps().into_iter().any(|step| matches!(
-            step, TraceStep::Branch { root: body, edge: taken } if body == &root && *taken == edge
+            step, TraceStep::Branch { root: body, edge: taken } if body == root && *taken == edge
         ));
         execution.pending.is_empty()
             && (!execution.returns.is_empty() || !execution.terminal_paths.is_empty())
@@ -949,22 +952,7 @@ impl PreparedExecution<'_> {
         &mut self, root: &Root, instance: Option<&SemanticInstanceId>, request: IndexRequest,
     ) -> RuntimeIndexRelation {
         use RuntimeIndexRelation::Unknown;
-        let parameters = match (root, instance) {
-            (Root::Callable(template), concrete) => {
-                let arguments = match concrete {
-                    Some(concrete) if &concrete.template == template
-                        && template.instance(concrete.type_arguments.clone()).as_ref() == Some(concrete) =>
-                        concrete.type_arguments.as_slice(),
-                    None if template.generic_arity == 0 => &[],
-                    _ => return Unknown,
-                };
-                let Some(SemanticType::Callable { parameters, .. }) = template.signature.substitute_arguments(arguments)
-                    else { return Unknown; };
-                parameters
-            }
-            (Root::ModuleInitialization(_), None) => vec![],
-            _ => return Unknown,
-        };
+        let Some(parameters) = runtime_root_parameters(root, instance) else { return Unknown; };
         let mut ids = EvaluationIds::default();
         let Some((path, values)) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)
             else { return Unknown; };
@@ -1335,11 +1323,12 @@ impl PreparedExecution<'_> {
                                     break 'step;
                                 }
                             };
-                            let Some(type_arguments) = instantiate_types(&invocation.type_arguments) else {
+                            let Some((type_arguments, inputs)) = instantiate_types(&invocation.type_arguments)
+                                .zip(instantiate_types(&invocation.signature.inputs)) else {
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                 break 'step;
                             };
-                            Selected::Core { operation, ty, type_arguments }
+                            Selected::Core { operation, ty, inputs, type_arguments }
                         }
                         selector => {
                             let Some(callee) = self.observed_callable(&invocation, frame, &state.modules, &state.memory) else {
@@ -1364,7 +1353,7 @@ impl PreparedExecution<'_> {
                         };
                         let (callee, selector, output_types) = match selected {
                             Selected::Concrete { callee, selector, outputs } => (callee, selector, outputs),
-                            Selected::Core { operation, ty, type_arguments } => {
+                            Selected::Core { operation, ty, inputs, type_arguments } => {
                                 if purpose == EvalPurpose::SnapshotObservation && matches!(operation,
                                     CoreOperationId::Store | CoreOperationId::Free | CoreOperationId::FreeAll
                                     | CoreOperationId::Alloc | CoreOperationId::Rebind | CoreOperationId::Invalidate
@@ -1382,7 +1371,65 @@ impl PreparedExecution<'_> {
                                     result.terminal_paths.push((state.path, state.trace));
                                     break 'step;
                                 }
+                                if operation == CoreOperationId::Alloc {
+                                    let [Value::Integer(extent), align, Value::GlobalRegion] = args.as_slice() else {
+                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                            trace: state.trace, path: state.path });
+                                        break 'step;
+                                    };
+                                    if super::pure::integer_bounds(&state.path, align).is_none() {
+                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                            trace: state.trace, path: state.path });
+                                        break 'step;
+                                    }
+                                    let node = Node::Expression(ordinal);
+                                    let Some(requests) = super::raw::allocation_requests(&state.path, extent, align) else {
+                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                            trace: state.trace, path: state.path });
+                                        break 'step;
+                                    };
+                                    for (path, alignment) in requests {
+                                        let mut next = state.clone();
+                                        next.path = path;
+                                        let allocation = next.memory.reserve(ids);
+                                        let value = Value::RawAllocation(super::RawAllocation::allocate(extent.clone(), alignment));
+                                        assert!(next.memory.write(ids, &allocation, value));
+                                        let pointer = Value::Place(SymbolicPlace::Raw { allocation, offset: Term::constant(0) });
+                                        next.frames.last_mut().expect("raw allocation frame").values.insert(node, vec![pointer]);
+                                        work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                    }
+                                    // Capacity failure is a possible actual
+                                    // result even for a valid requested span.
+                                    state.frames.last_mut().expect("raw allocation frame").values.insert(node, vec![Value::Null]);
+                                    work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                                    break 'step;
+                                }
                                 if operation == CoreOperationId::Load {
+                                    if let [Value::Place(SymbolicPlace::Raw { allocation, offset })] = args.as_slice() {
+                                        let raw = match (initialized_cell(allocation, &state.memory), self.type_layout(root, &ty)) {
+                                            (Some(Value::RawAllocation(raw)), SemanticLookup::Found(layout)) =>
+                                                raw.read(&state.path, offset, &ty, &layout),
+                                            _ => None,
+                                        };
+                                        match raw {
+                                            Some((rows, pending)) => {
+                                                let node = Node::Expression(ordinal);
+                                                for path in pending {
+                                                    result.pending.push(PendingExecution { root: root.clone(), point,
+                                                        trace: state.trace.clone(), path });
+                                                }
+                                                for (path, value) in rows {
+                                                    let mut next = state.clone();
+                                                    next.path = path;
+                                                    next.frames.last_mut().expect("raw read frame").values.insert(node, vec![value]);
+                                                    work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                                }
+                                            }
+                                            None => result.pending.push(PendingExecution { root: root.clone(), point,
+                                                trace: state.trace, path: state.path }),
+                                        }
+                                        break 'step;
+                                    }
                                     let loaded = match args.as_slice() {
                                         [Value::Place(place)] => self.read_place_from_prepare(place, &state.path, &state.memory, &state.initial_arrays, ids),
                                         _ => None,
@@ -1405,6 +1452,40 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
+                                if operation == CoreOperationId::Store {
+                                    if let [Value::Place(SymbolicPlace::Raw { allocation, offset }), value] = args.as_slice() {
+                                        let raw = match (initialized_cell(allocation, &state.memory), type_arguments.as_slice()) {
+                                            (Some(Value::RawAllocation(raw)), [requested]) => match self.type_layout(root, requested) {
+                                                SemanticLookup::Found(layout) => raw.written(&state.path, offset, requested, &layout, value),
+                                                _ => None,
+                                            },
+                                            _ => None,
+                                        };
+                                        match raw {
+                                            Some((rows, pending)) => {
+                                                let node = Node::Expression(ordinal);
+                                                for path in pending {
+                                                    result.pending.push(PendingExecution { root: root.clone(), point,
+                                                        trace: state.trace.clone(), path });
+                                                }
+                                                for (path, written) in rows {
+                                                    let mut next = state.clone();
+                                                    next.path = path;
+                                                    if next.memory.write(ids, allocation, Value::RawAllocation(written)) {
+                                                        next.frames.last_mut().expect("raw write frame").values.insert(node, vec![Value::Unit]);
+                                                        work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                                    } else {
+                                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                                            trace: next.trace, path: next.path });
+                                                    }
+                                                }
+                                            }
+                                            None => result.pending.push(PendingExecution { root: root.clone(), point,
+                                                trace: state.trace, path: state.path }),
+                                        }
+                                        break 'step;
+                                    }
+                                }
                                 if matches!(operation, CoreOperationId::Store | CoreOperationId::Free
                                     | CoreOperationId::Invalidate)
                                 {
@@ -1419,6 +1500,11 @@ impl PreparedExecution<'_> {
                                         // unknown raw address nor a projected allocation is an
                                         // authority to retire this entire managed cell.
                                         (CoreOperationId::Free, [Value::Null, Value::GlobalRegion]) => true,
+                                        (CoreOperationId::Free, [Value::Place(SymbolicPlace::Raw { allocation, offset }), Value::GlobalRegion])
+                                            if matches!(initialized_cell(allocation, &state.memory), Some(Value::RawAllocation(_)))
+                                                && state.path.fact(&super::raw::compare(offset.clone(), Term::constant(0), Relation::Eq))
+                                                    == ConditionFact::AlwaysTrue =>
+                                                state.memory.release(ids, allocation),
                                         _ => false,
                                     };
                                     if written {
@@ -1427,6 +1513,41 @@ impl PreparedExecution<'_> {
                                         work.schedule((Point::Leave(node), state), current_activation.as_ref());
                                     } else {
                                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    }
+                                    break 'step;
+                                }
+                                if operation == CoreOperationId::Offset {
+                                    let computed = match (args.as_slice(), type_arguments.as_slice()) {
+                                        ([Value::Place(SymbolicPlace::Raw { allocation, offset }), index], [element]) =>
+                                            match (initialized_cell(allocation, &state.memory), self.type_layout(root, element)) {
+                                                (Some(Value::RawAllocation(raw)), SemanticLookup::Found(layout)) =>
+                                                    super::raw::relative_offset(&state.path, offset, index, layout.size)
+                                                        .map(|target| (allocation.clone(), raw.extent.clone(), target)),
+                                                _ => None,
+                                            },
+                                        _ => None,
+                                    };
+                                    if let Some((allocation, extent, offset)) = computed {
+                                        let valid = Condition::And(
+                                            Box::new(super::raw::compare(offset.clone(), Term::constant(0), Relation::Ge)),
+                                            Box::new(super::raw::compare(offset.clone(), extent, Relation::Le)),
+                                        );
+                                        let node = Node::Expression(ordinal);
+                                        for path in state.path.refine(&valid, false) {
+                                            result.pending.push(PendingExecution { root: root.clone(), point,
+                                                trace: state.trace.clone(), path });
+                                        }
+                                        for path in state.path.refine(&valid, true) {
+                                            let mut next = state.clone();
+                                            next.path = path;
+                                            next.frames.last_mut().expect("offset frame").values.insert(node, vec![
+                                                Value::Place(SymbolicPlace::Raw { allocation: allocation.clone(), offset: offset.clone() }),
+                                            ]);
+                                            work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                        }
+                                    } else {
+                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                            trace: state.trace, path: state.path });
                                     }
                                     break 'step;
                                 }
@@ -1449,7 +1570,7 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
-                                let Some(outcomes) = mechanical_core(operation, &ty, &state.path, &args, &state.memory) else {
+                                let Some(outcomes) = mechanical_core(operation, &ty, &inputs, &state.path, &args, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
@@ -1970,6 +2091,29 @@ impl PreparedExecution<'_> {
             else { return None; };
         let place = operands.into_iter().find(|operand| operand.role == Role::ExpressionPlace)?;
         let Value::Place(place) = one(&frame.values, place.child)? else { return None; };
+        let raw = match place {
+            SymbolicPlace::Raw { allocation, offset } => Some((allocation, offset, None)),
+            SymbolicPlace::Index { source, index } => match source.as_ref() {
+                SymbolicPlace::Raw { allocation, offset } => Some((allocation, offset, Some(index))),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((allocation, offset, index)) = raw {
+            let Value::RawAllocation(allocation) = initialized_cell(allocation, memory)? else { return None; };
+            let SemanticLookup::Found(op) = self.operation(root, ordinal) else { return None; };
+            let ty = op.ty.substitute_arguments(frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))?;
+            let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
+            let offset = match index {
+                Some(index) => super::raw::relative_offset(path, offset, &Value::Integer(index.clone()), layout.size)?,
+                None => offset.clone(),
+            };
+            let (observed, outside) = allocation.read(path, &offset, &ty, &layout)?;
+            return Some(PlaceRead {
+                values: observed.into_iter().map(|(path, value)| (path, value, initial_arrays.clone())).collect(),
+                outside,
+            });
+        }
         self.read_place_from_prepare(place, path, memory, initial_arrays, ids)
     }
 
@@ -2585,7 +2729,7 @@ pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut Eva
 }
 
 fn mechanical_core(
-    operation: CoreOperationId, ty: &SemanticType, path: &PathCondition, arguments: &[Value],
+    operation: CoreOperationId, ty: &SemanticType, input_types: &[SemanticType], path: &PathCondition, arguments: &[Value],
     memory: &Memory<Value>,
 ) -> Option<Vec<(PathCondition, Value)>> {
     if operation == CoreOperationId::GlobalRegion && arguments.is_empty()
@@ -2604,6 +2748,11 @@ fn mechanical_core(
             _ => return None,
         };
         return Some(vec![(path.clone(), Value::Integer(extent))]);
+    }
+    if let ([input], [argument]) = (input_types, arguments) {
+        if let Some(value) = super::machine_scalar::transfer(operation, path, input, ty, argument) {
+            return Some(vec![(path.clone(), value)]);
+        }
     }
     let SemanticType::Primitive(primitive) = ty else { return None; };
     let ty = IntegerType::from_primitive(*primitive)?;
@@ -2664,9 +2813,28 @@ fn update_place(
         SymbolicPlace::Unbound(SemanticStorageFact::Module(symbol)) =>
             modules.entry(symbol).or_insert_with(|| memory.reserve(ids)).clone(),
         SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }
-        | SymbolicPlace::Payload { .. } => return false,
+        | SymbolicPlace::Payload { .. } | SymbolicPlace::Raw { .. } => return false,
     };
     memory.write(ids, &cell, value)
+}
+
+fn runtime_root_parameters(root: &Root, instance: Option<&SemanticInstanceId>) -> Option<Vec<SemanticType>> {
+    match (root, instance) {
+        (Root::Callable(template), concrete) => {
+            let arguments = match concrete {
+                Some(concrete) if &concrete.template == template
+                    && template.instance(concrete.type_arguments.clone()).as_ref() == Some(concrete) =>
+                    concrete.type_arguments.as_slice(),
+                None if template.generic_arity == 0 => &[],
+                _ => return None,
+            };
+            let SemanticType::Callable { parameters, .. } = template.signature.substitute_arguments(arguments)?
+                else { return None; };
+            Some(parameters)
+        }
+        (Root::ModuleInitialization(_), None) => Some(vec![]),
+        _ => None,
+    }
 }
 
 fn observe_runtime_indices(
@@ -2731,7 +2899,7 @@ fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m 
 fn live_address_operand(value: &Value, memory: &Memory<Value>) -> bool {
     fn live(place: &SymbolicPlace, memory: &Memory<Value>) -> bool {
         match place {
-            SymbolicPlace::Cell(cell) => memory.observe(cell).is_some_and(|row|
+            SymbolicPlace::Cell(cell) | SymbolicPlace::Raw { allocation: cell, .. } => memory.observe(cell).is_some_and(|row|
                 !matches!(row.state, CellState::Released)),
             SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
             | SymbolicPlace::Index { source, .. } => live(source, memory),
@@ -2753,7 +2921,7 @@ fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option
             if &value.owner != owner || value.tag != *tag { return None; }
             value.payload.get(*position)
         }
-        SymbolicPlace::Unbound(_) | SymbolicPlace::Index { .. } => None,
+        SymbolicPlace::Unbound(_) | SymbolicPlace::Index { .. } | SymbolicPlace::Raw { .. } => None,
     }
 }
 
@@ -2800,7 +2968,40 @@ impl PlaceObservations {
     pub fn independent_initial_reads<'a>(&'a self, boundary: &'a super::InputBoundary)
         -> impl Iterator<Item = super::InitialRead<'a>> + 'a
     {
-        self.initial_arrays.values().flat_map(move |memo| memo.independent_reads(boundary))
+        let mut ordered = self.initial_arrays.iter().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|(id, _)| *id);
+        ordered.into_iter().flat_map(move |(_, memo)| memo.independent_reads(boundary))
+    }
+
+    /// The actual new, independent memo entries in evaluation order
+    /// within each deterministic array identity. None leaves the region
+    /// open; no read or fresh generation occurs in this query.
+    pub fn independent_initial_read_additions<'a>(
+        &self, donor: &'a Self, boundary: &super::InputBoundary,
+    ) -> Option<Vec<super::InitialRead<'a>>> {
+        let mut ordered = donor.initial_arrays.iter().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|(id, _)| *id);
+        let mut result = vec![];
+        for (instance, memo) in ordered {
+            result.extend(memo.independent_additions(self.initial_arrays.get(instance), boundary)?);
+        }
+        Some(result)
+    }
+
+    pub fn operand_observations(&self) -> impl Iterator<Item = &OperandObservationId> {
+        self.operand_receipts.iter()
+    }
+
+    /// Merge only proven witness-independent additions to the exact memo.
+    /// On divergent histories or a binder-dependent location, do not
+    /// publish a guessed subset of the donor's read observations.
+    pub fn merge_independent_initial_reads_from(
+        &self, donor: &Self, boundary: &super::InputBoundary,
+    ) -> Option<Self> {
+        if !donor.initial_arrays.iter().all(|(instance, memo)|
+            memo.extends_independently(self.initial_arrays.get(instance), boundary))
+        { return None; }
+        self.merge_initial_observations(donor)
     }
 
     pub fn has_operand_observation(&self, id: &OperandObservationId) -> bool {

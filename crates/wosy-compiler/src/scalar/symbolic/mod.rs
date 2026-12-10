@@ -41,11 +41,15 @@ mod evaluate;
 pub use evaluate::{RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservationEffect, ObservationEffectKind, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, RegionObservedOperand, RegionOperandObservation, ReturnFacts, ReturnRefinement, RootCall, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod scalar_order;
+mod machine_scalar;
 pub use scalar_order::FiniteOrder;
 
 mod pure;
 
 pub use pure::{PureOp, PurePartition};
+
+mod raw;
+pub use raw::RawAllocation;
 
 mod array;
 
