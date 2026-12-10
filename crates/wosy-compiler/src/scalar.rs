@@ -4319,6 +4319,8 @@ mod ownership_prepare;
 #[cfg(test)]
 mod ownership_resources;
 #[cfg(test)]
+mod ownership_region_effects;
+#[cfg(test)]
 mod ownership_specialization;
 #[cfg(test)]
 mod ownership_subplaces;
