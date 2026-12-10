@@ -94,14 +94,9 @@ impl PureOp {
                     {
                         return one(result);
                     }
-                    if *operator == BitAnd && fixed > &BigInt::ZERO && fixed <= ty.high() {
-                        let period = fixed + 1_u8;
-                        if (fixed & &period) == BigInt::ZERO {
-                            // Low bits of a signed number use the nonnegative
-                            // modular representative, not signed truncating %.
-                            if let Some(value) = super::MachineResidue::remainder(symbolic, &period, false) {
-                                return one(Value::MachineResidue(value));
-                            }
+                    if *operator == BitAnd {
+                        if let Some(masked) = contiguous_bit_run(path, ty, fixed, symbolic) {
+                            return Some(masked);
                         }
                     }
                 }
@@ -675,6 +670,37 @@ fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {
         Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated()),
         _ => difference_value(path, &as_difference(value)?.negate()),
     })
+}
+
+/// A positive contiguous mask selects an actual bit run. Arithmetic floor
+/// reduces the original signed coordinate before the low Euclidean residue;
+/// using signed truncating division here would lose negative inputs.
+fn contiguous_bit_run(path: &PathCondition, ty: &IntegerType, mask: &BigInt, input: &Value)
+    -> Option<PurePartition>
+{
+    if mask <= &BigInt::ZERO || mask > ty.high() { return None; }
+    let offset = usize::try_from(mask.magnitude().trailing_zeros()?).ok()?;
+    let low_mask = mask >> offset;
+    let period = &low_mask + 1_u8;
+    if (&low_mask & &period) != BigInt::ZERO { return None; }
+    let factor = BigInt::from(1_u8) << offset;
+    let shifted = if offset == 0 {
+        PurePartition { values: vec![(path.clone(), input.clone())], arithmetic_violation: Vec::new() }
+    } else {
+        shifts(path, BinaryOperator::ShiftRight, ty, input, &Value::Integer(Term::constant(offset)))?
+    };
+    let mut values = Vec::with_capacity(shifted.values.len());
+    for (row, value) in shifted.values {
+        let masked = if let Some(exact) = exact_integer_value(&row, &value) {
+            Value::Integer(Term::constant((exact & &low_mask) * &factor))
+        } else {
+            let selected = super::MachineResidue::remainder(&value, &period, false)?;
+            Value::MachineResidue(if offset == 0 { selected }
+                else { selected.affine_image(&factor, &BigInt::ZERO)? })
+        };
+        values.push((row, masked));
+    }
+    Some(PurePartition { values, arithmetic_violation: shifted.arithmetic_violation })
 }
 
 fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,

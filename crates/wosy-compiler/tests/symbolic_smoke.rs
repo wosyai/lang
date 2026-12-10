@@ -584,6 +584,28 @@ fn a_known_bit_prefix_preserves_unknown_low_bits_without_enumeration() {
 }
 
 #[test]
+fn an_interior_machine_bit_run_keeps_its_original_signed_coordinate() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::I128).unwrap();
+    let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(43)).unwrap();
+    let number = |value| Value::Integer(Term::constant(value));
+    let partition = PureOp::Bitwise(BinaryOperator::BitAnd, ty).transfer(
+        &path, &[Value::Integer(input.clone()), number(112_i128)],
+    ).expect("compact middle-bit observation");
+    let [(row, masked)] = partition.values.as_slice() else { panic!("one compact view"); };
+    let check = |row: &PathCondition, relation, value| {
+        let tested = PureOp::CompareIntegers(relation).transfer(row, &[masked.clone(), number(value)]).unwrap();
+        let [(_, Value::Bool(test))] = tested.values.as_slice() else { panic!("one predicate"); };
+        row.fact(test)
+    };
+    assert_eq!(check(row, Relation::Le, 112), ConditionFact::AlwaysTrue);
+    assert_eq!(check(row, Relation::Ge, 0), ConditionFact::AlwaysTrue);
+    for value in [i128::MIN, -129, -1, 0, 64, i128::MAX] {
+        let concrete = row.constrain_integer(&input, value, value).unwrap();
+        assert_eq!(check(&concrete, Relation::Eq, value & 112), ConditionFact::AlwaysTrue, "{value}");
+    }
+}
+
+#[test]
 fn truncation_normalizes_a_distant_wide_band_before_splitting() {
     let wide = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
     let narrow = IntegerType::from_primitive(SemanticPrimitive::U8).unwrap();
