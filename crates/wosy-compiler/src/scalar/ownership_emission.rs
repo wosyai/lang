@@ -152,7 +152,7 @@ impl<'p> ProjectedBodyFixture<'p> {
         let context = Context::validated(&scope, None).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
         let analysis = ownership_analysis::derive(prepared, [context.clone()], |_, _|
             super::ownership_prepare::IndexRelation::Unknown);
-        let abi = projected_fixture_abi(&analysis, &context, 0)?;
+        let abi = analysis.owner_result_abi_for_direct_local_return(&context, 0)?;
         Ok(Self { scope, context, abi })
     }
 
@@ -161,22 +161,6 @@ impl<'p> ProjectedBodyFixture<'p> {
     }
 }
 
-fn projected_fixture_abi<'p>(
-    analysis: &OwnershipDerivation<'p>, context: &Context, output: usize,
-) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
-    let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(context)
-        else { return Err(OpenReleaseSchedule::MissingAnchor); };
-    let [receiver] = local.bindings.as_slice() else { return Err(OpenReleaseSchedule::MissingAnchor); };
-    let [materialization] = local.topology().outgoing(receiver.install)
-        else { return Err(OpenReleaseSchedule::MissingAnchor); };
-    let [resource] = local.resource_ports().bindings.as_slice()
-        else { return Err(OpenReleaseSchedule::MissingAnchor); };
-    analysis.owner_result_abi(context, &[OwnerResultPlacement {
-        output,
-        allocation: LocalStoragePlan { receiver: resource.clone(),
-            placement: LocalPlacement::Owned(ownership_analysis::edge_anchor(local, *materialization)?) },
-    }])
-}
 
 pub(crate) struct ProjectedDiscardFixture<'p> {
     pub(crate) body: ProjectedBodyFixture<'p>,
@@ -204,7 +188,7 @@ impl<'p> ProjectedDiscardFixture<'p> {
         if context.scope != scope {
             return Err("the prepared call chose a different producer".into());
         }
-        let abi = projected_fixture_abi(analysis, &context, output).map_err(|why| format!("{why:?}"))?;
+        let abi = analysis.owner_result_abi_for_direct_local_return(&context, output).map_err(|why| format!("{why:?}"))?;
         let discard = analysis.projected_discard_emission_plan(&caller_context, call.invocation.selection, output, &abi)
             .map_err(|why| format!("{why:?}"))?;
         Ok(Self { body: ProjectedBodyFixture { scope, context, abi }, discard })
@@ -727,6 +711,52 @@ impl BoundLocalEmission<'_, '_> {
 }
 
 impl<'p> OwnershipDerivation<'p> {
+    /// Resolve a materialization from the actual local storage root of
+    /// all reaching returned loans. This is a placement candidate, not
+    /// escape authorization: the exact owner route below still must close.
+    pub(super) fn owner_result_abi_for_direct_local_return(
+        &self, callee: &Context, output: usize,
+    ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
+        use super::ownership_prepare::PlaceRoot;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(callee)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let loans = observed.call_ports.outputs.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let mut root = None;
+        for &loan in loans {
+            let mut sites = local.sites.iter().filter(|site| site.loan == loan);
+            let site = sites.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+            if sites.next().is_some() {
+                return Err(OpenReleaseSchedule::NoBranchPartition);
+            }
+            let PlaceRoot::Storage(storage) = &site.place.root else {
+                return Err(OpenReleaseSchedule::MissingAnchor);
+            };
+            if root.replace(storage).is_some_and(|old| old != storage) {
+                return Err(OpenReleaseSchedule::NoBranchPartition);
+            }
+        }
+        let root = root.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let mut installed = local.bindings.iter().enumerate().filter(|(_, binding)| &binding.storage == root);
+        let (receiver, site) = installed.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if installed.next().is_some() {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        }
+        let materialization = if let Some(success) = site.success_edge {
+            success
+        } else {
+            let [next] = local.topology().outgoing(site.install) else {
+                return Err(OpenReleaseSchedule::NoBranchPartition);
+            };
+            *next
+        };
+        let receiver = local.resource_ports().bindings.get(receiver).cloned()
+            .ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        self.owner_result_abi(callee, &[OwnerResultPlacement {
+            output, allocation: LocalStoragePlan { receiver,
+                placement: LocalPlacement::Owned(ownership_analysis::edge_anchor(local, materialization)?) },
+        }])
+    }
+
     pub(super) fn owner_result_abi(
         &self, callee: &Context, selected: &[OwnerResultPlacement],
     ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
