@@ -493,6 +493,10 @@ impl DivisorMultiple {
         Self { product, scale: 1_u8.into(), bias: BigInt::ZERO }
     }
 
+    pub(super) fn affine_parts(&self) -> (&std::sync::Arc<DivisorRemainder>, &BigInt, &BigInt) {
+        (&self.product, &self.scale, &self.bias)
+    }
+
     pub(super) fn original(&self) -> Option<&std::sync::Arc<DivisorRemainder>> {
         (&self.scale == &BigInt::from(1_u8) && self.bias == BigInt::ZERO).then_some(&self.product)
     }

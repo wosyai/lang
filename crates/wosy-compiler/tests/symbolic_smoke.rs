@@ -6855,6 +6855,49 @@ fn a_custom_array_allocator_receives_the_real_scaled_reciprocal_extent() {
 }
 
 #[test]
+fn raw_byte_extent_and_tail_keep_their_common_truncated_multiple() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "multiple-raw-tail.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64,u64) observe = fn(numerator,width) {
+            if (width >= 2 && numerator >= width && numerator <= 1000000000000000) {
+                u64 quotient = core.div_trunc<u64>(numerator,width);
+                u64 count = core.mul_wrapping<u64>(quotient,width);
+                u64 bytes = core.mul_wrapping<u64>(count,8);
+                i64 last = core.bitcast<i64>(core.sub_wrapping<u64>(count,1));
+                unsafe {
+                    *?u8 raw = core.alloc(bytes,8,core.global_region());
+                    if (raw == null) { true } else {
+                        *?u64 base = core.pointer_cast<*?u64>(raw);
+                        *?u64 tail = core.offset<u64>(base,last);
+                        core.store<u64>(base,17);
+                        core.store<u64>(tail,19);
+                        u64 first_value = core.load<u64>(base);
+                        u64 last_value = core.load<u64>(tail);
+                        core.free(raw,core.global_region());
+                        first_value == 17 && last_value == 19
+                    }
+                }
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed multiple extent"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual backing"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 2);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+        if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn a_raw_byte_address_preserves_the_actual_reciprocal_index() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal-backing.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
