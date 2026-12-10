@@ -595,6 +595,18 @@ impl OwnershipDerivation<'_> {
             let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(&port.0)
                 else { return Err(open()); };
             let topology = Topology::prepared(&local.graph);
+            let reachable = topology.reachable_points();
+            // The count summarizes this explicit region action only.
+            // It cannot authorize unmodeled allocator transitions or
+            // a helper handing out new member backing before returning.
+            if !regions.borrowed_members.is_empty() || !regions.unknown_members.is_empty()
+                || local.resource_observations.iter().any(|row| reachable[row.point.0]
+                    && !matches!(row.intent, ResourceIntent::ReleaseAll { .. }))
+                || local.places.iter().any(|row| reachable[local.points[&row.point].0]
+                    && row.intent == super::ownership_prepare::AccessIntent::ExposeRawAddress)
+            {
+                return Err(open());
+            }
             let mut effects = BTreeMap::<usize, u8>::new();
             if let Some(position) = port.1 {
                 let summary = self.authored_borrowed_region_effects(&port.0, position)?;

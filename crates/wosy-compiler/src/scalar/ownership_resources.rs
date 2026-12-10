@@ -134,7 +134,7 @@ impl Topology {
         &self.outgoing[self.offsets[point.0]..self.offsets[point.0 + 1]]
     }
 
-    fn reachable_points(&self) -> Vec<bool> {
+    pub(super) fn reachable_points(&self) -> Vec<bool> {
         let mut reached = vec![false; self.offsets.len() - 1];
         let mut queue = vec![self.entry];
         while let Some(point) = queue.pop() {
