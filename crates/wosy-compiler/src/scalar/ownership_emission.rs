@@ -332,6 +332,7 @@ impl OwnerResultAbi<'_> {
 pub(crate) struct ProjectedDiscardEdge<'p> {
     prepared: &'p PreparedScalarProject,
     caller: &'p Context,
+    callee: &'p Context,
     executed: SemanticFlowPoint,
     edge: SemanticFlowEdge,
     owner_lane: usize,
@@ -339,6 +340,21 @@ pub(crate) struct ProjectedDiscardEdge<'p> {
 }
 
 impl ProjectedDiscardEdge<'_> {
+    pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
+
+    pub(crate) fn ordinary_binding(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+    ) -> Option<(SemanticFlowPoint, SemanticFlowEdge)> {
+        if !std::ptr::eq(self.prepared, prepared) || &self.callee.scope != producer ||
+            self.caller.instance.is_some() || self.callee.instance.is_some()
+            || !matches!(self.edge.from, SemanticFlowPoint::Install { .. })
+            || self.edge.guard != SemanticFlowGuard::Next
+        {
+            return None;
+        }
+        Some((self.executed, self.edge))
+    }
+
     pub(crate) fn bind(
         &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
         instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint, edge: SemanticFlowEdge,
@@ -366,7 +382,7 @@ impl InvocationEmission<'_, ProjectedInvocationResult<DiscardedReferenceBoundary
         };
         if release.guard != guard { return Err(OpenReleaseSchedule::NoBranchPartition); }
         Ok(ProjectedDiscardEdge { prepared: self.prepared, caller: &self.caller,
-            executed, edge: release.edge, owner_lane: *owner_lane, presence: *presence })
+            callee: &effects.callee, executed, edge: release.edge, owner_lane: *owner_lane, presence: *presence })
     }
 }
 
