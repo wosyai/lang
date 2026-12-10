@@ -104,7 +104,14 @@ where
         if index != 0 {
             tokio::time::sleep(command.retry_interval).await;
         }
-        let (inputs, files) = resolve(&mut state, &cst, command.worktree, command.projection)?;
+        let (inputs, files) = match resolve(&mut state, &cst, command.worktree, command.projection) {
+            Ok(selection) => selection,
+            Err(ObservationError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                last_retry = error;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let observation = match observe_canonical_sources(
             &mut state, &cst, command.worktree, inputs, command.projection, files,
         ) {
@@ -151,6 +158,11 @@ where
             Attempt::Superseded => {
                 last_retry = io::Error::new(io::ErrorKind::Interrupted,
                     "another command updated the active workspace selection");
+                continue;
+            }
+            Attempt::Reobserve => {
+                last_retry = io::Error::new(io::ErrorKind::Interrupted,
+                    "project metadata changed during the compiler command");
                 continue;
             }
             Attempt::ReconcileBase | Attempt::ReconcilePreparation => {

@@ -47,7 +47,7 @@ impl CommandPlan {
             || identities.dependencies != requested.revision.dependencies
             || identities.profile != requested.revision.profile
         {
-            return Err(Error::Invalid("selected target metadata changed since client observation"));
+            return Err(Error::ObservationChanged);
         }
         Ok(plan)
     }

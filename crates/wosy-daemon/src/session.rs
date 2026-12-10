@@ -173,7 +173,11 @@ impl<P: CompilerProducers> Session<P> {
                     return Err(Error::Invalid("Parse has no typed Prepare phase"));
                 }
                 let request = PreparationRequest { base, revision, deltas: lowered, projection };
-                let inputs = self.producers.configuration(&request)?;
+                let inputs = match self.producers.configuration(&request) {
+                    Ok(inputs) => inputs,
+                    Err(Error::ObservationChanged) => return Ok(Response::ObservationChanged),
+                    Err(error) => return Err(error),
+                };
                 let source_lease = wire_lease(scope.source);
                 let prepared_lease = wire_lease(scope.prepared);
                 match prepare_revision(&self.store, scope, request, inputs, |catalog| self.producers.route(catalog)).await {
@@ -188,6 +192,7 @@ impl<P: CompilerProducers> Session<P> {
                         self.pending = Some(Pending { prepared, invocations: expected, projection });
                         Ok(Response::Prepared { preparation, lease: prepared_lease, fragments: missing })
                     }
+                    Err(crate::prepare::PrepareError::Graph(Error::ObservationChanged)) => Ok(Response::ObservationChanged),
                     Err(crate::prepare::PrepareError::Graph(error)) => Err(error),
                     Err(crate::prepare::PrepareError::User(_)) => {
                         Err(Error::Invalid("Prepare rejection lacked its committed source root"))

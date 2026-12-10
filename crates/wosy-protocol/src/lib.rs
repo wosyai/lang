@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Base input can project the original source exactly from the executable
 /// CST and its annotation plane. Other lowerings need their own source map.
@@ -217,6 +217,7 @@ pub enum Response {
     },
     MissingBase,
     MissingPreparation,
+    ObservationChanged,
     Busy,
     Retained,
     PinChanged { current: Option<Identity> },

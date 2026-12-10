@@ -146,6 +146,7 @@ pub enum Error {
     Encoding(serde_json::Error),
     Io(std::io::Error),
     Missing(NodeId),
+    ObservationChanged,
     Invalid(&'static str),
 }
 
@@ -156,6 +157,7 @@ impl std::fmt::Display for Error {
             Self::Encoding(err) => write!(f, "graph encoding: {err}"),
             Self::Io(err) => write!(f, "graph CAS: {err}"),
             Self::Missing(node) => write!(f, "graph dependency missing: {node:?}"),
+            Self::ObservationChanged => write!(f, "resolved project metadata changed after client observation"),
             Self::Invalid(why) => write!(f, "invalid graph: {why}"),
         }
     }

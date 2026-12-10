@@ -449,7 +449,7 @@ pub async fn prepare_revision(
         profile: request.revision.profile,
     };
     if requested != inputs.identity {
-        return Err(Error::Invalid("client observation and resolved project, dependencies or profile disagree").into());
+        return Err(Error::ObservationChanged.into());
     }
     if source.principal != prepared.principal || source.lease == prepared.lease {
         return Err(Error::Invalid("source and Prepare require distinct leases of the same workspace").into());

@@ -23,6 +23,7 @@ pub enum Attempt {
     ReconcileBase,
     Superseded,
     ReconcilePreparation,
+    Reobserve,
     DaemonUnavailable(io::Error),
 }
 
@@ -115,6 +116,7 @@ where
                 }
                 return Ok(Attempt::ReconcileBase);
             }
+            Response::ObservationChanged => return Ok(Attempt::Reobserve),
             Response::Failed { message } => return Err(io::Error::other(message)),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon preparation response")),
         };
@@ -147,6 +149,7 @@ where
                 return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts, witness }));
             }
             Response::MissingPreparation => continue,
+            Response::ObservationChanged => return Ok(Attempt::Reobserve),
             Response::Failed { message } => return Err(io::Error::other(message)),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not publish the requested projection")),
         }
