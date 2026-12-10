@@ -4954,3 +4954,42 @@ fn scaled_divided_observations_keep_residues_in_witness_and_multibyte_arrays() {
         if matches!(&intervals[..], [zero] if zero.low == 0.into() && zero.high == 0.into())
         && matches!(&strides[..], [band] if band.low == 0.into() && band.high == 76.into() && band.step == 4.into())));
 }
+
+#[test]
+fn typed_byte_coordinates_distinguish_adjacent_divided_slots_in_one_backing() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "quotient-word-address.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) observe = fn(input) {
+            if (input < 0 || input >= 6) { true } else { unsafe {
+                *?u8 backing = core.alloc(16, 4, core.global_region());
+                if (backing == null) { true } else {
+                    i64 index = core.div_trunc<i64>(input, 2);
+                    i64 successor = core.add_wrapping<i64>(index, 1);
+                    *?u32 first = core.pointer_cast<*?u32>(backing);
+                    *?u32 current = core.offset<u32>(first, index);
+                    *?u32 next = core.offset<u32>(first, successor);
+                    core.store<u32>(current, 73);
+                    core.store<u32>(next, 19);
+                    bool observed = core.load<u32>(current) == 73 && core.load<u32>(next) == 19;
+                    core.free(backing, core.global_region());
+                    observed
+                }
+            } }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed quotient byte projection"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared in-bounds typed observations only"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.terminal_paths.is_empty());
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

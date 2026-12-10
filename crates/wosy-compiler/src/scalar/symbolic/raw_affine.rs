@@ -1,7 +1,7 @@
 //! Physical byte coordinates resolved from a typed element selection. A
 //! symbolic element coordinate remains symbolic even when its stride is not 1.
 
-use super::{ArrayIndex, Condition, Difference, IntegerBounds, PathCondition, Relation, Term, Value};
+use super::{ArrayIndex, Condition, Difference, IntegerBounds, IntegerQuotient, PathCondition, Relation, Term, Value};
 use num_bigint::BigInt;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -11,11 +11,12 @@ pub struct RawByteAddress {
     stride: u64,
     bias: BigInt,
     extra: Option<Arc<Vec<(Term, BigInt)>>>,
+    quotients: Option<Arc<Vec<IntegerQuotient>>>,
 }
 
 impl RawByteAddress {
     pub(super) fn at(input: Term) -> Self {
-        Self { input, stride: 1, bias: BigInt::ZERO, extra: None }
+        Self { input, stride: 1, bias: BigInt::ZERO, extra: None, quotients: None }
     }
 
     pub(super) fn zero() -> Self {
@@ -23,7 +24,8 @@ impl RawByteAddress {
     }
 
     pub(super) fn translated(&self, displacement: impl Into<BigInt>) -> Self {
-        Self { input: self.input.clone(), stride: self.stride, bias: &self.bias + displacement.into(), extra: self.extra.clone() }
+        Self { input: self.input.clone(), stride: self.stride, bias: &self.bias + displacement.into(),
+            extra: self.extra.clone(), quotients: self.quotients.clone() }
     }
 
     pub(super) fn index(&self, path: &PathCondition, index: &Value, stride: u64) -> Option<Self> {
@@ -33,6 +35,12 @@ impl RawByteAddress {
         }
         let index = match index {
             Value::Integer(index) => index,
+            Value::IntegerQuotient(value) => {
+                let mut shifted = self.clone();
+                let terms = shifted.quotients.get_or_insert_with(|| Arc::new(Vec::new()));
+                Arc::make_mut(terms).push(value.scaled(&BigInt::from(stride))?);
+                return Some(shifted);
+            }
             Value::ScaledInteger(value) => {
                 let mut shifted = self.translated(&value.bias * stride);
                 let extra = shifted.extra.get_or_insert_with(|| Arc::new(Vec::new()));
@@ -54,14 +62,15 @@ impl RawByteAddress {
             _ => return None,
         };
         if let Some(offset) = self.exact(path) {
-            return Some(Self { input: index.clone(), stride, bias: offset, extra: None });
+            return Some(Self { input: index.clone(), stride, bias: offset, extra: None, quotients: None });
         }
         // If the two coordinates differ by a proved constant, keep their
         // combined exact scale instead of inventing an unrelated byte offset.
         let delta = singleton(path.integers().difference_bounds(&Difference::new(index.clone(), self.input.clone())));
         if let Some((delta, factor)) = delta.zip(self.stride.checked_add(stride)) {
             return Some(Self {
-                input: self.input.clone(), stride: factor, bias: &self.bias + delta * stride, extra: self.extra.clone(),
+                input: self.input.clone(), stride: factor, bias: &self.bias + delta * stride,
+                extra: self.extra.clone(), quotients: self.quotients.clone(),
             });
         }
         // Do not create an independent untyped address just because another
@@ -84,13 +93,26 @@ impl RawByteAddress {
             true
         };
         let naturally_aligned = account(&self.input, &BigInt::from(self.stride))
-            && self.extra.as_ref().is_none_or(|offsets| offsets.iter().all(|(term, scale)| account(term, scale)));
+            && self.extra.as_ref().is_none_or(|offsets| offsets.iter().all(|(term, scale)| account(term, scale)))
+            && self.quotients.as_ref().is_none_or(|terms| terms.iter().all(|quotient| {
+                let (_, step, bias) = quotient.affine_parts();
+                fixed += bias;
+                step % alignment == BigInt::ZERO
+            }));
         (naturally_aligned && fixed % alignment == BigInt::ZERO)
             || singleton(self.difference_bounds(&Self::zero(), path))
                 .is_some_and(|offset| offset % alignment == BigInt::ZERO)
     }
 
     fn exact(&self, path: &PathCondition) -> Option<BigInt> {
+        let mut value = self.exact_linear(path)?;
+        for quotient in self.quotients.iter().flat_map(|terms| terms.iter()) {
+            value += singleton(quotient.bounds(path))?;
+        }
+        Some(value)
+    }
+
+    fn exact_linear(&self, path: &PathCondition) -> Option<BigInt> {
         let amount = singleton(path.integers().bounds(&self.input))?;
         let mut total = amount * self.stride + &self.bias;
         if let Some(offsets) = &self.extra {
@@ -116,10 +138,10 @@ impl RawByteAddress {
         if self.stride == other.stride {
             return Some((Difference::new(self.input.clone(), other.input.clone()), self.stride.into(), bias));
         }
-        if let Some(left) = self.exact(path) {
+        if let Some(left) = self.exact_linear(path) {
             return Some((Difference::new(Term::constant(0), other.input.clone()), other.stride.into(), left - &other.bias));
         }
-        if let Some(right) = other.exact(path) {
+        if let Some(right) = other.exact_linear(path) {
             return Some((Difference::new(self.input.clone(), Term::constant(0)), self.stride.into(), &self.bias - right));
         }
         let relation = Difference::new(self.input.clone(), other.input.clone());
@@ -172,7 +194,7 @@ impl RawByteAddress {
         })
     }
 
-    pub(super) fn difference_bounds(&self, other: &Self, path: &PathCondition) -> IntegerBounds {
+    fn linear_difference_bounds(&self, other: &Self, path: &PathCondition) -> IntegerBounds {
         match self.difference_or_bounds(other, path) {
             Ok((term, stride, bias)) => {
                 let mut bounds = path.integers().difference_bounds(&term);
@@ -186,6 +208,42 @@ impl RawByteAddress {
         }
     }
 
+    // Cancel only the same original numeric coordinate. A different
+    // quotient with overlapping bounds is not a disjoint address.
+    fn quotient_difference(&self, other: &Self, path: &PathCondition)
+        -> (Vec<IntegerQuotient>, BigInt)
+    {
+        let mut offsets = BTreeMap::<IntegerQuotient, BigInt>::new();
+        let mut fixed = BigInt::ZERO;
+        for (address, positive) in [(self, true), (other, false)] {
+            for stored in address.quotients.iter().flat_map(|terms| terms.iter()) {
+                if let Some(value) = singleton(stored.bounds(path)) {
+                    fixed += if positive { value } else { -value };
+                    continue;
+                }
+                let (basis, step, bias) = stored.affine_parts();
+                let sign = if positive { 1_i8 } else { -1_i8 };
+                *offsets.entry(basis).or_default() += step * sign;
+                fixed += bias * sign;
+            }
+        }
+        (offsets.into_iter().filter_map(|(basis, scale)| basis.scaled(&scale)).collect(), fixed)
+    }
+
+    pub(super) fn difference_bounds(&self, other: &Self, path: &PathCondition) -> IntegerBounds {
+        let mut bounds = self.linear_difference_bounds(other, path);
+        if self.quotients.is_none() && other.quotients.is_none() { return bounds; }
+        let (terms, fixed) = self.quotient_difference(other, path);
+        bounds.low = bounds.low.map(|value| value + &fixed);
+        bounds.high = bounds.high.map(|value| value + fixed);
+        for term in terms {
+            let additional = term.bounds(path);
+            bounds.low = bounds.low.zip(additional.low).map(|(a, b)| a + b);
+            bounds.high = bounds.high.zip(additional.high).map(|(a, b)| a + b);
+        }
+        bounds
+    }
+
     /// Recover the element index for an address proved to be aligned to
     /// this precise aggregate's first byte. This is relative geometry, not
     /// an inferred base address or a guessed division of symbolic bytes.
@@ -195,7 +253,18 @@ impl RawByteAddress {
         if let Some(exact) = singleton(self.difference_bounds(base, path)) {
             return (&exact % &divisor == BigInt::ZERO).then(|| Term::constant(exact / divisor).into());
         }
+        let (quotients, fixed) = self.quotient_difference(base, path);
+        match quotients.as_slice() {
+            [one] => {
+                let affine = singleton(self.linear_difference_bounds(base, path))? + fixed;
+                if one.step() % &divisor != BigInt::ZERO || &affine % &divisor != BigInt::ZERO { return None; }
+                return one.translated(affine).divided(divisor).map(ArrayIndex::Quotient);
+            }
+            [] => {},
+            _ => return None,
+        }
         let (difference, scale, bias) = self.difference_or_bounds(base, path).ok()?;
+        let bias = bias + fixed;
         if &scale % &divisor != BigInt::ZERO || &bias % &divisor != BigInt::ZERO { return None; }
         let scaled = super::ScaledInteger {
             term: difference, scale: scale / &divisor, bias: bias / divisor,
@@ -210,11 +279,19 @@ impl RawByteAddress {
     }
 
     pub(super) fn compare(&self, other: &Self, path: &PathCondition, relation: Relation) -> Option<Condition> {
-        let (term, step, bias) = match self.difference_or_bounds(other, path) {
-            Ok(exact) => exact,
-            Err(limits) => return limits.decide_zero(relation).map(Condition::Constant),
-        };
-        Some(super::scaled_integer::compare_scaled(term, step, bias, relation))
+        let (quotients, fixed) = self.quotient_difference(other, path);
+        match quotients.as_slice() {
+            [one] => {
+                if let Some(linear) = singleton(self.linear_difference_bounds(other, path)) {
+                    return Some(one.against_constant(&(-linear - fixed), relation));
+                }
+            }
+            [] => if let Ok((term, step, bias)) = self.difference_or_bounds(other, path) {
+                return Some(super::scaled_integer::compare_scaled(term, step, bias + fixed, relation));
+            },
+            _ => {},
+        }
+        self.difference_bounds(other, path).decide_zero(relation).map(Condition::Constant)
     }
 }
 
