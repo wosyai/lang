@@ -97,6 +97,38 @@ fn run_linked_ownership_fixture(name: &str, target: ScalarTargetLayout, ir: &str
 }
 
 #[test]
+fn prepared_projected_inventory_drives_the_real_emitter_without_fixture_abi_rows() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+*u8() make = fn {
+    Packet packet = { .pad = 2; .value = 7; };
+    &packet.value
+};
+u8() inspect = fn {
+    *u8 value = make();
+    if (value != null) { *value } else { 0 }
+};
+if (inspect() != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert!(transport.read_sets().any(|reads| reads.reads().next().is_some()), "{target:?}");
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("inventory-driven-transport", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_emission_instance_distinguishes_same_width_types() {
     let prepared = prepare_initializer_test(r#"%%start
 generic Z;

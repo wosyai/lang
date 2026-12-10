@@ -992,6 +992,144 @@ pub(super) struct ProjectedTransportInventory<'p> {
     pub(super) opaque_providers: HashSet<(Context, SemanticFlowPoint)>,
 }
 
+/// Owns the resolved observations; the backend borrows rows only from
+/// this live Prepare. A missing provider is never a legacy ABI choice.
+pub(crate) struct PreparedProjectedTransport<'p> {
+    prepared: &'p PreparedScalarProject,
+    inventory: ProjectedTransportInventory<'p>,
+    inventory_reads: super::SemanticReads,
+    selection_reads: super::SemanticReads,
+    body_reads: BTreeMap<Context, super::SemanticReads>,
+    observations: BTreeMap<Context, Vec<ownership_analysis::RuntimeObservation>>,
+}
+
+pub(crate) struct PreparedTransportProducer<'a> {
+    pub(crate) scope: &'a super::SemanticExecutionAddress,
+    pub(crate) instance: Option<&'a super::SemanticInstanceId>,
+    pub(crate) definition: (usize, usize),
+    pub(crate) layout: OwnerResultTransport<'a>,
+    pub(crate) calls: Vec<(PreparedTransportCaller, PreparedTransportUse<'a>)>,
+}
+
+pub(crate) enum PreparedTransportCaller {
+    Ordinary(usize, usize),
+    Specialized(usize, usize),
+    Overload(usize, usize, usize),
+    Startup(usize),
+}
+
+pub(crate) enum PreparedTransportUse<'a> {
+    Discard(ProjectedDiscardEdge<'a>),
+    Retain(ProjectedRetainedReceivers<'a>),
+    Relay(ProjectedRelaySite<'a>),
+}
+
+impl<'p> PreparedProjectedTransport<'p> {
+    pub(super) fn from_ownership(
+        prepared: &'p PreparedScalarProject, roots: impl IntoIterator<Item = Context>,
+        runtime: impl ownership_analysis::RuntimeFacts,
+    ) -> Result<Self, String> {
+        let plan = ownership_analysis::derive_for_emission(prepared, roots, runtime)
+            .map_err(|why| format!("ownership selection: {why:?}"))?;
+        if plan.from_roots.analysis.open_bodies().next().is_some() {
+            return Err("prepared ownership body remains open".into());
+        }
+        let inventory = plan.from_roots.analysis.projected_transport_inventory();
+        let body_reads = plan.from_roots.analysis.bodies.into_iter().map(|(context, row)|
+            (context, match row {
+                BodyDerivation::Observed { reads, .. } | BodyDerivation::Open { reads, .. } => reads,
+            })).collect();
+        Ok(Self {
+            prepared, inventory, inventory_reads: plan.inventory_reads,
+            selection_reads: plan.from_roots.selection_reads, body_reads,
+            observations: plan.from_roots.analysis.runtime_evidence,
+        })
+    }
+
+    pub(crate) fn read_sets(&self) -> impl Iterator<Item = &super::SemanticReads> {
+        std::iter::once(&self.inventory_reads).chain(std::iter::once(&self.selection_reads))
+            .chain(self.body_reads.values())
+            .chain(self.observations.values().flatten().filter_map(|row| row.reads.as_deref()))
+            .chain(self.inventory.producers.values().filter_map(|producer| producer.as_ref().ok())
+                .flat_map(|producer| producer.fields.values().map(|(plan, _)| &plan.reads)))
+    }
+
+    pub(crate) fn derive_for_validation(prepared: &'p PreparedScalarProject) -> Result<Self, String> {
+        use super::ownership_prepare::IndexRelation;
+        Self::from_ownership(prepared, [], ownership_analysis::runtime_observer(
+            |_, _| IndexRelation::Unknown, |_, _| None, |_, _| ownership_analysis::EdgeEvidence::Unresolved,
+        ))
+    }
+
+    pub(crate) fn prepared(&self) -> &'p PreparedScalarProject { self.prepared }
+
+    pub(crate) fn rows(&self) -> Result<Vec<PreparedTransportProducer<'_>>, String> {
+        use super::{SemanticExecutionAddress as Scope, SemanticLexicalRoot};
+        if !self.inventory.opaque_providers.is_empty() {
+            return Err("an ownership-bearing invocation has no exact producer".into());
+        }
+        let mut calls = BTreeMap::<_, Vec<_>>::new();
+        let mut invocations = self.inventory.invocations.iter().map(|((caller, point, lane), route)| {
+            let SemanticFlowPoint::SelectInvocation { occurrence } = *point else {
+                return Err("projected transport has no exact invocation anchor");
+            };
+            Ok(((caller, occurrence, *lane), route))
+        }).collect::<Result<Vec<_>, _>>()?;
+        // This stabilizes presentation only. Runtime settlement remains
+        // attached to the exact prepared edges of each route.
+        invocations.sort_unstable_by_key(|(anchor, _)| *anchor);
+        for ((caller, _, _), route) in invocations {
+            let route = route.as_ref().map_err(|why| format!("ownership receiver: {why:?}"))?;
+            let (callee, use_site) = match route {
+                ProjectedInvocationUse::Discard(row) => (&row.effects.effects.callee, PreparedTransportUse::Discard(
+                    row.single_release_edge().map_err(|why| format!("ownership discard: {why:?}"))?)),
+                ProjectedInvocationUse::Retain(row) => (&row.effects.effects.callee,
+                    PreparedTransportUse::Retain(row.retained_receivers())),
+                ProjectedInvocationUse::Relay(row) => (&row.effects.callee, PreparedTransportUse::Relay(row.relay_site())),
+            };
+            let caller = match &caller.scope {
+                Scope::Callable(id) => {
+                    let (module, item, arm) = self.prepared.emission_definition_slot(id)
+                        .ok_or("ownership caller has no exact emitted body")?;
+                    match (arm, caller.instance.is_some()) {
+                        (Some(arm), _) => PreparedTransportCaller::Overload(module, item, arm),
+                        (None, true) => PreparedTransportCaller::Specialized(module, item),
+                        (None, false) => PreparedTransportCaller::Ordinary(module, item),
+                    }
+                }
+                Scope::ModuleInitialization(id) => {
+                    let module = self.prepared.project().modules.iter().position(|module|
+                        &super::SemanticModuleId::from(&module.source) == id).ok_or("missing exact startup module")?;
+                    PreparedTransportCaller::Startup(module)
+                }
+                Scope::Closure { .. } => return Err("ownership transport in a nested caller has no emitted binding".into()),
+            };
+            calls.entry(callee).or_default().push((caller, use_site));
+        }
+        let mut rows = Vec::new();
+        for (context, layout) in &self.inventory.producers {
+            let layout = layout.as_ref().map_err(|why| format!("ownership producer: {why:?}"))?
+                .transport(self.prepared, context).map_err(|why| format!("ownership layout: {why:?}"))?;
+            if layout.projected_sites.is_empty() && layout.projected_fields.is_empty() { continue; }
+            let template = match &context.scope {
+                Scope::Callable(id) => id,
+                Scope::Closure { root: SemanticLexicalRoot::Callable(id), path } if path.len() == 1 => id,
+                _ => return Err("ownership producer has no exact emitted body".into()),
+            };
+            let (module, item, _) = self.prepared.emission_definition_slot(template)
+                .ok_or("ownership producer has no exact emitted body")?;
+            let calls = calls.remove(context).unwrap_or_default();
+            if calls.is_empty() {
+                return Err("projected definition has no resolved ownership receiver".into());
+            }
+            rows.push(PreparedTransportProducer { scope: &context.scope,
+                instance: context.instance.as_ref(), definition: (module, item), layout, calls });
+        }
+        if !calls.is_empty() { return Err("orphan ownership receiver has no prepared producer".into()); }
+        Ok(rows)
+    }
+}
+
 pub(super) enum ProjectedInvocationUse<'p> {
     Discard(InvocationEmission<'p, ProjectedInvocationResult<DiscardedReferenceBoundary>>),
     Retain(InvocationEmission<'p, ProjectedInvocationResult<ReturnedReferenceBoundary>>),

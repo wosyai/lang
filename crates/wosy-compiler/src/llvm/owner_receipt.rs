@@ -908,6 +908,29 @@ pub(super) struct ProjectedProducerDefinition<'p> {
 
 #[cfg(test)]
 impl<'p> ProjectedProducerDefinition<'p> {
+    pub(super) fn from_prepared_row(
+        prepared: &'p crate::PreparedScalarProject, row: crate::scalar::PreparedTransportProducer<'p>,
+    ) -> Self {
+        use crate::scalar::{PreparedTransportCaller as Caller, PreparedTransportUse as Use};
+        let ordinary_callers = row.calls.into_iter().map(|(caller, use_site)| {
+            let caller = match caller {
+                Caller::Ordinary(module, item) => ProjectedCallerDefinition::Callable(module, item),
+                Caller::Specialized(module, item) => ProjectedCallerDefinition::Specialized(module, item),
+                Caller::Overload(module, item, arm) => ProjectedCallerDefinition::Overload(module, item, arm),
+                Caller::Startup(module) => ProjectedCallerDefinition::Startup(module),
+            };
+            let use_site = match use_site {
+                Use::Discard(row) => ProjectedCallUse::Discard(row),
+                Use::Retain(row) => ProjectedCallUse::Retain(row),
+                Use::Relay(row) => ProjectedCallUse::Relay(row),
+            };
+            (caller, use_site)
+        }).collect();
+        Self { prepared, definition: row.definition, scope: row.scope, instance: row.instance,
+            lanes: row.layout.lanes, sites: row.layout.projected_sites,
+            field_sites: row.layout.projected_fields, ordinary_callers }
+    }
+
     pub(super) fn validate(&self, project: &ScalarProject) -> Result<(), String> {
         use crate::scalar::OwnerResultSlot as Shape;
         let (module, item) = self.definition;
