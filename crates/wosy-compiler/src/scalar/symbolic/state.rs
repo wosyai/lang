@@ -254,6 +254,7 @@ pub struct ReturningState<V> {
     pub memory: Memory<V>,
     pub path: PathCondition,
     pub observations: super::PlaceObservations,
+    pub trace: super::PathTrace,
 }
 
 #[cfg(test)]

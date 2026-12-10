@@ -22,7 +22,7 @@ pub(super) fn field(
     })
 }
 
-fn variant(
+pub(super) fn variant(
     index: &SemanticModuleIndex, project: &ScalarProject, id: &ScalarEnumId, tag: u32,
 ) -> Option<SemanticProjection> {
     let module = index.exact_source(project, &id.source)?;

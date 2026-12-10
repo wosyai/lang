@@ -2,7 +2,7 @@
 //! unfinished work for the evaluator, never a public Check result.
 use super::{ActivationId, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, Relation, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
-    CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
+    CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
     SemanticStorageFact, SemanticPrimitive, SemanticProjection, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,6 +16,7 @@ pub enum Value {
     Array(InitializedArray),
     SparseArray(SparseArray),
     Record(SymbolicRecord),
+    Enumeration(SymbolicEnum),
     Place(SymbolicPlace),
     Unit,
 }
@@ -26,6 +27,13 @@ pub enum SymbolicPlace {
     Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
     Index { source: Box<SymbolicPlace>, index: Term },
+}
+
+#[derive(Clone, Debug)]
+pub struct SymbolicEnum {
+    pub owner: SemanticNominalId,
+    pub tag: u32,
+    pub payload: Arc<[Value]>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,7 +249,8 @@ impl ExecutionPartition {
         let root = self.root_call.as_ref()?;
         let outcome = self.returns.get(index)?;
         Some(ReturningState { activation: root.activation.id().clone(), outputs: outcome.outputs.clone(),
-            memory: outcome.memory.clone(), path: outcome.path.clone(), observations: outcome.observations.clone() })
+            memory: outcome.memory.clone(), path: outcome.path.clone(), observations: outcome.observations.clone(),
+            trace: outcome.trace.clone() })
     }
 }
 
@@ -270,9 +279,14 @@ impl PreparedExecution<'_> {
     pub fn partition_target_with_inputs(
         &mut self, module: &SemanticModuleId, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_target_with_ids(module, &mut EvaluationIds::default(), resolver)
+    }
+
+    pub(super) fn partition_target_with_ids(
+        &mut self, module: &SemanticModuleId, ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
         self.evaluate(&Root::ModuleInitialization(module.clone()), PathCondition::default(),
-            Arc::from([]), &mut EvaluationIds::default(), Memory::default(),
-            PlaceObservations::default(), resolver)
+            Arc::from([]), ids, Memory::default(), PlaceObservations::default(), resolver)
     }
 
     /// Start an unused ordinary callable with typed arbitrary inputs. Types
@@ -286,21 +300,29 @@ impl PreparedExecution<'_> {
     pub fn partition_symbolic_callable_with_inputs(
         &mut self, template: &SemanticTemplateId, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_symbolic_from(template, None, &mut EvaluationIds::default(), resolver)
+    }
+
+    pub(super) fn partition_symbolic_from(
+        &mut self, template: &SemanticTemplateId, startup: Option<&ClosedReturn>, ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
         if template.generic_arity != 0 { return SemanticLookup::Unavailable; }
         let SemanticType::Callable { parameters, .. } = &template.signature
             else { return SemanticLookup::Unavailable; };
-        let mut ids = EvaluationIds::default();
-        let mut path = PathCondition::default();
+        let (mut path, memory, observations) = match startup {
+            Some(snapshot) => (snapshot.path.clone(), snapshot.memory.clone(), snapshot.observations.clone()),
+            None => (PathCondition::default(), Memory::default(), PlaceObservations::default()),
+        };
         let mut arguments = Vec::with_capacity(parameters.len());
         for param in parameters {
-            let Some((next, value)) = fresh_typed(param, &path, &mut ids) else {
+            let Some((next, value)) = fresh_typed(param, &path, ids) else {
                 return SemanticLookup::Unavailable;
             };
             arguments.push(value);
             path = next;
         }
-        self.evaluate(&Root::Callable(template.clone()), path, ready_inputs(&arguments), &mut ids,
-            Memory::default(), PlaceObservations::default(), resolver)
+        self.evaluate(&Root::Callable(template.clone()), path, ready_inputs(&arguments), ids,
+            memory, observations, resolver)
     }
 
     /// Evaluate another prepared region with the remembered memory and
@@ -552,6 +574,7 @@ impl PreparedExecution<'_> {
                             activation: activation.clone(), outputs: outputs.clone(),
                             memory: state.memory.clone(), path: state.path.clone(),
                             observations: PlaceObservations::capture(&state),
+                            trace: state.trace.clone(),
                         });
                         let node = Node::Expression(ordinal);
                         let parent = state.frames.last_mut().expect("caller frame");
@@ -581,6 +604,11 @@ impl PreparedExecution<'_> {
                         let formula = one(&frame.values, Node::Expression(condition))?.as_bool()?.clone();
                         Some(if value { formula } else { Condition::Not(Box::new(formula)) })
                     }
+                    guard @ Guard::Match { scrutinee, .. } => {
+                        let Value::Enumeration(value) = one(&frame.values, Node::Expression(scrutinee))?
+                            else { return None; };
+                        Some(Condition::Constant(takes_match_arm(value, guard, graph.successors(point))))
+                    }
                     _ => None,
                 }) {
                     match candidate {
@@ -596,13 +624,21 @@ impl PreparedExecution<'_> {
                         if edge.guard != Guard::Next {
                             split.trace.push(TraceStep::Branch { root: root.clone(), edge });
                         }
-                        work.schedule((edge.to, split), current_activation.as_ref());
+                        if self.bind_match_arm(root, edge, &mut split, ids) {
+                            work.schedule((edge.to, split), current_activation.as_ref());
+                        } else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: split.trace, point: edge.to, path: split.path });
+                        }
                     }
                     state.path = path;
                     if last.guard != Guard::Next {
                         state.trace.push(TraceStep::Branch { root: root.clone(), edge: last });
                     }
-                    work.schedule((last.to, state), current_activation.as_ref());
+                    if self.bind_match_arm(root, last, &mut state, ids) {
+                        work.schedule((last.to, state), current_activation.as_ref());
+                    } else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point: last.to, path: state.path });
+                    }
                 }
             }
             let mut settled = work.finish(current_activation, result.pending.len() != before.0,
@@ -652,6 +688,23 @@ impl PreparedExecution<'_> {
             resolver.root_completed(self, &result, root, ids);
         }
         SemanticLookup::Found(result)
+    }
+
+    fn bind_match_arm(&mut self, root: &Root, edge: SemanticFlowEdge, state: &mut Arrival, ids: &mut EvaluationIds) -> bool {
+        let Guard::Match { scrutinee, tag, .. } = edge.guard else { return true; };
+        let Point::Enter(Node::Block(block)) = edge.to else { return false; };
+        let SemanticLookup::Found(slots) = self.match_payload(root, block) else { return false; };
+        if tag.is_none() { return slots.is_empty(); }
+        let frame = state.frames.last_mut().expect("pattern frame");
+        let Some(Value::Enumeration(value)) = one(&frame.values, Node::Expression(scrutinee)) else { return false; };
+        for slot in slots {
+            let SemanticLocalSlot::Pattern { position, .. } = slot else { return false; };
+            let Some(operand) = value.payload.get(position) else { return false; };
+            let cell = state.memory.reserve(ids);
+            if !state.memory.write(ids, &cell, operand.clone()) { return false; }
+            frame.locals.insert(slot, cell);
+        }
+        true
     }
 
     fn demanded_parameter(&mut self, root: &Root, point: Point, frame: &Frame) -> Option<(usize, usize)> {
@@ -853,6 +906,22 @@ impl PreparedExecution<'_> {
                 _ => None,
             };
         }
+        if matches!(op.operation, Op::ReadMember | Op::ConstructEnum) {
+            let Node::Expression(ordinal) = node else { return None; };
+            if let SemanticLookup::Found(SemanticProjection::Variant { owner, tag, .. }) =
+                self.variant_constructor(root, ordinal)
+            {
+                let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
+                let mut payload = operands.into_iter().filter_map(|operand| match operand.role {
+                    Role::AggregateElement(position) => Some((position, operand.child)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                payload.sort_unstable_by_key(|(position, _)| *position);
+                let payload = payload.into_iter().map(|(_, child)| one(&state.values, child).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(vec![Value::Enumeration(SymbolicEnum { owner, tag, payload: payload.into() })]);
+            }
+        }
         if matches!(op.operation, Op::ReadName | Op::ReadMember) {
             let Node::Expression(ordinal) = node else { return None; };
             let SemanticLookup::Found(storage) = self.storage(root, ordinal) else { return None; };
@@ -923,6 +992,14 @@ impl PreparedExecution<'_> {
                 let partition = op.transfer(path, &[left.clone(), right.clone()])?;
                 let [(_, answer)] = partition.values.as_slice() else { return None; };
                 Some(vec![answer.clone()])
+            }
+            Op::Match => {
+                let scrutinee = child(Role::MatchScrutinee)?;
+                let Value::Enumeration(value) = one(&state.values, scrutinee)? else { return None; };
+                let edges = state.graph.successors(Point::Leave(scrutinee));
+                let selected = edges.iter().find(|edge| takes_match_arm(value, edge.guard, edges))?;
+                let Point::Enter(arm) = selected.to else { return None; };
+                state.values.get(&arm).cloned()
             }
             Op::SelectValue | Op::SelectUnit => {
                 let selected = match path.fact(boolean(Role::Condition)?) {
@@ -1004,7 +1081,17 @@ impl PreparedExecution<'_> {
 
 /// Arbitrary values for a complete supported scalar domain. The freshness is
 /// an input to analysis, not a substitute for an unresolved operation.
-pub(crate) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds)
+pub(crate) fn takes_match_arm(value: &SymbolicEnum, guard: Guard, siblings: &[SemanticFlowEdge]) -> bool {
+    match guard {
+        Guard::Match { tag: Some(tag), .. } => value.tag == tag,
+        Guard::Match { scrutinee, tag: None, .. } => !siblings.iter().any(|edge| matches!(
+            edge.guard, Guard::Match { scrutinee: peer, tag: Some(tag), .. } if peer == scrutinee && value.tag == tag
+        )),
+        _ => false,
+    }
+}
+
+pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds)
     -> Option<(PathCondition, Value)>
 {
     let SemanticType::Primitive(primitive) = ty else { return None; };
@@ -1369,6 +1456,16 @@ mod tests {
         assert_eq!(state.trace.steps().into_iter().filter(
             |event| matches!(event, TraceStep::Dispatch { into, .. } if *into == (&child).into())
         ).count(), 1);
+    }
+
+    #[test]
+    fn match_moves_the_payload_from_the_selected_prepared_variant() {
+        let result = execute("choose",
+            "enum Event { ready(u8); idle; } u8() choose = fn { Event e = Event.ready(17); match (e) { ready(value) { value } idle { 0 } } };",
+            &[]);
+        assert!(result.pending.is_empty());
+        let [state] = result.returns.as_slice() else { panic!("one outcome"); };
+        assert!(matches!(&state.outputs[..], [Value::Integer(value)] if value == &Term::constant(17)));
     }
 
     #[test]

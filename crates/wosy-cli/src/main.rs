@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wosy_compiler::{
     analyze_scalar_build, derive_scalar_declarations_from_cst, emit_scalar_build_cli_artifact_llvm,
     parse_source_with_snapshot, prepare_scalar_project, publication, serialize_publication,
-    LlvmPartition, ParseOutput, ResolvedStdlibPolicies, ScalarNamespaceBinding, ScalarPreparationInputs,
+    LlvmPartition, ParseOutput, PreparedScalarProject, ResolvedStdlibPolicies, ScalarNamespaceBinding, ScalarPreparationInputs,
     ScalarTargetLayout, StdlibPolicySource,
 };
 use wosy_project::{
@@ -510,6 +510,73 @@ fn compile_project(
     target_layout: ScalarTargetLayout,
     root_exports: Option<&BTreeMap<String, String>>,
 ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
+    let CliPreparation { prepared, texts, root_source, mut source_observations } =
+        prepare_cli_project(root, project, configuration, target_layout, "build", true)?;
+    let single_module = source_observations.len() == 1;
+    let packages = NamespacePackages {
+        root_name: &project.package,
+        root_source: configuration.module_source_root.as_ref(),
+        dependencies: &configuration.resolved_packages,
+    };
+    #[cfg(test)]
+    routing_observations::record(|counts| counts.builds += 1);
+    let validation = analyze_scalar_build(&prepared);
+    render_project_diagnostics(validation.diagnostics(), &texts);
+    if !validation.diagnostics().is_empty() {
+        return Err("build rejected by semantic diagnostics".to_owned());
+    }
+    drop(texts);
+    #[cfg(test)]
+    if root_exports.is_none() {
+        routing_observations::record(|counts| {
+            if single_module {
+                counts.single_module_emissions += 1;
+            } else {
+                counts.project_emissions += 1;
+            }
+        });
+    }
+    let checked_access = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "checked_access.w")?;
+    let integer_modes = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "integer_modes.w")?;
+    let llvm = emit_scalar_build_cli_artifact_llvm(
+        &validation,
+        single_module,
+        root_exports.map(|exports| (&root_source, exports)),
+        ResolvedStdlibPolicies {
+            checked_access: checked_access.as_ref().map(|(policy, _)| policy),
+            integer_modes: integer_modes.as_ref().map(|(policy, _)| policy),
+        },
+    )?;
+    for (policy, observation) in checked_access.into_iter().chain(integer_modes) {
+        if !policy.used.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+        if let Some(previous) = source_observations.iter().find(|existing| existing.source == observation.source) {
+            if previous.content_revision != observation.content_revision {
+                return Err("stdlib policy changed during Build".into());
+            }
+        } else {
+            source_observations.push(observation);
+        }
+    }
+    Ok((llvm, source_observations))
+}
+
+struct CliPreparation {
+    prepared: PreparedScalarProject,
+    texts: BTreeMap<ProjectSourceIdentity, String>,
+    root_source: SourceIdentity,
+    source_observations: Vec<SourceObservation>,
+}
+
+/// Shared target preparation for Check and Build. The command-specific
+/// reference validation, stdlib runtime policies, and emission stay outside.
+fn prepare_cli_project(
+    root: &std::path::Path,
+    project: &ProjectContext,
+    configuration: &ProjectConfiguration,
+    target_layout: ScalarTargetLayout,
+    command: &str,
+    publish_cst: bool,
+) -> Result<CliPreparation, String> {
     let root_path = PackageRelativePath::source_file(project.source_root.clone())?;
     let root_project = root.to_string_lossy().into_owned();
     let packages = NamespacePackages {
@@ -563,9 +630,11 @@ fn compile_project(
         let source = &result.source;
         render_diagnostics(&result.text, &diagnostics, source);
         if !diagnostics.is_empty() {
-            return Err("build rejected by syntax diagnostics".to_owned());
+            return Err(format!("{command} rejected by syntax diagnostics"));
         }
-        persist_cst(root, source, &fresh.snapshot_json_serializable())?;
+        if publish_cst {
+            persist_cst(root, source, &fresh.snapshot_json_serializable())?;
+        }
         #[cfg(test)]
         routing_observations::record(|counts| counts.extractions += 1);
         let declarations = derive_scalar_declarations_from_cst(result.canonical_cst());
@@ -644,7 +713,7 @@ fn compile_project(
         .iter()
         .map(|node| compiler_source_identity(&node.source, &node.content_revision))
         .collect();
-    let root_exports = root_exports.map(|exports| (exports, source_identities[0].clone()));
+    let root_source = source_identities[0].clone();
     let mut project_declarations = Vec::with_capacity(graph.nodes.len());
     let mut derivation_diagnostics = Vec::new();
     for node in &graph.nodes {
@@ -670,7 +739,7 @@ fn compile_project(
     }
     render_project_diagnostics(&derivation_diagnostics, &texts);
     if !derivation_diagnostics.is_empty() {
-        return Err("build rejected by CST derivation diagnostics".to_owned());
+        return Err(format!("{command} rejected by CST derivation diagnostics"));
     }
     let initialization_order = graph
         .initialization_order
@@ -688,38 +757,9 @@ fn compile_project(
     )
     .map_err(|rejected| {
         render_project_diagnostics(&rejected.into_ordered_diagnostics(), &texts);
-        "build rejected by semantic diagnostics".to_owned()
+        format!("{command} rejected by semantic diagnostics")
     })?;
-    #[cfg(test)]
-    routing_observations::record(|counts| counts.builds += 1);
-    let validation = analyze_scalar_build(&prepared);
-    render_project_diagnostics(validation.diagnostics(), &texts);
-    if !validation.diagnostics().is_empty() {
-        return Err("build rejected by semantic diagnostics".to_owned());
-    }
-    drop(texts);
-    #[cfg(test)]
-    if root_exports.is_none() {
-        routing_observations::record(|counts| {
-            if graph.nodes.len() == 1 {
-                counts.single_module_emissions += 1;
-            } else {
-                counts.project_emissions += 1;
-            }
-        });
-    }
-    let checked_access = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "checked_access.w")?;
-    let integer_modes = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "integer_modes.w")?;
-    let llvm = emit_scalar_build_cli_artifact_llvm(
-        &validation,
-        graph.nodes.len() == 1,
-        root_exports.as_ref().map(|(exports, source)| (source, *exports)),
-        ResolvedStdlibPolicies {
-            checked_access: checked_access.as_ref().map(|(policy, _)| policy),
-            integer_modes: integer_modes.as_ref().map(|(policy, _)| policy),
-        },
-    )?;
-    let mut source_observations: Vec<_> = graph
+    let source_observations = graph
         .nodes
         .into_iter()
         .map(|node| SourceObservation {
@@ -727,17 +767,7 @@ fn compile_project(
             content_revision: node.content_revision,
         })
         .collect();
-    for (policy, observation) in checked_access.into_iter().chain(integer_modes) {
-        if !policy.used.load(std::sync::atomic::Ordering::Relaxed) { continue; }
-        if let Some(previous) = source_observations.iter().find(|existing| existing.source == observation.source) {
-            if previous.content_revision != observation.content_revision {
-                return Err("stdlib policy changed during Build".into());
-            }
-        } else {
-            source_observations.push(observation);
-        }
-    }
-    Ok((llvm, source_observations))
+    Ok(CliPreparation { prepared, texts, root_source, source_observations })
 }
 
 fn scalar_target_layout(layout: wosy_project::TargetLayout) -> ScalarTargetLayout {

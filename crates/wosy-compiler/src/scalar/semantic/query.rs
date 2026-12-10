@@ -19,6 +19,8 @@ pub enum SemanticQuery {
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
     Projection { root: SemanticExecutionAddress, ordinal: usize },
     LiteralField { root: SemanticExecutionAddress, ordinal: usize },
+    VariantConstructor { root: SemanticExecutionAddress, ordinal: usize },
+    MatchPayload { root: SemanticExecutionAddress, block: usize },
     Storage { root: SemanticExecutionAddress, ordinal: usize },
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
@@ -28,6 +30,7 @@ pub enum SemanticQuery {
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
     InitializationDispatch { module: SemanticModuleId, item: usize },
+    PackageCallables { project: String, package: String },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -87,7 +90,9 @@ pub enum SemanticFact {
     AssignmentGroup(SemanticAssignment),
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
+    MatchPayload(Vec<SemanticLocalSlot>),
     InitializationDispatch(Option<SemanticModuleId>),
+    PackageCallables(Vec<SemanticBodyId>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -150,6 +155,9 @@ impl<'a> SemanticQuerySession<'a> {
     }
 
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
+        if let Some(previous) = self.receipts.rows.get(&query) {
+            return previous.clone();
+        }
         let fact = compare_query(self.prepared, &query);
         self.receipts.rows.insert(query, fact.clone());
         if let SemanticLookup::Found(SemanticFact::Invocation(row)) = &fact {
@@ -384,6 +392,44 @@ impl<'a> Execution<'a> {
         }
     }
 
+    fn variant_constructor(&self, ordinal: usize) -> Option<SemanticProjection> {
+        let key = reference::OccurrenceOrdinal(ordinal);
+        let from_body = |body: &reference::FunctionCallSites, symbols, project| {
+            if let Some((id, tag)) = body.structure.enum_constructors.get(&key) {
+                return projection::variant(symbols, project, id, *tag);
+            }
+            let reference::PreparedMemberIdentity::Enumeration { id, tag } = body.semantic_member(key)?
+                else { return None; };
+            projection::variant(symbols, project, id, *tag)
+        };
+        match self {
+            Self::Body(body) => from_body(body.prepared, body.symbols, body.project),
+            Self::Initialization(init) => {
+                if let Some((id, tag)) = init.topology.structure.enum_constructors.get(&key) {
+                    return projection::variant(init.symbols, init.project, id, *tag);
+                }
+                // Initialization has its own checked enum member descriptor.
+                match projection::initialization(init, ordinal)? {
+                    value @ SemanticProjection::Variant { .. } => Some(value),
+                    _ => None,
+                }
+            }
+            Self::Closure(closure) => from_body(closure.body, closure.symbols, closure.project),
+        }
+    }
+
+    fn match_payload(&self, block: usize) -> Option<Vec<SemanticLocalSlot>> {
+        let (structure, _) = self.structure();
+        structure.blocks.get(block)?;
+        let mut slots = structure.binding_slots.values().filter_map(|entry| match entry {
+            Some(slot @ SemanticLocalSlot::Pattern { block: owner, .. }) if *owner == block => Some(*slot),
+            _ => None,
+        }).collect::<Vec<_>>();
+        slots.sort_unstable();
+        slots.dedup();
+        Some(slots)
+    }
+
     fn literal_field(&self, ordinal: usize) -> Option<SemanticProjection> {
         let id = self.structure().0.literal_fields.get(&reference::OccurrenceOrdinal(ordinal))?;
         match self {
@@ -512,6 +558,15 @@ fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
     match query {
+        SemanticQuery::PackageCallables { project, package } => {
+            let modules = prepared.project().modules.iter().filter(|module|
+                module.source.project == *project && module.source.package == *package);
+            let functions = modules.flat_map(|module| module.items.iter().filter_map(move |item| {
+                let ScalarItem::Function(function) = item else { return None; };
+                Some(SemanticBodyId { module: (&module.source).into(), name: function.name.clone() })
+            })).collect::<BTreeSet<_>>();
+            SemanticLookup::Found(SemanticFact::PackageCallables(functions.into_iter().collect()))
+        }
         SemanticQuery::ModuleMember { module, name } =>
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),
         SemanticQuery::CallableTemplates(id) =>
@@ -571,6 +626,12 @@ fn compare_query(
             }),
         SemanticQuery::LiteralField { root, ordinal } => execution(prepared, root)
             .bind(|body| body.literal_field(*ordinal).map(SemanticFact::Projection)
+                .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
+        SemanticQuery::VariantConstructor { root, ordinal } => execution(prepared, root)
+            .bind(|body| body.variant_constructor(*ordinal).map(SemanticFact::Projection)
+                .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
+        SemanticQuery::MatchPayload { root, block } => execution(prepared, root)
+            .bind(|body| body.match_payload(*block).map(SemanticFact::MatchPayload)
                 .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
         SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
             .bind(|body| {

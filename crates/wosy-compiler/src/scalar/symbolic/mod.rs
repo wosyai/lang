@@ -36,7 +36,7 @@ pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState
 mod scheduler;
 mod evaluate;
 
-pub use evaluate::{CallCompletion, ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicPlace, SymbolicRecord, Value};
+pub use evaluate::{CallCompletion, ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod pure;
 
@@ -60,3 +60,6 @@ pub use trace::{PathTrace, TraceStep};
 
 mod selected_state;
 pub use selected_state::{IntegerInterval, SelectedState, SelectedValue};
+
+mod check_roots;
+pub use check_roots::{AdditionalRoot, CheckRoots, RootCoverage};

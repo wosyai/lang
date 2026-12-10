@@ -2,10 +2,10 @@
 //! reconstructing evaluation order, reading source, or running Build.
 
 use super::super::{
-    PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
-    SemanticFlow, SemanticInvocation, SemanticLookup, SemanticModuleId, SemanticNode, SemanticNominalId, SemanticOperand,
+    PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
+    SemanticFlow, SemanticInvocation, SemanticLocalSlot, SemanticLookup, SemanticModuleId, SemanticNode, SemanticNominalId, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
-    SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticType,
+    SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticTemplateId, SemanticType,
 };
 
 /// An occurrence's own operation and its typed value. Other facts (operands,
@@ -82,6 +82,22 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub fn variant_constructor(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<SemanticProjection>
+    {
+        only(self.reads.read(SemanticQuery::VariantConstructor { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::Projection(variant) => Some(variant), _ => None,
+        })
+    }
+
+    pub fn match_payload(&mut self, root: &SemanticExecutionAddress, block: usize)
+        -> SemanticLookup<Vec<SemanticLocalSlot>>
+    {
+        only(self.reads.read(SemanticQuery::MatchPayload { root: root.clone(), block }), |fact| match fact {
+            SemanticFact::MatchPayload(slots) => Some(slots), _ => None,
+        })
+    }
+
     pub fn binding_install(&mut self, root: &SemanticExecutionAddress, block: usize, item: usize)
         -> SemanticLookup<SemanticBindingInstall>
     {
@@ -117,6 +133,22 @@ impl<'p> PreparedExecution<'p> {
     pub(super) fn nominal_definition(&mut self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
         only(self.reads.read(SemanticQuery::NominalDefinition(id.clone())), |fact| match fact {
             SemanticFact::Definition(definition) => Some(definition), _ => None,
+        })
+    }
+
+    pub(super) fn package_callables(&mut self, scope: &SemanticModuleId)
+        -> SemanticLookup<Vec<SemanticBodyId>>
+    {
+        only(self.reads.read(SemanticQuery::PackageCallables {
+            project: scope.project.clone(), package: scope.package.clone(),
+        }), |fact| match fact { SemanticFact::PackageCallables(callables) => Some(callables), _ => None })
+    }
+
+    pub(super) fn callable_templates(&mut self, body: SemanticBodyId)
+        -> SemanticLookup<Vec<SemanticTemplateId>>
+    {
+        only(self.reads.read(SemanticQuery::CallableTemplates(body)), |fact| match fact {
+            SemanticFact::CallableTemplates(templates) => Some(templates), _ => None,
         })
     }
 
