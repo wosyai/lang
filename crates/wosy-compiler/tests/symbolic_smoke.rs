@@ -3667,14 +3667,19 @@ fn an_ordinary_foreign_boundary_does_not_treat_opaque_raw_inputs_as_null() {
         let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
             else { panic!("actual ordinary root"); };
         assert_eq!(run.pending.is_empty(), classified, "{name}");
-        assert_eq!(run.calls.len(), if classified { 2 } else { 1 }, "{name}");
+        assert_eq!(run.calls.len(), 2, "{name}: preserve the reached external call");
+        let examination = &run.calls[1];
+        let completion = run.completed_call(1, examination.activation.id()).expect("observed boundary");
+        assert_eq!(completion.open, !classified);
         if classified {
-            let examination = &run.calls[1];
             let [argument] = &examination.activation.arguments[..] else { panic!("one real argument"); };
             assert!(examination.activation.entry_path.same_observed_value(argument, &Value::Null));
             assert_eq!(run.terminal_paths.len(), 2);
             assert!(run.returns.iter().any(|row| matches!(&row.outputs[..], [Value::Integer(value)]
                 if row.path.integers().bounds(value).high == Some(255.into()))));
+        } else {
+            assert!(completion.return_rows.is_empty());
+            assert_eq!(completion.terminating, 0, "unclassified is not a non-return proof");
         }
     }
 }

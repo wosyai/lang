@@ -3573,17 +3573,14 @@ impl PreparedExecution<'_> {
                                 let no_address = |ty: &SemanticType, value: &Value| scalar(ty)
                                     || matches!(ty, SemanticType::RawPointer(_))
                                         && state.path.same_observed_value(value, &Value::Null);
-                                if link.requires_unsafe || inputs.len() != args.len()
-                                    || !inputs.iter().zip(&args).all(|(ty, value)| no_address(ty, value))
-                                    || !outputs.iter().all(|ty| scalar(ty) || matches!(ty, SemanticType::RawPointer(_)))
-                                {
+                                if inputs.len() != args.len() {
                                     result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                     break 'step;
                                 }
-                                let Some(domains) = self.complete_inputs(&outputs, state.path.clone(), ids) else {
-                                    result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
-                                    break 'step;
-                                };
+                                let scalar_boundary = !link.requires_unsafe
+                                    && inputs.iter().zip(&args).all(|(ty, value)| no_address(ty, value))
+                                    && outputs.iter().all(|ty| scalar(ty) || matches!(ty, SemanticType::RawPointer(_)));
+                                let domains = scalar_boundary.then(|| self.complete_inputs(&outputs, state.path.clone(), ids)).flatten();
                                 state.trace.push(TraceStep::External { caller: root.clone(), occurrence: ordinal,
                                     target: symbol.clone() });
                                 let selector = SemanticInvocationTarget::External { symbol: symbol.clone(), link: link.clone() };
@@ -3597,6 +3594,17 @@ impl PreparedExecution<'_> {
                                         result.root_call.as_ref().map(|row| row.activation.id().clone())),
                                     observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
                                 });
+                                let Some(domains) = domains else {
+                                    // The checked invocation and live operands
+                                    // exist even when its foreign effects are
+                                    // not classified. Do not publish a return,
+                                    // a termination claim, or unchanged memory.
+                                    result.pending.push(PendingExecution { root: root.clone(), point,
+                                        path: state.path, trace: state.trace });
+                                    immediate = Some(work.classified_boundary(id, current_activation.as_ref(), observation,
+                                        Vec::new(), 0, true));
+                                    break 'step;
+                                };
                                 let mut parked = Vec::new();
                                 let node = Node::Expression(ordinal);
                                 for (path, values) in domains {
