@@ -180,6 +180,17 @@ impl<'p> ProjectedDiscardFixture<'p> {
         Ok(Self { body, discard })
     }
 
+    pub(crate) fn startup(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), module: usize, output: usize,
+    ) -> Result<Self, String> {
+        let source = &prepared.project().modules.get(module).ok_or("missing prepared startup module")?.source;
+        let scope = super::SemanticExecutionAddress::ModuleInitialization(source.into());
+        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, producer, scope, output)?;
+        let discard = analysis.projected_discard_emission_plan(&caller, selected, output, &body.abi)
+            .map_err(|why| format!("{why:?}"))?;
+        Ok(Self { body, discard })
+    }
+
     pub(crate) fn authorization(&self) -> Result<ProjectedDiscardEdge<'_>, String> {
         self.discard.single_release_edge().map_err(|why| format!("{why:?}"))
     }
@@ -211,9 +222,17 @@ fn projected_call_fixture<'p>(
     use super::SemanticExecutionAddress::Callable;
     let caller_template = prepared.bind_emission_template(caller.0, caller.1, None)
         .ok_or("missing prepared caller template")?;
+    projected_call_fixture_in(prepared, producer, Callable(caller_template), output)
+}
+
+fn projected_call_fixture_in<'p>(
+    prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: super::SemanticExecutionAddress,
+    output: usize,
+) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
+    use super::SemanticExecutionAddress::Callable;
     let producer_template = prepared.bind_emission_template(producer.0, producer.1, None)
         .ok_or("missing prepared producer template")?;
-    let caller_context = Context::validated(&Callable(caller_template), None).map_err(|why| format!("{why:?}"))?;
+    let caller_context = Context::validated(&caller, None).map_err(|why| format!("{why:?}"))?;
     let closed = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()], |_, _|
         super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
     let analysis = closed.analysis;

@@ -42,6 +42,20 @@ fn prepare_initializer_test(
     .unwrap_or_else(|error| panic!("{target_layout:?}: {:?}", error.diagnostics))
 }
 
+fn render_prepared_projected_case(
+    prepared: &crate::PreparedScalarProject, plan: &super::owner_receipt::ProjectedProducerDefinition<'_>,
+) -> Result<String, String> {
+    let build = analyze_scalar_build(prepared);
+    let partition = super::emit_project_llvm_inner(
+        prepared.project(), &|module| prepared.initialization_region(module),
+        super::GenericInitializerInput::PreparedRows(prepared, &build),
+        &|reservations| build.aggregate(reservations),
+        &|module, item, arm, _| build.reference_cfg(module, item, arm),
+        Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(plan),
+    )?;
+    Ok(partition.into_text())
+}
+
 #[test]
 fn prepared_projected_producer_publishes_the_original_record_before_scope_cleanup() {
     let text = r#"%%start
@@ -63,15 +77,8 @@ struct Packet { u8 prefix; u32 payload; }
             prepared: &prepared, definition: (0, item), scope: &fixture.scope,
             lanes: layout.lanes, sites: layout.projected_sites, ordinary_caller: None,
         };
-        let build = analyze_scalar_build(&prepared);
-        let partition = super::emit_project_llvm_inner(
-            prepared.project(), &|module| prepared.initialization_region(module),
-            super::GenericInitializerInput::PreparedRows(&prepared, &build),
-            &|reservations| build.aggregate(reservations),
-            &|module, item, arm, _| build.reference_cfg(module, item, arm),
-            Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(&plan),
-        ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
-        let ir = partition.into_text();
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|error| panic!("{target:?}: {error}"));
         assert!(!ir.contains("published_backing_live"), "must not retest the producer’s unconditional owner");
         assert!(ir.contains("returned_backing_field"), "{target:?}: {ir}");
         assert!(!ir.contains("return_result_is_null"), "{target:?}: {ir}");
@@ -106,15 +113,8 @@ u8() inspect = fn {
             lanes: layout.lanes, sites: layout.projected_sites,
             ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
         };
-        let build = analyze_scalar_build(&prepared);
-        let partition = super::emit_project_llvm_inner(
-            prepared.project(), &|module| prepared.initialization_region(module),
-            super::GenericInitializerInput::PreparedRows(&prepared, &build),
-            &|reservations| build.aggregate(reservations),
-            &|module, item, arm, _| build.reference_cfg(module, item, arm),
-            Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(&plan),
-        ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
-        let ir = partition.into_text();
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|error| panic!("{target:?}: {error}"));
         assert!(ir.contains("returned_allocation_base"), "{target:?}: {ir}");
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         assert!(!ir.contains("projected_discard.live"), "must not retest an unconditional owner");
@@ -150,18 +150,42 @@ u8() inspect = fn {
             lanes: layout.lanes, sites: layout.projected_sites,
             ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))),
         };
-        let build = analyze_scalar_build(&prepared);
-        let partition = super::emit_project_llvm_inner(
-            prepared.project(), &|module| prepared.initialization_region(module),
-            super::GenericInitializerInput::PreparedRows(&prepared, &build),
-            &|reservations| build.aggregate(reservations),
-            &|module, item, arm, _| build.reference_cfg(module, item, arm),
-            Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(&plan),
-        ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
-        let ir = partition.into_text();
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|error| panic!("{target:?}: {error}"));
         assert!(ir.contains("forwarded_original_backing"), "{target:?}: {ir}");
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         assert!(!ir.contains("projected_transfer.live"), "must not retest an unconditional owner");
+    }
+}
+
+#[test]
+fn prepared_projected_startup_retires_the_unused_original_after_publication() {
+    let text = r#"%%start
+struct Packet { u8 first; u32 payload; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .payload = 7; };
+    1, &packet.payload
+};
+u8 result = make();
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let item = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == "make")).unwrap();
+        let fixture = crate::scalar::ProjectedDiscardFixture::startup(&prepared, (0, item), 0, 1).unwrap();
+        let layout = fixture.body.resolved(&prepared).unwrap();
+        assert_eq!(layout.lanes, vec![(1, crate::scalar::OwnerResultSlot::Projected)]);
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: (0, item), scope: &fixture.body.scope,
+            lanes: layout.lanes, sites: layout.projected_sites,
+            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Startup(0),
+                super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|error| panic!("{target:?}: {error}"));
+        assert!(ir.contains("returned_allocation_base"), "{target:?}: {ir}");
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
     }
 }
 
