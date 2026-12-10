@@ -44,7 +44,7 @@ impl ComptimeCommandEvidence {
         selection: &crate::compilation_selection::Selection, commands: &ComptimeCommands<'_>,
     ) -> Result<Self, serde_json::Error> {
         Ok(Self { records: [
-            serde_json::to_vec(&("comptime-target-v1", selection.local_package, &selection.target, &selection.profile))?,
+            serde_json::to_vec(&("comptime-target-v1", selection.local_package, &selection.target, &selection.profile, selection.target_layout))?,
             serde_json::to_vec(&("comptime-runner-v1", commands.runner, &commands.builder.toolchain_identity))?,
             serde_json::to_vec(&("comptime-capabilities-v1", &commands.permissions, &commands.mounts))?,
             serde_json::to_vec(&("comptime-builder-v1", commands.builder))?,

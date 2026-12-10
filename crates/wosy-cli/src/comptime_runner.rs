@@ -169,7 +169,6 @@ pub fn evaluate_admitted(
         &wosy_project::comptime_watch::WatchRules,
         &wosy_project::comptime_watch::WatchObservation,
     ) -> io::Result<EffectiveComptimeInputs>,
-    emit_llvm: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
     validate_value: impl Fn(&[u8]) -> io::Result<()>,
 ) -> io::Result<ComptimeResult> {
     let declaration = fragment.declaration.clone();
@@ -199,19 +198,18 @@ pub fn evaluate_admitted(
         permissions: &commands.permissions, mounts: &commands.mounts, parameters, max_result_bytes,
         effective_inputs: &effective_inputs,
     };
-    evaluate(&selected, preparation, fragment, emit_llvm, || {
+    evaluate(&selected, preparation, fragment, || {
         let (commands, watches) = admitted_declaration(selection, &declaration)?;
         observed_inputs(&commands, &watches)
     }, validate_value)
 }
 
-/// The canonical evaluator emission and value validator supplied here belong
-/// to the real compiler producer. The transport only offers its typed IR.
+/// The compiler daemon supplied the canonical emitted LLVM partition.
+/// The client can select the builder, but never emits or reinterprets IR.
 pub fn evaluate(
     selected: &SelectedEnvironment<'_>,
     preparation: Identity,
     fragment: ComptimeFragment,
-    emit_llvm: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
     reobserve_inputs: impl Fn() -> io::Result<EffectiveComptimeInputs>,
     validate_value: impl Fn(&[u8]) -> io::Result<()>,
 ) -> io::Result<ComptimeResult> {
@@ -245,7 +243,7 @@ pub fn evaluate(
     let ir = temporary.0.join("evaluator.ll");
     let manifest_path = temporary.0.join("comptime-manifest.json");
     let module = temporary.0.join(MODULE_NAME);
-    fs::write(&ir, emit_llvm(&fragment.evaluator_ir)?)?;
+    fs::write(&ir, &fragment.evaluator_ir)?;
     let manifest = Manifest {
         module: &module, parameters: selected.parameters, permissions: selected.permissions,
         mounts: selected.mounts, specialization: fragment.specialization,
@@ -382,7 +380,7 @@ mod tests {
         let mut changed = input.clone();
         changed.matching_files.insert("owner/watched.txt".into(), Identity([5; 32]));
         let result = evaluate(&selection, Identity([6; 32]), fragment,
-            |_| panic!("compiler ran for superseded evaluator inputs"), || Ok(changed.clone()),
+            || Ok(changed.clone()),
             |_| panic!("no evaluator result exists for superseded inputs"));
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
