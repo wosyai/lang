@@ -367,8 +367,11 @@ pub(crate) fn module_initialization_region(
 pub(super) struct AssignmentEvaluation {
     pub(super) position: usize,
     pub(super) expression: OccurrenceOrdinal,
-    /// All value lanes from this one evaluation, including lane zero.
+    /// Selected prefix, including lane zero when there is a receiver.
     pub(super) output_count: usize,
+    /// Total checked producer arity, not the receiving context arity.
+    /// Structural-only producers may not establish it.
+    pub(super) exact_output_count: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -430,8 +433,13 @@ impl AssignmentGroup {
 
     /// The actual RHS replacements in authored order. No evaluation and
     /// no allocation of an auxiliary projection table is needed.
-    pub(super) fn produced_outputs(&self) -> impl Iterator<Item = AssignmentProjection> + '_ {
+    pub(super) fn selected_outputs(&self) -> impl Iterator<Item = AssignmentProjection> + '_ {
         self.evaluations.iter().flat_map(|&producer| (0..producer.output_count)
+            .map(move |output| AssignmentProjection { producer, output }))
+    }
+
+    pub(super) fn discarded_outputs(&self) -> impl Iterator<Item = AssignmentProjection> + '_ {
+        self.evaluations.iter().flat_map(|&producer| (producer.output_count..producer.exact_output_count.unwrap_or(0))
             .map(move |output| AssignmentProjection { producer, output }))
     }
 

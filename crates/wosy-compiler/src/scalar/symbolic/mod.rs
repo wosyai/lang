@@ -76,7 +76,7 @@ mod selected_state;
 pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, IntegerInterval, SelectedState, SelectedValue, SelectedVariant};
 
 mod check_roots;
-pub use check_roots::{AdditionalRoot, CheckFailure, CheckRoots, CheckRun, CheckVerdict, ClosedContracts, RootContext, RootCoverage};
+pub use check_roots::{AdditionalBindingRoot, AdditionalRoot, CheckFailure, CheckRoots, CheckRun, CheckVerdict, ClosedContracts, RootContext, RootCoverage};
 
 mod authored_output;
 pub use authored_output::{AuthoredCheckOutput, AuthoredFile, AuthoredFileContent, AuthoredOutputError};

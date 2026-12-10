@@ -2,11 +2,11 @@
 //! Build validation. Incomplete working partitions are not checker verdicts.
 
 use super::{AuthoredCheckOutput, AuthoredOutputError, ContractFailure, EvaluationIds,
-    ExecutionPartition, PreparedExecution, RegionInputs};
+    ClosedReturn, ExecutionPartition, PreparedExecution, RegionInputs};
 use super::super::{
     SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
     SemanticNode, SemanticOperation, SemanticStorageFact, SemanticSymbolKind,
-    SemanticLookup, SemanticModuleId, SemanticTemplateId,
+    SemanticLookup, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +23,17 @@ pub struct AdditionalRoot {
     pub contexts: Vec<RootContext>,
 }
 
+pub struct AdditionalBindingRoot {
+    pub symbol: SemanticSymbolId,
+    pub contexts: Vec<RootContext>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CandidateRoot {
+    Template(SemanticTemplateId),
+    Binding(SemanticSymbolId),
+}
+
 pub struct RootContext {
     pub startup_outcome: Option<usize>,
     pub execution: SemanticLookup<ExecutionPartition>,
@@ -31,6 +42,7 @@ pub struct RootContext {
 pub struct CheckRoots {
     pub main: SemanticLookup<ExecutionPartition>,
     pub additional: Vec<AdditionalRoot>,
+    pub additional_bindings: Vec<AdditionalBindingRoot>,
     /// Named callables in the loaded package whose template inventory is
     /// not closed yet. The caller must not treat an absent table as empty.
     pub missing_templates: Vec<SemanticBodyId>,
@@ -73,23 +85,28 @@ pub struct CheckRun {
 }
 
 impl CheckRoots {
+    fn root_contexts(&self) -> impl Iterator<Item = &RootContext> {
+        self.additional.iter().flat_map(|work| &work.contexts)
+            .chain(self.additional_bindings.iter().flat_map(|work| &work.contexts))
+    }
+
     pub fn is_closed(&self) -> bool {
         self.missing_templates.is_empty()
             && !self.violations().any(|row| uses_unexpanded_summary(row))
             && matches!(&self.main, SemanticLookup::Found(main) if main.pending.is_empty() && !main.is_proof_conditioned())
-            && self.additional.iter().flat_map(|work| &work.contexts).all(|context|
+            && self.root_contexts().all(|context|
                 matches!(&context.execution, SemanticLookup::Found(run) if run.pending.is_empty() && !run.is_proof_conditioned()))
     }
 
     fn belongs_to(&self, prepared: &super::super::PreparedScalarProject) -> bool {
         matches!(&self.main, SemanticLookup::Found(main) if main.matches_prepared(prepared))
-            && self.additional.iter().flat_map(|work| &work.contexts).all(|context|
+            && self.root_contexts().all(|context|
                 matches!(&context.execution, SemanticLookup::Found(run) if run.matches_prepared(prepared)))
     }
 
     fn partitions(&self) -> impl Iterator<Item = &ExecutionPartition> {
         let main = match &self.main { SemanticLookup::Found(run) => Some(run), _ => None };
-        let additional = self.additional.iter().flat_map(|work| &work.contexts).filter_map(|context| match &context.execution {
+        let additional = self.root_contexts().filter_map(|context| match &context.execution {
             SemanticLookup::Found(run) => Some(run), _ => None,
         });
         main.into_iter().chain(additional)
@@ -219,32 +236,51 @@ impl PreparedExecution<'_> {
     ) -> SemanticLookup<CheckRoots> {
         let mut ids = EvaluationIds::default();
         let main = self.partition_target_with_ids(root, &mut ids, resolver);
-        let mut result = CheckRoots { main, additional: Vec::new(), missing_templates: Vec::new() };
+        let mut result = CheckRoots { main, additional: Vec::new(), additional_bindings: Vec::new(), missing_templates: Vec::new() };
         if coverage == RootCoverage::MainFlowOnly { return SemanticLookup::Found(result); }
 
         let SemanticLookup::Found(callables) = self.package_callables(root) else {
             return SemanticLookup::Unavailable;
         };
+        let SemanticLookup::Found(bindings) = self.package_callable_bindings(root) else {
+            return SemanticLookup::Unavailable;
+        };
+        let bindings: BTreeMap<_, _> = bindings.into_iter().collect();
         let main = match &result.main { SemanticLookup::Found(main) => Some(main), _ => None };
         let mut used = main.into_iter().flat_map(ExecutionPartition::used_templates)
             .cloned().collect::<BTreeSet<_>>();
+        let mut used_bindings = main.into_iter().flat_map(ExecutionPartition::used_callable_bindings)
+            .cloned().collect::<BTreeSet<_>>();
         let startup = main.map_or(&[][..], |run| run.returns.as_slice());
-        let mut candidates = BTreeSet::new();
+        let mut candidates = bindings.keys().filter(|symbol| !used_bindings.contains(*symbol)).cloned()
+            .map(CandidateRoot::Binding).collect::<BTreeSet<_>>();
         for body in callables {
             let SemanticLookup::Found(templates) = self.callable_templates(body.clone()) else {
                 result.missing_templates.push(body);
                 continue;
             };
-            candidates.extend(templates.into_iter().filter(|template| !used.contains(template)));
+            candidates.extend(templates.into_iter().filter(|template| !used.contains(template)).map(CandidateRoot::Template));
         }
-        let dependency_order = self.root_order(&candidates);
-        for template in dependency_order {
-            if used.contains(&template) { continue; }
+        let dependency_order = self.root_order(&candidates, &bindings, startup);
+        for candidate in dependency_order {
             let mut contexts = Vec::new();
+            match &candidate {
+                CandidateRoot::Template(template) if used.contains(template) => continue,
+                CandidateRoot::Binding(symbol) if used_bindings.contains(symbol) => continue,
+                _ => (),
+            }
             for (start, snapshot) in startup.iter().enumerate().map(|(index, value)| (Some(index), Some(value)))
                 .chain(startup.is_empty().then_some((None, None)))
             {
-                let executions = self.partition_symbolic_domains_from(&template, snapshot, &mut ids, resolver);
+                let executions = match &candidate {
+                    CandidateRoot::Template(template) =>
+                        self.partition_symbolic_domains_from(template, snapshot, &mut ids, resolver),
+                    CandidateRoot::Binding(symbol) => match snapshot {
+                        Some(snapshot) => self.partition_symbolic_binding_from(
+                            symbol, &bindings[symbol], snapshot, &mut ids, resolver),
+                        None => SemanticLookup::Unavailable,
+                    },
+                };
                 match executions {
                     SemanticLookup::Found(executions) => contexts.extend(executions.into_iter().map(|execution|
                         RootContext { startup_outcome: start, execution: SemanticLookup::Found(execution) })),
@@ -253,21 +289,40 @@ impl PreparedExecution<'_> {
                     SemanticLookup::AmbiguousModule => contexts.push(RootContext { startup_outcome: start, execution: SemanticLookup::AmbiguousModule }),
                 }
             }
-            // A static edge informs order only. Only an actual reachable,
-            // selected invocation can remove a candidate's arbitrary root.
-            used.extend(contexts.iter().filter_map(|ctx| match &ctx.execution {
+            // Static or observed closure targets guide order only. Only a real
+            // invocation in the same package analysis removes a fallback root.
+            for run in contexts.iter().filter_map(|ctx| match &ctx.execution {
                 SemanticLookup::Found(run) => Some(run), _ => None,
-            }).flat_map(ExecutionPartition::used_templates).cloned());
-            result.additional.push(AdditionalRoot { template, contexts });
+            }) {
+                used.extend(run.used_templates().cloned());
+                used_bindings.extend(run.used_callable_bindings().cloned());
+            }
+            match candidate {
+                CandidateRoot::Template(template) => result.additional.push(AdditionalRoot { template, contexts }),
+                CandidateRoot::Binding(symbol) => result.additional_bindings.push(AdditionalBindingRoot { symbol, contexts }),
+            }
         }
         SemanticLookup::Found(result)
     }
 
-    fn root_order(&mut self, available: &BTreeSet<SemanticTemplateId>) -> Vec<SemanticTemplateId> {
+    fn root_order(
+        &mut self, available: &BTreeSet<CandidateRoot>, bindings: &BTreeMap<SemanticSymbolId, SemanticType>,
+        startup: &[ClosedReturn],
+    ) -> Vec<CandidateRoot> {
         let mut graph = BTreeMap::new();
         for caller in available {
             let mut targets = BTreeSet::new();
-            let mut lexical_regions = vec![SemanticExecutionAddress::Callable(caller.clone())];
+            let mut add = |target| { if available.contains(&target) { targets.insert(target); } };
+            let mut lexical_regions = match caller {
+                CandidateRoot::Template(template) => vec![SemanticExecutionAddress::Callable(template.clone())],
+                CandidateRoot::Binding(symbol) => startup.iter().filter_map(|snapshot| {
+                    let target = self.observed_binding_target(symbol, &bindings[symbol], snapshot)?;
+                    if let Some(nominal) = target.nominal() {
+                        add(CandidateRoot::Template(nominal.template.clone()));
+                    }
+                    Some(target.root())
+                }).collect::<Vec<_>>(),
+            };
             let mut visited = BTreeSet::new();
             while let Some(root) = lexical_regions.pop() {
                 if !visited.insert(root.clone()) { continue; }
@@ -279,12 +334,13 @@ impl PreparedExecution<'_> {
                     match point {
                         SemanticFlowPoint::SelectInvocation { occurrence } => {
                             let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { continue; };
-                            let template = match call.target {
-                                SemanticInvocationTarget::Instance(target) => target.template,
-                                SemanticInvocationTarget::Template { target, .. } => target,
-                                _ => continue,
-                            };
-                            if available.contains(&template) { targets.insert(template); }
+                            match call.target {
+                                SemanticInvocationTarget::Instance(target) => add(CandidateRoot::Template(target.template)),
+                                SemanticInvocationTarget::Template { target, .. } => add(CandidateRoot::Template(target)),
+                                SemanticInvocationTarget::Symbol(symbol) if symbol.kind == SemanticSymbolKind::Value =>
+                                    add(CandidateRoot::Binding(symbol)),
+                                _ => (),
+                            }
                         }
                         SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)) => {
                             let SemanticLookup::Found(op) = self.operation(&root, occurrence) else { continue; };
@@ -294,17 +350,23 @@ impl PreparedExecution<'_> {
                             } else if matches!(op.operation, SemanticOperation::ReadName | SemanticOperation::ReadMember) {
                                 let SemanticLookup::Found(SemanticStorageFact::Module(symbol)) =
                                     self.storage(&root, occurrence) else { continue; };
-                                if symbol.kind != SemanticSymbolKind::Function { continue; }
-                                let nominal = SemanticBodyId { module: symbol.module, name: symbol.name };
-                                let SemanticLookup::Found(templates) = self.callable_templates(nominal) else { continue; };
-                                targets.extend(templates.into_iter().filter(|template| available.contains(template)));
+                                match symbol.kind {
+                                    SemanticSymbolKind::Value => add(CandidateRoot::Binding(symbol)),
+                                    SemanticSymbolKind::Function => {
+                                        let nominal = SemanticBodyId { module: symbol.module, name: symbol.name };
+                                        if let SemanticLookup::Found(templates) = self.callable_templates(nominal) {
+                                            for template in templates { add(CandidateRoot::Template(template)); }
+                                        }
+                                    }
+                                    _ => (),
+                                }
                             }
                         }
                         SemanticFlowPoint::Item { block, item } if matches!(
                             self.local_closure_binding(&root, block, item), SemanticLookup::Found(_)
                         ) => lexical_regions.extend(super::prepared::closure_address(&root,
                             SemanticClosureSite::LocalFunction { block, item })),
-                        _ => {},
+                        _ => (),
                     }
                 }
             }

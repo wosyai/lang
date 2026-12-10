@@ -9311,21 +9311,27 @@ impl StructuralWalker<'_, '_> {
     ) {
         let mut remaining = assignment.targets.len();
         for (producer, expression) in evaluations.iter_mut().zip(&assignment.values) {
-            let lanes = match expression {
-                ScalarExpression::Assignment(previous) => previous.targets.len(),
-                ScalarExpression::Match { .. } | ScalarExpression::If { .. } => self.structure.conditional_output_projections
-                    .get(&producer.expression).map_or(1, |row| row.types.len()),
-                ScalarExpression::Call { .. } => self.checked_call_signatures.get(&producer.expression)
-                    .map(|signature| signature.outputs.outputs.len())
-                    .unwrap_or_else(|| {
-                        if assignment.values.len() == 1 {
-                            assignment.rhs().projected_outputs().len() + 1
-                        } else { 1 }
-                    }),
-                _ => 1,
-            }.min(remaining);
-            producer.output_count = lanes;
-            remaining -= lanes;
+            let exact = match expression {
+                ScalarExpression::Assignment(previous) => Some(previous.targets.len()),
+                // An ordinary empty block may still be a unit value in
+                // a value position. Zero physical size is not zero lanes.
+                ScalarExpression::Block(block) => Some(block.final_output_values.len().max(1)),
+                ScalarExpression::UnitIf { .. } => Some(0),
+                ScalarExpression::Match { .. } | ScalarExpression::If { .. } =>
+                    self.structure.conditional_output_projections.get(&producer.expression).map(|row| row.types.len())
+                        .or_else(|| self.structure.checked_types.expressions.get(&producer.expression)
+                            .map(|_| 1)),
+                ScalarExpression::Call { .. } | ScalarExpression::IndexedCall { .. } =>
+                    self.checked_call_signatures.get(&producer.expression)
+                        .map(|signature| signature.outputs.outputs.len()),
+                _ => Some(1),
+            };
+            let selected = exact.unwrap_or_else(|| {
+                if assignment.values.len() == 1 { assignment.rhs().projected_outputs().len() + 1 } else { 1 }
+            }).min(remaining);
+            producer.exact_output_count = exact;
+            producer.output_count = selected;
+            remaining -= selected;
         }
     }
 
@@ -9386,7 +9392,7 @@ impl StructuralWalker<'_, '_> {
                 for (output, value) in assignment.rhs().evaluations() {
                     let expression = self.expression_at(value, names, types,
                         OccurrenceParent::Expression(ordinal), OccurrenceEdge::AssignmentExpressionRhs(output))?;
-                    evaluations.push(AssignmentEvaluation { position: output, expression, output_count: 0 });
+                    evaluations.push(AssignmentEvaluation { position: output, expression, output_count: 0, exact_output_count: None });
                 }
                 self.prepare_assignment_lanes(assignment, &mut evaluations);
                 let mut destinations = Vec::new();
@@ -10156,6 +10162,7 @@ impl StructuralWalker<'_, '_> {
                         position: output,
                         expression,
                         output_count: 0,
+                        exact_output_count: None,
                     });
                 }
                 self.prepare_assignment_lanes(assignment, &mut evaluations);

@@ -219,6 +219,14 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub(super) fn package_callable_bindings(&mut self, scope: &SemanticModuleId)
+        -> SemanticLookup<Vec<(crate::SemanticSymbolId, SemanticType)>>
+    {
+        only(self.reads.read(SemanticQuery::PackageCallableBindings {
+            project: scope.project.clone(), package: scope.package.clone(),
+        }), |fact| match fact { SemanticFact::PackageCallableBindings(bindings) => Some(bindings), _ => None })
+    }
+
     pub(super) fn package_callables(&mut self, scope: &SemanticModuleId)
         -> SemanticLookup<Vec<SemanticBodyId>>
     {

@@ -37,6 +37,7 @@ pub enum SemanticQuery {
     InitializationDispatch { module: SemanticModuleId, item: usize },
     AnalysisContainer { root: SemanticExecutionAddress, ordinal: usize },
     PackageCallables { project: String, package: String },
+    PackageCallableBindings { project: String, package: String },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -105,6 +106,7 @@ pub enum SemanticFact {
     MatchPayload(Vec<SemanticLocalSlot>),
     InitializationDispatch(Option<SemanticModuleId>),
     PackageCallables(Vec<SemanticBodyId>),
+    PackageCallableBindings(Vec<(SemanticSymbolId, SemanticType)>),
     AnalysisContainer(AnalysisContainer),
 }
 
@@ -668,6 +670,27 @@ fn compare_query(
                 Some(SemanticBodyId { module: (&module.source).into(), name: function.name.clone() })
             })).collect::<BTreeSet<_>>();
             SemanticLookup::Found(SemanticFact::PackageCallables(functions.into_iter().collect()))
+        }
+        SemanticQuery::PackageCallableBindings { project, package } => {
+            let mut bindings = BTreeMap::new();
+            for module in prepared.project().modules.iter().filter(|module|
+                module.source.project == *project && module.source.package == *package)
+            {
+                let identity: SemanticModuleId = (&module.source).into();
+                let nominal = module.items.iter().filter_map(|item|
+                    if let ScalarItem::Function(function) = item { Some(function.name.as_str()) } else { None }
+                ).collect::<BTreeSet<_>>();
+                for (name, member) in &module.members {
+                    if nominal.contains(name.as_str()) || !matches!(member, ScalarType::Callable { .. }) { continue; }
+                    let SemanticLookup::Found(ty) = prepared.semantic_module_member(&identity, name).result
+                        else { return SemanticLookup::Unavailable; };
+                    if matches!(ty, SemanticType::Callable { .. }) {
+                        let symbol = SemanticSymbolId { module: identity.clone(), kind: SemanticSymbolKind::Value, name: name.clone() };
+                        if bindings.insert(symbol, ty).is_some() { return SemanticLookup::AmbiguousModule; }
+                    }
+                }
+            }
+            SemanticLookup::Found(SemanticFact::PackageCallableBindings(bindings.into_iter().collect()))
         }
         SemanticQuery::ModuleMember { module, name } =>
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),

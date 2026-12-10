@@ -786,6 +786,9 @@ pub struct PendingExecution {
 
 pub struct RootCall {
     pub activation: CallActivation<Value, ()>,
+    /// The original stored callable binding for an arbitrary package root.
+    /// A direct nominal root uses the activation's own template instead.
+    pub selector: Option<SemanticInvocationTarget>,
     pub observations: PlaceObservations,
 }
 
@@ -845,7 +848,16 @@ impl ExecutionPartition {
     /// nonempty factory family. No activation identity is synthesized.
     pub(super) fn used_templates(&self) -> impl Iterator<Item = &SemanticTemplateId> {
         self.calls.iter().filter_map(|call| Some(&call.activation.target.nominal()?.template))
+            .chain(self.root_call.iter().filter_map(|call| call.selector.as_ref()
+                .and_then(|_| Some(&call.activation.target.nominal()?.template))))
             .chain(&self.represented_generators)
+    }
+
+    pub(super) fn used_callable_bindings(&self) -> impl Iterator<Item = &SemanticSymbolId> {
+        self.calls.iter().filter_map(|call| match &call.selector {
+            SemanticInvocationTarget::Symbol(symbol) if symbol.kind == SemanticSymbolKind::Value => Some(symbol),
+            _ => None,
+        })
     }
 
     /// Actual direct child sites of this live activation, in observation
@@ -958,6 +970,52 @@ impl PreparedExecution<'_> {
         for (path, arguments) in inputs {
             match self.evaluate(&root, path, ready_inputs(&arguments), ids, memory.clone(), observations.clone(), resolver) {
                 SemanticLookup::Found(result) => contexts.push(result),
+                SemanticLookup::Absent => return SemanticLookup::Absent,
+                SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+                SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+            }
+        }
+        SemanticLookup::Found(contexts)
+    }
+
+    pub(super) fn observed_binding_target(
+        &self, symbol: &SemanticSymbolId, ty: &SemanticType, startup: &ClosedReturn,
+    ) -> Option<ActivationTarget> {
+        let value = initialized_cell(startup.observations.modules.get(symbol)?, &startup.memory)?;
+        match value {
+            Value::Callable(instance)
+                if instance.template.signature.substitute_arguments(&instance.type_arguments).as_ref() == Some(ty)
+                => Some(instance.clone().into()),
+            Value::Closure(closure) if &closure.signature == ty => Some(closure.target.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn partition_symbolic_binding_from(
+        &mut self, symbol: &SemanticSymbolId, ty: &SemanticType, startup: &ClosedReturn,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<Vec<ExecutionPartition>> {
+        let SemanticType::Callable { parameters, .. } = ty else { return SemanticLookup::Unavailable; };
+        let Some(target) = self.observed_binding_target(symbol, ty, startup) else {
+            return SemanticLookup::Unavailable;
+        };
+        let captures = match startup.observations.modules.get(symbol)
+            .and_then(|cell| initialized_cell(cell, &startup.memory)) {
+            Some(Value::Closure(closure)) => Arc::clone(&closure.captures),
+            Some(Value::Callable(_)) => Arc::from([]),
+            _ => return SemanticLookup::Unavailable,
+        };
+        let root = target.root();
+        let Some(inputs) = self.complete_inputs(parameters, startup.path.clone(), ids)
+            else { return SemanticLookup::Unavailable; };
+        let mut contexts = Vec::with_capacity(inputs.len());
+        for (path, arguments) in inputs {
+            match self.evaluate_core(
+                EvalPurpose::Check, &root, path, ready_inputs(&arguments), ids,
+                startup.memory.clone(), startup.observations.clone(), resolver,
+                None, Some((target.clone(), symbol.clone())), Arc::clone(&captures), None,
+            ) {
+                SemanticLookup::Found(execution) => contexts.push(execution),
                 SemanticLookup::Absent => return SemanticLookup::Absent,
                 SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
                 SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
@@ -1109,7 +1167,7 @@ impl PreparedExecution<'_> {
             None => demand.observations.clone(),
         };
         self.evaluate_core(purpose, root, path, inputs, ids, demand.memory.clone(),
-            observations, resolver, None, captures.into(), None)
+            observations, resolver, None, None, captures.into(), None)
     }
 
     /// Read a value determined by a particular entry snapshot, e.g. core.old.
@@ -1164,7 +1222,7 @@ impl PreparedExecution<'_> {
             return SemanticLookup::Unavailable;
         }
         self.evaluate_core(purpose, &root, path, inputs, ids,
-            memory.clone(), observations.clone(), resolver, Some(instance), Arc::from([]), None)
+            memory.clone(), observations.clone(), resolver, Some(instance), None, Arc::from([]), None)
     }
 
     /// Analyze a derivation under returning-only induction hypotheses.
@@ -1210,7 +1268,7 @@ impl PreparedExecution<'_> {
             else { return false; };
         let SemanticLookup::Found(execution) = self.evaluate_core(
             EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
-            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Arc::from([]), probe,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, None, Arc::from([]), probe,
         ) else { return false; };
         if !execution.pending.is_empty() || (execution.returns.is_empty() && execution.terminal_paths.is_empty()) {
             return false;
@@ -1255,7 +1313,7 @@ impl PreparedExecution<'_> {
         let mut observed = None;
         let SemanticLookup::Found(execution) = self.evaluate_core(
             EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
-            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Arc::from([]), Some(RuntimeProbe::Index(request, &mut observed)),
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, None, Arc::from([]), Some(RuntimeProbe::Index(request, &mut observed)),
         ) else { return Unknown; };
         if execution.pending.is_empty() { observed.unwrap_or(Unknown) } else { Unknown }
     }
@@ -1272,7 +1330,7 @@ impl PreparedExecution<'_> {
         arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds, memory: Memory<Value>,
         observations: PlaceObservations, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
-        self.evaluate_core(purpose, root, path, arguments, ids, memory, observations, resolver, None, Arc::from([]), None)
+        self.evaluate_core(purpose, root, path, arguments, ids, memory, observations, resolver, None, None, Arc::from([]), None)
     }
 
     fn evaluate_core(
@@ -1280,6 +1338,7 @@ impl PreparedExecution<'_> {
         arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds, memory: Memory<Value>,
         observations: PlaceObservations, resolver: &mut dyn RegionInputs,
         explicit_instance: Option<&SemanticInstanceId>,
+        binding_entry: Option<(ActivationTarget, SemanticSymbolId)>,
         root_captures: Arc<[CapturedCell]>,
         mut runtime_probe: Option<RuntimeProbe<'_>>,
     ) -> SemanticLookup<ExecutionPartition> {
@@ -1290,14 +1349,21 @@ impl PreparedExecution<'_> {
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
         let graph = Arc::new(graph);
-        let root_call = if let Root::Callable(template) = root {
-            explicit_instance.cloned().or_else(|| template.instance(vec![]))
-                .zip(arguments.iter().map(RegionInput::ready).map(|value| value.cloned()).collect::<Option<Vec<_>>>())
-                .map(|(instance, values)| RootCall {
-                    activation: CallActivation::new(ids, instance, values, (), path.clone(), &memory),
-                    observations: observations.clone(),
-                })
-        } else { None };
+        let select_root = match (root, binding_entry) {
+            (_, Some((target, symbol))) if target.root() == *root =>
+                Some((target, Some(SemanticInvocationTarget::Symbol(symbol)))),
+            (_, Some(_)) => return SemanticLookup::Unavailable,
+            (Root::Callable(template), None) => explicit_instance.cloned().or_else(|| template.instance(vec![]))
+                .map(|instance| (ActivationTarget::from(instance), None)),
+            (_, None) => None,
+        };
+        let root_call = select_root
+            .zip(arguments.iter().map(RegionInput::ready).map(|value| value.cloned()).collect::<Option<Vec<_>>>())
+            .map(|((target, selector), values)| RootCall {
+                activation: CallActivation::new(ids, target, values, (), path.clone(), &memory),
+                selector,
+                observations: observations.clone(),
+            });
         let demand_authority = Arc::new(());
         let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None, Arc::clone(&demand_authority));
         root_frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
@@ -1389,7 +1455,9 @@ impl PreparedExecution<'_> {
                     let assignment = self.expression_assignment(root, occurrence);
                     let prepared = (match assignment { SemanticLookup::Found(assignment) => Some(assignment), _ => None })
                         .and_then(|assignment| {
-                        if assignment.compound.is_some() || assignment.outputs.len() != assignment.destinations.len() {
+                        if assignment.compound.is_some() || !assignment.unresolved_producer_arities.is_empty()
+                            || assignment.outputs.len() != assignment.destinations.len()
+                        {
                             return None;
                         }
                         assignment.outputs.iter().zip(&assignment.destinations).map(|(&(producer, lane), &destination)| {
@@ -2845,12 +2913,15 @@ impl PreparedExecution<'_> {
                 // The compound case additionally observes old destination
                 // values here; it is not handled by plain installation.
                 matches!(self.assignment_group(root, block, item),
-                    SemanticLookup::Found(assignment) if assignment.compound.is_none())
+                    SemanticLookup::Found(assignment) if assignment.compound.is_none()
+                        && assignment.unresolved_producer_arities.is_empty())
             }
             Point::Install { block, item } => {
                 match self.assignment_group(root, block, item) {
                     SemanticLookup::Found(assignment) => {
-                        if assignment.compound.is_some() || assignment.outputs.len() != assignment.destinations.len() {
+                        if assignment.compound.is_some() || !assignment.unresolved_producer_arities.is_empty()
+                            || assignment.outputs.len() != assignment.destinations.len()
+                        {
                             return false;
                         }
                         // Freeze every target and RHS projection before the
@@ -3267,7 +3338,16 @@ impl PreparedExecution<'_> {
                     else { return None; };
                 Some(vec![value.clone()])
             }
-            Op::Block => state.values.get(&child(Role::BlockBody)?).cloned(),
+            Op::Block => {
+                let result = state.values.get(&child(Role::BlockBody)?)?;
+                if result.is_empty() && op.ty == SemanticType::Primitive(SemanticPrimitive::Unit) {
+                    // The empty block is a logical Unit value in value
+                    // position. Its physical storage size does not erase it.
+                    Some(vec![Value::Unit])
+                } else {
+                    Some(result.clone())
+                }
+            },
             Op::ConstructStruct => {
                 let Node::Expression(_) = node else { return None; };
                 let SemanticType::Struct { module, name } = &op.ty else { return None; };

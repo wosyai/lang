@@ -233,7 +233,7 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     let (path, extent) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
     let main = execution.partition_callable_with_inputs(&root, path,
         Arc::from([RegionInput::Ready(Value::Integer(extent))]), &mut FactoryGate);
-    let roots = CheckRoots { main, additional: vec![], missing_templates: vec![] };
+    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
     let Some(ClosedContracts::FirstViolation(witness)) = execution.finish_closed_contracts(&roots).unwrap()
         else { panic!("one selected structural call count"); };
     let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed witness"); };
@@ -681,4 +681,122 @@ fn symbolic_raw_element_address_retains_typed_stride_and_alignment() {
     assert_eq!(result.returns.len(), 4);
     assert!(result.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(prop)] if row.path.fact(prop) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn prepare_keeps_the_selected_prefix_and_discarded_lanes_of_one_call() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        (u8, bool, u8)(bool) triple = fn(flag) {
+            u8 first = 3;
+            u8 last = 5;
+            first, flag, last
+        };
+        bool(bool) prefix = fn(flag) {
+            u8 first = 0;
+            bool saved = false;
+            first, saved = triple(flag);
+            first == 3 && saved == flag
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "prefix".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let template = body.template_id().expect("template");
+    let root = template.clone().into();
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("prepared flow"); };
+    let receipts = flow.edges.iter().filter_map(|edge| match edge.from {
+        SemanticFlowPoint::Install { block, item } => match engine.assignment_group(&root, block, item) {
+            SemanticLookup::Found(row) => Some(row), _ => None,
+        },
+        _ => None,
+    }).collect::<Vec<_>>();
+    let [row] = receipts.as_slice() else { panic!("one canonical assignment"); };
+    let [producer] = row.evaluations.as_slice() else { panic!("one call producer"); };
+    assert_eq!(row.outputs, [(*producer, 0), (*producer, 1)]);
+    assert_eq!(row.discarded_outputs, [(*producer, 2)]);
+    assert!(row.unresolved_producer_arities.is_empty());
+    let SemanticLookup::Found(result) = engine.partition_symbolic_callable(template) else { panic!("typed root"); };
+    assert!(result.pending.is_empty() && result.terminal_paths.is_empty());
+    assert_eq!(result.returns.len(), 1);
+    assert!(result.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(prop)] if row.path.fact(prop) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn related_branch_histories_still_close_exact_intersection_and_difference() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, a) = ty.constrain_input(&PathCondition::default(), Variable(1001)).unwrap();
+    let (path, b) = ty.constrain_input(&path, Variable(1002)).unwrap();
+    let ordered = |relation| Condition::Compare(Difference::new(a.clone(), b.clone()), relation);
+    let left = path.refine(&ordered(Relation::Lt), true).remove(0);
+    let right = path.refine(&ordered(Relation::Gt), true).remove(0);
+    assert!(left.intersection(&right).is_none());
+    let rest = path.uncovered_by([&left, &right]);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].fact(&ordered(Relation::Eq)), ConditionFact::AlwaysTrue);
+    assert!(path.covers(&left));
+}
+
+#[test]
+fn unused_callable_binding_uses_its_live_closure_and_not_an_alias_calls_selector() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8 captured = 7;
+        u8(u8) selected = (fn(_) { captured });
+        u8(u8) other = selected;
+        u8 observed = other(2);
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed package roots"); };
+    let SemanticLookup::Found(main) = &roots.main else { panic!("returning initialization"); };
+    assert!(main.pending.is_empty());
+    assert!(main.calls.iter().any(|row| matches!(&row.selector,
+        SemanticInvocationTarget::Symbol(symbol) if symbol.name == "other")));
+    let [binding] = roots.additional_bindings.as_slice() else { panic!("only the unused binding needs a root"); };
+    assert_eq!(binding.symbol.name, "selected");
+    let [ctx] = binding.contexts.as_slice() else { panic!("one returning startup"); };
+    let SemanticLookup::Found(run) = &ctx.execution else { panic!("actual loaded closure"); };
+    let root = run.root_call.as_ref().expect("observed root activation");
+    assert!(matches!(&root.activation.target, wosy_compiler::symbolic::ActivationTarget::Lexical { .. }));
+    assert_eq!(root.selector, Some(SemanticInvocationTarget::Symbol(binding.symbol.clone())));
+    assert!(run.pending.is_empty());
+    assert!(matches!(&run.returns[..], [row]
+        if matches!(&row.outputs[..], [Value::Integer(result)] if *result == Term::constant(7))));
+}
+
+#[test]
+fn package_schedule_observes_nominal_callers_before_their_stored_callable_roots() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(u8) selected = (fn(n) { n });
+        u8() wrapper = fn { selected(7) };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed package roots"); };
+    assert!(roots.additional_bindings.is_empty());
+    let [wrapper] = roots.additional.as_slice() else { panic!("only one additional upstream root"); };
+    assert_eq!(wrapper.template.function.name, "wrapper");
+    let [context] = wrapper.contexts.as_slice() else { panic!("one initialized context"); };
+    let SemanticLookup::Found(result) = &context.execution else { panic!("actual wrapper execution"); };
+    assert!(result.pending.is_empty());
+    assert!(result.calls.iter().any(|row| matches!(&row.selector,
+        SemanticInvocationTarget::Symbol(symbol) if symbol.name == "selected")));
 }

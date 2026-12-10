@@ -720,6 +720,8 @@ pub struct SemanticAssignment {
     pub compound: Option<BinaryOperator>,
     pub evaluations: Vec<usize>,
     pub outputs: Vec<(usize, usize)>,
+    pub discarded_outputs: Vec<(usize, usize)>,
+    pub unresolved_producer_arities: Vec<usize>,
     pub destinations: Vec<usize>,
     pub resume: (usize, usize),
 }
@@ -730,7 +732,10 @@ impl SemanticAssignment {
         Self {
             compound: assignment.compound,
             evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
-            outputs: assignment.produced_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            outputs: assignment.selected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            discarded_outputs: assignment.discarded_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            unresolved_producer_arities: assignment.rhs_evaluations()
+                .filter(|row| row.exact_output_count.is_none()).map(|row| row.expression.0).collect(),
             destinations: assignment.destinations().map(|row| row.destination.0).collect(),
             resume: (continuation.block.0, continuation.item),
         }
@@ -742,6 +747,8 @@ impl SemanticAssignment {
 pub struct SemanticExpressionAssignment {
     pub compound: Option<BinaryOperator>,
     pub outputs: Vec<(usize, usize)>,
+    pub discarded_outputs: Vec<(usize, usize)>,
+    pub unresolved_producer_arities: Vec<usize>,
     pub destinations: Vec<usize>,
 }
 
@@ -753,8 +760,13 @@ impl SemanticExpressionAssignment {
     ) -> Self {
         Self {
             compound,
-            outputs: evaluations.into_iter().flat_map(|producer|
+            outputs: evaluations.iter().flat_map(|producer|
                 (0..producer.output_count).map(move |lane| (producer.expression.0, lane))).collect(),
+            discarded_outputs: evaluations.iter().flat_map(|producer|
+                (producer.output_count..producer.exact_output_count.unwrap_or(0))
+                    .map(move |lane| (producer.expression.0, lane))).collect(),
+            unresolved_producer_arities: evaluations.iter().filter(|row| row.exact_output_count.is_none())
+                .map(|row| row.expression.0).collect(),
             destinations: destinations.into_iter().map(|destination| destination.0).collect(),
         }
     }
