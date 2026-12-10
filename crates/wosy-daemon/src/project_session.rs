@@ -40,12 +40,12 @@ pub trait Engines {
     fn draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan, draft: &ComptimeDraft)
         -> Result<SelectedComptime, Error>;
     fn validate_draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
-        draft: &ComptimeDraft, invocation: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error>;
+        draft: &ComptimeDraft, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
     fn finish_draft(&mut self, store: &GraphStore, command: &CommandPlan,
         draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant)
         -> impl std::future::Future<Output = Result<PreparedRevision, Error>>;
     fn validate_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
-        prepared: &PreparedRevision, invocation: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error>;
+        prepared: &PreparedRevision, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
     fn build_inputs(&mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision, ready: &ReadyProjection)
         -> Result<BuildInputs, Error>;
     fn build_evidence(
@@ -109,7 +109,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,
         invocation: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
-        self.engines.validate_draft_comptime(store, plan, draft, invocation, value)
+        self.engines.validate_draft_comptime(store, plan, draft, invocation, schema, value)
     }
 
     async fn finish_draft(
@@ -128,9 +128,9 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     }
 
     fn validate_comptime(&mut self, store: &GraphStore, prepared: &PreparedRevision, requested: &ExpectedInvocation,
-        value: &ComptimeValue) -> Result<(), Error> {
+        schema: &Node, value: &ComptimeValue) -> Result<(), Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
-        self.engines.validate_comptime(store, plan, prepared, requested, value)
+        self.engines.validate_comptime(store, plan, prepared, requested, schema, value)
     }
 
     fn projection_version(&self, projection: Projection) -> Option<[u8; 32]> {

@@ -131,7 +131,7 @@ pub trait CompilerProducers {
     fn select_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft) -> Result<SelectedComptime, Error>;
 
     fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,
-        requested: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error>;
+        requested: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
 
     fn finish_draft(
         &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant,
@@ -145,7 +145,8 @@ pub trait CompilerProducers {
     /// Validate the compiler's concrete type and canonical value encoding
     /// before any evaluator output becomes an immutable compiler input.
     fn validate_comptime(
-        &mut self, store: &GraphStore, prepared: &PreparedRevision, requested: &ExpectedInvocation, value: &ComptimeValue,
+        &mut self, store: &GraphStore, prepared: &PreparedRevision, requested: &ExpectedInvocation,
+        schema: &Node, value: &ComptimeValue,
     ) -> Result<(), Error>;
 
     /// The selected engine supplies its real build/proof schema version.
@@ -167,6 +168,7 @@ struct Pending {
     prepared: PreparationStage,
     invocations: Vec<ExpectedInvocation>,
     evidence: Vec<Node>,
+    result_schema_slots: BTreeMap<crate::graph::NodeId, usize>,
     sources: BTreeMap<[u8; 32], crate::graph::NodeId>,
     projection: Projection,
 }
@@ -359,11 +361,16 @@ impl<P: CompilerProducers> Session<P> {
                     authorized.selected_snapshot()?
                 };
                 let (root, mut nodes) = accept_with_source(preparation, pending.invocations, comptime, &pending.sources,
-                    |requested, value| match &pending.prepared {
-                        PreparationStage::Ready(prepared) =>
-                            self.producers.validate_comptime(&self.store, prepared, requested, value),
-                        PreparationStage::Draft(draft) =>
-                            self.producers.validate_draft_comptime(&self.store, draft, requested, value),
+                    |requested, value| {
+                        let slot = *pending.result_schema_slots.get(&requested.inputs.result_schema)
+                            .ok_or(Error::Invalid("compile-time result has no staged schema"))?;
+                        let schema = &pending.evidence[slot];
+                        match &pending.prepared {
+                            PreparationStage::Ready(prepared) =>
+                                self.producers.validate_comptime(&self.store, prepared, requested, schema, value),
+                            PreparationStage::Draft(draft) =>
+                                self.producers.validate_draft_comptime(&self.store, draft, requested, schema, value),
+                        }
                     })?;
                 let root_id = root.id()?;
                 nodes.push(root);
@@ -544,8 +551,14 @@ impl<P: CompilerProducers> Session<P> {
         if expected.iter().any(|row| !sources.contains_key(&row.fragment.0)) {
             return Err(Error::Invalid("comptime invocation lacks a selected authored source node"));
         }
+        let result_schema_slots: BTreeMap<_, _> = evidence.iter().enumerate()
+            .filter(|(_, node)| node.kind() == crate::graph::NodeKind::ComptimeResultSchema)
+            .map(|(slot, node)| node.id().map(|id| (id, slot))).collect::<Result<_, _>>()?;
+        if expected.iter().any(|row| !result_schema_slots.contains_key(&row.inputs.result_schema)) {
+            return Err(Error::Invalid("compile-time invocation has no staged compiler result schema"));
+        }
         let preparation = prepared.snapshot().wire();
-        self.pending = Some(Pending { prepared, invocations: expected, evidence, sources, projection });
+        self.pending = Some(Pending { prepared, invocations: expected, evidence, result_schema_slots, sources, projection });
         Ok(Response::Prepared { preparation, lease, fragments: missing })
     }
 
