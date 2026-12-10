@@ -85,6 +85,16 @@ pub(super) struct ReachabilityWitness {
     pub(super) trace: Vec<usize>,
 }
 
+/// Paired reachability along one structural path. The prefix through
+/// the earlier point is still subject to the Symbolic runtime domain.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct JointWitness {
+    pub(super) start: Point,
+    pub(super) trace: Vec<usize>,
+}
+
+type JointState = (Point, Option<Origin>, Option<Origin>);
+
 fn predecessor_origins(
     edge: &Edge,
     goal: Option<Origin>,
@@ -328,7 +338,7 @@ impl<'a> Origins<'a> {
         left: (Origin, Loan),
         right: (Origin, Loan),
     ) -> bool {
-        self.reaches_jointly(point, left, right, false)
+        self.reaches_jointly(point, left, right, false, None).is_some()
     }
 
     pub(super) fn reaches_with_grant(
@@ -337,7 +347,26 @@ impl<'a> Origins<'a> {
         live: (Origin, Loan),
         accessed: (Origin, Loan),
     ) -> bool {
-        self.reaches_jointly(point, live, accessed, true)
+        self.reaches_jointly(point, live, accessed, true, None).is_some()
+    }
+
+    pub(super) fn witness_for_grant(
+        &mut self,
+        point: Point,
+        live: (Origin, Loan),
+        accessed: (Origin, Loan),
+    ) -> Option<JointWitness> {
+        let finish = (point, Some(live.0), Some(accessed.0));
+        let mut links = HashMap::new();
+        let start = self.reaches_jointly(point, live, accessed, true, Some(&mut links))?;
+        let mut prior = start;
+        let mut trace = Vec::new();
+        while prior != finish {
+            let (next, edge) = *links.get(&prior)?;
+            trace.push(edge);
+            prior = next;
+        }
+        Some(JointWitness { start: start.0, trace })
     }
 
     fn reaches_jointly(
@@ -346,13 +375,15 @@ impl<'a> Origins<'a> {
         left: (Origin, Loan),
         right: (Origin, Loan),
         grants_only: bool,
-    ) -> bool {
+        mut witness: Option<&mut HashMap<JointState, (JointState, usize)>>,
+    ) -> Option<JointState> {
         if !self.reachable[point.0] {
-            return false;
+            return None;
         }
-        let mut work = vec![(point, Some(left.0), Some(right.0))];
+        let finish = (point, Some(left.0), Some(right.0));
+        let mut work = vec![finish];
         let mut visited = HashSet::new();
-        while let Some((point, a, b)) = work.pop() {
+        while let Some(state @ (point, a, b)) = work.pop() {
             if a.is_some_and(|origin| !self.global[origin.0].contains(&left.1))
                 || b.is_some_and(|origin| !self.global[origin.0].contains(&right.1))
                 || !visited.insert((point, a, b))
@@ -361,13 +392,13 @@ impl<'a> Origins<'a> {
             }
             self.stats.joint_point_origins_examined += 1;
             if a.is_none() && b.is_none() {
-                return true;
+                return Some(state);
             }
             if point == self.graph.entry {
                 let offered = |goal: Option<Origin>, loan: Loan| goal.is_none() || self.graph.incoming_loans.iter()
                     .any(|issue| issue.loan == loan && Some(issue.origin) == goal);
                 if offered(a, left.1) && offered(b, right.1) {
-                    return true;
+                    return Some(state);
                 }
             }
             for &index in &self.incoming[point.0] {
@@ -377,12 +408,19 @@ impl<'a> Origins<'a> {
                 }
                 for a in predecessor_origins(edge, a, left.1) {
                     for b in predecessor_for(edge, b, right.1, grants_only) {
-                        work.push((edge.from, a, b));
+                        let previous = (edge.from, a, b);
+                        if let Some(links) = witness.as_deref_mut() {
+                            if previous == finish || links.contains_key(&previous) {
+                                continue;
+                            }
+                            links.insert(previous, (state, index));
+                        }
+                        work.push(previous);
                     }
                 }
             }
         }
-        false
+        None
     }
 
     /// Resolve the next value through the specified transition only.
@@ -504,6 +542,8 @@ mod tests {
         assert!(solver.reaches_together(Point(2), (Origin(1), Loan(0)), (Origin(1), Loan(1))));
         assert!(solver.reaches_with_grant(Point(2), (Origin(1), Loan(0)), (Origin(1), Loan(1))));
         assert!(!solver.reaches_with_grant(Point(2), (Origin(1), Loan(1)), (Origin(1), Loan(0))));
+        assert_eq!(solver.witness_for_grant(Point(2), (Origin(1), Loan(0)), (Origin(1), Loan(1))),
+            Some(JointWitness { start: Point(0), trace: vec![0, 1] }));
     }
 
     #[test]
