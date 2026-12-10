@@ -83,6 +83,10 @@ pub(super) struct LocalOriginFacts {
     pub(super) topology: std::sync::OnceLock<super::ownership_resources::Topology>,
     pub(super) sites: Vec<BorrowSite>,
     pub(super) places: Vec<AccessOccurrence>,
+    /// Only multi-destination groups need a joint distinctness proof.
+    /// The destination owners/operands were already prepared and are
+    /// moved here, not reconstructed by re-reading source.
+    pub(super) assignment_destinations: Vec<(SemanticFlowPoint, Vec<PreparedPlace>)>,
     pub(super) incoming_loans: Vec<IncomingLoan>,
     pub(super) call_loans: Vec<CallLoan>,
     pub(super) index_ports: Vec<(usize, Loan)>,
@@ -818,8 +822,13 @@ pub(super) fn lower_origins_with_demand(
     // Only a typed authored null occurrence is a proven null value.
     let authored_null_values = lower.authored_null_values.into_iter()
         .map(|(point, origin)| (points[&point], origin)).collect();
+    let assignment_destinations = access.block_assignments.into_iter()
+        .map(|group| (group.previous, group.destinations))
+        .chain(access.expression_assignments.into_iter().map(|group| (group.previous, group.destinations)))
+        .filter(|(_, places)| places.len() > 1)
+        .collect();
     Ok(LocalOriginFacts { formal_types,
-        root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, authored_null_values, points, point_anchors: ordered_points, edge_guards, allocation_address_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
+        root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, authored_null_values, points, point_anchors: ordered_points, edge_guards, allocation_address_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, assignment_destinations, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, local_value_results: access.local_value_results, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, old_value_discards, closures,

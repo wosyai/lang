@@ -1224,6 +1224,10 @@ impl<'p> PreparedProjectedTransport<'p> {
                     "place may already have been moved on this path", "move occurred here"),
                 Problem::UnresolvedDisjointness => (
                     "could not prove that these places are disjoint", "related place originated here"),
+                Problem::AssignmentDestinationsOverlap => (
+                    "assignment destinations overlap", "related assignment destination"),
+                Problem::UnresolvedAssignmentDisjointness => (
+                    "could not prove that the frozen assignment destinations are disjoint", "related assignment destination"),
             };
             let mut labels = Vec::new();
             if let Some(span) = finding.primary {
