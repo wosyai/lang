@@ -199,18 +199,19 @@ impl MachineResidue {
         Some(self.basis.equals(first))
     }
 
-    /// A later guard may restrict a previously wrapped value to one band.
-    /// Substitute the exact affine coordinate on that row; leave rows
-    /// crossing a wrap in their original periodic representation.
-    fn single_band(&self, path: &PathCondition) -> Option<Value> {
+    fn band_origins(&self, path: &PathCondition) -> Option<(BigInt, BigInt)> {
         let source = self.basis.bounds(path);
         let (low, high) = (source.low?, source.high?);
         let origin = |base: &BigInt| {
             let entry = base * &self.step + &self.phase - &self.low;
             &entry - residue(&entry, &self.modulus)
         };
-        let band = origin(&low);
-        if band != origin(&high) { return None; }
+        let first = origin(&low);
+        let last = origin(&high);
+        if first <= last { Some((first, last)) } else { Some((last, first)) }
+    }
+
+    fn project_band(&self, band: BigInt) -> Option<Value> {
         let bias = &self.phase - band;
         if self.step == BigInt::ZERO {
             return Some(Value::Integer(super::Term::constant(bias)));
@@ -223,6 +224,38 @@ impl MachineResidue {
                 value.scaled(&self.step)?.translated(bias),
             ),
         })
+    }
+
+    /// A later guard may restrict a previously wrapped value to one band.
+    /// Substitute the exact affine coordinate on that row; leave rows
+    /// crossing a wrap in their original periodic representation.
+    fn single_band(&self, path: &PathCondition) -> Option<Value> {
+        let (low, high) = self.band_origins(path)?;
+        if low != high { return None; }
+        self.project_band(low)
+    }
+
+    /// Use the same canonical integer comparisons for a retained value
+    /// whose row now crosses exactly one wrap. The two sides are expressed
+    /// on the original input, not by introducing an independently chosen
+    /// remainder; every state belongs to precisely one side.
+    fn compare_two_bands(&self, path: &PathCondition, other: &Value, relation: Relation,
+        reverse: bool) -> Option<Condition>
+    {
+        let (lo, hi) = self.band_origins(path)?;
+        if &hi - &lo != self.modulus { return None; }
+        let lower = self.project_band(lo)?;
+        let upper = self.project_band(hi)?;
+        let end = Value::Integer(super::Term::constant(self.high.clone()));
+        let cut = super::pure::integer_comparison(path, &lower, &end, Relation::Le)?;
+        let matches_side = |use_lower| -> Option<Condition> {
+            let test = if use_lower { &lower } else { &upper };
+            let observed = if reverse { super::pure::integer_comparison(path, other, test, relation) }
+                else { super::pure::integer_comparison(path, test, other, relation) }?;
+            let guard = if use_lower { cut.clone() } else { Condition::Not(Box::new(cut.clone())) };
+            Some(Condition::And(Box::new(guard), Box::new(observed)))
+        };
+        Some(Condition::Or(Box::new(matches_side(true)?), Box::new(matches_side(false)?)))
     }
 
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
@@ -283,7 +316,15 @@ impl MachineResidue {
             Value::MachineResidue(image) => image.extrema(path).or_else(|| enclosure(value)),
             _ => enclosure(value),
         };
-        order(precise(left)?, precise(right)?).map(Condition::Constant)
+        if let Some(answer) = order(precise(left)?, precise(right)?) {
+            return Some(Condition::Constant(answer));
+        }
+        match (left, right) {
+            (Value::MachineResidue(_), Value::MachineResidue(_)) => None,
+            (Value::MachineResidue(image), other) => image.compare_two_bands(path, other, relation, false),
+            (other, Value::MachineResidue(image)) => image.compare_two_bands(path, other, relation, true),
+            _ => None,
+        }
     }
 }
 
