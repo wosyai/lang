@@ -552,6 +552,20 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         Ok(Some(ReturningInduction { context, derivation }))
     }
 
+    /// Install coverage for an exact observed return after its caller
+    /// has independently certified the complete return relation (and
+    /// paired both its live observations). This does not itself prove the
+    /// call returns. A returning-only certificate for another declaration
+    /// is never interchangeable, and dependencies are checked again.
+    pub(crate) fn record_exact_return_coverage(
+        &mut self, context: ProofContext<P, C>, induction: Option<ReturningInduction<ProofContext<P, C>>>,
+    ) -> Result<(), ProofAuthorityError<std::convert::Infallible>> {
+        if induction.as_ref().is_some_and(|cert| cert.context.declaration != context.declaration) {
+            return Err(ProofAuthorityError::UnverifiedDependency);
+        }
+        self.verify(context, |_| Ok(induction.map(|cert| cert.derivation)))
+    }
+
     fn validate_dependencies<E>(
         &self, context: &ProofContext<P, C>, summary: &VerifiedDerivation<ProofContext<P, C>>,
     ) -> Result<(), ProofAuthorityError<E>> {
@@ -828,6 +842,25 @@ mod authority_tests {
         assert_eq!(result.context(), &current);
         assert!(result.dependencies().is_empty());
         assert_eq!(authority.status(&current), Ok(ProofVerificationStatus::NotVerified));
+    }
+
+    #[test]
+    fn exact_observed_return_can_receive_only_coverage_of_its_own_proof() {
+        let mut authority = ProofAuthority::default();
+        let primary = key("strict", 1);
+        let compressed = key("strict", 2);
+        let stale = key("other", 2);
+        let induction = authority.verify_returning_induction(primary.clone(), |_|
+            Ok::<_, ()>(Some(certificate()))
+        ).unwrap();
+        assert_eq!(authority.record_exact_return_coverage(stale, induction),
+            Err(ProofAuthorityError::UnverifiedDependency));
+        let induction = authority.verify_returning_induction(primary.clone(), |_|
+            Ok::<_, ()>(Some(certificate()))
+        ).unwrap();
+        authority.record_exact_return_coverage(compressed.clone(), induction).unwrap();
+        assert_eq!(authority.status(&primary), Ok(ProofVerificationStatus::NotVerified));
+        assert_eq!(authority.status(&compressed), Ok(ProofVerificationStatus::Verified));
     }
 
     #[test]
