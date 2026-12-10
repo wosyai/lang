@@ -584,16 +584,19 @@ fn projected_call_fixture_in<'p>(
     let analysis = closed.analysis;
     let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&caller_context)
         else { return Err("missing observed caller".into()); };
-    let [call] = local.calls.as_slice() else { return Err("expected one authored invocation".into()); };
-    let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
+    let mut seen = local.calls.iter().enumerate().filter_map(|(index, call)| {
+        let context = analysis.unique_observed_callee(&caller_context, index).ok()?;
+        let matches = match (producer, &context.scope) {
+            (Some((module, item)), Callable(template)) => prepared.emission_definition_slot(template)
+                .is_some_and(|(actual_module, actual_item, _)| (actual_module, actual_item) == (module, item)),
+            (None, Closure { .. }) => true,
+            _ => false,
+        };
+        matches.then_some((context, call))
+    });
+    let (context, call) = seen.next().ok_or("no exact authored invocation to the chosen producer")?;
+    if seen.next().is_some() { return Err("more than one invocation chose the requested producer".into()); }
     let scope = context.scope.clone();
-    let matches = match (producer, &scope) {
-        (Some((module, item)), Callable(template)) => prepared.emission_definition_slot(template)
-            .is_some_and(|(actual_module, actual_item, _)| (actual_module, actual_item) == (module, item)),
-        (None, Closure { .. }) => true,
-        _ => false,
-    };
-    if !matches { return Err("the prepared call chose a different producer".into()); }
     let abi = analysis.owner_result_abi_for_direct_local_return(&context, output).map_err(|why| format!("{why:?}"))?;
     let selected = call.invocation.selection;
     Ok((ProjectedBodyFixture { scope, context, abi }, analysis, caller_context, selected))
@@ -843,6 +846,13 @@ pub(crate) struct ProjectedRetainedReceivers<'p> {
 }
 
 impl ProjectedRetainedReceivers<'_> {
+    fn lexical_only(&self) -> Option<&AnchoredRelease> {
+        let read = &self.use_site.effects;
+        let mut rows = read.receiving_releases.iter().filter(|row| read.authored_release.as_ref() != Some(*row));
+        let first = rows.next()?;
+        rows.next().is_none().then_some(first)
+    }
+
     pub(crate) fn owner_lane(&self) -> usize { self.use_site.owner_lane }
 
     pub(crate) fn bind_receiver(
@@ -883,7 +893,7 @@ impl ProjectedRetainedReceivers<'_> {
         let read = &self.use_site.effects;
         if !std::ptr::eq(self.prepared, prepared) || &read.callee.scope != producer ||
             self.caller.instance.as_ref() != caller_instance || read.callee.instance.as_ref() != producer_instance
-            || read.authored_release.is_some() || !read.single_normal_scope_ingress
+            || !read.single_normal_scope_ingress
         {
             return None;
         }
@@ -892,7 +902,7 @@ impl ProjectedRetainedReceivers<'_> {
             let ResourcePort::Binding { installed, .. } = receiver else { return None; };
             if install.replace(*installed).is_some_and(|prior| prior != *installed) { return None; }
         }
-        let [retirement] = read.receiving_releases.as_slice() else { return None; };
+        let retirement = self.lexical_only()?;
         self.normal_scope_retirement(prepared, self.caller(), caller_instance,
             read.executed, retirement.edge.to, self.use_site.owner_lane)?;
         Some((read.executed, install?, retirement.edge.to))
@@ -910,9 +920,9 @@ impl ProjectedRetainedReceivers<'_> {
             || read.callee.instance.as_ref() != producer_instance
             || self.use_site.presence != OwnerResultPresence::OnEveryNormalReturn
         { return None; }
-        let authored = read.authored_release.as_ref()?;
-        let [retirement] = read.receiving_releases.as_slice() else { return None; };
-        if authored != retirement || retirement.allocation != read.receiving_backing
+        let retirement = read.authored_release.as_ref()?;
+        if !read.receiving_releases.contains(retirement) || read.receiving_releases.len() > 2
+            || retirement.allocation != read.receiving_backing
             || retirement.guard != ownership_analysis::ReleaseGuard::ProvenLive
             || retirement.edge.guard != SemanticFlowGuard::Next
             || !matches!((retirement.edge.from, retirement.edge.to),
@@ -925,7 +935,12 @@ impl ProjectedRetainedReceivers<'_> {
             let ResourcePort::Binding { installed, .. } = target else { return None; };
             if install.replace(*installed).is_some_and(|old| old != *installed) { return None; }
         }
-        Some((read.executed, install?, retirement.edge))
+        let install = install?;
+        if read.receiving_releases.len() == 2
+            && self.exact_binding(prepared, producer, caller_instance, producer_instance) !=
+                Some((read.executed, install, self.lexical_only()?.edge.to))
+        { return None; }
+        Some((read.executed, install, retirement.edge))
     }
 
     pub(crate) fn normal_scope_retirement(
@@ -941,18 +956,20 @@ impl ProjectedRetainedReceivers<'_> {
             return None;
         }
         if !self.use_site.effects.single_normal_scope_ingress { return None; }
-        let [retirement] = self.use_site.effects.receiving_releases.as_slice() else { return None; };
+        let retirement = self.lexical_only()?;
         let bound_owner = &self.use_site.effects.receiving_backing;
-        let expected = match self.use_site.presence {
-            OwnerResultPresence::OnEveryNormalReturn => ownership_analysis::ReleaseGuard::ProvenLive,
-            OwnerResultPresence::SelectedByReceipt => ownership_analysis::ReleaseGuard::ReturnedOwner {
-                executed, output: owner_lane,
-            },
-        };
-        (retirement.edge.to == leave && retirement.edge.guard == SemanticFlowGuard::Next
-            && &retirement.allocation == bound_owner && retirement.guard == expected
-            && self.use_site.effects.retained_aliases.iter().any(|(_, holder)| holder == &retirement.holder)
-        ).then_some(self.use_site.presence)
+        if retirement.edge.to != leave || retirement.edge.guard != SemanticFlowGuard::Next
+            || &retirement.allocation != bound_owner
+            || !self.use_site.effects.retained_aliases.iter().any(|(_, holder)| holder == &retirement.holder)
+        { return None; }
+        match retirement.guard {
+            ownership_analysis::ReleaseGuard::ProvenLive => Some(OwnerResultPresence::OnEveryNormalReturn),
+            ownership_analysis::ReleaseGuard::ReturnedOwner { executed: actual, output }
+                if actual == executed && output == owner_lane &&
+                    (self.use_site.presence == OwnerResultPresence::SelectedByReceipt || self.use_site.effects.authored_release.is_some())
+                    => Some(OwnerResultPresence::SelectedByReceipt),
+            _ => None,
+        }
     }
 
     pub(crate) fn installed_receiver_count(&self) -> usize {

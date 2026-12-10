@@ -463,6 +463,48 @@ u8() inspect = fn {
 }
 
 #[test]
+fn prepared_projected_conditional_authored_free_and_scope_retire_use_one_receipt() {
+    let text = r#"%%start
+struct Packet { u8 first; u8 second; }
+*u8() make = fn {
+    Packet packet = { .first = 3; .second = 7; };
+    &packet.second
+};
+u8(bool) inspect = fn(dispose) {
+    *u8 value = make();
+    if (dispose) { unsafe { core.free(value); }; };
+    1
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedRetainedFixture::derive(&prepared, make, inspect, 0)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let layout = fixture.body.resolved(&prepared).unwrap();
+        let authorization = fixture.authorization();
+        assert!(authorization.explicit_binding(&prepared, &fixture.body.scope, None, None).is_some(), "{target:?}");
+        assert!(authorization.exact_binding(&prepared, &fixture.body.scope, None, None).is_some(), "{target:?}");
+        use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
+        let plan = ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
+            ordinary_callers: vec![(ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                ProjectedCallUse::Retain(authorization))],
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        assert!(ir.contains("projected_discard.live") && ir.contains("returned_is_owned"), "{target:?}: {ir}");
+        assert!(!ir.contains("returned_has_address") && !ir.contains("returned.explicit.release"), "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn prepared_projected_field_transports_extent_for_owned_elements() {
     let text = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }

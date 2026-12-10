@@ -1016,21 +1016,22 @@ impl OwnershipDerivation<'_> {
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
         let owner_output = *owner_handoff.returned_alias_outputs.first().ok_or(Open::OpaqueCall)?;
         let receiving_backing = ResourcePort::ReturnedBacking { executed, output: owner_output };
-        let original_receipt = optional.then_some((&receiving_binding,
+        let original_receipt = (optional || route.authored_release.is_some()).then_some((&receiving_binding,
             ReleaseGuard::ReturnedOwner { executed, output: owner_output }));
         let receiving_releases = anchor_release_schedule_with_receipt(
             local, local.resource_ports(), &receiving_backing, route.route, original_receipt)
             .map_err(Open::Caller)?;
         let authored_release = if let Some(point) = route.authored_release {
-            let [release] = receiving_releases.as_slice() else { return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition)); };
-            if local.point_anchors.get(point.0) != Some(&release.edge.from)
-                || release.guard != ReleaseGuard::ProvenLive
-            {
+            let at = local.point_anchors.get(point.0).ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+            let mut authored = receiving_releases.iter().filter(|release| &release.edge.from == at);
+            let release = authored.next().ok_or(Open::Caller(OpenReleaseSchedule::NoBranchPartition))?;
+            if authored.next().is_some() || release.guard != ReleaseGuard::ProvenLive {
                 return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
             }
             Some(release.clone())
         } else { None };
-        let single_normal_scope_ingress = if let [release] = receiving_releases.as_slice() {
+        let mut lexical = receiving_releases.iter().filter(|row| authored_release.as_ref() != Some(*row));
+        let single_normal_scope_ingress = if let (Some(release), None) = (lexical.next(), lexical.next()) {
             let leave = local.points.get(&release.edge.to).copied().ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
             match local.topology().sole_incoming(leave) {
                 Some(edge) => edge_anchor(local, edge).map_err(Open::Caller)? == release.edge,
@@ -1145,7 +1146,8 @@ pub(super) enum ReleaseGuard {
     /// Exact receipt produced by the binding's existing materialization.
     /// Failure never installs an owner; no pointer inspection is permitted.
     MaterializedAt(SemanticFlowEdge),
-    /// Identity of the receipt actually returned with this call result.
+    /// This returned receipt still owns its allocation. Birth installs
+    /// the bit and any proved authored discharge clears it before a join.
     ReturnedOwner { executed: SemanticFlowPoint, output: usize },
 }
 

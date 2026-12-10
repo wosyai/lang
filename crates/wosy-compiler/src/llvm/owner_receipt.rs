@@ -423,6 +423,21 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         Ok(owns_backing)
     }
 
+    #[cfg(test)]
+    fn retire_at_proven_authored_event(
+        &self, context: &'ctx Context, builder: &Builder<'ctx>, remains_owned_on_other_paths: bool,
+    ) -> Result<(), String> {
+        let Self::Projected { owner, backing } = self else {
+            return Err("authored release requires the exact hidden owner receipt".into());
+        };
+        let release = OwnerReceipt::read_live_release(context, builder, *owner)?;
+        backing.retire_live(context, builder, release)?;
+        if remains_owned_on_other_paths {
+            OwnerReceipt::write_owned(context, builder, *owner, context.bool_type().const_zero())?;
+        }
+        Ok(())
+    }
+
     /// Consume a discarded projected output using the publication's
     /// ownership bit. Only the live path reads the backing companion;
     /// the checked address is neither inspected nor kept for retirement.
@@ -560,9 +575,9 @@ impl<'ctx> InstalledProjectedCall<'ctx> {
         let leave = nodes.semantic_scope_exit(block).ok_or("parked receipt has no prepared lexical exit")?;
         let presence = receivers.normal_scope_retirement(prepared, scope, instance, executed, leave, self.owner_lane)
             .ok_or("parked receipt cannot retire on this scope edge")?;
-        if presence != self.presence {
-            return Err("parked receipt changed its proven presence".into());
-        }
+        // This edge's status can differ from birth. The scope plan
+        // authenticates the same private slot, including any earlier
+        // authored discharge on a different runtime path.
         self.slot.retire_unused_projected(context, builder, presence)
     }
 }
@@ -1276,6 +1291,7 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
     discard_alongside_retained: Option<&'p crate::scalar::ProjectedDiscardEdge<'p>>,
     forwarded_groups: Vec<&'p crate::scalar::ProjectedRelaySite<'p>>,
     relay_bound: bool,
+    authored_release_emitted: bool,
     install: crate::SemanticFlowPoint,
     parked: Option<InstalledProjectedCall<'ctx>>,
 }
@@ -1310,7 +1326,7 @@ impl<'p> ProjectedCallerCase<'p> {
         } else { crate::llvm::project_function_name(source, &template.function.name) };
         Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope,
             producer_instance: definition.instance, authorization, endpoint: ProjectedCallEndpoint::Named(symbol),
-            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false })
+            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false, authored_release_emitted: false })
     }
 }
 
@@ -1452,7 +1468,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             .ok_or("projected descriptor call lacks an exact matching use")?;
         Ok(Self { executed, install, prepared, producer, producer_instance: None,
             authorization, endpoint: ProjectedCallEndpoint::Descriptor,
-            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false })
+            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false, authored_release_emitted: false })
     }
 
     fn combine_install(&mut self, other: Self) -> Result<(), String> {
@@ -1619,11 +1635,18 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             return Err("authored release differs from the exact receiving schedule".into());
         }
         use crate::scalar::OwnerResultPresence;
-        let owned = self.parked.take().ok_or("authored release is missing the parked backing")?;
-        if owned.owner_lane != authorization.owner_lane() || owned.presence != OwnerResultPresence::OnEveryNormalReturn {
+        let scope_uses_receipt = authorization.exact_binding(
+            self.prepared, self.producer, authorization.caller_instance(), self.producer_instance).is_some();
+        let owned = self.parked.as_ref().ok_or("authored release is missing the parked backing")?;
+        if self.authored_release_emitted || owned.owner_lane != authorization.owner_lane()
+            || owned.presence != OwnerResultPresence::OnEveryNormalReturn
+        {
             return Err("authored release requires the exact live original backing".into());
         }
-        owned.slot.retire_unused_projected(context, builder, owned.presence)
+        owned.slot.retire_at_proven_authored_event(context, builder, scope_uses_receipt)?;
+        self.authored_release_emitted = true;
+        if !scope_uses_receipt { self.parked.take(); }
+        Ok(())
     }
 
     pub(super) fn finish_scope(
@@ -1637,6 +1660,11 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
                 let (_, _, expected) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
                     .ok_or("missing exact cleanup edge")?;
                 if leave != expected { return Ok(()); }
+                let has_authored = authorization.explicit_binding(
+                    self.prepared, self.producer, authorization.caller_instance(), self.producer_instance).is_some();
+                if has_authored && !self.authored_release_emitted {
+                    return Err("conditional cleanup lost the exact authored retirement".into());
+                }
                 let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
                 parked.retire_at_normal_scope_exit(context, state.builder, self.prepared, authorization.caller(),
                     self.authorization.caller_instance(), self.executed, nodes, block, authorization)
