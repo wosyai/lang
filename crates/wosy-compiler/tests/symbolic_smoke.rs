@@ -2569,3 +2569,46 @@ fn custom_generated_array_keeps_symbolic_extent_and_aliases_its_raw_backing() {
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn a_custom_record_keeps_its_actual_backing_across_checked_and_raw_observations() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-record.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Boxed { u8 flag; u32 count; }
+        struct Allocator { *?u8(u64, u64) alloc; unit(*?u8) free; }
+        bool() trial = fn {
+            *?u8 backing = null;
+            Allocator heap = {
+                .alloc = fn(size, align) { unsafe {
+                    backing = core.alloc(size, align, core.global_region());
+                    backing
+                } },
+                .free = fn(pointer) { unsafe { core.free(pointer, core.global_region()); }; },
+            };
+            $heap Boxed item =? {.flag = 4; .count = 9;};
+            if (&item == null) { backing == null } else { unsafe {
+                core.store<u8>(backing, 23);
+                bool first = item.flag == 23 && item.count == 9;
+                item = {.flag = 25; .count = 42;};
+                bool second = core.load<u8>(backing) == 25 && item.count == 42;
+                core.free(&item);
+                first && second
+            } }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed allocator fixture"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual trial flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}

@@ -62,7 +62,7 @@ impl RawAllocation {
         Self { extent, alignment, target, history: RawHistory::default() }
     }
 
-    fn span(&self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout) -> Option<Condition> {
+    pub(super) fn span(&self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout) -> Option<Condition> {
         if self.alignment < layout.alignment || !offset.aligned(path, layout.alignment) { return None; }
         Some(Condition::And(
             Box::new(offset.compare(&RawByteAddress::zero(), path, Relation::Ge)?),

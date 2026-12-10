@@ -30,6 +30,7 @@ pub enum Value {
     /// storage. Address observation is null; there is no readable value.
     NoAllocation,
     RawAllocation(super::RawAllocation),
+    BackedStorage(Arc<BackedStorage>),
     Integer(Term),
     IntegerDifference(super::Difference),
     ScaledInteger(super::ScaledInteger),
@@ -238,6 +239,40 @@ pub struct ReboundArray {
     allocation: CellId,
     address: super::RawByteAddress,
     release: Option<SelectedCallee>,
+}
+
+/// Checked storage backed by an allocation's real byte history. The
+/// binding cell keeps this descriptor, not a second copy of the object.
+#[derive(Clone, Debug)]
+pub struct BackedStorage {
+    allocation: CellId,
+    address: super::RawByteAddress,
+    ty: SemanticType,
+    layout: super::super::ScalarLayout,
+    release: Option<SelectedCallee>,
+}
+
+impl BackedStorage {
+    fn raw(&self) -> SymbolicPlace {
+        SymbolicPlace::Raw { allocation: self.allocation.clone(), offset: self.address.clone() }
+    }
+}
+
+#[derive(Clone)]
+enum ReleasedDescriptor {
+    Array { cell: CellId, generation: super::ArrayInstance },
+    Object { cell: CellId, binding: Arc<BackedStorage> },
+}
+
+impl ReleasedDescriptor {
+    fn current<'a>(&self, memory: &'a Memory<Value>) -> Option<&CellId> {
+        match self {
+            Self::Array { cell, generation } => matches!(initialized_cell(cell, memory),
+                Some(Value::ReboundArray(array)) if &array.generation == generation).then_some(cell),
+            Self::Object { cell, binding } => matches!(initialized_cell(cell, memory),
+                Some(Value::BackedStorage(current)) if Arc::ptr_eq(current, binding)).then_some(cell),
+        }
+    }
 }
 
 fn live_array_element(value: &Value) -> Option<&SemanticType> {
@@ -935,8 +970,9 @@ struct Frame {
     materialized: BTreeMap<(usize, usize), bool>,
     allocator_returns: BTreeMap<(usize, usize), Value>,
     raw_array_initializers: BTreeMap<(usize, usize), RawArrayInitialization>,
+    raw_object_initializers: BTreeMap<(usize, usize), BackedStorage>,
     allocator_release: BTreeMap<(usize, usize), SelectedCallee>,
-    release_on_return: BTreeMap<usize, (CellId, super::ArrayInstance)>,
+    release_on_return: BTreeMap<usize, ReleasedDescriptor>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
     selected: HashMap<usize, Selected>,
@@ -950,7 +986,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -2463,6 +2499,25 @@ impl PreparedExecution<'_> {
                                 work.schedule((success.to, state), current_activation.as_ref());
                                 break 'step;
                             }
+                            Some(Value::Place(SymbolicPlace::Raw { allocation, offset })) => {
+                                let release = frame.allocator_release.remove(&(block, item));
+                                let contained = match initialized_cell(&allocation, &state.memory) {
+                                    Some(Value::RawAllocation(data)) => data.span(&state.path, &offset, &layout)
+                                        .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue),
+                                    _ => false,
+                                };
+                                if !contained {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                }
+                                frame.raw_object_initializers.insert((block, item), BackedStorage {
+                                    allocation, address: offset, ty: payload, layout, release,
+                                });
+                                frame.materialized.insert((block, item), true);
+                                state.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                                work.schedule((success.to, state), current_activation.as_ref());
+                                break 'step;
+                            }
                             // A successful callback needs a typed view of
                             // its actual raw backing, never a fresh cell.
                             Some(_) => {
@@ -2788,9 +2843,9 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             }
                             Selected::Core { operation: CoreOperationId::Free, .. }
-                                if purpose != EvalPurpose::SnapshotObservation && has_owned_array_view(&args, &state.memory) =>
+                                if purpose != EvalPurpose::SnapshotObservation && has_owned_backing(&args, &state.memory) =>
                             {
-                                let Some((release, raw, descriptor)) = owned_array_release(&args, &state.memory) else {
+                                let Some((release, raw, descriptor)) = owned_backing_release(&args, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
@@ -3287,6 +3342,31 @@ impl PreparedExecution<'_> {
                             }
                             break 'step;
                         }
+                        if matches!(op.operation, Op::ReadName | Op::ReadMember) {
+                            if let Some(result_at) = self.backed_read_request(
+                                root, ordinal, &op, frame, &state.modules, &state.memory,
+                            ) {
+                                let (values, outside) = match result_at.and_then(|(stored, ty, layout, offset)| {
+                                    let Value::RawAllocation(data) = initialized_cell(&stored.allocation, &state.memory)?
+                                        else { return None; };
+                                    data.read_in_context(self, &state.path, &offset, &ty, &layout)
+                                }) {
+                                    Some(rows) => rows,
+                                    None => (Vec::new(), vec![state.path.clone()]),
+                                };
+                                for path in outside {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                }
+                                let node = Node::Expression(ordinal);
+                                for (path, value) in values {
+                                    let mut next = state.clone();
+                                    next.path = path;
+                                    next.frames.last_mut().expect("backed read frame").values.insert(node, vec![value]);
+                                    work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                }
+                                break 'step;
+                            }
+                        }
                         if matches!(op.operation, Op::LoadPlace | Op::LoadIndexedPlace) {
                             let Some(projection) = self.read_at(root, ordinal, frame, &state.path, &state.memory, &state.initial_arrays, ids) else {
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -3329,10 +3409,11 @@ impl PreparedExecution<'_> {
                         });
                         let node = Node::Expression(ordinal);
                         let parent = state.frames.last_mut().expect("caller frame");
-                        if let Some((cell, generation)) = parent.release_on_return.remove(&ordinal) {
-                            let still_current = matches!(initialized_cell(&cell, &state.memory),
-                                Some(Value::ReboundArray(array)) if array.generation == generation);
-                            if still_current && !state.memory.release(ids, &cell) {
+                        if let Some(descriptor) = parent.release_on_return.remove(&ordinal) {
+                            if descriptor.current(&state.memory).is_some_and(|cell| {
+                                let cell = cell.clone();
+                                !state.memory.release(ids, &cell)
+                            }) {
                                 result.pending.push(PendingExecution { root: parent.graph.root().clone(),
                                     point: Point::Leave(node), trace: state.trace, path: state.path });
                                 break 'step;
@@ -3724,6 +3805,38 @@ impl PreparedExecution<'_> {
         }
     }
 
+    /// Outer None is ordinary storage. Inner None is an unsupported
+    /// projection of a known backing and must not return its descriptor.
+    fn backed_read_request(
+        &mut self, root: &Root, ordinal: usize, op: &ObservedOperation,
+        frame: &Frame, modules: &ModuleCells, memory: &Memory<Value>,
+    ) -> Option<Option<(Arc<BackedStorage>, SemanticType, super::super::ScalarLayout, super::RawByteAddress)>> {
+        let SemanticLookup::Found(storage) = self.storage(root, ordinal) else { return None; };
+        let value = stored_value(&storage, frame, modules, memory)?;
+        let value = match value {
+            Value::Place(place) if op.operation == Op::ReadMember => observe_place(place, memory)?,
+            value => value,
+        };
+        let Value::BackedStorage(backed) = value else { return None; };
+        let stored = Arc::clone(backed);
+        Some((|| {
+            match (op.operation, self.value_projection(root, ordinal)) {
+                (Op::ReadName, _) | (Op::ReadMember, SemanticLookup::Absent) =>
+                    Some((Arc::clone(&stored), stored.ty.clone(), stored.layout.clone(), stored.address.clone())),
+                (Op::ReadMember, SemanticLookup::Found(SemanticProjection::Field {
+                    owner, name, bits: None, raw_receiver: false,
+                })) => {
+                    let offset = self.raw_field_offset(root, &owner, &name)?;
+                    let args = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                    let ty = op.ty.substitute_arguments(args)?;
+                    let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
+                    Some((Arc::clone(&stored), ty, layout, stored.address.translated(offset)))
+                }
+                _ => None,
+            }
+        })())
+    }
+
     fn read_at(
         &mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition,
         memory: &Memory<Value>, initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
@@ -4037,11 +4150,12 @@ impl PreparedExecution<'_> {
                     }
                 }
                 let mut raw_initializer = state.raw_array_initializers.remove(&(block, item));
+                let mut raw_object = state.raw_object_initializers.remove(&(block, item));
                 let generated_failed = binding.materialization == SemanticMaterialization::GeneratedArray
                     && matches!(binding.initialization, SemanticBindingStep::Values { primary, .. }
                         if matches!(one(&state.values, Node::Expression(primary)), Some(Value::NoAllocation)));
                 if binding.receivers.iter().any(|r| r.allocator.is_some()) && !generated_failed
-                    && (binding.receivers.len() != 1 || raw_initializer.is_none())
+                    && (binding.receivers.len() != 1 || (raw_initializer.is_none() && raw_object.is_none()))
                 { return false; }
                 for receiver in binding.receivers {
                     let mut initial = match &binding.initialization {
@@ -4100,6 +4214,17 @@ impl PreparedExecution<'_> {
                         };
                         if !memory.write(ids, &view.allocation, Value::RawAllocation(updated)) { return false; }
                         initial = Some(Value::ReboundArray(Arc::new(view)));
+                    }
+                    if let Some(backed) = raw_object.take() {
+                        let Some(initialized) = initial.as_ref() else { return false; };
+                        let Some(Value::RawAllocation(data)) = initialized_cell(&backed.allocation, memory)
+                            else { return false; };
+                        let Some((mut accepted, outside)) = data.written(path, &backed.address, &backed.ty, &backed.layout, initialized)
+                            else { return false; };
+                        if !outside.is_empty() || accepted.len() != 1 { return false; }
+                        let (_, updated) = accepted.pop().expect("one exact backing row");
+                        if !memory.write(ids, &backed.allocation, Value::RawAllocation(updated)) { return false; }
+                        initial = Some(Value::BackedStorage(Arc::new(backed)));
                     }
                     let old = match &receiver.storage {
                         SemanticStorageFact::Local(local) => state.locals.get(local).cloned(),
@@ -4561,6 +4686,8 @@ impl PreparedExecution<'_> {
                     freeze_array_place(place, memory)
                 } else if contains_array_view(place) {
                     rebound_raw_address(place, memory, path)?
+                } else if let Some(Value::BackedStorage(object)) = observe_place(place, memory) {
+                    object.raw()
                 } else { place.clone() };
                 Some(vec![Value::Place(place)])
             }
@@ -4706,20 +4833,31 @@ pub(super) fn bind_scalar(
     }
 }
 
-fn has_owned_array_view(arguments: &[Value], memory: &Memory<Value>) -> bool {
-    matches!(arguments, [Value::Place(place)] if
-        matches!(observe_place(place, memory), Some(Value::ReboundArray(array)) if array.release.is_some()))
+fn has_owned_backing(arguments: &[Value], memory: &Memory<Value>) -> bool {
+    matches!(arguments, [Value::Place(place)] if match observe_place(place, memory) {
+        Some(Value::ReboundArray(array)) => array.release.is_some(),
+        Some(Value::BackedStorage(object)) => object.release.is_some(),
+        _ => false,
+    })
 }
 
-fn owned_array_release(
+fn owned_backing_release(
     arguments: &[Value], memory: &Memory<Value>,
-) -> Option<(SelectedCallee, SymbolicPlace, (CellId, super::ArrayInstance))> {
-    let [Value::Place(place @ SymbolicPlace::ArrayView { source, .. })] = arguments else { return None; };
-    let SymbolicPlace::Cell(cell) = source.as_ref() else { return None; };
-    let Some(Value::ReboundArray(array)) = observe_place(place, memory) else { return None; };
-    let release = array.release.as_ref()?.clone();
-    let raw = SymbolicPlace::Raw { allocation: array.allocation.clone(), offset: array.address.clone() };
-    Some((release, raw, (cell.clone(), array.generation.clone())))
+) -> Option<(SelectedCallee, SymbolicPlace, ReleasedDescriptor)> {
+    let [Value::Place(place)] = arguments else { return None; };
+    match (place, observe_place(place, memory)?) {
+        (SymbolicPlace::ArrayView { source, .. }, Value::ReboundArray(array)) => {
+            let SymbolicPlace::Cell(cell) = source.as_ref() else { return None; };
+            let release = array.release.as_ref()?.clone();
+            let raw = SymbolicPlace::Raw { allocation: array.allocation.clone(), offset: array.address.clone() };
+            Some((release, raw, ReleasedDescriptor::Array { cell: cell.clone(), generation: array.generation.clone() }))
+        }
+        (SymbolicPlace::Cell(cell), Value::BackedStorage(object)) => Some((
+            object.release.as_ref()?.clone(), object.raw(),
+            ReleasedDescriptor::Object { cell: cell.clone(), binding: Arc::clone(object) },
+        )),
+        _ => None,
+    }
 }
 
 fn mechanical_core(
@@ -4738,6 +4876,10 @@ fn mechanical_core(
         let selected = match address {
             Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) && contains_array_view(place) =>
                 Value::Place(rebound_raw_address(place, memory, path)?),
+            Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) => match observe_place(place, memory) {
+                Some(Value::BackedStorage(object)) => Value::Place(object.raw()),
+                _ => address.clone(),
+            },
             value => value.clone(),
         };
         return Some(vec![(path.clone(), selected)]);
@@ -4780,6 +4922,17 @@ fn update_place(
     place: SymbolicPlace, value: Value, frame: &mut Frame, modules: &mut ModuleCells,
     memory: &mut Memory<Value>, path: &PathCondition, ids: &mut EvaluationIds,
 ) -> bool {
+    if let SymbolicPlace::Cell(cell) = &place {
+        if let Some(Value::BackedStorage(object)) = initialized_cell(cell, memory) {
+            let allocation = object.allocation.clone();
+            let Some(Value::RawAllocation(data)) = initialized_cell(&allocation, memory) else { return false; };
+            let Some((mut rows, outside)) = data.written(path, &object.address, &object.ty, &object.layout, &value)
+                else { return false; };
+            if !outside.is_empty() || rows.len() != 1 { return false; }
+            let (_, updated) = rows.pop().expect("one exact backing row");
+            return memory.write(ids, &allocation, Value::RawAllocation(updated));
+        }
+    }
     if let SymbolicPlace::ArrayView { source, .. } = &place {
         if observe_place(&place, memory).is_none() { return false; }
         return update_place(source.as_ref().clone(), value, frame, modules, memory, path, ids);
@@ -5245,6 +5398,14 @@ fn read_place(
     initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
     evaluator: &mut Option<&mut PreparedExecution<'_>>,
 ) -> Option<PlaceRead> {
+    if let Some(Value::BackedStorage(object)) = observe_place(place, memory) {
+        let Value::RawAllocation(data) = initialized_cell(&object.allocation, memory)? else { return None; };
+        let (values, outside) = match evaluator.as_deref_mut() {
+            Some(prepared) => data.read_in_context(prepared, path, &object.address, &object.ty, &object.layout),
+            None => data.read(path, &object.address, &object.ty, &object.layout),
+        }?;
+        return Some(PlaceRead { values: values.into_iter().map(|(path, value)| (path, value, initial_arrays.clone())).collect(), outside });
+    }
     if let SymbolicPlace::Field { source, owner, name } = place {
         let previous = read_place(source, path, memory, initial_arrays, ids, evaluator)?;
         let values = previous.values.into_iter().map(|(path, value, initial)| {
