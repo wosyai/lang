@@ -75,6 +75,18 @@ impl WriteHistory {
         Self(Some(Arc::new(Write { index, value, before: self.0.clone() })))
     }
 
+    fn descended_from(&self, entry: &Self) -> bool {
+        let mut write = self.0.as_deref();
+        loop {
+            match (write, entry.0.as_deref()) {
+                (_, None) => return true,
+                (None, Some(_)) => return false,
+                (Some(newer), Some(older)) if std::ptr::eq(newer, older) => return true,
+                (Some(newer), _) => write = newer.before.as_deref(),
+            }
+        }
+    }
+
     pub(crate) fn read(&self, path: &PathCondition, index: &Term)
         -> (Vec<(PathCondition, Value)>, Vec<PathCondition>)
     {
@@ -111,6 +123,13 @@ pub struct InitialCellOutcome {
 impl InitialCells {
     pub fn empty(instance: ArrayInstance, element: SemanticType) -> Self {
         Self { memo: ArrayCells::unwritten(instance, element) }
+    }
+
+    pub(super) fn merge_ancestral(&self, other: &Self) -> Option<Self> {
+        if self.memo.instance != other.memo.instance || self.memo.element != other.memo.element { return None; }
+        if self.memo.history.descended_from(&other.memo.history) { Some(self.clone()) }
+        else if other.memo.history.descended_from(&self.memo.history) { Some(other.clone()) }
+        else { None }
     }
 
     /// Returns all compatible observations. On a previously unseen cell,

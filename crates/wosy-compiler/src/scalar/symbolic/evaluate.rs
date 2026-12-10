@@ -88,6 +88,7 @@ pub enum SymbolicPlace {
     Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
     Index { source: Box<SymbolicPlace>, index: Term },
+    Payload { source: Box<SymbolicPlace>, owner: SemanticNominalId, tag: u32, position: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -123,7 +124,7 @@ impl SymbolicPlace {
             Self::Cell(_) => true,
             // Existence of the base address alone does not close a
             // projection through a potentially out-of-extent index.
-            Self::Field { source, .. } => source.has_address(),
+            Self::Field { source, .. } | Self::Payload { source, .. } => source.has_address(),
             Self::Index { .. } | Self::Unbound(_) => false,
         }
     }
@@ -136,6 +137,9 @@ impl SymbolicPlace {
             (Self::Field { source: a, owner: a_owner, name: a_name },
              Self::Field { source: b, owner: b_owner, name: b_name }) =>
                 a_owner == b_owner && a_name == b_name && a.same_address(b),
+            (Self::Payload { source: a, owner: a_owner, tag: a_tag, position: a_slot },
+             Self::Payload { source: b, owner: b_owner, tag: b_tag, position: b_slot }) =>
+                a_owner == b_owner && a_tag == b_tag && a_slot == b_slot && a.same_address(b),
             (Self::Index { source: a, index: i }, Self::Index { source: b, index: j }) =>
                 i == j && a.same_address(b),
             _ => false,
@@ -263,6 +267,7 @@ struct Frame {
     arguments: Arc<[RegionInput]>,
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
+    match_views: HashMap<usize, SymbolicEnum>,
     selected: HashMap<usize, Selected>,
     locals: HashMap<SemanticLocalSlot, CellId>,
     contracts: HashMap<usize, (Contract, SavedContractEntry)>,
@@ -272,7 +277,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, arguments, demand_count, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to }
+        Self { graph, instance: None, arguments, demand_count, values: HashMap::new(), match_views: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to }
     }
 }
 
@@ -326,8 +331,8 @@ impl ObservedCall {
     /// Entry and return must have the same live activation ID. Initial
     /// observations made while evaluating a different call cannot pair.
     pub fn entry_observations_at_return(&self, returning: &ReturningState<Value>) -> Option<PlaceObservations> {
-        (&returning.activation == self.activation.id()).then(||
-            self.observations.with_initial_cells_from(&returning.observations))
+        if &returning.activation != self.activation.id() { return None; }
+        self.observations.merge_initial_observations(&returning.observations)
     }
 }
 
@@ -345,8 +350,8 @@ pub struct RootCall {
 
 impl RootCall {
     pub fn entry_observations_at_return(&self, returning: &ReturningState<Value>) -> Option<PlaceObservations> {
-        (&returning.activation == self.activation.id()).then(||
-            self.observations.with_initial_cells_from(&returning.observations))
+        if &returning.activation != self.activation.id() { return None; }
+        self.observations.merge_initial_observations(&returning.observations)
     }
 }
 
@@ -603,7 +608,14 @@ impl PreparedExecution<'_> {
                             for outcome in outcomes {
                                 let mut next = state.clone();
                                 next.path = outcome.path;
-                                next.initial_arrays = outcome.observations.initial_arrays;
+                                let Some(initial_arrays) = merge_initial_arrays(
+                                    &state.initial_arrays, &outcome.observations.initial_arrays,
+                                ) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(),
+                                        point, path: state.path.clone() });
+                                    continue;
+                                };
+                                next.initial_arrays = initial_arrays;
                                 merge_evidence(&mut next.evidence, &outcome.observations.evidence);
                                 let frame = next.frames.last_mut().expect("demand frame");
                                 Arc::make_mut(&mut frame.arguments)[position] = RegionInput::Ready(outcome.value);
@@ -769,6 +781,7 @@ impl PreparedExecution<'_> {
                     };
                     frame.selected.insert(occurrence, selected);
                 } else if let Point::Execute(Node::Expression(ordinal)) = point {
+                    frame.match_views.remove(&ordinal);
                     if let Some(selected) = frame.selected.remove(&ordinal) {
                         let Some(args) = self.call_arguments(root, ordinal, frame) else {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -873,11 +886,17 @@ impl PreparedExecution<'_> {
                                         let mut feasible = false;
                                         for fact in assumed {
                                             let Some(path) = seed.path.intersection(&fact.path) else { continue; };
+                                            let Some(initial_arrays) = merge_initial_arrays(
+                                                &state.initial_arrays, &fact.observations.initial_arrays,
+                                            ) else {
+                                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                                continue;
+                                            };
                                             feasible = true;
                                             let node = Node::Expression(ordinal);
                                             let mut next = state.clone();
                                             next.path = path.clone();
-                                            next.initial_arrays = fact.observations.initial_arrays;
+                                            next.initial_arrays = initial_arrays;
                                             merge_evidence(&mut next.evidence, &fact.observations.evidence);
                                             next.trace.push(TraceStep::ConditionalReturn {
                                                 caller: root.clone(), occurrence: ordinal, target: callee.clone(),
@@ -990,6 +1009,36 @@ impl PreparedExecution<'_> {
                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                     break 'step;
                 }
+                if let Point::Leave(Node::Expression(scrutinee)) = point {
+                    let frame = state.frames.last().expect("match scrutinee frame");
+                    let has_dispatch = graph.successors(point).iter().any(|edge|
+                        matches!(edge.guard, Guard::Match { scrutinee: candidate, .. } if candidate == scrutinee));
+                    if has_dispatch && !frame.match_views.contains_key(&scrutinee) {
+                        if let Some(Value::Place(place)) = one(&frame.values, Node::Expression(scrutinee)) {
+                            let read = read_place(place, &state.path, &state.memory, &state.initial_arrays, ids);
+                            match read {
+                                Some(read) => {
+                                    for path in read.outside {
+                                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                    }
+                                    for (path, value, initial) in read.values {
+                                        let Value::Enumeration(value) = value else {
+                                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                            continue;
+                                        };
+                                        let mut next = state.clone();
+                                        next.path = path;
+                                        next.initial_arrays = initial;
+                                        next.frames.last_mut().expect("match view frame").match_views.insert(scrutinee, value);
+                                        work.schedule((point, next), current_activation.as_ref());
+                                    }
+                                }
+                                None => result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path }),
+                            }
+                            break 'step;
+                        }
+                    }
+                }
                 let frame = state.frames.last().expect("active execution frame");
                 let mut outgoing = Vec::new();
                 for candidate in graph.partition(point, &state.path, |guard| match guard {
@@ -998,8 +1047,7 @@ impl PreparedExecution<'_> {
                         Some(if value { formula } else { Condition::Not(Box::new(formula)) })
                     }
                     guard @ Guard::Match { scrutinee, .. } => {
-                        let Value::Enumeration(value) = one(&frame.values, Node::Expression(scrutinee))?
-                            else { return None; };
+                        let value = match_view(frame, scrutinee)?;
                         Some(Condition::Constant(takes_match_arm(value, guard, graph.successors(point))))
                     }
                     _ => None,
@@ -1058,18 +1106,31 @@ impl PreparedExecution<'_> {
                 }
                 for (row, (point, state)) in group.parked {
                     if let Some(refined) = by_row.remove(&row).filter(|partitions| !partitions.is_empty()) {
-                        let mut any = false;
+                        let mut successors = Vec::new();
+                        let mut compatible = true;
                         for facts in refined {
                             if let Some(path) = state.path.intersection(&facts.path) {
+                                let Some(initial_arrays) = merge_initial_arrays(
+                                    &state.initial_arrays, &facts.observations.initial_arrays,
+                                ) else {
+                                    compatible = false;
+                                    break;
+                                };
                                 let mut next = state.clone();
                                 next.path = path;
-                                next.initial_arrays = facts.observations.initial_arrays;
+                                next.initial_arrays = initial_arrays;
                                 merge_evidence(&mut next.evidence, &facts.observations.evidence);
-                                work.schedule((point, next), group.parent.as_ref());
-                                any = true;
+                                successors.push(next);
                             }
                         }
-                        if any { continue; }
+                        if compatible && !successors.is_empty() {
+                            for next in successors {
+                                work.schedule((point, next), group.parent.as_ref());
+                            }
+                            continue;
+                        }
+                        // This is the actual unrefined return, not a
+                        // synthetic replacement for an incompatible row.
                     }
                     work.schedule((point, state), group.parent.as_ref());
                 }
@@ -1140,12 +1201,23 @@ impl PreparedExecution<'_> {
         let SemanticLookup::Found(slots) = self.match_payload(root, block) else { return false; };
         if tag.is_none() { return slots.is_empty(); }
         let frame = state.frames.last_mut().expect("pattern frame");
-        let Some(Value::Enumeration(value)) = one(&frame.values, Node::Expression(scrutinee)) else { return false; };
+        let Some(value) = match_view(frame, scrutinee).cloned() else { return false; };
+        let address = match one(&frame.values, Node::Expression(scrutinee)) {
+            Some(Value::Place(place)) => Some(place.clone()),
+            Some(Value::Enumeration(_)) => None,
+            _ => return false,
+        };
         for slot in slots {
             let SemanticLocalSlot::Pattern { position, .. } = slot else { return false; };
             let Some(operand) = value.payload.get(position) else { return false; };
+            let binding = match &address {
+                Some(place) => Value::Place(SymbolicPlace::Payload {
+                    source: Box::new(place.clone()), owner: value.owner.clone(), tag: value.tag, position,
+                }),
+                None => operand.clone(),
+            };
             let cell = state.memory.reserve(ids);
-            if !state.memory.write(ids, &cell, operand.clone()) { return false; }
+            if !state.memory.write(ids, &cell, binding) { return false; }
             frame.locals.insert(slot, cell);
         }
         true
@@ -1478,7 +1550,8 @@ impl PreparedExecution<'_> {
             }
             Op::Match => {
                 let scrutinee = child(Role::MatchScrutinee)?;
-                let Value::Enumeration(value) = one(&state.values, scrutinee)? else { return None; };
+                let Node::Expression(ordinal) = scrutinee else { return None; };
+                let value = match_view(state, ordinal)?;
                 let edges = state.graph.successors(Point::Leave(scrutinee));
                 let selected = edges.iter().find(|edge| takes_match_arm(value, edge.guard, edges))?;
                 let Point::Enter(arm) = selected.to else { return None; };
@@ -1562,6 +1635,14 @@ impl PreparedExecution<'_> {
     }
 }
 
+fn match_view(frame: &Frame, ordinal: usize) -> Option<&SymbolicEnum> {
+    match one(&frame.values, Node::Expression(ordinal))? {
+        Value::Enumeration(value) => Some(value),
+        Value::Place(_) => frame.match_views.get(&ordinal),
+        _ => None,
+    }
+}
+
 fn takes_match_arm(value: &SymbolicEnum, guard: Guard, siblings: &[SemanticFlowEdge]) -> bool {
     match guard {
         Guard::Match { tag: Some(tag), .. } => value.tag == tag,
@@ -1635,6 +1716,14 @@ fn update_place(
     place: SymbolicPlace, value: Value, frame: &mut Frame, modules: &mut HashMap<SemanticSymbolId, CellId>,
     memory: &mut Memory<Value>, path: &PathCondition, ids: &mut EvaluationIds,
 ) -> bool {
+    if let SymbolicPlace::Payload { source, owner, tag, position } = &place {
+        let Some(Value::Enumeration(previous)) = observe_place(source, memory) else { return false; };
+        if &previous.owner != owner || previous.tag != *tag { return false; }
+        let mut modified = previous.clone();
+        let Some(slot) = Arc::make_mut(&mut modified.payload).get_mut(*position) else { return false; };
+        *slot = value;
+        return update_place(source.as_ref().clone(), Value::Enumeration(modified), frame, modules, memory, path, ids);
+    }
     if let SymbolicPlace::Field { source, owner, name } = &place {
         let Some(Value::Record(before)) = observe_place(source, memory) else { return false; };
         let Some(updated) = before.replace(owner, name, value) else { return false; };
@@ -1665,7 +1754,8 @@ fn update_place(
             frame.locals.entry(local).or_insert_with(|| memory.reserve(ids)).clone(),
         SymbolicPlace::Unbound(SemanticStorageFact::Module(symbol)) =>
             modules.entry(symbol).or_insert_with(|| memory.reserve(ids)).clone(),
-        SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. } => return false,
+        SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }
+        | SymbolicPlace::Payload { .. } => return false,
     };
     memory.write(ids, &cell, value)
 }
@@ -1682,6 +1772,11 @@ fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option
         SymbolicPlace::Field { source, owner, name } => {
             let Value::Record(record) = observe_place(source, memory)? else { return None; };
             record.field(owner, name)
+        }
+        SymbolicPlace::Payload { source, owner, tag, position } => {
+            let Value::Enumeration(value) = observe_place(source, memory)? else { return None; };
+            if &value.owner != owner || value.tag != *tag { return None; }
+            value.payload.get(*position)
         }
         SymbolicPlace::Unbound(_) | SymbolicPlace::Index { .. } => None,
     }
@@ -1713,11 +1808,13 @@ impl PlaceObservations {
     /// Keep the entry module bindings while sharing known initial cells
     /// from the matching feasible return path. These are observations of
     /// immutable initial data, not later program writes.
-    pub fn with_initial_cells_from(&self, returning: &Self) -> Self {
+    pub fn merge_initial_observations(&self, donor: &Self) -> Option<Self> {
+        let initial_arrays = merge_initial_arrays(&self.initial_arrays, &donor.initial_arrays)?;
         let mut evidence = Arc::clone(&self.evidence);
-        merge_evidence(&mut evidence, &returning.evidence);
-        Self { initial_arrays: returning.initial_arrays.clone(), modules: self.modules.clone(),
-            initialized: self.initialized.clone(), evidence }
+        merge_evidence(&mut evidence, &donor.evidence);
+        Some(Self {
+            initial_arrays, modules: self.modules.clone(), initialized: self.initialized.clone(), evidence,
+        })
     }
 
     pub fn evidence(&self) -> impl Iterator<Item = &RefinementEvidence> {
@@ -1741,6 +1838,17 @@ impl PlaceObservations {
     }
 }
 
+fn merge_initial_arrays(initial: &InitialArrays, donor: &InitialArrays) -> Option<InitialArrays> {
+    let mut merged = initial.clone();
+    for (id, observed) in donor {
+        match merged.get_mut(id) {
+            Some(old) => *old = old.merge_ancestral(observed)?,
+            None => { merged.insert(id.clone(), observed.clone()); }
+        }
+    }
+    Some(merged)
+}
+
 fn merge_evidence(kept: &mut Arc<BTreeSet<RefinementEvidence>>, added: &Arc<BTreeSet<RefinementEvidence>>) {
     if Arc::ptr_eq(kept, added) || added.is_subset(kept) { return; }
     if kept.is_empty() {
@@ -1759,6 +1867,23 @@ fn read_place(
     place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>,
     initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
 ) -> Option<PlaceRead> {
+    if let SymbolicPlace::Field { source, owner, name } = place {
+        let previous = read_place(source, path, memory, initial_arrays, ids)?;
+        let values = previous.values.into_iter().map(|(path, value, initial)| {
+            let Value::Record(record) = value else { return None; };
+            Some((path, record.field(owner, name)?.clone(), initial))
+        }).collect::<Option<Vec<_>>>()?;
+        return Some(PlaceRead { values, outside: previous.outside });
+    }
+    if let SymbolicPlace::Payload { source, owner, tag, position } = place {
+        let previous = read_place(source, path, memory, initial_arrays, ids)?;
+        let values = previous.values.into_iter().map(|(path, value, initial)| {
+            let Value::Enumeration(value) = value else { return None; };
+            if &value.owner != owner || value.tag != *tag { return None; }
+            Some((path, value.payload.get(*position)?.clone(), initial))
+        }).collect::<Option<Vec<_>>>()?;
+        return Some(PlaceRead { values, outside: previous.outside });
+    }
     if let SymbolicPlace::Index { source, index } = place {
         let base = read_place(source, path, memory, initial_arrays, ids)?;
         let mut projected = PlaceRead { values: Vec::new(), outside: base.outside };
@@ -2102,6 +2227,16 @@ mod tests {
     fn match_moves_the_payload_from_the_selected_prepared_variant() {
         let result = execute("choose",
             "enum Event { ready(u8); idle; } u8() choose = fn { Event e = Event.ready(17); match (e) { ready(value) { value } idle { 0 } } };",
+            &[]);
+        assert!(result.pending.is_empty());
+        let [state] = result.returns.as_slice() else { panic!("one outcome"); };
+        assert!(matches!(&state.outputs[..], [Value::Integer(value)] if value == &Term::constant(17)));
+    }
+
+    #[test]
+    fn borrowed_match_binds_a_place_for_the_payload_not_a_new_value() {
+        let result = execute("borrow_variant",
+            "enum Event { ready(u8); idle; } u8() borrow_variant = fn { Event e = Event.ready(17); match (&e) { ready(value) { *value } idle { 0 } } };",
             &[]);
         assert!(result.pending.is_empty());
         let [state] = result.returns.as_slice() else { panic!("one outcome"); };
