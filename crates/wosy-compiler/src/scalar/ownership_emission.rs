@@ -3,10 +3,33 @@
 //! or authored release replay belongs here.
 use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
     OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
+use super::ownership_flow::LocalOriginFacts;
 use super::ownership_resources::{FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget};
+use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget};
 use std::collections::{BTreeSet, HashMap};
+
+pub(super) struct EmissionEdgeIndex(
+    HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<(SemanticFlowGuard, usize)>>,
+);
+
+impl LocalOriginFacts {
+    fn find_emission_edge(&self, edge: SemanticFlowEdge) -> Result<usize, OpenReleaseSchedule> {
+        let index = self.emission_index.get_or_init(|| {
+            let mut by_endpoints = HashMap::<_, Vec<_>>::new();
+            for (index, row) in self.graph.edges.iter().enumerate() {
+                by_endpoints.entry((self.point_anchors[row.from.0], self.point_anchors[row.to.0]))
+                    .or_default().push((self.edge_guards[index], index));
+            }
+            EmissionEdgeIndex(by_endpoints)
+        });
+        let mut matches = index.0.get(&(edge.from, edge.to)).into_iter().flatten().filter_map(|&(guard, index)|
+            (guard == edge.guard && !self.graph.impossible.contains(&index)).then_some(index));
+        let index = matches.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if matches.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+        Ok(index)
+    }
+}
 
 /// An authoritative physical placement proposed for a typed receiver.
 /// Selectors address the prepared graph, not a lexical variable spelling.
@@ -153,12 +176,7 @@ impl<'p> OwnershipDerivation<'p> {
             (port == &request.allocation_in_callee.receiver).then_some(index));
         let receiver = bindings.next().ok_or_else(unavailable)?;
         if bindings.next().is_some() { return Err(unavailable()); }
-        let mut materialization = body.graph.edges.iter().enumerate().filter_map(|(index, row)| (
-            !body.graph.impossible.contains(&index) && body.point_anchors[row.from.0] == edge.from
-                && body.point_anchors[row.to.0] == edge.to && body.edge_guards[index] == edge.guard
-        ).then_some(index));
-        let materialized = materialization.next().ok_or_else(unavailable)?;
-        if materialization.next().is_some() { return Err(unavailable()); }
+        let materialized = body.find_emission_edge(edge).map_err(Open::Callee)?;
         let boundary = self.standard_discarded_returned_reference(caller, request.selected, request.output,
             Placement { receiver, materialization: materialized })?;
         Ok(DiscardEmissionPlan { prepared: self.prepared, caller: caller.clone(), boundary })
@@ -182,11 +200,7 @@ impl<'p> OwnershipDerivation<'p> {
         if bindings.next().is_some() || &local.bindings[receiver].storage != storage {
             return Err(MissingAnchor);
         }
-        let mut edges = local.graph.edges.iter().enumerate().filter(|&(index, row)|
-            !local.graph.impossible.contains(&index) && local.point_anchors[row.from.0] == edge.from
-            && local.point_anchors[row.to.0] == edge.to && local.edge_guards[index] == edge.guard);
-        let (materialization, _) = edges.next().ok_or(MissingAnchor)?;
-        if edges.next().is_some() { return Err(MissingAnchor); }
+        let materialization = local.find_emission_edge(edge)?;
         let mut discards = local.old_value_discards.iter().filter(|discard|
             local.point_anchors.get(discard.previous.0) == Some(snapshot)
             && discard.source == super::ownership_subplaces::Path::stored(storage));
@@ -212,11 +226,7 @@ impl<'p> OwnershipDerivation<'p> {
             (port == &allocation.receiver).then_some(index));
         let qualification = fields.next().ok_or(MissingAnchor)?;
         if fields.next().is_some() { return Err(MissingAnchor); }
-        let mut edges = local.graph.edges.iter().enumerate().filter_map(|(index, row)|
-            (!local.graph.impossible.contains(&index) && local.point_anchors[row.from.0] == edge.from
-             && local.point_anchors[row.to.0] == edge.to && local.edge_guards[index] == edge.guard).then_some(index));
-        let materialization = edges.next().ok_or(MissingAnchor)?;
-        if edges.next().is_some() { return Err(MissingAnchor); }
+        let materialization = local.find_emission_edge(edge)?;
         let rows = ownership_analysis::local_qualified_field_schedule(local, observed,
             &[FieldPlacement { qualification, materialization }]).pop().ok_or(MissingAnchor)??;
         Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), rows })
@@ -234,13 +244,6 @@ impl<'p> OwnershipDerivation<'p> {
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let ports = local.resource_ports();
         let open = || OpenReleaseSchedule::Route(PendingRoute::UnknownPlacement);
-        let mut edges = HashMap::<_, Vec<_>>::new();
-        for (index, row) in local.graph.edges.iter().enumerate() {
-            if local.graph.impossible.contains(&index) { continue; }
-            let edge = SemanticFlowEdge { from: local.point_anchors[row.from.0],
-                to: local.point_anchors[row.to.0], guard: local.edge_guards[index] };
-            edges.entry((edge.from, edge.to)).or_default().push((edge.guard, index));
-        }
         let mut by_install = HashMap::with_capacity(ports.bindings.len());
         for (index, port) in ports.bindings.iter().enumerate() {
             let ResourcePort::Binding { installed, receiver, .. } = port else { return Err(open()); };
@@ -262,10 +265,7 @@ impl<'p> OwnershipDerivation<'p> {
                 LocalPlacement::Value => return Err(open()),
                 LocalPlacement::Owned(edge) => {
                     if site.allocator.is_some() { return Err(open()); }
-                    let mut matches = edges.get(&(edge.from, edge.to)).into_iter().flatten()
-                        .filter_map(|&(guard, index)| (guard == edge.guard).then_some(index));
-                    let materialization = matches.next().ok_or_else(open)?;
-                    if matches.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+                    let materialization = local.find_emission_edge(edge)?;
                     selected.insert(Placement { receiver, materialization });
                 }
             }
