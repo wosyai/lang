@@ -722,22 +722,29 @@ impl<'p> OwnershipDerivation<'p> {
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let loans = observed.call_ports.outputs.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let mut root = None;
-        for &loan in loans {
-            let mut sites = local.sites.iter().filter(|site| site.loan == loan);
-            let site = sites.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
-            if sites.next().is_some() {
-                return Err(OpenReleaseSchedule::NoBranchPartition);
-            }
+        let mut count = 0;
+        let one = (loans.len() == 1).then(|| loans[0]);
+        let many = one.is_none().then(|| loans.iter().copied().collect::<HashSet<_>>());
+        for site in local.sites.iter().filter(|site| one == Some(site.loan)
+            || many.as_ref().is_some_and(|members| members.contains(&site.loan)))
+        {
             let PlaceRoot::Storage(storage) = &site.place.root else {
                 return Err(OpenReleaseSchedule::MissingAnchor);
             };
             if root.replace(storage).is_some_and(|old| old != storage) {
                 return Err(OpenReleaseSchedule::NoBranchPartition);
             }
+            count += 1;
+        }
+        if count != loans.len() {
+            return Err(OpenReleaseSchedule::MissingAnchor);
         }
         let root = root.ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let mut installed = local.bindings.iter().enumerate().filter(|(_, binding)| &binding.storage == root);
         let (receiver, site) = installed.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if !site.initializes_value {
+            return Err(OpenReleaseSchedule::MissingAnchor);
+        }
         if installed.next().is_some() {
             return Err(OpenReleaseSchedule::NoBranchPartition);
         }
