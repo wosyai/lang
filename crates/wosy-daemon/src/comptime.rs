@@ -260,13 +260,53 @@ impl ComptimeValue {
         if self.evaluated_key != expected.key()? {
             return Err(Error::Invalid("comptime result came from a different input context"));
         }
-        Ok(Node::new(
-            NodeKind::Comptime,
-            serde_json::to_vec(&(expected, self))?,
-            expected.edges()?,
-        )?)
+        let context = serde_json::to_vec(expected)?;
+        let extent = u32::try_from(context.len()).map_err(|_| Error::Invalid("comptime value context exceeds graph format"))?;
+        let mut data = Vec::with_capacity(RESULT_VALUE_PREFIX.len() + 4 + context.len() + self.value.len());
+        data.extend_from_slice(RESULT_VALUE_PREFIX);
+        data.extend_from_slice(&extent.to_be_bytes());
+        data.extend_from_slice(&context);
+        data.extend_from_slice(&self.value);
+        Node::new(NodeKind::Comptime, data, expected.edges()?)
+    }
+
+    fn read_graph_value(node: &Node) -> Result<(ComptimeInputs, Self), Error> {
+        if node.kind() != NodeKind::Comptime {
+            return Err(Error::Invalid("indexed node is not an evaluator value"));
+        }
+        let (inputs, output): (ComptimeInputs, Self) = if let Some(data) =
+            node.data().strip_prefix(RESULT_VALUE_PREFIX)
+        {
+            let header: [u8; 4] = data.get(..4).and_then(|bytes| bytes.try_into().ok())
+                .ok_or(Error::Invalid("comptime result lacks its context extent"))?;
+            let end = 4usize.checked_add(u32::from_be_bytes(header) as usize)
+                .ok_or(Error::Invalid("comptime result context extent overflows"))?;
+            let raw_inputs = data.get(4..end).ok_or(Error::Invalid("comptime result context is truncated"))?;
+            let inputs: ComptimeInputs = serde_json::from_slice(raw_inputs)?;
+            if serde_json::to_vec(&inputs)? != raw_inputs {
+                return Err(Error::Invalid("noncanonical comptime result context"));
+            }
+            let output = Self { evaluated_key: inputs.key()?, value: data[end..].to_vec() };
+            (inputs, output)
+        } else {
+            // Previously written immutable result nodes still validate
+            // against their original deterministic encoding.
+            let record: (ComptimeInputs, Self) = serde_json::from_slice(node.data())?;
+            if serde_json::to_vec(&record)? != node.data() {
+                return Err(Error::Invalid("noncanonical legacy comptime result"));
+            }
+            record
+        };
+        if output.evaluated_key != inputs.key()? || inputs.edges()? != node.edges() {
+            return Err(Error::Invalid("comptime value disagrees with its typed dependency relations"));
+        }
+        Ok((inputs, output))
     }
 }
+
+// A graph value contains deterministic typed metadata once followed by the
+// serialized evaluator value as bytes, not an expanded JSON integer array.
+const RESULT_VALUE_PREFIX: &[u8] = b"WCV1\0";
 
 /// Keep invocation identity separate from evaluator equivalence. Two sites
 /// with the same IR, specialization and dependencies may share one value
@@ -362,10 +402,8 @@ impl AcceptedComptime {
             if value_node.kind() != NodeKind::Comptime {
                 return Err(Error::Invalid("comptime invocation selected the wrong node kind"));
             }
-            let (inputs, output): (ComptimeInputs, ComptimeValue) = serde_json::from_slice(value_node.data())?;
-            if inputs.specialize != invocation.1 || inputs.key()? != key || output.evaluated_key != key
-                || output.verify(&inputs)?.id()? != value_edge.to
-            {
+            let (inputs, output) = ComptimeValue::read_graph_value(&value_node)?;
+            if inputs.specialize != invocation.1 || output.evaluated_key != key || value_node.id()? != value_edge.to {
                 return Err(Error::Invalid("comptime invocation disagrees with its verified evaluator inputs"));
             }
             values.insert(key, (value_edge.to, inputs, output));
@@ -572,6 +610,18 @@ mod tests {
         assert_eq!(first.rules, second.rules);
         assert_eq!(first.files["consumer/table.bin"], second.files["consumer/table.bin"]);
         assert_ne!(first.files["owner/table.bin"], second.files["owner/table.bin"]);
+    }
+
+    #[test]
+    fn evaluator_value_storage_does_not_expand_the_payload() {
+        let input = inputs();
+        let output = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![255; 4096] };
+        let node = output.verify(&input).unwrap();
+        let legacy = serde_json::to_vec(&(&input, &output)).unwrap();
+        assert!(node.data().len() < legacy.len() / 2);
+        assert_eq!(ComptimeValue::read_graph_value(&node).unwrap(), (input.clone(), output.clone()));
+        let legacy = Node::new(NodeKind::Comptime, legacy, input.edges().unwrap()).unwrap();
+        assert_eq!(ComptimeValue::read_graph_value(&legacy).unwrap(), (input, output));
     }
 
     #[test]

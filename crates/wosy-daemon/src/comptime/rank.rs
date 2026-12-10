@@ -75,9 +75,8 @@ pub(super) async fn read(
                 let Some(slot) = keys.clone().position(|candidate| candidate == key.0) else { return Ok(None); };
                 let Some(node) = graph.selected_relation_async(&page, EdgeKind::Uses, slot as u32).await?
                     else { return Err(Error::Invalid("missing indexed evaluator value")); };
-                if node.kind() != NodeKind::Comptime { return Err(Error::Invalid("indexed node is not an evaluator value")); }
-                let (recorded, output): (ComptimeInputs, ComptimeValue) = serde_json::from_slice(node.data())?;
-                if recorded.key()? != key || &recorded != expected || output.verify(&recorded)?.id()? != node.id()? {
+                let (recorded, output) = ComptimeValue::read_graph_value(&node)?;
+                if output.evaluated_key != key || &recorded != expected {
                     return Err(Error::Invalid("indexed evaluator value has incompatible inputs"));
                 }
                 return Ok(Some(output));
