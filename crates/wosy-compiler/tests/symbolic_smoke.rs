@@ -528,8 +528,8 @@ fn array_length_uses_the_evaluated_checked_reference_before_loading_extent() {
     use wosy_compiler::symbolic::ObservedCallSite;
     for (body, guard, rejected) in [
         ("core.array_len(&values)", false, false),
-        ("ref_value = &values; core.array_len(ref_value)", true, false),
-        ("ref_value = &values; ref_value = null; core.array_len(ref_value)", true, true),
+        ("*(u8[3]) ref_value = &values; core.array_len(ref_value)", true, false),
+        ("*(u8[3]) ref_value = null; values; core.array_len(ref_value)", true, true),
     ] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "array-length-access.w".into(), "r1".into());
         let authored = format!("%%start u64() probe = fn {{ u8[3] values = [1, 2, 3]; {body} }}; probe(); %%end");
