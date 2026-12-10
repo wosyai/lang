@@ -111,18 +111,7 @@ pub struct ComptimeDraft {
     pub occurrence_context: crate::graph::RevisionEvent,
 }
 
-/// Capability for the result batch that this command just admitted.
-/// A producer must not substitute an earlier accepted snapshot of the
-/// same draft after a newer watch observation or another session runs.
-pub struct AcceptedDraftBatch {
-    draft: SnapshotId,
-    accepted: SnapshotId,
-}
-
-impl AcceptedDraftBatch {
-    pub fn draft(&self) -> SnapshotId { self.draft }
-    pub fn snapshot(&self) -> SnapshotId { self.accepted }
-}
+pub use crate::graph::AcceptedDraftBatch;
 
 /// Only the compiler can declare closure. If evaluating one selected
 /// input exposes another demand, return the same typed draft and the
@@ -422,12 +411,11 @@ impl<P: CompilerProducers> Session<P> {
                         }
                         let mut draft_with_values = prepared_snapshot.clone();
                         draft_with_values.roots.insert(RootKind::Comptime, root_id);
-                        let accepted = self.store.publish_comptime_draft_results(
+                        let batch = self.store.publish_comptime_draft_results(
                             draft.snapshot, scope.now_unix_millis, &draft_with_values, nodes, scope.source,
                         ).await?;
                         let draft_id = draft.snapshot;
                         let occurrence = draft.occurrence_context;
-                        let batch = AcceptedDraftBatch { draft: draft_id, accepted };
                         let prepared = match self.producers.finish_draft(&self.store, draft, batch, scope.prepared).await? {
                             DraftProgress::Final(prepared) => prepared,
                             DraftProgress::Next { draft, reached } => {

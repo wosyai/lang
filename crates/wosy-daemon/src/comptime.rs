@@ -804,7 +804,7 @@ pub async fn retain_draft_results(
     let root = result.id()?;
     snapshot.roots.insert(RootKind::Comptime, root);
     nodes.push(result);
-    store.publish_comptime_draft_results(draft, now, &snapshot, nodes, retention).await
+    store.publish_comptime_draft_results(draft, now, &snapshot, nodes, retention).await.map(|batch| batch.snapshot())
 }
 
 #[cfg(test)]

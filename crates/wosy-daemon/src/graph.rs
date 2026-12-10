@@ -223,6 +223,18 @@ struct StoreHeader {
     instance: [u8; 32],
 }
 
+/// Capability minted only when the graph atomically publishes this
+/// command's accepted evaluator batch against its authenticated draft.
+pub struct AcceptedDraftBatch {
+    draft: SnapshotId,
+    accepted: SnapshotId,
+}
+
+impl AcceptedDraftBatch {
+    pub fn draft(&self) -> SnapshotId { self.draft }
+    pub fn snapshot(&self) -> SnapshotId { self.accepted }
+}
+
 pub struct GraphStore {
     tree: Tree,
     instance: [u8; 32],
@@ -273,8 +285,9 @@ impl GraphStore {
     pub(crate) async fn publish_comptime_draft_results(
         &self, draft: SnapshotId, now: u64, snapshot: &Snapshot,
         nodes: impl IntoIterator<Item = Node>, grant: LeaseGrant,
-    ) -> Result<SnapshotId, Error> {
-        self.publish_inner(snapshot, nodes, Some(grant), None, Some((draft, now))).await
+    ) -> Result<AcceptedDraftBatch, Error> {
+        let accepted = self.publish_inner(snapshot, nodes, Some(grant), None, Some((draft, now))).await?;
+        Ok(AcceptedDraftBatch { draft, accepted })
     }
 
     async fn publish_inner(
@@ -785,7 +798,7 @@ mod tests {
             let resumed = graph.read_comptime_draft_results(draft, principal, 400).await.unwrap().unwrap();
             assert_eq!(resumed.selected_snapshot().unwrap().roots.get(&RootKind::Comptime), Some(&accepted_id));
         }
-        assert!(graph.read_comptime_draft_results(accepted_root, principal, 400).await.unwrap().is_none());
+        assert!(graph.read_comptime_draft_results(accepted_root.snapshot(), principal, 400).await.unwrap().is_none());
         assert!(graph.read_comptime_draft_results(draft, unauthorized.principal, 400).await.unwrap().is_none());
         assert!(graph.read_comptime_draft_results(draft, principal, 801).await.unwrap().is_none());
         graph.close().await.unwrap();
