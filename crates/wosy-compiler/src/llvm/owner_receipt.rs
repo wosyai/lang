@@ -1577,6 +1577,8 @@ pub(super) struct ProjectedProducer<'ctx, 'module> {
     selected: BTreeSet<usize>,
     installed: BTreeMap<usize, BoundProjectedMaterialization<'ctx>>,
     field_sites: HashMap<crate::SemanticFlowPoint, Vec<(usize, crate::scalar::ProjectedFieldElementSite<'module>)>>,
+    field_exits: HashMap<crate::SemanticFlowPoint, (crate::SemanticFlowEdge, Vec<usize>)>,
+    pending_fields: BTreeSet<usize>,
     installed_fields: BTreeMap<usize, InstalledFieldElement<'ctx, 'module>>,
     detached_field_containers: HashSet<PointerValue<'ctx>>,
 }
@@ -1599,6 +1601,8 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
             }
         }
         let mut field_sites = HashMap::<_, Vec<(usize, crate::scalar::ProjectedFieldElementSite<'module>)>>::new();
+        let mut field_exits = HashMap::<_, (crate::SemanticFlowEdge, Vec<usize>)>::new();
+        let mut pending_fields = BTreeSet::new();
         for field in requested_fields {
             let (install, position) = field.installation(prepared, scope, instance)
                 .ok_or("projected field does not belong to this exact prepared body")?;
@@ -1612,8 +1616,13 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
                 return Err("one installed field descriptor may publish only one independent receipt".into());
             }
             fields.push((position, field));
+            let edge = field.publication_edge().ok_or("field publication has no single canonical outgoing edge")?;
+            let (expected, slots) = field_exits.entry(edge.to).or_insert_with(|| (edge, Vec::new()));
+            if *expected != edge { return Err("joint field publication needs the same exact outgoing edge".into()); }
+            slots.push(field.output());
+            pending_fields.insert(field.output());
         }
-        Ok(Self { prepared, scope, instance, sites, selected, field_sites,
+        Ok(Self { prepared, scope, instance, sites, selected, field_sites, field_exits, pending_fields,
             installed: BTreeMap::new(), installed_fields: BTreeMap::new(), detached_field_containers: HashSet::new() })
     }
 
@@ -1631,19 +1640,19 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
     fn take_fields_at_exit(&mut self, exit: crate::SemanticFlowPoint)
         -> Result<Vec<(usize, crate::SemanticFlowEdge, InstalledFieldElement<'ctx, 'module>)>, String>
     {
-        let selected = self.field_sites.values().flatten()
-            .filter_map(|(_, site)| site.exit_edge(exit).map(|edge| (site.output(), edge)))
-            .collect::<BTreeMap<_, _>>();
-        if let Some(expected) = selected.values().next() {
-            if selected.values().any(|edge| edge != expected) {
-                return Err("joint field publication needs the same exact outgoing edge".into());
-            }
-        }
-        selected.into_iter().map(|(output, edge)| {
+        let Some((edge, slots)) = self.field_exits.get(&exit) else { return Ok(Vec::new()); };
+        slots.iter().map(|&output| {
             let installed = self.installed_fields.remove(&output)
                 .ok_or("projected field was not captured in the selected installed holder")?;
-            Ok((output, edge, installed))
+            Ok((output, *edge, installed))
         }).collect()
+    }
+
+    pub(super) fn verify_field_publications(&self) -> Result<(), String> {
+        if !self.pending_fields.is_empty() || !self.installed_fields.is_empty() {
+            return Err("a selected field backing did not reach its exact emitted publication".into());
+        }
+        Ok(())
     }
 
     pub(super) fn request(
@@ -1712,8 +1721,11 @@ pub(super) fn publish_installed_field_at_exit<'ctx, 'module>(
     for (output, edge, installed) in producer.take_fields_at_exit(exit)? {
         let container = installed.container;
         publish_projected_field_array(context, state, installed, edge, output)?;
-        state.projected_producer.as_mut().ok_or("missing published field producer")?
-            .detached_field_containers.insert(container);
+        let producer = state.projected_producer.as_mut().ok_or("missing published field producer")?;
+        if !producer.pending_fields.remove(&output) {
+            return Err("a published field backing left its producer twice".into());
+        }
+        producer.detached_field_containers.insert(container);
         state.fresh_return_outputs.remove(&output);
     }
     Ok(())

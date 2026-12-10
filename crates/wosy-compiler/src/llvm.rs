@@ -4329,7 +4329,12 @@ fn emit_project_function<'ctx, 'module>(
         return Ok(returned);
     }
     #[cfg(test)]
-    state.projected_callers.verify_consumed()?;
+    {
+        state.projected_callers.verify_consumed()?;
+        if let Some(producer) = state.projected_producer.as_ref() {
+            producer.verify_field_publications()?;
+        }
+    }
     emit_return(context, &mut state, result, outputs)
 }
 

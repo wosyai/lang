@@ -1126,10 +1126,10 @@ impl ProjectedFieldElementSite<'_> {
 
     pub(crate) fn output(&self) -> usize { self.output }
 
-    pub(crate) fn exit_edge(&self, exit: SemanticFlowPoint) -> Option<SemanticFlowEdge> {
+    pub(crate) fn publication_edge(&self) -> Option<SemanticFlowEdge> {
         let [publication] = self.publications else { return None; };
-        (publication.edge.to == exit && publication.edge.guard == SemanticFlowGuard::Next)
-            .then_some(publication.edge)
+        (matches!(publication.edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(_)))
+            && publication.edge.guard == SemanticFlowGuard::Next).then_some(publication.edge)
     }
 
     pub(crate) fn publishes_on(&self, edge: SemanticFlowEdge) -> bool {
