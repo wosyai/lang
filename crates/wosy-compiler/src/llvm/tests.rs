@@ -362,6 +362,37 @@ u8() inspect = fn {
 }
 
 #[test]
+fn prepared_projected_one_producer_preserves_two_disjoint_storage_groups() {
+    let text = r#"%%start
+struct SmallPacket { u8 first; u32 payload; }
+struct LargePacket { u16 first; u64 payload; }
+(*u32, *u64)() make = fn {
+    SmallPacket small = { .first = 3; .payload = 7; };
+    LargePacket large = { .first = 9; .payload = 12; };
+    &small.payload, &large.payload
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let item = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == "make")).unwrap();
+        let fixture = crate::scalar::ProjectedBodyFixture::derive(&prepared, 0, item).unwrap();
+        let layout = fixture.resolved(&prepared).unwrap();
+        use crate::scalar::OwnerResultSlot::Projected;
+        assert_eq!(layout.lanes, [(0, Projected), (1, Projected)]);
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: (0, item), scope: &fixture.scope,
+            lanes: layout.lanes, sites: layout.projected_sites, ordinary_callers: vec![],
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
+        assert_eq!(ir.lines().filter(|line|
+            line.starts_with("define private void @__wosy_internal_returned_backing_drop_")).count(), 2,
+            "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn prepared_projected_formal_output_does_not_take_the_callers_backing() {
     let text = r#"%%start
 struct Packet { u8 first; u32 payload; }
