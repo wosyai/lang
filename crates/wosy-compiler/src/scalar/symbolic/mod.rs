@@ -57,3 +57,6 @@ pub use precision::{observe_scalar, ScalarPrecision, TypedObservation};
 mod trace;
 
 pub use trace::{PathTrace, TraceStep};
+
+mod selected_state;
+pub use selected_state::{IntegerInterval, SelectedState, SelectedValue};

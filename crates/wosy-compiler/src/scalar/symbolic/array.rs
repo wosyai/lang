@@ -43,6 +43,7 @@ pub struct ArrayProjection {
 
 impl InitializedArray {
     pub fn from_values(elements: Vec<Value>) -> Self { Self { elements: elements.into(), writes: WriteHistory::default() } }
+    pub(super) fn authored_length(&self) -> usize { self.elements.len() }
     pub fn length(&self) -> Term { Term::constant(self.elements.len()) }
 
     pub(crate) fn written(&self, index: Term, value: Value) -> Self {

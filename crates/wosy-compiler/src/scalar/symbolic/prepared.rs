@@ -2,8 +2,8 @@
 //! reconstructing evaluation order, reading source, or running Build.
 
 use super::super::{
-    PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticConstant, SemanticExecutionAddress, SemanticFact,
-    SemanticFlow, SemanticInvocation, SemanticLookup, SemanticModuleId, SemanticNode, SemanticOperand,
+    PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
+    SemanticFlow, SemanticInvocation, SemanticLookup, SemanticModuleId, SemanticNode, SemanticNominalId, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticType,
 };
@@ -111,6 +111,12 @@ impl<'p> PreparedExecution<'p> {
     {
         only(self.reads.read(SemanticQuery::InitializationDispatch { module: module.clone(), item }), |fact| match fact {
             SemanticFact::InitializationDispatch(target) => Some(target), _ => None,
+        })
+    }
+
+    pub(super) fn nominal_definition(&mut self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
+        only(self.reads.read(SemanticQuery::NominalDefinition(id.clone())), |fact| match fact {
+            SemanticFact::Definition(definition) => Some(definition), _ => None,
         })
     }
 

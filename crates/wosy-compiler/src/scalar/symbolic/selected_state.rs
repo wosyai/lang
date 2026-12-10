@@ -1,0 +1,135 @@
+//! Export only the typed values an authored `.files` state selected.
+//! Observation does not serialize or write files, and never attaches unrelated
+//! compiler metadata or a replay to a user-selected state.
+
+use super::{ConditionFact, PathCondition, PreparedExecution, Term, Value};
+use super::super::{
+    SemanticDefinition, SemanticLookup, SemanticNominalId, SemanticNominalKind, SemanticPrimitive, SemanticType,
+};
+use num_bigint::BigInt;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IntegerInterval {
+    pub low: BigInt,
+    pub high: BigInt,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SelectedValue {
+    Unit,
+    Boolean(ConditionFact),
+    /// Ordered, non-overlapping intervals. A singleton is exact and
+    /// separated intervals preserve alternatives across disjunctive paths.
+    Integer(Vec<IntegerInterval>),
+    Record(Vec<(String, SelectedState)>),
+    Array(Vec<SelectedState>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedState {
+    pub ty: SemanticType,
+    pub value: SelectedValue,
+}
+
+impl PreparedExecution<'_> {
+    /// Observe a single explicit typed selection over its feasible values.
+    /// An empty or unfinished selection is not an exported state.
+    pub fn select_state(&mut self, ty: &SemanticType, values: &[(PathCondition, Value)])
+        -> Option<SelectedState>
+    {
+        if values.is_empty() { return None; }
+        let known = match ty {
+            SemanticType::Primitive(SemanticPrimitive::Unit) => {
+                if values.iter().any(|(_, value)| !matches!(value, Value::Unit)) { return None; }
+                SelectedValue::Unit
+            }
+            SemanticType::Primitive(SemanticPrimitive::Bool) => {
+                let mut yes = false;
+                let mut no = false;
+                for (path, value) in values {
+                    match path.fact(value.as_bool()?) {
+                        ConditionFact::AlwaysTrue => yes = true,
+                        ConditionFact::AlwaysFalse => no = true,
+                        ConditionFact::BothPossible => { yes = true; no = true; }
+                    }
+                }
+                SelectedValue::Boolean(match (yes, no) {
+                    (true, false) => ConditionFact::AlwaysTrue,
+                    (false, true) => ConditionFact::AlwaysFalse,
+                    _ => ConditionFact::BothPossible,
+                })
+            }
+            SemanticType::Primitive(primitive) if super::IntegerType::from_primitive(*primitive).is_some() => {
+                let mut intervals = Vec::with_capacity(values.len());
+                for (path, value) in values {
+                    let Value::Integer(term) = value else { return None; };
+                    let bounds = path.integers().bounds(term);
+                    intervals.push(IntegerInterval { low: bounds.low?, high: bounds.high? });
+                }
+                SelectedValue::Integer(disjoint(intervals))
+            }
+            SemanticType::Struct { module, name } => {
+                let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
+                let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) =
+                    self.nominal_definition(&owner) else { return None; };
+                let mut selected = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let candidates = values.iter().map(|(path, value)| {
+                        let Value::Record(record) = value else { return None; };
+                        Some((path.clone(), record.field(&owner, &field.name)?.clone()))
+                    }).collect::<Option<Vec<_>>>()?;
+                    selected.push((field.name, self.select_state(&field.ty, &candidates)?));
+                }
+                SelectedValue::Record(selected)
+            }
+            SemanticType::Array { element, length } => {
+                let mut arrays = Vec::with_capacity(values.len());
+                for (path, value) in values {
+                    let Value::Array(array) = value else { return None; };
+                    if u64::try_from(array.authored_length()).ok()? != *length { return None; }
+                    arrays.push((path, array));
+                }
+                let authored_length = arrays.first()?.1.authored_length();
+                let mut selected = Vec::with_capacity(authored_length);
+                for index in 0..authored_length {
+                    let index = Term::constant(index);
+                    let mut candidates = Vec::new();
+                    for (path, array) in &arrays {
+                        let selected = array.project(path, &index);
+                        if !selected.outside.is_empty() { return None; }
+                        candidates.extend(selected.values);
+                    }
+                    selected.push(self.select_state(element, &candidates)?);
+                }
+                SelectedValue::Array(selected)
+            }
+            _ => return None,
+        };
+        Some(SelectedState { ty: ty.clone(), value: known })
+    }
+}
+
+fn disjoint(mut values: Vec<IntegerInterval>) -> Vec<IntegerInterval> {
+    values.sort_unstable_by(|a, b| a.low.cmp(&b.low).then(a.high.cmp(&b.high)));
+    let mut result: Vec<IntegerInterval> = Vec::new();
+    for value in values {
+        if let Some(tail) = result.last_mut().filter(|tail| value.low <= &tail.high + 1) {
+            if value.high > tail.high { tail.high = value.high; }
+        } else {
+            result.push(value);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retain_holes_in_the_integer_projection_without_enumerating_points() {
+        let interval = |low: i32, high: i32| IntegerInterval { low: low.into(), high: high.into() };
+        assert_eq!(disjoint(vec![interval(3, 5), interval(-1, 1), interval(15, 16), interval(6, 8)]),
+            [interval(-1, 1), interval(3, 8), interval(15, 16)]);
+    }
+}
