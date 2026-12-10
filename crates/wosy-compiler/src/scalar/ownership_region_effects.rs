@@ -21,68 +21,6 @@ pub(super) struct RegionEffectMemo {
     queries: Mutex<BTreeMap<(Context, usize), PerContext>>,
 }
 
-/// Counts of only the authored `free_all` effects proved to use this
-/// actual formal. Completion and termination cannot be conflated:
-/// caller continuation sees only completion, but final owner obligations
-/// also apply to paths that actually terminate.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct AnchoredBorrowedRegionEffects {
-    pub(super) formal: ResourcePort,
-    pub(super) operations: Vec<SemanticFlowEdge>,
-    pub(super) completion: BTreeSet<ownership_resources::EffectCount>,
-    pub(super) termination: BTreeSet<ownership_resources::EffectCount>,
-    pub(super) unresolved_releases: Vec<SemanticFlowPoint>,
-    pub(super) invocations_to_compose: Vec<SemanticFlowPoint>,
-}
-
-impl OwnershipDerivation<'_> {
-    pub(super) fn authored_borrowed_region_effects(
-        &self,
-        context: &Context,
-        position: usize,
-    ) -> Result<AnchoredBorrowedRegionEffects, OpenReleaseSchedule> {
-        use ownership_resources::EffectCount;
-        let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(context)
-            else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let formal = local.resource_ports().formals.get(position).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
-        let topology = local.topology();
-        let mut counted = BTreeMap::<usize, BTreeSet<EffectCount>>::new();
-        let mut resolved = BTreeSet::new();
-        let mut unresolved_releases = Vec::new();
-        for (&operation, &argument) in &regions.borrowed_discharges {
-            if argument != position { continue; }
-            let mut found_edge = false;
-            for continuation in observed.continuations_at(operation) {
-                found_edge = true;
-                counted.entry(continuation.edge).and_modify(|rows| {
-                    *rows = rows.iter().map(|&count| count.then(EffectCount::Once)).collect();
-                }).or_insert_with(|| BTreeSet::from([EffectCount::Once]));
-            }
-            if found_edge { resolved.insert(operation); }
-        }
-        // A different lexical allocator can still carry the incoming
-        // instance through a copied descriptor. Knowing its slot does
-        // not make it independent of the selected formal.
-        for index in regions.unknown_releases.iter().chain(regions.by_discharge.keys())
-            .filter(|index| !resolved.contains(index))
-        {
-            let operation = local.resource_observations.get(*index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-            unresolved_releases.push(local.point_anchors[operation.point.0]);
-        }
-        let invoke = observed.reachable_calls.iter().filter_map(|&i| {
-            let call = &local.calls[i].invocation;
-            (!matches!(call.call.target, SemanticInvocationTarget::Core(_))).then_some(call.execution)
-        }).collect();
-        let summary = topology.counts_by_exit(&counted,
-            &std::iter::once(local.completion).chain(local.terminal).collect::<Vec<_>>());
-        let operations = counted.keys().map(|&edge| edge_anchor(local, edge)).collect::<Result<_, _>>()?;
-        Ok(AnchoredBorrowedRegionEffects { formal, operations,
-            completion: summary.get(&local.completion).cloned().unwrap_or_default(),
-            termination: local.terminal.and_then(|point| summary.get(&point)).cloned().unwrap_or_default(),
-            unresolved_releases, invocations_to_compose: invoke })
-    }
-}
-
 /// A statically selected helper that discharges the caller's precise
 /// allocator exactly once on every completed path. Applying its effect
 /// still needs the caller's backing and outstanding-loan evidence.
@@ -145,20 +83,26 @@ impl OwnershipDerivation<'_> {
                 return Err(open());
             }
             let mut effects = BTreeMap::<usize, u8>::new();
-            if let Some(position) = port.1 {
-                let summary = self.authored_borrowed_region_effects(&port.0, position)?;
-                if !summary.unresolved_releases.is_empty() { return Err(open()); }
-                for row in &observed.resource_continuations {
-                    if regions.borrowed_discharges.get(&row.operation) != Some(&position) { continue; }
+            if !regions.by_discharge.is_empty() || !regions.unknown_releases.is_empty() {
+                // Another authority, such as a global or a descriptor
+                // stored earlier, can preserve the same instance.
+                return Err(open());
+            }
+            for (&operation, &formal) in &regions.borrowed_discharges {
+                if Some(formal) != port.1 {
+                    // The single tracked formal does not establish that
+                    // another formal's instance is actually independent.
+                    return Err(open());
+                }
+                let mut continuations = observed.continuations_at(operation).peekable();
+                if continuations.peek().is_none() { return Err(open()); }
+                for row in continuations {
                     effects.entry(row.edge).and_modify(|mask| *mask = EffectCount::Multiple.bit())
                         .or_insert_with(|| EffectCount::Once.bit());
                 }
-                authored.extend(summary.operations.into_iter().map(|edge| (port.0.clone(), edge)));
-            } else if !regions.by_discharge.is_empty() || !regions.unknown_releases.is_empty() {
-                // No argument was matched. That alone does not prove
-                // no release through another authority, such as a
-                // global or a descriptor stored earlier.
-                return Err(open());
+            }
+            for &edge in effects.keys() {
+                authored.push((port.0.clone(), edge_anchor(local, edge)?));
             }
             let mut forwarded = Vec::new();
             let resolver = ActualRegionArguments::new(local, observed);
