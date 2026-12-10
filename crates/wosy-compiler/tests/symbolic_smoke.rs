@@ -5954,3 +5954,37 @@ fn a_periodic_array_index_preserves_the_place_and_evaluated_write_version() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn runtime_artifact_inventory_uses_selected_root_without_check_narrowing() {
+    use wosy_compiler::symbolic::{
+        RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection, observe_runtime_base_artifacts,
+    };
+    struct StaticInputs;
+    impl RuntimeArtifactInputs for StaticInputs {}
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        artifact_id declared = core.declare_artifact("Primary");
+        core.narrow(false, {.stdout = ""; .stderr = "erased analysis gate"; .code = 1; .files = [];});
+        if (core.this_artifact_id() == declared) {
+            core.declare_artifact("Worker");
+        };
+        if (false) { core.declare_artifact("Ghost"); };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    for (profile, names) in [("Primary", vec!["Primary", "Worker"]), ("Other", vec!["Primary"])] {
+        let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
+            profile: "dev".into(), artifact: profile.into() };
+        let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection.clone(), &mut StaticInputs)
+            else { panic!("actual prepared artifact root"); };
+        assert_eq!(run.selection, selection);
+        let RuntimeArtifactDiscovery::Complete(declarations) = &run.outcome
+            else { panic!("reachable declarations for {profile} should be completely classified"); };
+        let mut actual = declarations.iter().map(|declaration| declaration.name.as_ref()).collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, names);
+        assert!(declarations.iter().all(|row| row.location.source == source));
+    }
+}

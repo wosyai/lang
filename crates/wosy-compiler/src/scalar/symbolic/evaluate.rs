@@ -873,13 +873,13 @@ pub trait RegionInputs {
 
     fn source_metadata(&mut self, _: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> { None }
 
-    /// The actual selected artifact's logical name. A project-only Check
-    /// without a named variant must not fabricate a current artifact.
     /// Reception of the host-selected logical name for the actual main
     /// corridor, cleared before any arbitrary package root. This does not
     /// assign an artifact to unrelated observations or resolve a source.
     fn set_target_artifact_scope(&mut self, _: Option<&str>) {}
 
+    /// The actual selected artifact's logical name. A project-only Check
+    /// without a named variant must not fabricate a current artifact.
     fn current_artifact(&mut self, _: PreparedSourceSite<'_>) -> Option<Arc<str>> { None }
 
     fn wants_operand_observation(&self, _: &Root, _: usize) -> bool { false }

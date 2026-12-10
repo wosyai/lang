@@ -90,6 +90,11 @@ pub use trace::{PathTrace, TraceStep};
 mod selected_state;
 pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, GeneratedArrayBasis, IntegerInterval, IntegerProgression, SelectedGeneratedArray, SelectedState, SelectedValue, SelectedVariant};
 
+mod artifact_inventory;
+pub use artifact_inventory::{
+    RuntimeArtifactDeclaration, RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactObservation,
+    RuntimeArtifactSelection, observe_runtime_base_artifacts,
+};
 mod check_roots;
 pub(crate) use check_roots::TargetMainSelection;
 pub(crate) use evaluate::TargetFinalPolicy;
