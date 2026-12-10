@@ -31,7 +31,7 @@ impl DiscoveredFragment {
     pub fn into_nodes(self) -> Result<Vec<Node>, Error> {
         #[cfg(feature = "compiler-kernel")]
         {
-            let lexical_ast = Node::new(NodeKind::AstFragment,
+            let lexical_ast = Node::new(NodeKind::ComptimeLexicalAst,
                 serde_json::to_vec(&("comptime-lexical-ast-v1", &self.body))?,
                 vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: self.node.id()? }])?;
             Ok(vec![self.node, lexical_ast])
