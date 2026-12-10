@@ -66,6 +66,7 @@ pub(super) enum OriginPort {
 pub(super) enum ResourcePort {
     Binding { installed: SemanticFlowPoint, receiver: usize, storage: SemanticStorageFact },
     Formal { position: usize },
+    ReturnedBacking { executed: SemanticFlowPoint, output: usize },
     Field { constructed: SemanticFlowPoint, field: SemanticProjection },
     Explicit { executed: SemanticFlowPoint, intent: ResourceIntent },
 }
@@ -520,7 +521,9 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) executed: SemanticFlowPoint,
     pub(super) reference: OriginPort,
     pub(super) receiving_binding: ResourcePort,
+    pub(super) receiving_backing: ResourcePort,
     pub(super) owner_handoff: PlannedOwnerHandoff,
+    pub(super) receiving_releases: Vec<AnchoredRelease>,
 }
 
 impl OwnershipDerivation {
@@ -532,7 +535,7 @@ impl OwnershipDerivation {
         placement: Placement,
     ) -> Result<ReturnedReferenceBoundary, OpenArgumentHandoff> {
         use OpenArgumentHandoff as Open;
-        let Some(BodyDerivation::Observed { local, .. }) = self.bodies.get(caller)
+        let Some(BodyDerivation::Observed { local, observed: receives, .. }) = self.bodies.get(caller)
             else { return Err(Open::OpaqueCall); };
         let mut calls = local.calls.iter().enumerate().filter(|(_, row)| row.invocation.selection == selected);
         let (index, invocation) = calls.next().ok_or(Open::OpaqueCall)?;
@@ -566,8 +569,14 @@ impl OwnershipDerivation {
             .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
         let owner_handoff = local_reference_owner_handoff(producing, observed, placement, position)
             .map_err(Open::Callee)?;
+        let mut input = ReleaseInputs::new(local, receives);
+        let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving)
+            .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
+        let receiving_backing = ResourcePort::ReturnedBacking { executed, output: position };
+        let receiving_releases = anchor_release_schedule(local, &local.resource_ports(), &receiving_backing, route)
+            .map_err(Open::Caller)?;
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
-            reference, receiving_binding, owner_handoff })
+            reference, receiving_binding, receiving_backing, owner_handoff, receiving_releases })
     }
 }
 
