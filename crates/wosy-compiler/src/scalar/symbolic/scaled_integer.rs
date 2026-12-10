@@ -11,6 +11,21 @@ pub struct ScaledInteger {
 }
 
 impl ScaledInteger {
+    /// If the exact affine images have incompatible residues, they cannot
+    /// intersect even when their intervals overlap and the indices are
+    /// independent. Compatible residues are not proof of alias.
+    pub(super) fn incompatible_residue(&self, other: &Self) -> bool {
+        let mut left = self.scale.magnitude().clone();
+        let mut right = other.scale.magnitude().clone();
+        while right != num_bigint::BigUint::ZERO {
+            let remainder = left % &right;
+            left = right;
+            right = remainder;
+        }
+        left > num_bigint::BigUint::from(1_u8) &&
+            (&self.bias - &other.bias) % BigInt::from(left) != BigInt::ZERO
+    }
+
     pub(super) fn bounds(&self, path: &PathCondition) -> IntegerBounds {
         let mut bounds = path.integers().difference_bounds(&self.term);
         if self.scale < BigInt::ZERO { std::mem::swap(&mut bounds.low, &mut bounds.high); }

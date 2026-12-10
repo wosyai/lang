@@ -411,6 +411,11 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
             high: a.high.zip(b.low).map(|(left, right)| left - right),
         }.decide_zero(relation).map(Condition::Constant);
     }
+    if matches!(relation, Relation::Eq | Relation::Ne) {
+        if let (Value::ScaledInteger(a), Value::ScaledInteger(b)) = (left, right) {
+            if a.incompatible_residue(b) { return Some(Condition::Constant(relation == Relation::Ne)); }
+        }
+    }
     if matches!(left, Value::ScaledInteger(_)) || matches!(right, Value::ScaledInteger(_)) {
         if let Some(delta) = combine_scaled(path, left, right, true) {
             return Some(delta.compare_to(&BigInt::ZERO, relation));

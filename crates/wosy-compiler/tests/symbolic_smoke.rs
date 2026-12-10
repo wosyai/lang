@@ -4171,3 +4171,27 @@ fn affine_array_index_reads_and_writes_use_exact_stride_and_alias_relations() {
     assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+
+#[test]
+fn unrelated_strides_prove_only_incompatible_residues_disjoint() {
+    let u64_ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let i = Term::variable(Variable(618));
+    let j = Term::variable(Variable(619));
+    let path = PathCondition::default().constrain_integer(&i, 0, 300).unwrap()
+        .constrain_integer(&j, 0, 150).unwrap();
+    let literal = |n| Value::Integer(Term::constant(n));
+    let double = PureOp::MulWrapping(u64_ty.clone()).transfer(&path, &[Value::Integer(i), literal(2)]).unwrap();
+    let quadruple = PureOp::MulWrapping(u64_ty.clone()).transfer(&path, &[Value::Integer(j), literal(4)]).unwrap();
+    let [(path, left)] = double.values.as_slice() else { panic!("exact even coordinates"); };
+    let [(_, right)] = quadruple.values.as_slice() else { panic!("exact stride of four"); };
+    let shifted = PureOp::AddWrapping(u64_ty).transfer(path, &[right.clone(), literal(1)]).unwrap();
+    let [(_, odd)] = shifted.values.as_slice() else { panic!("exact odd coordinates"); };
+    let impossible = PureOp::CompareIntegers(Relation::Eq)
+        .transfer(path, &[left.clone(), odd.clone()]).unwrap();
+    assert!(matches!(&impossible.values[..], [(path, Value::Bool(test))]
+        if path.fact(test) == ConditionFact::AlwaysFalse));
+    assert!(PureOp::CompareIntegers(Relation::Eq)
+        .transfer(path, &[left.clone(), right.clone()]).is_none(),
+        "shared residue alone cannot determine actual alias");
+}
