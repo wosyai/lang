@@ -662,10 +662,18 @@ pub(super) fn scalar_placements(
             ScalarPlacement::NeedsStorageProof
         }
     }).collect::<Vec<_>>();
-    let bindings = facts.bindings.iter().enumerate().map(|(index, site)| (&site.storage, index))
-        .collect::<HashMap<_, _>>();
+    let mut bindings = HashMap::new();
+    for (index, site) in facts.bindings.iter().enumerate() {
+        match bindings.entry(&site.storage) {
+            std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(Some(index)); }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if let Some(first) = entry.insert(None) { placements[first] = ScalarPlacement::NeedsStorageProof; }
+                placements[index] = ScalarPlacement::NeedsStorageProof;
+            }
+        }
+    }
     let binding = |place: &PlaceRoot| match place {
-        PlaceRoot::Storage(storage) => bindings.get(storage).copied(),
+        PlaceRoot::Storage(storage) => bindings.get(storage).copied().flatten(),
         _ => None,
     };
     // An aggregate read can send the value to an ABI or owner handoff.
@@ -698,7 +706,7 @@ pub(super) fn scalar_placements(
         .flat_map(|row| &row.construction.cells)
     {
         if cell.owner == facts.root {
-            if let Some(&index) = bindings.get(&cell.storage) {
+            if let Some(index) = bindings.get(&cell.storage).copied().flatten() {
                 placements[index] = ScalarPlacement::NeedsStorageProof;
             }
         }
@@ -710,7 +718,8 @@ pub(super) fn scalar_placements(
     if !physical.is_empty() {
         for &(point, origin) in &facts.graph.uses {
             let candidates = solver.candidate_loans(point, origin).filter_map(|loan|
-                physical.get(&loan).map(|&index| (loan, index))).collect::<Vec<_>>();
+                physical.get(&loan).copied().filter(|&index| placements[index] == ScalarPlacement::ValueOnly)
+                    .map(|index| (loan, index))).collect::<Vec<_>>();
             for (loan, index) in candidates {
                 use super::ownership_origins::{Candidate, OriginVerdict};
                 if solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint {
