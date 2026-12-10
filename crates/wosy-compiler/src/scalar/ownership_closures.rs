@@ -5,6 +5,7 @@
 use super::ownership_flow::{LocalOriginFacts, OriginKey, TransferTarget};
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point};
 use super::ownership_prepare::{PlaceRoot, ValueSource};
+use super::ownership_subplaces::Timing;
 use super::{
     SemanticCaptureFact, SemanticClosureSite, SemanticExecutionAddress, SemanticInvocationTarget,
     SemanticLocalSlot, SemanticStorageFact, SemanticType,
@@ -151,11 +152,13 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
             continue;
         }
         known_values.insert((row.occurrence, 0));
-        let source = match &row.source {
+        let named_source = match &row.source {
             ValueSource::Named(root) => direct_callable_slot(root),
             ValueSource::Place(place) if place.steps.is_empty() => direct_callable_slot(&place.root),
             _ => None,
         }.map(|storage| table.storage(storage));
+        let source = facts.descriptor_subplaces.reads.get(&row.occurrence)
+            .map(|origin| table.origin(origin.clone())).or(named_source);
         let destination = table.value(row.occurrence, 0);
         table.replace(facts.points[&row.point], destination, source);
     }
@@ -182,6 +185,20 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
             table.unresolved.insert(source);
         }
         edge_values.entry(row.edge).or_default().insert(destination, source);
+    }
+    for origin in &facts.descriptor_subplaces.unresolved {
+        let slot = table.origin(origin.clone());
+        table.unresolved.insert(slot);
+    }
+    for (timing, target, source) in &facts.descriptor_subplaces.transfers {
+        let destination = table.origin(target.clone());
+        let source = table.origin(source.clone());
+        match timing {
+            Timing::Point(point) => table.replace(facts.points[point], destination, Some(source)),
+            Timing::Edge(index) => {
+                edge_values.entry(*index).or_default().insert(destination, source);
+            }
+        }
     }
     let callable_bindings = facts.bindings.iter()
         .filter(|row| matches!(row.ty, SemanticType::Callable { .. }))
@@ -226,6 +243,11 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
             SemanticInvocationTarget::Local(slot) => table.storage(&SemanticStorageFact::Local(*slot)),
             SemanticInvocationTarget::Capture { slot } => table.storage(&SemanticStorageFact::Capture { slot: *slot }),
             SemanticInvocationTarget::Field { .. } | SemanticInvocationTarget::Indirect => {
+                if let Some(place) = facts.descriptor_subplaces.invocations.get(&index) {
+                    let origin = table.origin(place.clone());
+                    demands.push((DescriptorDemand::Invocation { index }, selection, origin));
+                    continue;
+                }
                 let id = table.value(
                     match call.invocation.selection {
                         super::SemanticFlowPoint::SelectInvocation { occurrence } => occurrence,

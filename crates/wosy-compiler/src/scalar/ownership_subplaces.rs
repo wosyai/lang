@@ -6,7 +6,7 @@ use super::ownership_origins::Point;
 use super::ownership_specialization::Context;
 use super::ownership_prepare::{self, PlaceRoot, PlaceStep, PreparedAccesses, PreparedPlace, ValueSource};
 use super::{SemanticConstant, SemanticExecutionAddress, SemanticFact, SemanticFlowPoint, SemanticLookup,
-    SemanticLocalSlot, SemanticNode, SemanticNominalId, SemanticOperandRole, SemanticOperation, SemanticProjection,
+    SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticNominalId, SemanticOperandRole, SemanticOperation, SemanticProjection,
     SemanticQuery, SemanticQuerySession, SemanticStorageFact, SemanticType};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -128,12 +128,21 @@ pub(super) struct ProjectedInput {
     pub(super) origin: OriginKey,
 }
 
+#[derive(Default)]
+pub(super) struct DescriptorSubplaces {
+    pub(super) reads: BTreeMap<usize, OriginKey>,
+    pub(super) invocations: BTreeMap<usize, OriginKey>,
+    pub(super) transfers: Vec<(Timing, OriginKey, OriginKey)>,
+    pub(super) unresolved: Vec<OriginKey>,
+}
+
 pub(super) struct SubplacePlan {
     pub(super) reads: BTreeMap<usize, OriginKey>,
     pub(super) transfers: Vec<(Timing, OriginKey, OriginKey)>,
     pub(super) missing: Vec<OriginKey>,
     pub(super) call_outputs: Vec<ProjectedOutput>,
     pub(super) formal_inputs: Vec<ProjectedInput>,
+    pub(super) descriptors: DescriptorSubplaces,
 }
 
 /// A neutral prepared edge forwards one returned value into an enclosing
@@ -205,8 +214,9 @@ pub(super) fn plan(
     coordinates: &HashMap<SemanticFlowPoint, Point>,
     external_demand: impl IntoIterator<Item = Path>,
 ) -> Result<SubplacePlan, LoweringError> {
-    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new() };
+    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new(), descriptors: DescriptorSubplaces::default() };
     let mut demand = external_demand.into_iter().collect::<VecDeque<_>>();
+    let mut descriptor_demand = VecDeque::new();
     let mut rules = Rules::new();
     for value in &accesses.value_sources {
         let Some(source) = source_path(&value.source) else { continue; };
@@ -215,6 +225,10 @@ pub(super) fn plan(
         if !source.segments.is_empty() && matches!(ty, SemanticType::CheckedReference { .. }) {
             plan.reads.insert(value.occurrence, source.origin());
             demand.push_back(source.clone());
+        }
+        if !source.segments.is_empty() && matches!(ty, SemanticType::Callable { .. }) {
+            plan.descriptors.reads.insert(value.occurrence, source.origin());
+            descriptor_demand.push_back(source.clone());
         }
         observe(Rule { at: Timing::Point(value.point), target: Path::value(value.occurrence, 0), source }, &mut rules);
     }
@@ -227,7 +241,24 @@ pub(super) fn plan(
             }
         }
     }
-    if demand.is_empty() {
+    for (index, call) in accesses.calls.iter().enumerate() {
+        let path = match &call.call.target {
+            SemanticInvocationTarget::Field { receiver, field } => segment(field).map(|field| {
+                let mut path = Path::stored(receiver);
+                path.segments.push(field);
+                path
+            }),
+            SemanticInvocationTarget::Indirect => accesses.places.iter().find(|row|
+                row.point == call.selection && row.intent == ownership_prepare::AccessIntent::CallThroughPlace
+            ).and_then(|row| place_path(&row.place)).filter(|path| !path.segments.is_empty()),
+            _ => None,
+        };
+        if let Some(path) = path {
+            plan.descriptors.invocations.insert(index, path.origin());
+            descriptor_demand.push_back(path);
+        }
+    }
+    if demand.is_empty() && descriptor_demand.is_empty() {
         return Ok(plan);
     }
 
@@ -276,6 +307,26 @@ pub(super) fn plan(
     for row in joins {
         observe(Rule { at: Timing::Edge(row.edge), target: Path::value(row.occurrence, row.output),
             source: Path::value(row.producer, row.projection) }, &mut rules);
+    }
+
+    let mut seen_descriptors = HashSet::new();
+    while let Some(target) = descriptor_demand.pop_front() {
+        if target.segments.is_empty() || !seen_descriptors.insert(target.clone()) { continue; }
+        let mut defined = false;
+        for rule in rules.get(&target.root).into_iter().flatten() {
+            let Some(suffix) = target.segments.strip_prefix(rule.target.segments.as_slice()) else { continue; };
+            let mut source = rule.source.clone();
+            source.segments.extend_from_slice(suffix);
+            defined = true;
+            plan.descriptors.transfers.push((rule.at, target.origin(), source.origin()));
+            descriptor_demand.push_back(source);
+        }
+        let has_inbound_value = matches!(target.root,
+            PathRoot::Storage(SemanticStorageFact::Local(SemanticLocalSlot::Parameter { .. })
+                | SemanticStorageFact::Module(_) | SemanticStorageFact::Capture { .. }));
+        if !defined || has_inbound_value {
+            plan.descriptors.unresolved.push(target.origin());
+        }
     }
 
     let calls = accesses.calls.iter().enumerate().filter_map(|(index, call)| {

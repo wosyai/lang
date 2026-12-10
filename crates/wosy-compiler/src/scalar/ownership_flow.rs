@@ -88,6 +88,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) qualified_fields: Vec<QualifiedFieldSite>,
     pub(super) value_sources: Vec<ValueTransport>,
     pub(super) value_joins: Vec<super::ownership_subplaces::ValueJoin>,
+    pub(super) descriptor_subplaces: super::ownership_subplaces::DescriptorSubplaces,
     pub(super) transfers: Vec<TransferUse>,
     pub(super) closures: Vec<ClosureConnection>,
 }
@@ -470,6 +471,7 @@ pub(super) fn lower_origins_with_demand(
         }
     }
     lower.unresolved.extend(subplaces.missing);
+    let descriptor_subplaces = subplaces.descriptors;
     let projected_call_outputs = subplaces.call_outputs;
     for port in &projected_call_outputs {
         let at = calls[port.invocation].invocation.execution;
@@ -702,7 +704,7 @@ pub(super) fn lower_origins_with_demand(
         root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, transfers: transports, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, descriptor_subplaces, transfers: transports, closures,
     })
 }
 
