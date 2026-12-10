@@ -1519,6 +1519,39 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn unused_return_lane_retires_the_optional_owner_without_installing_a_binding() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation, ReleaseGuard, ResourcePort};
+        use super::super::ownership_resources::Placement;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 value; }
+(u8, *Packet)() make = fn {
+    Packet packet =? { .value = 7; };
+    1, &packet
+};
+u8() inspect = fn {
+    u8 result = make();
+    result
+};
+"#);
+        let caller = Context::validated(&root, None).expect("prepared caller");
+        let plan = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("closed ordinary call");
+        let BodyDerivation::Observed { local, .. } = &plan.analysis.bodies[&caller] else { panic!("typed caller"); };
+        let selected = &local.calls[0].invocation;
+        let crate::SemanticInvocationTarget::Instance(instance) = &selected.call.target else { panic!("selected callee"); };
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(instance.template.clone()), None)
+            .expect("prepared callee");
+        let BodyDerivation::Observed { local: producing, .. } = &plan.analysis.bodies[&callee]
+            else { panic!("typed producer"); };
+        let materialization = producing.bindings[0].success_edge.expect("real materialization edge");
+        let result = plan.analysis.standard_discarded_returned_reference(&caller, selected.selection, 1,
+            Placement { receiver: 0, materialization }).expect("exact discarded return receipt");
+        let [release] = result.caller_releases.as_slice() else { panic!("one release of the unused lane"); };
+        assert_eq!(release.holder, ResourcePort::ReturnedBacking { executed: selected.execution, output: 1 });
+        assert_eq!(release.guard, ReleaseGuard::ReturnedOwner { executed: selected.execution, output: 1 });
+    }
+
+    #[test]
     fn one_frozen_index_value_replaces_the_literal_search() {
         use super::super::ownership_analysis::{derive_with_exact_indices, BodyDerivation};
         let (prepared, root) = prepare(r#"
