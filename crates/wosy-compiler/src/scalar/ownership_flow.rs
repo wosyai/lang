@@ -136,6 +136,7 @@ pub(super) struct BindingSite {
     pub(super) lexical_exit: Option<Point>,
     pub(super) allocator: Option<ownership_prepare::AllocatorSelection>,
     pub(super) initializes_value: bool,
+    pub(super) initializer_construction: Option<Point>,
 }
 
 fn lower_binding_sites(
@@ -164,7 +165,11 @@ fn lower_binding_sites(
             ),
             None => (None, None),
         };
+        let initializer_construction = binding_value(site.initialization, site.receiver.position)?
+            .filter(|(ordinal, output)| *output == 0 && access.constructed_structs.contains(ordinal))
+            .and_then(|(ordinal, _)| points.get(&SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal))).copied());
         Ok(BindingSite {
+            initializer_construction,
             storage: site.receiver.storage.clone(), ty: site.receiver.ty.clone(),
             position: site.receiver.position, install, success_edge, failure_edge, lexical_exit,
             allocator: site.allocator.cloned(),

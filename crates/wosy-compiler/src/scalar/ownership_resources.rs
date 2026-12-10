@@ -64,6 +64,7 @@ pub(super) enum Effect {
     /// An authored value read of a uniquely tracked backing. Taking
     /// its potentially-null checked address is not this operation.
     ReadOwned(Holder),
+    ObserveOwnedInstance,
     ExplicitRelease(Holder),
     ReleaseRegion(Holder),
     /// Project the verified allocator discharge onto one member. A
@@ -284,6 +285,8 @@ fn step(
         E::Observe => state,
         E::ReadOwned(holder) if state.owner() == Some(holder) => state,
         E::ReadOwned(_) => return Err(V::BackingReadNotOwned),
+        E::ObserveOwnedInstance if state.owner().is_some() => state,
+        E::ObserveOwnedInstance => return Err(V::BackingReadNotOwned),
         E::ExplicitRelease(holder) | E::ReleaseRegion(holder) => {
             if state.owner() != Some(holder) {
                 return Err(V::ExplicitReleaseNotOwned);
@@ -349,7 +352,7 @@ pub(super) fn validate_anchored(
 #[derive(Clone, Copy)]
 pub(super) enum RegionTransition {
     Acquire(Holder),
-    ObserveMember(Holder),
+    ObserveMember,
     Move { from: Holder, to: Holder },
     EndOwner(Holder),
     Discharge(Holder),
@@ -366,7 +369,7 @@ pub(super) fn region_obligations(
     let actions = anchored.iter().map(|(&edge, transitions)| {
         let effects = transitions.iter().map(|transition| match *transition {
             RegionTransition::Acquire(holder) => Effect::Materialize(holder),
-            RegionTransition::ObserveMember(holder) => Effect::ReadOwned(holder),
+            RegionTransition::ObserveMember => Effect::ObserveOwnedInstance,
             RegionTransition::Move { from, to } => Effect::Move { from, to },
             RegionTransition::EndOwner(holder) => Effect::EndScope(holder),
             RegionTransition::Discharge(holder) => Effect::ReleaseRegion(holder),
@@ -896,6 +899,10 @@ pub(super) fn local_region_lifetime(
         overlay.entry(edge).or_default().push(RegionTransition::Acquire(holder));
     }
     let topology = Topology::prepared(&facts.graph);
+    let initializer = site.initializer_construction.ok_or(PendingRoute::UnknownPlacement)?;
+    if topology.reachable_avoiding(facts.graph.entry, site.install, &[initializer]) {
+        return Err(PendingRoute::UnknownPlacement);
+    }
     let reachable = topology.reachable_points();
     if publication.is_some_and(|publish| topology.reachable_avoiding(
         facts.graph.entry, facts.completion, &[publish.taken]))
@@ -944,7 +951,7 @@ pub(super) fn local_region_lifetime(
         let Some(storage @ SemanticStorageFact::Local(_)) = path.storage_root()
             else { return Err(PendingRoute::UnknownHolder); };
         concrete.entry(storage.clone()).or_default().push(path);
-        overlay.entry(materialization).or_default().push(RegionTransition::ObserveMember(holder));
+        overlay.entry(materialization).or_default().push(RegionTransition::ObserveMember);
     }
     if !supplied.is_empty() || !supplied_fields.is_empty() {
         return Err(PendingRoute::UnknownPlacement);
@@ -996,7 +1003,7 @@ pub(super) fn local_region_lifetime(
         .filter(|point| reachable[point.0]).collect();
     for at in selected_reads {
         for &edge in topology.outgoing(at) {
-            overlay.entry(edge).or_default().push(RegionTransition::ObserveMember(holder));
+            overlay.entry(edge).or_default().push(RegionTransition::ObserveMember);
         }
     }
     let mut discharges = BTreeSet::new();
@@ -1039,9 +1046,15 @@ pub(super) fn local_region_lifetime(
     for &edge in &discharges {
         overlay.entry(edge).or_default().push(RegionTransition::Discharge(holder));
     }
+    let exported = Holder(facts.bindings.len());
     for (edge, row) in facts.graph.edges.iter().enumerate() {
-        if publication.is_some() && row.to == facts.completion {
-            overlay.entry(edge).or_default().push(RegionTransition::Publish(holder));
+        if let Some(publication) = publication {
+            if row.from == publication.taken {
+                overlay.entry(edge).or_default().push(RegionTransition::Move { from: holder, to: exported });
+            }
+            if row.to == facts.completion {
+                overlay.entry(edge).or_default().push(RegionTransition::Publish(exported));
+            }
         }
         if row.to == scope_end {
             overlay.entry(edge).or_default().push(RegionTransition::EndOwner(holder));
@@ -1759,14 +1772,34 @@ mod tests {
         let owner = Holder(0);
         let overlay = BTreeMap::from([
             (0, vec![RegionTransition::Acquire(owner)]),
-            (1, vec![RegionTransition::ObserveMember(owner)]),
-            (3, vec![RegionTransition::ObserveMember(owner)]),
+            (1, vec![RegionTransition::ObserveMember]),
+            (3, vec![RegionTransition::ObserveMember]),
             (4, vec![RegionTransition::Discharge(owner)]),
         ]);
         let analyzed = region_obligations(&topology, false, State::Unmaterialized, &[Point(4)], &overlay);
         assert!(analyzed.edge_issues.is_empty() && analyzed.exit_issues.is_empty());
         assert!(analyzed.release.is_empty(), "author's region discharge isn't a generated member free");
         assert_eq!(analyzed.at[&Point(4)], BTreeSet::from([State::Discharged]));
+    }
+
+    #[test]
+    fn region_backing_survives_the_old_scope_only_through_the_published_owner() {
+        let topology = Topology::from_edges(5, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(2)),
+            (Point(2), Point(3)), (Point(3), Point(4)),
+        ].into_iter());
+        let old = Holder(0);
+        let exported = Holder(1);
+        let overlay = BTreeMap::from([
+            (0, vec![RegionTransition::Acquire(old)]),
+            (1, vec![RegionTransition::Move { from: old, to: exported }]),
+            (2, vec![RegionTransition::EndOwner(old), RegionTransition::ObserveMember]),
+            (3, vec![RegionTransition::Publish(exported)]),
+        ]);
+        let result = region_obligations(&topology, true, State::Unmaterialized, &[Point(4)], &overlay);
+        assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty() && result.release.is_empty());
+        assert_eq!(result.at[&Point(4)], BTreeSet::from([State::Transferred]));
+        assert_eq!(result.handoffs, BTreeSet::from([ScopedHandoff { edge: 3, action: 0, holder: exported }]));
     }
 
     #[test]

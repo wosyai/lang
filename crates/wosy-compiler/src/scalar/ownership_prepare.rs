@@ -616,6 +616,7 @@ pub(super) struct PreparedAccesses {
     pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
     pub(super) fallible_materializations: Vec<FallibleMaterialization>,
     pub(super) qualifiers: Vec<AllocationQualifier>,
+    pub(super) constructed_structs: std::collections::BTreeSet<usize>,
 }
 
 /// The lifetime window of an authored destination, not evidence an
@@ -835,6 +836,7 @@ pub(super) fn place_accesses(
     let mut calls = Vec::new();
     let mut value_sources = Vec::new();
     let mut qualifiers = Vec::new();
+    let mut constructed_structs = std::collections::BTreeSet::new();
     let mut expression_assignments = Vec::new();
     let mut aggregate_inputs = Vec::new();
     for ordinal in ordinals {
@@ -849,6 +851,7 @@ pub(super) fn place_accesses(
             value_sources.push(transport);
         }
         if tag == SemanticOperation::ConstructStruct {
+            constructed_structs.insert(ordinal);
             qualifiers.extend(field_qualifiers(session, root, node)?);
         }
         if matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace) {
@@ -954,7 +957,7 @@ pub(super) fn place_accesses(
     }
     Ok(PreparedAccesses {
         flow, places, calls, value_sources, resource_intents, region_releases, block_assignments, bindings,
-        fallible_materializations: materializations, qualifiers, expression_assignments, aggregate_inputs, closures,
+        fallible_materializations: materializations, qualifiers, constructed_structs, expression_assignments, aggregate_inputs, closures,
     })
 }
 
