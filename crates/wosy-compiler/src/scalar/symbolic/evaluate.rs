@@ -5008,6 +5008,13 @@ impl PreparedExecution<'_> {
                 let [(_, value)] = partition.values.as_slice() else { return None; };
                 Some(vec![value.clone()])
             }
+            Op::Binary(op @ (Bin::Add | Bin::Subtract | Bin::Multiply | Bin::Divide | Bin::Remainder)) => {
+                let left = one(&state.values, child(Role::BinaryLeft)?)?;
+                let right = one(&state.values, child(Role::BinaryRight)?)?;
+                let partition = PureOp::FloatBinary(op).transfer(path, &[left.clone(), right.clone()])?;
+                let [(_, value)] = partition.values.as_slice() else { return None; };
+                Some(vec![value.clone()])
+            }
             Op::Binary(op @ (Bin::Equal | Bin::NotEqual | Bin::Less | Bin::LessEqual | Bin::Greater | Bin::GreaterEqual)) => {
                 let left = one(&state.values, child(Role::BinaryLeft)?)?;
                 let right = one(&state.values, child(Role::BinaryRight)?)?;

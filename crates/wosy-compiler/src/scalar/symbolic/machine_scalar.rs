@@ -2,7 +2,7 @@
 //! A runtime poison or out-of-domain result is never turned into a value.
 
 use super::{Condition, ConditionFact, Difference, FiniteOrder, IntegerType, PathCondition, Relation, Term, Value};
-use super::super::{CoreOperationId, SemanticPrimitive as P, SemanticType};
+use super::super::{BinaryOperator, CoreOperationId, SemanticPrimitive as P, SemanticType};
 use num_bigint::BigInt;
 
 fn bits(primitive: P) -> Option<u32> {
@@ -399,5 +399,67 @@ pub(super) fn finite_float_operation(operation: CoreOperationId, result: FiniteO
         }
         FiniteOrder::F64 => number.is_finite().then(|| Value::Float64(number.to_bits())),
         FiniteOrder::Char => None,
+    }
+}
+
+
+/// Mechanical finite IEEE arithmetic. Constants use their actual width;
+/// identities are only applied when they preserve representation, not
+/// just numeric equality. Undefined/nonfinite results are never values.
+pub(super) fn finite_float_binary(path: &PathCondition, operation: BinaryOperator,
+                                  left: &Value, right: &Value) -> Option<Value>
+{
+    use BinaryOperator::*;
+    use Relation::Ne;
+    let order = FiniteOrder::of(left)?;
+    if FiniteOrder::of(right)? != order || order == FiniteOrder::Char { return None; }
+    let exact_l = exact_scalar(path, left);
+    let exact_r = exact_scalar(path, right);
+    macro_rules! evaluate_at_width {
+        ($l:expr, $r:expr, $kind:ident) => {{
+            let value = match operation {
+                Add => $l + $r, Subtract => $l - $r, Multiply => $l * $r,
+                Divide => $l / $r, Remainder => $l % $r, _ => return None,
+            };
+            value.is_finite().then(|| Value::$kind(value.to_bits()))
+        }};
+    }
+    match (&exact_l, &exact_r) {
+        (Some(Value::Float32(l)), Some(Value::Float32(r))) =>
+            return evaluate_at_width!(f32::from_bits(*l), f32::from_bits(*r), Float32),
+        (Some(Value::Float64(l)), Some(Value::Float64(r))) =>
+            return evaluate_at_width!(f64::from_bits(*l), f64::from_bits(*r), Float64),
+        _ => (),
+    }
+    let number = |value: f64| match order {
+        FiniteOrder::F32 => Value::Float32((value as f32).to_bits()),
+        FiniteOrder::F64 => Value::Float64(value.to_bits()),
+        FiniteOrder::Char => unreachable!("float operation checked above"),
+    };
+    let is_bits = |value: &Option<Value>, constant: f64| match (value, number(constant)) {
+        (Some(Value::Float32(a)), Value::Float32(b)) => *a == b,
+        (Some(Value::Float64(a)), Value::Float64(b)) => *a == b,
+        _ => false,
+    };
+    match operation {
+        Add if is_bits(&exact_l, -0.0) => return Some(right.clone()),
+        Add if is_bits(&exact_r, -0.0) => return Some(left.clone()),
+        Subtract if is_bits(&exact_r, 0.0) => return Some(left.clone()),
+        Multiply if is_bits(&exact_l, 1.0) => return Some(right.clone()),
+        Multiply | Divide if is_bits(&exact_r, 1.0) => return Some(left.clone()),
+        _ => (),
+    }
+    if !matches!(operation, Subtract | Divide | Remainder) { return None; }
+    let same = FiniteOrder::same_representation(path, left, right)?;
+    if path.fact(&same) != ConditionFact::AlwaysTrue { return None; }
+    if operation == Subtract { return Some(number(0.0)); }
+    let nonzero = FiniteOrder::compare(path, left, &number(0.0), Ne)?;
+    if path.fact(&nonzero) != ConditionFact::AlwaysTrue { return None; }
+    if operation == Divide { return Some(number(1.0)); }
+    let negative = FiniteOrder::compare(path, left, &number(0.0), Relation::Lt)?;
+    match path.fact(&negative) {
+        ConditionFact::AlwaysTrue => Some(number(-0.0)),
+        ConditionFact::AlwaysFalse => Some(number(0.0)),
+        ConditionFact::BothPossible => None,
     }
 }

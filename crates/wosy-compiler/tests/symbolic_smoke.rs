@@ -3645,3 +3645,54 @@ fn float_to_integer_truncation_refines_the_original_value_and_keeps_sparse_outpu
         strides, ..
     } if matches!(&strides[..], [sparse] if sparse.low == lo && sparse.high == hi && sparse.step == 2048.into())));
 }
+
+#[test]
+fn finite_binary_float_operations_use_the_actual_width_and_zero_representation() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "ieee-binary.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u32() literal = fn() {
+            f32 a = 1.5;
+            f32 b = 2.0;
+            core.bitcast<u32>((a + b) * b - a % b)
+        };
+        f64(f64) identity = fn(input) { input + -0.0 };
+        bool(f64) checked = fn(input) {
+            bool cancelled = core.bitcast<u64>(input - input) == 0;
+            if (input < 0.0) {
+                bool quotient = (input / input) == 1.0;
+                bool signed = core.bitcast<u64>(input % input) == 9223372036854775808;
+                cancelled && quotient && signed
+            } else { cancelled }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed float root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(literal) = eval.partition_symbolic_callable(&root("literal"))
+        else { panic!("observe finite arithmetic"); };
+    assert!(literal.pending.is_empty(), "{:?}", literal.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(matches!(&literal.returns[..], [row] if matches!(&row.outputs[..], [Value::Integer(bits)]
+        if bits.exact_constant() == Some(&num_bigint::BigInt::from(5.5_f32.to_bits())))));
+    let SemanticLookup::Found(identity) = eval.partition_symbolic_callable(&root("identity"))
+        else { panic!("observe exact input identity"); };
+    let [original] = identity.root_call.as_ref().unwrap().activation.arguments.as_slice()
+        else { panic!("actual original rank"); };
+    assert!(identity.pending.is_empty());
+    assert!(matches!(&identity.returns[..], [row] if matches!(&row.outputs[..], [actual]
+        if row.path.same_observed_value(original, actual))));
+    let SemanticLookup::Found(checked) = eval.partition_symbolic_callable(&root("checked"))
+        else { panic!("verify signed zeros and the nonzero division guard"); };
+    assert!(checked.pending.is_empty(), "{:?}", checked.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!checked.returns.is_empty());
+    assert!(checked.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
