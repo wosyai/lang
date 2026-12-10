@@ -9,7 +9,7 @@ use super::ownership_flow::LocalOriginFacts;
 use super::ownership_prepare::AllocatorSelection;
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticProjection, SemanticType};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticType};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 impl LocalOriginFacts {
@@ -347,13 +347,11 @@ impl<'p> OwnershipDerivation<'p> {
             else { return Err(Open::OpaqueCall); };
         let mut selected = observed.reachable_calls.iter().filter_map(|&index| {
             let call = &local.calls[index].invocation;
-            (call.selection == request.selected).then_some(call)
+            (call.selection == request.selected).then_some(index)
         });
-        let call = selected.next().ok_or(Open::OpaqueCall)?;
+        let invocation = selected.next().ok_or(Open::OpaqueCall)?;
         if selected.next().is_some() { return Err(Open::OpaqueCall); }
-        let SemanticInvocationTarget::Instance(id) = &call.call.target else { return Err(Open::OpaqueCall); };
-        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
-            (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
+        let callee = self.unique_observed_callee(caller, invocation)?;
         let Some(BodyDerivation::Observed { local: body, .. }) = self.bodies.get(&callee)
             else { return Err(Open::OpaqueCall); };
         placement_for_binding(body, &request.allocation_in_callee).map_err(Open::Callee)

@@ -823,6 +823,28 @@ pub(super) struct ReturnedReferenceBoundary {
 }
 
 impl OwnershipDerivation<'_> {
+    pub(super) fn unique_observed_callee(
+        &self, caller: &Context, invocation: usize,
+    ) -> Result<Context, OpenArgumentHandoff> {
+        use OpenArgumentHandoff::OpaqueCall;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
+            else { return Err(OpaqueCall); };
+        if !observed.reachable_calls.contains(&invocation) { return Err(OpaqueCall); }
+        let call = local.calls.get(invocation).ok_or(OpaqueCall)?;
+        let descriptor = if matches!(call.invocation.call.target, SemanticInvocationTarget::Instance(_)) {
+            None
+        } else {
+            let mut observations = observed.descriptors.iter()
+                .filter(|row| row.demand == (DescriptorDemand::Invocation { index: invocation }));
+            let row = observations.next();
+            if observations.next().is_some() { return Err(OpaqueCall); }
+            row
+        };
+        let (mut selected, open) = ownership_summaries::invocation_targets(local, caller, invocation, descriptor);
+        if open || selected.len() != 1 { return Err(OpaqueCall); }
+        selected.pop().ok_or(OpaqueCall)
+    }
+
     pub(super) fn standard_returned_reference_boundary(
         &self,
         caller: &Context,
@@ -836,15 +858,12 @@ impl OwnershipDerivation<'_> {
         let mut calls = local.calls.iter().enumerate().filter(|(_, row)| row.invocation.selection == selected);
         let (index, invocation) = calls.next().ok_or(Open::OpaqueCall)?;
         if calls.next().is_some() { return Err(Open::OpaqueCall); }
-        let SemanticInvocationTarget::Instance(id) = &invocation.invocation.call.target
-            else { return Err(Open::OpaqueCall); };
         if !matches!(invocation.invocation.call.signature.outputs.get(position),
             Some(SemanticType::CheckedReference { .. }))
         {
             return Err(Open::OpaqueCall);
         }
-        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
-            (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
+        let callee = self.unique_observed_callee(caller, index)?;
         let Some(BodyDerivation::Observed { local: producing, observed, .. }) = self.bodies.get(&callee)
             else { return Err(Open::OpaqueCall); };
         let executed = invocation.invocation.execution;
@@ -908,7 +927,6 @@ impl OwnershipDerivation<'_> {
         });
         let (index, call) = reached.next().ok_or(Open::OpaqueCall)?;
         if reached.next().is_some() { return Err(Open::OpaqueCall); }
-        let SemanticInvocationTarget::Instance(id) = &call.call.target else { return Err(Open::OpaqueCall); };
         if !matches!(call.call.signature.outputs.get(output), Some(SemanticType::CheckedReference { .. })) {
             return Err(Open::OpaqueCall);
         }
@@ -919,8 +937,7 @@ impl OwnershipDerivation<'_> {
         if consumers.next().is_some() || !matches!(use_site.target, TransferTarget::DiscardedOutput { .. }) {
             return Err(Open::OpaqueCall);
         }
-        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
-            (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
+        let callee = self.unique_observed_callee(caller, index)?;
         let Some(BodyDerivation::Observed { local: producing, observed: source, .. }) = self.bodies.get(&callee)
             else { return Err(Open::OpaqueCall); };
         let owner_handoff = local_reference_owner_handoff(producing, source, placement, output)

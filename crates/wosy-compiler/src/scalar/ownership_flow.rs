@@ -1610,6 +1610,41 @@ struct Packet { u32 first; u32 second; }
     }
 
     #[test]
+    fn locally_selected_callable_returns_its_backing_to_the_actual_caller() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        use super::super::ownership_resources::Placement;
+        let (prepared, root) = prepare(r#"
+struct Packet { u32 payload; }
+u8() inspect = fn {
+    *Packet() make = fn {
+        Packet packet = { .payload = 7; };
+        &packet
+    };
+    *Packet result = make();
+    1
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let derivation = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("closed lexical call");
+        let BodyDerivation::Observed { local, .. } = &derivation.analysis.bodies[&caller]
+            else { panic!("typed caller"); };
+        let call = &local.calls[0].invocation;
+        let actual = derivation.analysis.unique_observed_callee(&caller, 0).expect("one lexical provider");
+        assert!(matches!(actual.scope, SemanticExecutionAddress::Closure { .. }));
+        let BodyDerivation::Observed { local: body, .. } = &derivation.analysis.bodies[&actual]
+            else { panic!("typed producer"); };
+        let [materialization] = body.topology().outgoing(body.bindings[0].install)
+            else { panic!("one backing acquisition"); };
+        let transferred = derivation.analysis.standard_returned_reference_boundary(
+            &caller, call.selection, 0, Placement { receiver: 0, materialization: *materialization },
+        ).expect("actual closure returns its materialized backing");
+        assert_eq!(transferred.callee, actual);
+        assert!(transferred.owner_handoff.owns_on_all_normal_returns);
+        assert_eq!(transferred.receiving_releases.len(), 1);
+    }
+
+    #[test]
     fn returning_custom_storage_keeps_the_selected_individual_callback() {
         use super::super::ownership_analysis::{derive, local_reference_owner_handoff, BodyDerivation};
         use super::super::ownership_resources::Placement;
