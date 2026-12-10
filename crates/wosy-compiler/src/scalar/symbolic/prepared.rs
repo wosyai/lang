@@ -113,6 +113,17 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub(super) fn selected_compound_integer_mode(
+        &mut self, root: &SemanticExecutionAddress, site: super::super::SemanticAssignmentSite,
+        lane: usize, type_arguments: &[SemanticType],
+    ) -> SemanticLookup<super::super::SemanticInstanceId> {
+        only(self.reads.read(SemanticQuery::SelectedCompoundIntegerMode {
+            root: root.clone(), site, lane, type_arguments: type_arguments.to_vec(),
+        }), |fact| match fact {
+            SemanticFact::SelectedIntegerMode(binding) => Some(binding), _ => None,
+        })
+    }
+
     pub fn operands(&mut self, root: &SemanticExecutionAddress, parent: SemanticNode)
         -> SemanticLookup<Vec<SemanticOperand>>
     {

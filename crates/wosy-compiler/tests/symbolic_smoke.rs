@@ -2193,3 +2193,46 @@ fn selected_std_integer_mode_runs_on_the_original_symbolic_call_stack() {
         assert!(run.completed_call(0, call.activation.id()).is_some_and(|row| !row.open));
     }
 }
+
+#[test]
+fn prepared_compound_modes_use_the_same_policy_and_yield_the_previous_value() {
+    use std::sync::atomic::AtomicBool;
+    use wosy_compiler::{SemanticAssignmentSite, StdlibPolicySource};
+    use wosy_compiler::symbolic::ObservedCallSite;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "modes.w".into(), "r1".into());
+    let program = parse_source(source.clone(), r#"%%start
+        u16() observed = fn {
+            u16 left = 2;
+            left +@= 3;
+            u16 previous = (left +@= 7);
+            if (previous == 5) { left } else { 0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(program.result.canonical_cst()), vec![])], vec![source.clone()],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let policy = StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "integer_modes.w".into(), "patch".into()),
+        text: "%%start\nu8(u8, u8) wrap_add = fn(left, right) { core.add_wrapping<u8>(left, right) };\n%%end".into(),
+        comment_categories: vec![],
+        used: AtomicBool::new(false),
+    };
+    let prepared = prepared.with_effective_integer_policy(&policy).expect("select mode for both assignment sites");
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("typed callable"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [row] = run.returns.as_slice() else { panic!("one caller return"); };
+    let exact = |value: &Value| match value {
+        Value::Integer(term) => term.exact_constant().and_then(|v| u16::try_from(v).ok()),
+        _ => None,
+    };
+    assert_eq!(row.outputs.iter().map(|value| exact(value)).collect::<Vec<_>>(), [Some(12)]);
+    assert!(matches!(run.calls[0].site, ObservedCallSite::Compound { site: SemanticAssignmentSite::Block { .. }, lane: 0, .. }));
+    assert!(matches!(run.calls[2].site, ObservedCallSite::Compound { site: SemanticAssignmentSite::Expression { .. }, lane: 0, .. }));
+    assert!(run.completed_call(2, run.calls[2].activation.id()).is_some_and(|row| !row.open));
+}

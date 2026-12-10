@@ -23,7 +23,7 @@ pub enum SemanticFlowPoint {
     Terminal,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticAssignmentSite {
     Expression { occurrence: usize },
     Block { block: usize, item: usize },

@@ -20,6 +20,9 @@ pub enum SemanticQuery {
     OccurrenceLocation { root: SemanticExecutionAddress, ordinal: usize },
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
     SelectedIntegerMode { root: SemanticExecutionAddress, ordinal: usize, type_arguments: Vec<SemanticType> },
+    SelectedCompoundIntegerMode {
+        root: SemanticExecutionAddress, site: super::SemanticAssignmentSite, lane: usize, type_arguments: Vec<SemanticType>,
+    },
     Projection { root: SemanticExecutionAddress, ordinal: usize },
     ValueProjection { root: SemanticExecutionAddress, ordinal: usize },
     LiteralField { root: SemanticExecutionAddress, ordinal: usize },
@@ -731,6 +734,31 @@ fn compare_query(
                     .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
                 let Some(request) = super::super::integer_mode_policy::ModeHelper::prepared(operand, kind, mode)
                     else { return SemanticLookup::Unavailable; };
+                prepared.integer_mode_binding(&request).map_or(SemanticLookup::Unavailable, |binding|
+                    SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))
+            }),
+        SemanticQuery::SelectedCompoundIntegerMode { root, site, lane, type_arguments } => execution(prepared, root)
+            .bind(|body| {
+                use super::SemanticAssignmentSite;
+                use super::super::{BinaryOperator, integer_mode_policy::ModeHelper};
+                let (operator, destination) = match *site {
+                    SemanticAssignmentSite::Expression { occurrence } => {
+                        let Some(assignment) = body.structure().0.expression_assignments.get(&reference::OccurrenceOrdinal(occurrence))
+                            else { return SemanticLookup::Absent; };
+                        (assignment.compound, assignment.destinations.get(*lane).copied())
+                    }
+                    SemanticAssignmentSite::Block { block, item } => match body.assignment_group(block, item) {
+                        SemanticLookup::Found(assignment) => (assignment.compound, assignment.destinations.get(*lane).copied()),
+                        SemanticLookup::Absent => return SemanticLookup::Absent,
+                        SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+                        SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+                    },
+                };
+                let (Some(BinaryOperator::IntegerMode(kind, mode)), Some(destination)) = (operator, destination)
+                    else { return SemanticLookup::Absent; };
+                let Some(SemanticType::Primitive(operand)) = body.ty(destination)
+                    .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
+                let Some(request) = ModeHelper::prepared(operand, kind, mode) else { return SemanticLookup::Unavailable; };
                 prepared.integer_mode_binding(&request).map_or(SemanticLookup::Unavailable, |binding|
                     SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))
             }),

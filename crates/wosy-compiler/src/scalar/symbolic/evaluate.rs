@@ -785,6 +785,7 @@ enum Selected {
 #[derive(Clone)]
 enum Resume {
     Call { occurrence: usize, activation: ActivationId },
+    Compound { site: SemanticAssignmentSite, lane: usize, activation: ActivationId },
     Initialization { resume: Point },
 }
 
@@ -896,9 +897,12 @@ struct Generation {
 /// expressions all finish before its own previous-value stage.
 #[derive(Clone)]
 struct FrozenAssignment {
-    occurrence: usize,
+    site: SemanticAssignmentSite,
     installs: Vec<(SymbolicPlace, Value)>,
+    destinations: Vec<usize>,
     previous: Vec<Value>,
+    compound: bool,
+    completed_lanes: usize,
 }
 
 #[derive(Clone)]
@@ -952,7 +956,7 @@ struct Arrival {
 
 fn active_activation(state: &Arrival) -> Option<&ActivationId> {
     state.frames.iter().rev().find_map(|frame| match &frame.returns_to {
-        Some(Resume::Call { activation, .. }) => Some(activation),
+        Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. }) => Some(activation),
         _ => None,
     })
 }
@@ -964,12 +968,26 @@ pub struct ClosedReturn {
     pub memory: Memory<Value>,
     pub observations: PlaceObservations,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservedCallSite {
+    Expression(usize),
+    Compound { site: SemanticAssignmentSite, lane: usize, destination: usize },
+}
+
+impl ObservedCallSite {
+    /// An authored source anchor; for implicit operations this is not an
+    /// expression invocation selector.
+    pub fn source_ordinal(self) -> usize {
+        match self { Self::Expression(occurrence) => occurrence, Self::Compound { destination, .. } => destination }
+    }
+}
+
 pub struct ObservedCall {
     pub parent_activation: Option<ActivationId>,
     pub selector: SemanticInvocationTarget,
     pub observations: PlaceObservations,
     pub caller: Root,
-    pub occurrence: usize,
+    pub site: ObservedCallSite,
     pub activation: CallActivation<Value, ()>,
     pub trace: PathTrace,
 }
@@ -1841,27 +1859,40 @@ impl PreparedExecution<'_> {
                 }
                 let graph = Arc::clone(&frame.graph);
                 let root = graph.root();
-                if let Point::PreviousValues(SemanticAssignmentSite::Expression { occurrence }) = point {
-                    let assignment = self.expression_assignment(root, occurrence);
-                    let prepared = (match assignment { SemanticLookup::Found(assignment) => Some(assignment), _ => None })
-                        .and_then(|assignment| {
-                        if assignment.compound.is_some() || !assignment.unresolved_producer_arities.is_empty()
-                            || assignment.outputs.len() != assignment.destinations.len()
-                        {
-                            return None;
-                        }
-                        assignment.outputs.iter().zip(&assignment.destinations).map(|(&(producer, lane), &destination)| {
+                if let Point::PreviousValues(site) = point {
+                    let assignment = match site {
+                        SemanticAssignmentSite::Expression { occurrence } =>
+                            self.expression_assignment(root, occurrence).map(|row|
+                                (row.compound, row.outputs, row.destinations, row.unresolved_producer_arities)),
+                        SemanticAssignmentSite::Block { block, item } =>
+                            self.assignment_group(root, block, item).map(|row|
+                                (row.compound, row.outputs, row.destinations, row.unresolved_producer_arities)),
+                    };
+                    let prepare = |frame: &Frame| {
+                        let SemanticLookup::Found((compound, outputs, destinations, unresolved)) = assignment else { return None; };
+                        if !unresolved.is_empty() || outputs.len() != destinations.len() { return None; }
+                        if compound.is_some_and(|op| !matches!(op, Bin::IntegerMode(..))) { return None; }
+                        let installs = outputs.iter().zip(&destinations).map(|(&(producer, lane), &destination)| {
                             let value = frame.values.get(&Node::Expression(producer))?.get(lane)?.clone();
                             let Value::Place(place) = one(&frame.values, Node::Place(destination))? else { return None; };
                             Some((place.clone(), value))
-                        }).collect::<Option<Vec<_>>>()
-                    });
-                    let (Some(installs), [edge]) = (prepared, graph.successors(point)) else {
+                        }).collect::<Option<Vec<_>>>()?;
+                        Some((compound.is_some(), destinations, installs))
+                    };
+                    let (Some((compound, destinations, installs)), [edge]) = (prepare(frame), graph.successors(point)) else {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     };
-                    if edge.guard != Guard::Next || edge.to != Point::Execute(Node::Expression(occurrence)) {
+                    let install = match site {
+                        SemanticAssignmentSite::Expression { occurrence } => Point::Execute(Node::Expression(occurrence)),
+                        SemanticAssignmentSite::Block { block, item } => Point::Install { block, item },
+                    };
+                    if edge.guard != Guard::Next || edge.to != install {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    }
+                    if matches!(site, SemanticAssignmentSite::Block { .. }) && !compound {
+                        work.schedule((install, state), current_activation.as_ref());
                         break 'step;
                     }
                     let mut rows = vec![(state.path.clone(), state.initial_arrays.clone(), Vec::<Value>::new())];
@@ -1891,10 +1922,55 @@ impl PreparedExecution<'_> {
                         next.path = path;
                         next.initial_arrays = arrays;
                         next.frames.last_mut().expect("assignment frame").expression_install =
-                            Some(FrozenAssignment { occurrence, installs: installs.clone(), previous });
+                            Some(FrozenAssignment { site, installs: installs.clone(), destinations: destinations.clone(),
+                                previous, compound, completed_lanes: 0 });
                         work.schedule((edge.to, next), current_activation.as_ref());
                     }
                     break 'step;
+                }
+                if let Some(frozen) = &frame.expression_install {
+                    let sink = match frozen.site {
+                        SemanticAssignmentSite::Expression { occurrence } => Point::Execute(Node::Expression(occurrence)),
+                        SemanticAssignmentSite::Block { block, item } => Point::Install { block, item },
+                    };
+                    if point == sink && frozen.compound && frozen.completed_lanes < frozen.installs.len() {
+                        let site = frozen.site;
+                        let lane = frozen.completed_lanes;
+                        let destination = frozen.destinations[lane];
+                        let args = vec![frozen.previous[lane].clone(), frozen.installs[lane].1.clone()];
+                        let type_arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                        let SemanticLookup::Found(target) =
+                            self.selected_compound_integer_mode(root, site, lane, type_arguments)
+                        else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
+                        };
+                        let selected = ActivationTarget::Nominal(target.clone());
+                        let SemanticLookup::Found(callee_graph) = self.graph(&selected.root()) else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
+                        };
+                        state.trace.push(TraceStep::CompoundCall { caller: root.clone(), site, lane, target: target.clone() });
+                        let activation = CallActivation::new(ids, selected.clone(), args.clone(), (),
+                            state.path.clone(), &state.memory);
+                        let id = activation.id().clone();
+                        let observation = result.calls.len();
+                        result.register_call(ObservedCall {
+                            parent_activation: current_activation.clone().or_else(||
+                                result.root_call.as_ref().map(|row| row.activation.id().clone())),
+                            selector: SemanticInvocationTarget::Instance(target),
+                            observations: PlaceObservations::capture(&state),
+                            caller: root.clone(), site: ObservedCallSite::Compound { site, lane, destination },
+                            activation, trace: state.trace.clone(),
+                        });
+                        let start = callee_graph.entry();
+                        let mut child = Frame::new(callee_graph, ready_inputs(&args),
+                            Some(Resume::Compound { site, lane, activation: id.clone() }), Arc::clone(&demand_authority));
+                        child.instance = Some(selected);
+                        state.frames.push(child);
+                        work.start(id, current_activation.as_ref(), observation, (start, state));
+                        break 'step;
+                    }
                 }
                 if let Point::Leave(node @ Node::Expression(occurrence)) = point {
                     if resolver.wants_operand_observation(root, occurrence) {
@@ -2446,7 +2522,7 @@ impl PreparedExecution<'_> {
                                 let id = activation.id().clone();
                                 let observation = result.calls.len();
                                 result.register_call(ObservedCall {
-                                    caller: root.clone(), occurrence: ordinal, selector, activation,
+                                    caller: root.clone(), site: ObservedCallSite::Expression(ordinal), selector, activation,
                                     parent_activation: current_activation.clone().or_else(||
                                         result.root_call.as_ref().map(|row| row.activation.id().clone())),
                                     observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
@@ -2763,7 +2839,7 @@ impl PreparedExecution<'_> {
                             ancestor.instance.as_ref() == Some(&selected_target))
                         {
                             let previous = match &prior.returns_to {
-                                Some(Resume::Call { activation, .. }) => Some(activation.clone()),
+                                Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. }) => Some(activation.clone()),
                                 _ => result.root_call.as_ref().map(|call| call.activation.id().clone()),
                             };
                             let same_arguments = args.len() == prior.arguments.len()
@@ -2802,7 +2878,7 @@ impl PreparedExecution<'_> {
                                     let id = activation.id().clone();
                                     let observation = result.calls.len();
                                     result.register_call(ObservedCall {
-                                        caller: root.clone(), occurrence: ordinal, selector: cycle.selector, activation,
+                                        caller: root.clone(), site: ObservedCallSite::Expression(ordinal), selector: cycle.selector, activation,
                                         parent_activation: cycle.caller_activation,
                                         observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
                                     });
@@ -2834,7 +2910,7 @@ impl PreparedExecution<'_> {
                                         caller: root.clone(), occurrence: ordinal, target: callee.clone(), repeat_count,
                                     });
                                     result.register_call(ObservedCall {
-                                        caller: root.clone(), occurrence: ordinal, selector: cycle.selector, activation,
+                                        caller: root.clone(), site: ObservedCallSite::Expression(ordinal), selector: cycle.selector, activation,
                                         parent_activation: current_activation.clone().or_else(||
                                             result.root_call.as_ref().map(|call| call.activation.id().clone())),
                                         observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
@@ -2929,7 +3005,7 @@ impl PreparedExecution<'_> {
                             state.path.clone(), &state.memory);
                         let selected = activation.id().clone();
                         let observation_row = result.calls.len();
-                        result.register_call(ObservedCall { caller: root.clone(), occurrence: ordinal, activation, selector, trace: state.trace.clone(),
+                        result.register_call(ObservedCall { caller: root.clone(), site: ObservedCallSite::Expression(ordinal), activation, selector, trace: state.trace.clone(),
                             parent_activation: current_activation.clone().or_else(||
                                 result.root_call.as_ref().map(|row| row.activation.id().clone())),
                             observations: PlaceObservations::capture(&state),
@@ -3022,6 +3098,29 @@ impl PreparedExecution<'_> {
                             Point::Leave(node)
                         };
                         work.returned(&activation, return_row, (destination, state));
+                        }
+                        Some(Resume::Compound { site, lane, activation }) => {
+                            let parent = state.frames.last_mut().expect("compound caller");
+                            let destination = match site {
+                                SemanticAssignmentSite::Expression { occurrence } => Point::Execute(Node::Expression(occurrence)),
+                                SemanticAssignmentSite::Block { block, item } => Point::Install { block, item },
+                            };
+                            let (Some(frozen), [value]) = (parent.expression_install.as_mut(), outputs.as_slice()) else {
+                                result.pending.push(PendingExecution { root: parent.graph.root().clone(), point: destination,
+                                    trace: state.trace, path: state.path });
+                                break 'step;
+                            };
+                            assert_eq!((frozen.site, frozen.completed_lanes), (site, lane));
+                            frozen.installs[lane].1 = value.clone();
+                            frozen.completed_lanes += 1;
+                            state.trace.push(TraceStep::CompoundReturn { caller: parent.graph.root().clone(), site, lane });
+                            let row = result.call_returns.len();
+                            result.call_returns.push(ReturningState {
+                                activation: activation.clone(), outputs,
+                                memory: state.memory.clone(), path: state.path.clone(),
+                                observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                            });
+                            work.returned(&activation, row, (destination, state));
                         }
                         Some(Resume::Initialization { resume }) => {
                             work.schedule((resume, state), current_activation.as_ref());
@@ -3590,6 +3689,15 @@ impl PreparedExecution<'_> {
                         && assignment.unresolved_producer_arities.is_empty())
             }
             Point::Install { block, item } => {
+                if let Some(frozen) = state.expression_install.take() {
+                    if frozen.site != (SemanticAssignmentSite::Block { block, item }) ||
+                        !frozen.compound || frozen.completed_lanes != frozen.installs.len()
+                    { return false; }
+                    for (place, value) in frozen.installs {
+                        if !update_place(place, value, state, modules, memory, path, ids) { return false; }
+                    }
+                    return true;
+                }
                 match self.assignment_group(root, block, item) {
                     SemanticLookup::Found(assignment) => {
                         if assignment.compound.is_some() || !assignment.unresolved_producer_arities.is_empty()
@@ -3688,7 +3796,9 @@ impl PreparedExecution<'_> {
             Point::Execute(node @ (Node::Expression(ordinal) | Node::Place(ordinal))) => {
                 if matches!(node, Node::Expression(_)) {
                     if let Some(frozen) = state.expression_install.take() {
-                        if frozen.occurrence != ordinal { return false; }
+                        if frozen.site != (SemanticAssignmentSite::Expression { occurrence: ordinal }) ||
+                            (frozen.compound && frozen.completed_lanes != frozen.installs.len())
+                        { return false; }
                         for (place, value) in frozen.installs {
                             if !update_place(place, value, state, modules, memory, path, ids) { return false; }
                         }
