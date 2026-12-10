@@ -1695,13 +1695,13 @@ struct Packet { u8 payload; }
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnerResultPlacement};
         let (prepared, root) = prepare(r#"
-struct Packet { u8 payload; }
-(*Packet, *Packet)() make = fn {
-    Packet packet = { .payload = 7; };
-    &packet, &packet
+struct Packet { u8 first; u8 second; }
+(*u8, *u8)() make = fn {
+    Packet packet = { .first = 7; .second = 11; };
+    &packet.first, &packet.second
 };
 u8() inspect = fn {
-    *Packet kept = make();
+    *u8 kept = make();
     if (kept == null) { 0 } else { 1 }
 };
 "#);
