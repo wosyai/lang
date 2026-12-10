@@ -753,6 +753,55 @@ fn a_qualified_existing_runtime_value_does_not_invent_a_second_acquisition() {
 }
 
 #[test]
+fn a_qualified_match_acquires_backing_only_for_its_selected_output() {
+    use wosy_compiler::symbolic::ObservedCallSite;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-match-array.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        enum Choice { left(u8); right(u8); }
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        struct Packet { u8[] body; }
+        bool() probe = fn {
+            Choice choice = Choice::right(9);
+            Allocator heap = {
+                .alloc = fn(size, alignment) { unsafe { core.alloc(size, alignment, core.global_region()) } };
+                .free_all = fn {};
+            };
+            Packet packet = {$heap .body = match (choice) {
+                left(payload) {
+                    core.require(false, {.stdout = ""; .stderr = "unselected output"; .code = 11; .files = [];});
+                    [payload, 1]
+                }
+                right(payload) { [7, payload] }
+            };};
+            packet.body[0] == 7 && packet.body[1] == 9
+        };
+        probe();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
+        run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [(call, producer)] = run.calls.iter().filter_map(|call| match call.site {
+        ObservedCallSite::FieldAllocation { value, .. } => Some((call, value)), _ => None,
+    }).collect::<Vec<_>>()[..] else { panic!("one selected acquisition"); };
+    let SemanticLookup::Found(SemanticFact::QualifiedArrayContext { authored_initializer }) =
+        prepared.semantic_queries().read(SemanticQuery::QualifiedArrayContext { root: call.caller.clone(), producer })
+        else { panic!("case lane bound to its field initializer"); };
+    assert_ne!(authored_initializer, producer);
+    let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+        target.template.function.name == "probe")).expect("actual call");
+    assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+        && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn an_authored_report_observes_the_actual_qualified_field_and_its_last_write() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-field-witness.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
