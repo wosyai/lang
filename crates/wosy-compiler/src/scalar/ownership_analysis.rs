@@ -510,6 +510,67 @@ impl OwnershipDerivation {
     }
 }
 
+/// Match an actual returned checked output to its selected callee's
+/// backing transfer and the caller's pre-release ownership obligation.
+/// The receiving reference slot is not the allocation identity. A
+/// complete schedule must still transport/discharge the imported owner.
+pub(super) struct ReturnedReferenceBoundary {
+    pub(super) caller: Context,
+    pub(super) callee: Context,
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) reference: OriginPort,
+    pub(super) receiving_binding: ResourcePort,
+    pub(super) owner_handoff: PlannedOwnerHandoff,
+}
+
+impl OwnershipDerivation {
+    pub(super) fn standard_returned_reference_boundary(
+        &self,
+        caller: &Context,
+        selected: SemanticFlowPoint,
+        position: usize,
+        placement: Placement,
+    ) -> Result<ReturnedReferenceBoundary, OpenArgumentHandoff> {
+        use OpenArgumentHandoff as Open;
+        let Some(BodyDerivation::Observed { local, .. }) = self.bodies.get(caller)
+            else { return Err(Open::OpaqueCall); };
+        let mut calls = local.calls.iter().enumerate().filter(|(_, row)| row.invocation.selection == selected);
+        let (index, invocation) = calls.next().ok_or(Open::OpaqueCall)?;
+        if calls.next().is_some() { return Err(Open::OpaqueCall); }
+        let SemanticInvocationTarget::Instance(id) = &invocation.invocation.call.target
+            else { return Err(Open::OpaqueCall); };
+        if !matches!(invocation.invocation.call.signature.outputs.get(position),
+            Some(SemanticType::CheckedReference { .. }))
+        {
+            return Err(Open::OpaqueCall);
+        }
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+            (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
+        let Some(BodyDerivation::Observed { local: producing, observed, .. }) = self.bodies.get(&callee)
+            else { return Err(Open::OpaqueCall); };
+        let executed = invocation.invocation.execution;
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = executed
+            else { return Err(Open::OpaqueCall); };
+        let mut receivers = local.transfers.iter().filter(|row| row.producer == producer && row.projection == position);
+        let transfer = receivers.next().ok_or(Open::OpaqueCall)?;
+        let TransferTarget::Binding(storage) = &transfer.target else { return Err(Open::OpaqueCall); };
+        if receivers.next().is_some() { return Err(Open::OpaqueCall); }
+        let receiving = local.bindings.iter().position(|site| site.install == transfer.commit
+            && &site.storage == storage).ok_or(Open::OpaqueCall)?;
+        let receiving_binding = local.resource_ports().bindings.get(receiving).cloned()
+            .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+        let loan = local.call_loans.iter().find(|loan|
+            loan.invocation == index && loan.output == position && loan.projection.is_none())
+            .ok_or(Open::OpaqueCall)?;
+        let reference = local.origin_ports().get(&loan.loan).cloned()
+            .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+        let owner_handoff = local_reference_owner_handoff(producing, observed, placement, position)
+            .map_err(Open::Callee)?;
+        Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
+            reference, receiving_binding, owner_handoff })
+    }
+}
+
 /// Backend-neutral schedule for one unescaped local allocation. This
 /// deliberately does not certify unsupported bodies or decide if any
 /// allocation is necessary. The same rows can drive Native64 and WASI.
