@@ -1082,53 +1082,132 @@ mod authority_tests {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum MeasureError<E> {
+pub enum MeasureError {
     Empty,
     ShapeMismatch,
-    Comparison(E),
 }
 
-/// Form a single obligation over the active path, rather than requiring one
-/// tuple coordinate to decrease in all states. The engine supplies the real
-/// typed comparison, including float rounding and unordered outcomes.
-pub fn strict_lexicographic_descent<V, G, E>(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeasureComparison {
+    Less,
+    Equal,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum DescentPartition<S> {
+    Descending,
+    Nondecreasing(S),
+    Open,
+}
+
+/// Follow only the equal prefix of a lexicographic measure. Both cuts
+/// are real Wosy comparisons on the current path. An unavailable
+/// comparison cannot turn into a negative fact or prevent a decided
+/// earlier coordinate from closing its exact portion of the domain.
+pub fn partition_lexicographic_descent<V, S, G>(
     next: &[V],
     current: &[V],
-    mut equal: impl FnMut(&V, &V) -> Result<G, E>,
-    mut less: impl FnMut(&V, &V) -> Result<G, E>,
-    mut and: impl FnMut(G, G) -> G,
-    mut or: impl FnMut(G, G) -> G,
-) -> Result<G, MeasureError<E>> {
+    incoming: S,
+    mut compare: impl FnMut(&S, MeasureComparison, &V, &V) -> Option<G>,
+    mut refine: impl FnMut(&S, &G, bool) -> Vec<S>,
+) -> Result<DescentPartition<S>, MeasureError> {
     if next.len() != current.len() {
         return Err(MeasureError::ShapeMismatch);
     }
-    let mut pairs = next.iter().zip(current).rev();
-    let (smaller, larger) = pairs.next().ok_or(MeasureError::Empty)?;
-    let mut goal = less(smaller, larger).map_err(MeasureError::Comparison)?;
-    for (smaller, larger) in pairs {
-        let lower_head = less(smaller, larger).map_err(MeasureError::Comparison)?;
-        let equal_head = equal(smaller, larger).map_err(MeasureError::Comparison)?;
-        goal = or(lower_head, and(equal_head, goal));
+    if next.is_empty() { return Err(MeasureError::Empty); }
+    let mut prefix = vec![incoming];
+    let mut unresolved = false;
+    for (ordinal, (smaller, larger)) in next.iter().zip(current).enumerate() {
+        let last = ordinal + 1 == next.len();
+        let mut equal_prefix = Vec::new();
+        for path in prefix {
+            if let Some(less) = compare(&path, MeasureComparison::Less, smaller, larger) {
+                // A strictly smaller coordinate settles the true arm.
+                // Only its false arm could still require the suffix.
+                for not_smaller in refine(&path, &less, false) {
+                    if last { return Ok(DescentPartition::Nondecreasing(not_smaller)); }
+                    if let Some(equal) = compare(&not_smaller, MeasureComparison::Equal, smaller, larger) {
+                        if let Some(failed) = refine(&not_smaller, &equal, false).into_iter().next() {
+                            return Ok(DescentPartition::Nondecreasing(failed));
+                        }
+                        equal_prefix.extend(refine(&not_smaller, &equal, true));
+                    } else { unresolved = true; }
+                }
+            } else if let Some(equal) = compare(&path, MeasureComparison::Equal, smaller, larger) {
+                // Equal is sufficient to enter the suffix regardless of
+                // whether the less-than query itself is available.
+                let equal = (refine(&path, &equal, true), refine(&path, &equal, false));
+                if last {
+                    if let Some(failed) = equal.0.into_iter().next() {
+                        return Ok(DescentPartition::Nondecreasing(failed));
+                    }
+                } else {
+                    equal_prefix.extend(equal.0);
+                }
+                unresolved |= !equal.1.is_empty();
+            } else {
+                unresolved = true;
+            }
+        }
+        if equal_prefix.is_empty() { break; }
+        prefix = equal_prefix;
     }
-    Ok(goal)
+    Ok(if unresolved { DescentPartition::Open } else { DescentPartition::Descending })
 }
 
 #[cfg(test)]
 mod measure_tests {
     use super::*;
 
-    fn descent(next: &[u8], current: &[u8]) -> Result<bool, MeasureError<()>> {
-        strict_lexicographic_descent(next, current, |x, y| Ok(x == y), |x, y| Ok(x < y),
-            |x, y| x && y, |x, y| x || y)
+    fn descent(next: &[u8], current: &[u8]) -> Result<DescentPartition<()>, MeasureError> {
+        partition_lexicographic_descent(next, current, (), |_, comparison, left, right| Some(match comparison {
+            MeasureComparison::Less => left < right,
+            MeasureComparison::Equal => left == right,
+        }), |_, condition, sense| (*condition == sense).then_some(()).into_iter().collect())
     }
 
     #[test]
     fn lexicographic_descent_requires_a_strict_coordinate_under_its_equal_prefix() {
-        assert_eq!(descent(&[1, 9], &[2, 0]), Ok(true));
-        assert_eq!(descent(&[1, 6], &[1, 7]), Ok(true));
-        assert_eq!(descent(&[3, 0], &[2, 9]), Ok(false));
-        assert_eq!(descent(&[3, 0], &[3, 0]), Ok(false));
+        use DescentPartition::{Descending, Nondecreasing};
+        assert_eq!(descent(&[1, 9], &[2, 0]), Ok(Descending));
+        assert_eq!(descent(&[1, 6], &[1, 7]), Ok(Descending));
+        assert_eq!(descent(&[3, 0], &[2, 9]), Ok(Nondecreasing(())));
+        assert_eq!(descent(&[3, 0], &[3, 0]), Ok(Nondecreasing(())));
         assert_eq!(descent(&[], &[]), Err(MeasureError::Empty));
         assert_eq!(descent(&[0], &[2, 9]), Err(MeasureError::ShapeMismatch));
+    }
+
+    #[test]
+    fn known_prefix_never_requires_comparing_its_unavailable_suffix() {
+        let certify = |head| partition_lexicographic_descent(
+            &[head, 99], &[5, 99], (), |_, comparison, left, right| {
+                (*left != 99).then(|| match comparison {
+                    MeasureComparison::Less => left < right,
+                    MeasureComparison::Equal => left == right,
+                })
+            }, |_, condition, sense| (*condition == sense).then_some(()).into_iter().collect(),
+        );
+        assert_eq!(certify(4), Ok(DescentPartition::Descending));
+        assert_eq!(certify(6), Ok(DescentPartition::Nondecreasing(())));
+        assert_eq!(certify(5), Ok(DescentPartition::Open));
+    }
+
+    #[test]
+    fn unresolved_paths_do_not_hide_an_exact_counterexample_in_an_equal_prefix() {
+        // Keep three possible inputs in a tiny solver fixture. The first
+        // coordinate is equal on a subset; only that subset queries slot 1.
+        let result = partition_lexicographic_descent(
+            &[0, 1], &[0, 0], 0b111u8, |path, comparison, slot, _| {
+                match (*slot, comparison) {
+                    (0, MeasureComparison::Less) => Some(0b001),
+                    (0, MeasureComparison::Equal) => Some(0b110),
+                    (1, MeasureComparison::Less) if *path == 0b110 => Some(0b010),
+                    _ => None,
+                }
+            }, |path, mask, sense| {
+                let surviving = *path & if sense { *mask } else { !*mask };
+                (surviving != 0).then_some(surviving).into_iter().collect()
+            });
+        assert_eq!(result, Ok(DescentPartition::Nondecreasing(0b100)));
     }
 }
