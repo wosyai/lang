@@ -1825,6 +1825,36 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn direct_relay_preserves_the_same_projected_backing_group() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        use super::super::ownership_emission::OwnerResultPresence;
+        let (prepared, root) = prepare(r#"
+struct Packet { u32 data; u32 detail; }
+(*u32,*u32)() make = fn {
+    Packet packet = { .data = 3; .detail = 7; };
+    &packet.data, &packet.detail
+};
+(*u32,*u32)() inspect = fn { make() };
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("one direct prepared relay");
+        let plan = &closed.analysis;
+        let BodyDerivation::Observed { local, .. } = &plan.bodies[&caller]
+            else { panic!("observed relay"); };
+        let [call] = local.calls.as_slice() else { panic!("one call selected"); };
+        let callee = plan.unique_observed_callee(&caller, 0).unwrap();
+        let abi = plan.owner_result_abi_for_direct_local_returns(&callee, [0, 1]).unwrap();
+        let release = plan.projected_direct_relay(&caller, call.invocation.selection, 1, &abi).unwrap();
+        let bound = release.bind(&prepared, &caller).unwrap();
+        assert_eq!(bound.executed, call.invocation.execution);
+        assert_eq!(bound.from_owner_lane, 0);
+        assert_eq!(bound.to_owner_lane, 0);
+        assert_eq!(bound.presence, OwnerResultPresence::OnEveryNormalReturn);
+        assert_eq!(bound.lanes, [(0, 0), (1, 1)]);
+    }
+
+    #[test]
     fn locally_selected_callable_returns_its_backing_to_the_actual_caller() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         let (prepared, root) = prepare(r#"
