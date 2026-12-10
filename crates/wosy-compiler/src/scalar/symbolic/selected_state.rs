@@ -75,8 +75,7 @@ impl PreparedExecution<'_> {
             SemanticType::Primitive(primitive) if super::IntegerType::from_primitive(*primitive).is_some() => {
                 let mut intervals = Vec::with_capacity(values.len());
                 for (path, value) in values {
-                    let Value::Integer(term) = value else { return None; };
-                    let bounds = path.integers().bounds(term);
+                    let bounds = super::pure::integer_bounds(path, value)?;
                     intervals.push(IntegerInterval { low: bounds.low?, high: bounds.high? });
                 }
                 SelectedValue::Integer(disjoint(intervals))

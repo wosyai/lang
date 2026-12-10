@@ -53,6 +53,12 @@ pub struct Difference {
 
 impl Difference {
     pub fn new(left: Term, right: Term) -> Self { Self { left, right } }
+
+    pub(crate) fn translate(&self, offset: impl Into<BigInt>) -> Self {
+        Self::new(self.left.translate(offset), self.right.clone())
+    }
+
+    pub(crate) fn negate(&self) -> Self { Self::new(self.right.clone(), self.left.clone()) }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,6 +209,18 @@ impl IntegerSpace {
         IntegerBounds {
             low: self.shortest(&term.variable, &None).map(|distance| &term.offset - distance),
             high: self.shortest(&None, &term.variable).map(|distance| &term.offset + distance),
+        }
+    }
+
+    pub fn difference_bounds(&self, difference: &Difference) -> IntegerBounds {
+        let Difference { left, right } = difference;
+        let offset = &left.offset - &right.offset;
+        if left.variable == right.variable {
+            return IntegerBounds { low: Some(offset.clone()), high: Some(offset) };
+        }
+        IntegerBounds {
+            low: self.shortest(&left.variable, &right.variable).map(|edge| &offset - edge),
+            high: self.shortest(&right.variable, &left.variable).map(|edge| &offset + edge),
         }
     }
 

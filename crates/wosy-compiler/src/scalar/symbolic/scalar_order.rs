@@ -114,6 +114,20 @@ mod tests {
     }
 
     #[test]
+    fn ordered_scalar_witness_can_be_projected_without_leaving_a_rank_input() {
+        let mut ids = EvaluationIds::default();
+        let before = ids.input_boundary();
+        let (path, witness) = FiniteOrder::F32.fresh(&PathCondition::default(), &mut ids).unwrap();
+        let bounds = FiniteOrder::compare(&witness, &Value::Float32(2.0f32.to_bits()), Relation::Gt).unwrap();
+        let paths = path.refine(&bounds, true);
+        assert!(!paths.is_empty());
+        for path in paths {
+            let projected = path.project_input_out(&witness).unwrap();
+            assert!(!projected.mentions_input_since(&before));
+        }
+    }
+
+    #[test]
     fn char_rank_has_no_surrogate_values() {
         assert!(matches!(FiniteOrder::Char.value_at(0xd7ff), Some(Value::Char('\u{d7ff}'))));
         assert!(matches!(FiniteOrder::Char.value_at(0xd800), Some(Value::Char('\u{e000}'))));

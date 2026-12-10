@@ -17,7 +17,9 @@ use std::sync::Arc;
 pub enum Value {
     Bool(Condition),
     Null,
+    GlobalRegion,
     Integer(Term),
+    IntegerDifference(super::Difference),
     Char(char),
     Float32(u32),
     Float64(u64),
@@ -355,7 +357,7 @@ struct IndexRequest {
 enum FrozenIndex {
     #[default]
     NotReached,
-    Captured(Term),
+    Captured(Value),
     Ambiguous,
 }
 
@@ -1107,12 +1109,20 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
-                                if operation == CoreOperationId::Store {
-                                    let written = match args.as_slice() {
-                                        [Value::Place(place), value] => update_place(
+                                if matches!(operation, CoreOperationId::Store | CoreOperationId::Free
+                                    | CoreOperationId::Invalidate)
+                                {
+                                    let written = match (operation, args.as_slice()) {
+                                        (CoreOperationId::Store, [Value::Place(place), value]) => update_place(
                                             place.clone(), value.clone(), frame, &mut state.modules,
                                             &mut state.memory, &state.path, ids,
                                         ),
+                                        (CoreOperationId::Free | CoreOperationId::Invalidate, [Value::Place(SymbolicPlace::Cell(cell))]) =>
+                                            state.memory.release(ids, cell),
+                                        // The raw two-argument form permits null. Neither an
+                                        // unknown raw address nor a projected allocation is an
+                                        // authority to retire this entire managed cell.
+                                        (CoreOperationId::Free, [Value::Null, Value::GlobalRegion]) => true,
                                         _ => false,
                                     };
                                     if written {
@@ -2017,12 +2027,14 @@ impl PreparedExecution<'_> {
                     _ => unreachable!("comparison operator"),
                 };
                 let op = match (left, right) {
-                    (Value::Integer(_), Value::Integer(_)) => PureOp::CompareIntegers(relation),
+                    (Value::Integer(_) | Value::IntegerDifference(_), Value::Integer(_) | Value::IntegerDifference(_)) =>
+                        PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
                     (Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. },
                      Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. }) =>
                         PureOp::CompareScalars(relation),
-                    (Value::Null | Value::Place(_), Value::Null | Value::Place(_)) =>
+                    (Value::Null | Value::Place(_), Value::Null | Value::Place(_))
+                        if live_address_operand(left, memory) && live_address_operand(right, memory) =>
                         PureOp::ComparePointers(relation),
                     _ => return None,
                 };
@@ -2176,6 +2188,10 @@ fn mechanical_core(
     operation: CoreOperationId, ty: &SemanticType, path: &PathCondition, arguments: &[Value],
     memory: &Memory<Value>,
 ) -> Option<Vec<(PathCondition, Value)>> {
+    if operation == CoreOperationId::GlobalRegion && arguments.is_empty()
+        && ty == &SemanticType::Primitive(SemanticPrimitive::StorageRegion) {
+        return Some(vec![(path.clone(), Value::GlobalRegion)]);
+    }
     if operation == CoreOperationId::PointerCast {
         let [address @ (Value::Place(_) | Value::Null)] = arguments else { return None; };
         return Some(vec![(path.clone(), address.clone())]);
@@ -2260,19 +2276,22 @@ fn observe_runtime_indices(
     for ((capture, value), frozen) in request.captures.into_iter().zip(&mut frame.frozen_indices) {
         if capture != point { continue; }
         *frozen = match (&*frozen, one(&frame.values, value)) {
-            (FrozenIndex::NotReached, Some(Value::Integer(term))) => FrozenIndex::Captured(term.clone()),
+            (FrozenIndex::NotReached, Some(value @ (Value::Integer(_) | Value::IntegerDifference(_)))) =>
+                FrozenIndex::Captured(value.clone()),
             _ => FrozenIndex::Ambiguous,
         };
     }
     if request.at != point { return; }
     use RuntimeIndexRelation::*;
     let observed = match &frame.frozen_indices {
-        [FrozenIndex::Captured(left), FrozenIndex::Captured(right)] =>
-            match path.fact(&Condition::Compare(super::Difference::new(left.clone(), right.clone()), Relation::Eq)) {
-                ConditionFact::AlwaysTrue => Same,
-                ConditionFact::AlwaysFalse => Distinct,
-                ConditionFact::BothPossible => Unknown,
-            },
+        [FrozenIndex::Captured(left), FrozenIndex::Captured(right)] => PureOp::CompareIntegers(Relation::Eq)
+            .transfer(path, &[left.clone(), right.clone()]).and_then(|partition| match partition.values.as_slice() {
+                [(observed, Value::Bool(condition))] => Some(match observed.fact(condition) {
+                    ConditionFact::AlwaysTrue => Same, ConditionFact::AlwaysFalse => Distinct,
+                    ConditionFact::BothPossible => Unknown,
+                }),
+                _ => None,
+            }).unwrap_or(Unknown),
         _ => Unknown,
     };
     *observations = Some(match *observations {
@@ -2304,6 +2323,19 @@ fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m 
     match memory.observe(cell)?.state {
         CellState::Initialized(value) => Some(value), _ => None,
     }
+}
+
+fn live_address_operand(value: &Value, memory: &Memory<Value>) -> bool {
+    fn live(place: &SymbolicPlace, memory: &Memory<Value>) -> bool {
+        match place {
+            SymbolicPlace::Cell(cell) => memory.observe(cell).is_some_and(|row|
+                !matches!(row.state, CellState::Released)),
+            SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
+            | SymbolicPlace::Index { source, .. } => live(source, memory),
+            SymbolicPlace::Unbound(_) => false,
+        }
+    }
+    match value { Value::Null => true, Value::Place(place) => live(place, memory), _ => false }
 }
 
 fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option<&'a Value> {

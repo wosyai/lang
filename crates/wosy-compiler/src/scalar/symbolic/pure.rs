@@ -45,8 +45,8 @@ impl PureOp {
                 one(Value::Bool(Condition::And(Box::new(left.clone()), Box::new(right.clone())))),
             (Or, [Value::Bool(left), Value::Bool(right)]) =>
                 one(Value::Bool(Condition::Or(Box::new(left.clone()), Box::new(right.clone())))),
-            (CompareIntegers(op), [Value::Integer(left), Value::Integer(right)]) =>
-                one(Value::Bool(Condition::Compare(Difference::new(left.clone(), right.clone()), *op))),
+            (CompareIntegers(op), [left, right]) =>
+                one(Value::Bool(Condition::Compare(difference(path, left, right)?, *op))),
             (CompareScalars(rel), [left, right]) =>
                 one(Value::Bool(super::FiniteOrder::compare(left, right, *rel)?)),
             (CompareBooleans(op @ (Relation::Eq | Relation::Ne)), [Value::Bool(left), Value::Bool(right)]) => {
@@ -71,8 +71,8 @@ impl PureOp {
                     Some(checked(ty, path, right.translate(exact(path, left)?)))
                 }
             }
-            (SubChecked(ty), [Value::Integer(left), Value::Integer(right)]) =>
-                Some(checked(ty, path, left.translate(-exact(path, right)?))),
+            (SubChecked(ty), [left, right]) =>
+                Some(checked_difference(ty, path, difference(path, left, right)?)),
             (AddWrapping(ty), [Value::Integer(left), Value::Integer(right)]) => {
                 let added = if let Some(displacement) = exact(path, right) {
                     ty.wrapping_translation(path, left, displacement)?
@@ -81,14 +81,16 @@ impl PureOp {
                 };
                 Some(wrapping(added))
             }
-            (SubWrapping(ty), [Value::Integer(left), Value::Integer(right)]) => {
-                if path.fact(&Condition::Compare(Difference::new(left.clone(), right.clone()), Relation::Eq))
-                    == super::ConditionFact::AlwaysTrue
-                {
-                    return one(Value::Integer(Term::constant(0)));
-                }
-                Some(wrapping(ty.wrapping_translation(path, left, -exact(path, right)?)?))
+            (AddWrapping(ty), [left, right]) => {
+                let summed = if let Some(offset) = exact_integer_value(path, right) {
+                    as_difference(left)?.translate(offset)
+                } else {
+                    as_difference(right)?.translate(exact_integer_value(path, left)?)
+                };
+                wrap_difference(ty, path, summed)
             }
+            (SubWrapping(ty), [left, right]) =>
+                wrap_difference(ty, path, difference(path, left, right)?),
             (MulWrapping(ty), [Value::Integer(left), Value::Integer(right)]) => {
                 let factor = exact(path, left).map(|factor| (factor, right))
                     .or_else(|| exact(path, right).map(|factor| (factor, left)))?;
@@ -129,6 +131,102 @@ impl PureOp {
             _ => None,
         }
     }
+}
+
+fn as_difference(value: &Value) -> Option<Difference> {
+    match value {
+        Value::Integer(term) => Some(Difference::new(term.clone(), Term::constant(0))),
+        Value::IntegerDifference(term) => Some(term.clone()),
+        _ => None,
+    }
+}
+
+pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<super::IntegerBounds> {
+    match value {
+        Value::Integer(term) => Some(path.integers().bounds(term)),
+        Value::IntegerDifference(term) => Some(path.integers().difference_bounds(term)),
+        _ => None,
+    }
+}
+
+pub(super) fn exact_integer_value(path: &PathCondition, value: &Value) -> Option<BigInt> {
+    let bounds = integer_bounds(path, value)?;
+    let low = bounds.low?;
+    (bounds.high? == low).then_some(low)
+}
+
+fn difference(path: &PathCondition, left: &Value, right: &Value) -> Option<Difference> {
+    if let (Value::Integer(left), Value::Integer(right)) = (left, right) {
+        return Some(Difference::new(left.clone(), right.clone()));
+    }
+    let lhs = as_difference(left)?;
+    let rhs = as_difference(right)?;
+    if let Some(value) = exact_integer_value(path, right) {
+        return Some(lhs.translate(-value));
+    }
+    if let Some(value) = exact_integer_value(path, left) {
+        return Some(rhs.negate().translate(value));
+    }
+    // Cancellation of a common term is exact even when neither original
+    // value is concrete. Other sums remain open, not guessed as intervals.
+    {
+        let shared_positive = path.integers().difference_bounds(&Difference::new(lhs.left.clone(), rhs.left.clone()));
+        if let Some(offset) = shared_positive.low.filter(|low| Some(low) == shared_positive.high.as_ref()) {
+            return Some(Difference::new(rhs.right.translate(offset), lhs.right));
+        }
+        let shared_negative = path.integers().difference_bounds(&Difference::new(rhs.right.clone(), lhs.right.clone()));
+        if let Some(offset) = shared_negative.low.filter(|low| Some(low) == shared_negative.high.as_ref()) {
+            return Some(Difference::new(lhs.left.translate(offset), rhs.left));
+        }
+    }
+    None
+}
+
+fn difference_value(path: &PathCondition, difference: &Difference) -> Value {
+    let bounds = path.integers().difference_bounds(difference);
+    if let Some(constant) = bounds.low.filter(|low| Some(low) == bounds.high.as_ref()) {
+        return Value::Integer(Term::constant(constant));
+    }
+    if let Some(constant) = exact(path, &difference.right) {
+        return Value::Integer(difference.left.translate(-constant));
+    }
+    Value::IntegerDifference(difference.clone())
+}
+
+fn numeric_bounds(ty: &IntegerType, value: &Difference) -> (Condition, Condition) {
+    (Condition::Compare(value.translate(-ty.low()), Relation::Lt),
+     Condition::Compare(value.translate(-ty.high()), Relation::Gt))
+}
+
+fn checked_difference(ty: &IntegerType, path: &PathCondition, value: Difference) -> PurePartition {
+    let (below, above) = numeric_bounds(ty, &value);
+    let invalid = Condition::Or(Box::new(below), Box::new(above));
+    PurePartition {
+        values: path.refine(&invalid, false).into_iter().map(|path| {
+            let output = difference_value(&path, &value);
+            (path, output)
+        }).collect(),
+        arithmetic_violation: path.refine(&invalid, true),
+    }
+}
+
+fn wrap_difference(ty: &IntegerType, path: &PathCondition, value: Difference) -> Option<PurePartition> {
+    let width = ty.high() - ty.low() + BigInt::from(1);
+    let endpoints = path.integers().difference_bounds(&value);
+    if endpoints.low? < ty.low() - &width || endpoints.high? > ty.high() + &width { return None; }
+    let (below, above) = numeric_bounds(ty, &value);
+    let invalid = Condition::Or(Box::new(below.clone()), Box::new(above.clone()));
+    let mut rows = vec![];
+    for (test, positive, outcome) in [
+        (invalid, false, value.clone()), (below, true, value.translate(width.clone())),
+        (above, true, value.translate(-width)),
+    ] {
+        rows.extend(path.refine(&test, positive).into_iter().map(|path| {
+            let value = difference_value(&path, &outcome);
+            (path, value)
+        }));
+    }
+    Some(PurePartition { values: rows, arithmetic_violation: vec![] })
 }
 
 fn exact(path: &PathCondition, value: &Term) -> Option<BigInt> {
@@ -210,6 +308,29 @@ mod numeric_tests {
         assert_eq!(integer_result(PureOp::Remainder(i8_type), &path, &[n(-7), n(3)]),
             Term::constant(-1));
         assert_eq!(integer_result(PureOp::IntTrunc(u8_type), &path, &[n(259)]), Term::constant(3));
+    }
+
+    #[test]
+    fn independent_u128_operands_partition_an_exact_wrapping_difference() {
+        use crate::symbolic::{ConditionFact, Variable};
+        let ty = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
+        let (path, x) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+        let (path, y) = ty.constrain_input(&path, Variable(1)).unwrap();
+        let guard = Condition::Compare(Difference::new(x.clone(), y.clone()), Relation::Lt);
+        let part = PureOp::SubWrapping(ty.clone()).transfer(&path, &[Value::Integer(x), Value::Integer(y)]).unwrap();
+        assert_eq!(part.values.len(), 2, "one wrapped and one direct state");
+        let mut saw_wrap = false;
+        let mut saw_direct = false;
+        for (state, value) in part.values {
+            let bounds = integer_bounds(&state, &value).unwrap();
+            assert_eq!(bounds.high.as_ref(), Some(ty.high()));
+            match state.fact(&guard) {
+                ConditionFact::AlwaysTrue => { saw_wrap = true; assert_eq!(bounds.low, Some(1.into())); }
+                ConditionFact::AlwaysFalse => { saw_direct = true; assert_eq!(bounds.low, Some(0.into())); }
+                _ => panic!("partition forgot the original relation"),
+            }
+        }
+        assert!(saw_wrap && saw_direct);
     }
 
     #[test]

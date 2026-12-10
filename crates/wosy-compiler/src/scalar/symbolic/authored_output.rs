@@ -57,11 +57,7 @@ impl PreparedExecution<'_> {
         let stderr = singleton_text(&self.named(&values, "stderr")?, "stderr")?;
         let codes = self.named(&values, "code")?;
         let code = singleton(&codes, |path, operand| {
-            let Value::Integer(term) = &operand.value else { return None; };
-            let range = path.integers().bounds(term);
-            let exact = range.low?;
-            if range.high? != exact { return None; }
-            i32::try_from(exact).ok()
+            i32::try_from(super::pure::exact_integer_value(path, &operand.value)?).ok()
         }).ok_or(Error::NonConcrete("code"))?;
         let sources = self.named(&values, "files")?;
         let len = list_length(&sources)?;

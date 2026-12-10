@@ -115,7 +115,7 @@ impl PathCondition {
             super::Value::Bool(Condition::Generated(id)) => {
                 projected.booleans.remove(&BooleanName::Generated(id.clone()));
             },
-            super::Value::Integer(term) => {
+            super::Value::Integer(term) | super::Value::OrderedScalar { rank: term, .. } => {
                 projected.integers = self.integers.project_input_out(term)?;
             },
             _ => return None,
