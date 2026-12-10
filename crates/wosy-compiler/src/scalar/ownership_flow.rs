@@ -1541,7 +1541,7 @@ u8() inspect = fn { identity(pair()) };
         let [call] = local.calls.as_slice() else { panic!("one exact invocation"); };
         let SemanticFlowPoint::Execute(node) = call.invocation.execution else { panic!("call execute point"); };
         let hints = &analysis.runtime_evidence[&context];
-        let next = hints.iter().filter_map(|row| match row {
+        let next = hints.iter().filter_map(|row| match &row.result {
             RuntimeEvidence::Edge { query, relation } if query.guard == crate::scalar::SemanticFlowGuard::Next =>
                 Some((query, relation)),
             _ => None,
@@ -1676,9 +1676,9 @@ bool() always = fn { true };
             &prepared, [caller.clone()], KnownAlways,
         ).expect("exact typed roots");
         use super::super::ownership_analysis::RuntimeEvidence;
-        assert!(result.analysis.runtime_evidence[&caller].iter().any(|row| matches!(row,
+        assert!(result.analysis.runtime_evidence[&caller].iter().any(|row| matches!(row.result,
             RuntimeEvidence::Edge { relation: EdgeEvidence::Impossible, .. })));
-        assert!(result.analysis.runtime_evidence[&caller].iter().any(|row| matches!(row,
+        assert!(result.analysis.runtime_evidence[&caller].iter().any(|row| matches!(row.result,
             RuntimeEvidence::Edge { relation: EdgeEvidence::Unresolved, .. })));
         use super::super::ownership_summaries::SummarySource;
         assert_eq!(result.analysis.returns[&(caller, 0)], BTreeSet::from([SummarySource::Formal(0)]));

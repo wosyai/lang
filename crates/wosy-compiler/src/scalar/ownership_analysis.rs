@@ -47,7 +47,7 @@ pub(super) struct OwnershipDerivation<'p> {
     pub(super) returned_grants: SummaryReturns,
     pub(super) referent_effects: EffectSummaries,
     pub(super) borrowed_region_calls: BTreeMap<Context, Vec<BoundBorrowedRegionReturn>>,
-    pub(super) runtime_evidence: BTreeMap<Context, Vec<RuntimeEvidence>>,
+    pub(super) runtime_evidence: BTreeMap<Context, Vec<RuntimeObservation>>,
     pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
 }
 
@@ -1448,6 +1448,11 @@ pub(super) trait RuntimeFacts {
     fn edge(&mut self, _context: &Context, _edge: SemanticFlowEdge) -> EdgeEvidence {
         EdgeEvidence::Unresolved
     }
+
+    /// Consume only the reads produced by the immediately previous
+    /// request. Test providers may have no Prepare receipts; such rows
+    /// do not establish a reusable dependency.
+    fn take_prepared_reads(&mut self) -> Option<SemanticReads> { None }
 }
 
 /// Observed evidence, including unresolved replies. This records what
@@ -1461,9 +1466,15 @@ pub(super) enum RuntimeEvidence {
     Edge { query: SemanticFlowEdge, relation: EdgeEvidence },
 }
 
+#[derive(Debug)]
+pub(super) struct RuntimeObservation {
+    pub(super) result: RuntimeEvidence,
+    pub(super) reads: Option<SemanticReads>,
+}
+
 #[derive(Default)]
 struct RuntimeBodyReads {
-    rows: Vec<RuntimeEvidence>,
+    rows: Vec<RuntimeObservation>,
     pair: HashMap<IndexComparison<SemanticFlowPoint>, IndexRelation>,
     literal: HashMap<(SemanticFlowPoint, (SemanticFlowPoint, SemanticNode), BigInt), IndexRelation>,
 }
@@ -1479,7 +1490,8 @@ impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
         if let Some(&relation) = reads.pair.get(&query) { return relation; }
         let relation = self.runtime.compare_indexes(context, query);
         reads.pair.insert(query, relation);
-        reads.rows.push(RuntimeEvidence::Indexes { query, relation });
+        reads.rows.push(RuntimeObservation { result: RuntimeEvidence::Indexes { query, relation },
+            reads: self.runtime.take_prepared_reads() });
         relation
     }
 
@@ -1490,13 +1502,17 @@ impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
         let relation = self.runtime.compare_literal(context, query);
         let (at, captured, value) = key.clone();
         reads.literal.insert(key, relation);
-        reads.rows.push(RuntimeEvidence::Literal { at, captured, value, relation });
+        reads.rows.push(RuntimeObservation { result: RuntimeEvidence::Literal { at, captured, value, relation },
+            reads: self.runtime.take_prepared_reads() });
         relation
     }
 
     fn edge(&mut self, context: &Context, query: SemanticFlowEdge) -> EdgeEvidence {
         let relation = self.runtime.edge(context, query);
-        self.bodies.entry(context.clone()).or_default().rows.push(RuntimeEvidence::Edge { query, relation });
+        let reads = self.runtime.take_prepared_reads();
+        self.bodies.entry(context.clone()).or_default().rows.push(RuntimeObservation {
+            result: RuntimeEvidence::Edge { query, relation }, reads,
+        });
         relation
     }
 }
