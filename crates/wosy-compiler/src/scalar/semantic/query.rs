@@ -16,6 +16,7 @@ pub enum SemanticQuery {
     /// An operation at a snapshot-relative position, not a claim that the
     /// occurrence itself survives a structural edit.
     Operation { root: SemanticExecutionAddress, ordinal: usize },
+    OccurrenceLocation { root: SemanticExecutionAddress, ordinal: usize },
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
     Projection { root: SemanticExecutionAddress, ordinal: usize },
     ValueProjection { root: SemanticExecutionAddress, ordinal: usize },
@@ -92,6 +93,7 @@ pub enum SemanticFact {
     AssignmentGroup(SemanticAssignment),
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
+    OccurrenceLocation(wosy_syntax::SourceSpan),
     MatchPayload(Vec<SemanticLocalSlot>),
     InitializationDispatch(Option<SemanticModuleId>),
     PackageCallables(Vec<SemanticBodyId>),
@@ -292,6 +294,27 @@ impl<'a> Execution<'a> {
             Self::Initialization(init) => (&init.topology.structure, &init.topology.occurrences),
             Self::Closure(closure) => (&closure.body.structure, &closure.body.occurrences),
         }
+    }
+
+    fn location(&self, prepared: &PreparedScalarProject, address: &SemanticExecutionAddress, ordinal: usize) -> Option<wosy_syntax::SourceSpan> {
+        let (_, occurrences) = self.structure();
+        let occurrence = occurrences.get(ordinal)?;
+        let source = match self {
+            Self::Body(body) => body.provenance,
+            Self::Initialization(init) => &init.region.source,
+            Self::Closure(_) => {
+                let source = match address {
+                SemanticExecutionAddress::Closure { root: SemanticLexicalRoot::Callable(template), .. } =>
+                    template_body(prepared, template).map(|body| body.provenance.clone()),
+                SemanticExecutionAddress::Closure { root: SemanticLexicalRoot::ModuleInitialization(module), .. } =>
+                    prepared.semantic_initialization(module).result.map(|init| init.region.source.clone()),
+                _ => SemanticLookup::Absent,
+            };
+                let SemanticLookup::Found(source) = source else { return None; };
+                return Some(wosy_syntax::SourceSpan { source, range: occurrence.span });
+            }
+        };
+        Some(wosy_syntax::SourceSpan { source: source.clone(), range: occurrence.span })
     }
 
     fn published_outputs(&self, block: usize) -> SemanticLookup<Vec<SemanticPublishedOutput>> {
@@ -621,6 +644,9 @@ fn compare_query(
             }),
         SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
+        SemanticQuery::OccurrenceLocation { root, ordinal } => execution(prepared, root)
+            .bind(|body| body.location(prepared, root, *ordinal).map(SemanticFact::OccurrenceLocation)
+                .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
         SemanticQuery::Projection { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 if let Some(projection) = body.projection(*ordinal) {

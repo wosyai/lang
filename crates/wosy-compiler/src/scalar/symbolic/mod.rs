@@ -34,6 +34,7 @@ mod state;
 pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, MemoryChange, MemoryChangeKind, RefinementEvidence, ReturningState};
 
 mod scheduler;
+mod exact_cycle;
 mod evaluate;
 
 pub use evaluate::{AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};

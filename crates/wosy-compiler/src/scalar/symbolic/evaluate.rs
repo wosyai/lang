@@ -5,9 +5,10 @@ use super::{ActivationId, ArrivingCondition, Contract, ContractPaths, ArrayInsta
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
-    SemanticStorageFact, SemanticPrimitive, SemanticProjection, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
+    SemanticStorageFact, SemanticDefinition, SemanticPrimitive, SemanticProjection, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::scheduler::CallScheduler;
+use super::exact_cycle::{prove_exact_cycle, ExactCycle};
 use std::sync::Arc;
 
 
@@ -214,6 +215,11 @@ pub trait RegionInputs {
         &mut self, _: &mut PreparedExecution<'_>, _: &ExecutionPartition, _: &CallCompletion, _: &mut EvaluationIds,
     ) -> Vec<ReturnRefinement> { Vec::new() }
 
+    /// An exact, mechanically checked recursive summary does not prove
+    /// separately declared function proofs. The observer must account for
+    /// every relevant declaration before sibling activations can be elided.
+    fn permits_exact_cycle_summary(&self, _: &[SemanticTemplateId]) -> bool { false }
+
     /// Invoked only by the proof-context runner and only after mechanical
     /// purity of the cycle's typed body has been established. The resolver
     /// owns applicability, descent, and induction authority.
@@ -230,13 +236,14 @@ pub trait RegionInputs {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum EvalPurpose {
+pub(super) enum EvalPurpose {
     Check,
+    SummaryProbe,
     RuntimeObservation,
     ProofConditioned,
 }
 
-struct NoDemands;
+pub(super) struct NoDemands;
 
 impl RegionInputs for NoDemands {
     fn demand(
@@ -244,7 +251,7 @@ impl RegionInputs for NoDemands {
     ) -> Option<Vec<RegionInputOutcome>> { None }
 }
 
-fn ready_inputs(values: &[Value]) -> Arc<[RegionInput]> {
+pub(super) fn ready_inputs(values: &[Value]) -> Arc<[RegionInput]> {
     values.iter().cloned().map(RegionInput::Ready).collect()
 }
 
@@ -464,6 +471,89 @@ impl PreparedExecution<'_> {
             memory, observations, resolver)
     }
 
+    pub(super) fn partition_symbolic_domains_from(
+        &mut self, template: &SemanticTemplateId, startup: Option<&ClosedReturn>, ids: &mut EvaluationIds,
+        resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<Vec<ExecutionPartition>> {
+        if template.generic_arity != 0 { return SemanticLookup::Unavailable; }
+        let SemanticType::Callable { parameters, .. } = &template.signature
+            else { return SemanticLookup::Unavailable; };
+        let (path, memory, observations) = match startup {
+            Some(snapshot) => (snapshot.path.clone(), snapshot.memory.clone(), snapshot.observations.clone()),
+            None => (PathCondition::default(), Memory::default(), PlaceObservations::default()),
+        };
+        let Some(inputs) = self.complete_inputs(parameters, path, ids) else { return SemanticLookup::Unavailable; };
+        let root = Root::Callable(template.clone());
+        let mut contexts = Vec::with_capacity(inputs.len());
+        for (path, arguments) in inputs {
+            match self.evaluate(&root, path, ready_inputs(&arguments), ids, memory.clone(), observations.clone(), resolver) {
+                SemanticLookup::Found(result) => contexts.push(result),
+                SemanticLookup::Absent => return SemanticLookup::Absent,
+                SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+                SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+            }
+        }
+        SemanticLookup::Found(contexts)
+    }
+
+    fn complete_inputs(
+        &mut self, types: &[SemanticType], path: PathCondition, ids: &mut EvaluationIds,
+    ) -> Option<Vec<(PathCondition, Vec<Value>)>> {
+        let mut inputs = vec![(path, Vec::new())];
+        for ty in types {
+            let mut alternatives = Vec::new();
+            for (path, values) in inputs {
+                for (path, value) in self.complete_value(ty, &path, ids)? {
+                    let mut next = values.clone();
+                    next.push(value);
+                    alternatives.push((path, next));
+                }
+            }
+            inputs = alternatives;
+        }
+        Some(inputs)
+    }
+
+    fn complete_value(&mut self, ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds)
+        -> Option<Vec<(PathCondition, Value)>>
+    {
+        match ty {
+            SemanticType::Array { element, length } => {
+                // Even an enormous fixed array is one identity and a lazy
+                // initial-cell domain, not a host vector of the extent.
+                let array = SparseArray::unwritten(ids.array_instance(), *element.clone(), Term::constant(*length));
+                Some(vec![(path.clone(), Value::SparseArray(array))])
+            }
+            SemanticType::Struct { module, name } => {
+                let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
+                let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) =
+                    self.nominal_definition(&owner) else { return None; };
+                let types = fields.iter().map(|field| field.ty.clone()).collect::<Vec<_>>();
+                let mut alternatives = Vec::new();
+                for (path, values) in self.complete_inputs(&types, path.clone(), ids)? {
+                    let selected = fields.iter().map(|field| field.name.clone()).zip(values).collect::<BTreeMap<_, _>>();
+                    alternatives.push((path, Value::Record(SymbolicRecord { owner: owner.clone(), fields: Arc::new(selected) })));
+                }
+                Some(alternatives)
+            }
+            SemanticType::Enum { module, name } => {
+                let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Enum };
+                let SemanticLookup::Found(SemanticDefinition::Enum { variants, .. }) =
+                    self.nominal_definition(&owner) else { return None; };
+                let mut alternatives = Vec::new();
+                for variant in variants {
+                    for (path, payload) in self.complete_inputs(&variant.payload, path.clone(), ids)? {
+                        alternatives.push((path, Value::Enumeration(SymbolicEnum {
+                            owner: owner.clone(), tag: variant.tag, payload: payload.into(),
+                        })));
+                    }
+                }
+                Some(alternatives)
+            }
+            _ => Some(vec![fresh_typed(ty, path, ids)?]),
+        }
+    }
+
     /// Evaluate another prepared region with the remembered memory and
     /// observation state. All writes are confined to persistent successor
     /// snapshots; the input snapshot and previous runtime states are unchanged.
@@ -535,7 +625,7 @@ impl PreparedExecution<'_> {
         self.evaluate_with_purpose(EvalPurpose::Check, root, path, arguments, ids, memory, observations, resolver)
     }
 
-    fn evaluate_with_purpose(
+    pub(super) fn evaluate_with_purpose(
         &mut self, purpose: EvalPurpose, root: &Root, path: PathCondition,
         arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds, memory: Memory<Value>,
         observations: PlaceObservations, resolver: &mut dyn RegionInputs,
@@ -572,6 +662,7 @@ impl PreparedExecution<'_> {
             prepared: self.prepared.live_snapshot_token().clone(),
         };
         let mut checked_cycle_purity = HashMap::<SemanticTemplateId, bool>::new();
+        let mut exact_cycles = HashMap::<SemanticTemplateId, Option<ExactCycle>>::new();
         let mut narrowed_through = HashSet::<ContractScope>::new();
         let mut narrowed_away = Vec::<(ContractScope, Point, Arrival)>::new();
         loop {
@@ -796,7 +887,7 @@ impl PreparedExecution<'_> {
                                 }
                                 if operation == CoreOperationId::Load {
                                     let loaded = match args.as_slice() {
-                                        [Value::Place(place)] => read_place(place, &state.path, &state.memory, &state.initial_arrays, ids),
+                                        [Value::Place(place)] => self.read_place_from_prepare(place, &state.path, &state.memory, &state.initial_arrays, ids),
                                         _ => None,
                                     };
                                     match loaded {
@@ -859,6 +950,49 @@ impl PreparedExecution<'_> {
                                 Some(Resume::Call { activation, .. }) => Some(activation.clone()),
                                 _ => result.root_call.as_ref().map(|call| call.activation.id().clone()),
                             };
+                            if purpose == EvalPurpose::Check
+                                && matches!(&selector, SemanticInvocationTarget::Instance(original) if original == &callee)
+                            {
+                                let proved = exact_cycles.entry(callee.template.clone()).or_insert_with(||
+                                    prove_exact_cycle(self, &callee.template, ids));
+                                if let Some(model) = proved.as_ref().filter(|model|
+                                    resolver.permits_exact_cycle_summary(&model.templates))
+                                {
+                                    let values = model.outputs.clone();
+                                    let activation = CallActivation::new(ids, callee.clone(), args, (),
+                                        state.path.clone(), &state.memory);
+                                    let id = activation.id().clone();
+                                    let observation = result.calls.len();
+                                    state.trace.push(TraceStep::ExactInduction {
+                                        caller: root.clone(), occurrence: ordinal, target: callee.clone(),
+                                    });
+                                    result.calls.push(ObservedCall {
+                                        caller: root.clone(), occurrence: ordinal, selector, activation,
+                                        parent_activation: current_activation.clone().or_else(||
+                                            result.root_call.as_ref().map(|call| call.activation.id().clone())),
+                                        observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                                    });
+                                    let row = result.call_returns.len();
+                                    result.call_returns.push(ReturningState {
+                                        activation: id.clone(), outputs: values.clone(), memory: state.memory.clone(),
+                                        path: state.path.clone(), observations: PlaceObservations::capture(&state),
+                                        trace: state.trace.clone(),
+                                    });
+                                    let completion = CallCompletion {
+                                        activation: id, observation, returning: 1, return_rows: vec![row],
+                                        terminating: 0, open: false,
+                                    };
+                                    let completion_slot = result.call_completions.len();
+                                    result.call_completions.push(completion);
+                                    // A certified exact group has no proof refinements; expose
+                                    // its actual call event without accepting a second summary.
+                                    resolver.call_completed(self, &result, &result.call_completions[completion_slot], ids);
+                                    let node = Node::Expression(ordinal);
+                                    state.frames.last_mut().expect("certified caller").values.insert(node, values);
+                                    work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                                    break 'step;
+                                }
+                            }
                             result.deferred_cycles.push(DeferredCycle {
                                 caller: root.clone(), occurrence: ordinal,
                                 caller_activation: current_activation.clone().or_else(||
@@ -870,7 +1004,7 @@ impl PreparedExecution<'_> {
                             });
                             if purpose == EvalPurpose::ProofConditioned
                                 && *checked_cycle_purity.entry(callee.template.clone())
-                                    .or_insert_with(|| self.cycle_preserves_observable_memory(&callee.template))
+                                    .or_insert_with(|| self.mechanically_readonly_callable(&callee.template))
                             {
                                 let cycle = result.deferred_cycles.last().expect("recorded cycle observation");
                                 if let Some((path, outputs)) = arbitrary_scalars(&cycle.output_types, &state.path, ids) {
@@ -1015,7 +1149,7 @@ impl PreparedExecution<'_> {
                         matches!(edge.guard, Guard::Match { scrutinee: candidate, .. } if candidate == scrutinee));
                     if has_dispatch && !frame.match_views.contains_key(&scrutinee) {
                         if let Some(Value::Place(place)) = one(&frame.values, Node::Expression(scrutinee)) {
-                            let read = read_place(place, &state.path, &state.memory, &state.initial_arrays, ids);
+                            let read = self.read_place_from_prepare(place, &state.path, &state.memory, &state.initial_arrays, ids);
                             match read {
                                 Some(read) => {
                                     for path in read.outside {
@@ -1147,7 +1281,7 @@ impl PreparedExecution<'_> {
         SemanticLookup::Found(result)
     }
 
-    fn cycle_preserves_observable_memory(&mut self, template: &SemanticTemplateId) -> bool {
+    pub fn mechanically_readonly_callable(&mut self, template: &SemanticTemplateId) -> bool {
         let mut work = vec![template.clone()];
         let mut seen = BTreeSet::new();
         while let Some(template) = work.pop() {
@@ -1245,7 +1379,14 @@ impl PreparedExecution<'_> {
             else { return None; };
         let place = operands.into_iter().find(|operand| operand.role == Role::ExpressionPlace)?;
         let Value::Place(place) = one(&frame.values, place.child)? else { return None; };
-        read_place(place, path, memory, initial_arrays, ids)
+        self.read_place_from_prepare(place, path, memory, initial_arrays, ids)
+    }
+
+    fn read_place_from_prepare(
+        &mut self, place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>,
+        initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
+    ) -> Option<PlaceRead> {
+        read_place(place, path, memory, initial_arrays, ids, &mut |ty, path, ids| self.complete_value(ty, path, ids))
     }
 
     fn call_arguments(&mut self, root: &Root, ordinal: usize, frame: &Frame) -> Option<Vec<Value>> {
@@ -1653,7 +1794,7 @@ fn takes_match_arm(value: &SymbolicEnum, guard: Guard, siblings: &[SemanticFlowE
     }
 }
 
-fn arbitrary_scalars(
+pub(super) fn arbitrary_scalars(
     types: &[SemanticType], entry: &PathCondition, ids: &mut EvaluationIds,
 ) -> Option<(PathCondition, Vec<Value>)> {
     let mut path = entry.clone();
@@ -1829,12 +1970,25 @@ impl PlaceObservations {
     pub fn read(
         &self, place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>, ids: &mut EvaluationIds,
     ) -> Option<PlaceObservation> {
-        let read = read_place(place, path, memory, &self.initial_arrays, ids)?;
-        Some(PlaceObservation {
+        let read = read_place(place, path, memory, &self.initial_arrays, ids, &mut |ty, path, ids|
+            Some(vec![fresh_typed(ty, path, ids)?]))?;
+        Some(self.public_read(read))
+    }
+
+    pub fn read_typed(
+        &self, evaluator: &mut PreparedExecution<'_>, place: &SymbolicPlace, path: &PathCondition,
+        memory: &Memory<Value>, ids: &mut EvaluationIds,
+    ) -> Option<PlaceObservation> {
+        let read = evaluator.read_place_from_prepare(place, path, memory, &self.initial_arrays, ids)?;
+        Some(self.public_read(read))
+    }
+
+    fn public_read(&self, read: PlaceRead) -> PlaceObservation {
+        PlaceObservation {
             values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone(),
                 initialized: self.initialized.clone(), evidence: Arc::clone(&self.evidence) })).collect(),
             outside: read.outside,
-        })
+        }
     }
 }
 
@@ -1866,9 +2020,10 @@ struct PlaceRead {
 fn read_place(
     place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>,
     initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
+    complete: &mut impl FnMut(&SemanticType, &PathCondition, &mut EvaluationIds) -> Option<Vec<(PathCondition, Value)>>,
 ) -> Option<PlaceRead> {
     if let SymbolicPlace::Field { source, owner, name } = place {
-        let previous = read_place(source, path, memory, initial_arrays, ids)?;
+        let previous = read_place(source, path, memory, initial_arrays, ids, complete)?;
         let values = previous.values.into_iter().map(|(path, value, initial)| {
             let Value::Record(record) = value else { return None; };
             Some((path, record.field(owner, name)?.clone(), initial))
@@ -1876,7 +2031,7 @@ fn read_place(
         return Some(PlaceRead { values, outside: previous.outside });
     }
     if let SymbolicPlace::Payload { source, owner, tag, position } = place {
-        let previous = read_place(source, path, memory, initial_arrays, ids)?;
+        let previous = read_place(source, path, memory, initial_arrays, ids, complete)?;
         let values = previous.values.into_iter().map(|(path, value, initial)| {
             let Value::Enumeration(value) = value else { return None; };
             if &value.owner != owner || value.tag != *tag { return None; }
@@ -1885,7 +2040,7 @@ fn read_place(
         return Some(PlaceRead { values, outside: previous.outside });
     }
     if let SymbolicPlace::Index { source, index } = place {
-        let base = read_place(source, path, memory, initial_arrays, ids)?;
+        let base = read_place(source, path, memory, initial_arrays, ids, complete)?;
         let mut projected = PlaceRead { values: Vec::new(), outside: base.outside };
         for (path, value, initial) in base.values {
             match value {
@@ -1905,7 +2060,7 @@ fn read_place(
                                 CellContent::Unwritten { instance, element, index } => {
                                     let load = initial.get(&instance).cloned().unwrap_or_else(
                                         || InitialCells::empty(instance.clone(), element));
-                                    for chosen in load.observe(ids, &path, &index)? {
+                                    for chosen in load.observe_with(ids, &path, &index, &mut *complete)? {
                                         let mut updated = initial.clone();
                                         updated.insert(instance.clone(), chosen.state);
                                         projected.values.push((chosen.path, chosen.value, updated));
@@ -2159,6 +2314,25 @@ mod tests {
         assert!(proof.is_proof_conditioned());
         assert_eq!(proof.conditional_returns.len(), 1);
         assert!(proof.call_returns.is_empty());
+
+        struct WithoutProofDeclarations;
+        impl RegionInputs for WithoutProofDeclarations {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+
+            fn permits_exact_cycle_summary(&self, group: &[SemanticTemplateId]) -> bool {
+                group.len() == 1
+            }
+        }
+        let SemanticLookup::Found(closed) = evaluator.partition_callable_with_inputs(
+            &root, PathCondition::default(), ready_inputs(&[Value::Integer(Term::constant(255))]),
+            &mut WithoutProofDeclarations,
+        ) else { panic!("recursive callable graph"); };
+        assert!(closed.pending.is_empty() && closed.deferred_cycles.is_empty());
+        assert!(closed.conditional_returns.is_empty(), "real return is never a hypothetical proof seed");
+        let [result] = closed.returns.as_slice() else { panic!("exact return"); };
+        assert!(matches!(result.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(0)));
+        assert!(result.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. })));
     }
 
     #[test]

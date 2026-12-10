@@ -60,11 +60,15 @@ pub struct CheckRun {
     pub roots: CheckRoots,
     /// Unclosed internal work is not a public Check verdict.
     pub verdict: Option<CheckVerdict>,
+    /// Base-language span before client rendering. This is retained for
+    /// invalidation and diagnostics, not appended to author-selected output.
+    pub witness_location: Option<wosy_syntax::SourceSpan>,
 }
 
 impl CheckRoots {
     pub fn is_closed(&self) -> bool {
         self.missing_templates.is_empty()
+            && !self.violations().any(|row| uses_unexpanded_summary(row))
             && matches!(&self.main, SemanticLookup::Found(main) if main.pending.is_empty() && !main.is_proof_conditioned())
             && self.additional.iter().flat_map(|work| &work.contexts).all(|context|
                 matches!(&context.execution, SemanticLookup::Found(run) if run.pending.is_empty() && !run.is_proof_conditioned()))
@@ -90,9 +94,14 @@ impl CheckRoots {
 
     fn ready_witness(&self) -> Option<&ContractFailure> {
         self.partitions().find_map(|execution| execution.contract_failures.iter().find(|witness|
-            !execution.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
+            !uses_unexpanded_summary(witness)
+                && !execution.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
     }
 
+}
+
+fn uses_unexpanded_summary(witness: &ContractFailure) -> bool {
+    witness.trace.steps().iter().any(|step| matches!(step, super::TraceStep::ExactInduction { .. }))
 }
 
 impl PreparedExecution<'_> {
@@ -107,30 +116,35 @@ impl PreparedExecution<'_> {
             SemanticLookup::Unavailable => return Ok(SemanticLookup::Unavailable),
             SemanticLookup::AmbiguousModule => return Ok(SemanticLookup::AmbiguousModule),
         };
-        let verdict = self.finish_check(&roots, resolver)?;
-        Ok(SemanticLookup::Found(CheckRun { roots, verdict }))
+        let (verdict, witness_location) = self.finish_check(&roots, resolver)?;
+        Ok(SemanticLookup::Found(CheckRun { roots, verdict, witness_location }))
     }
 
     fn finish_check(&mut self, roots: &CheckRoots, resolver: &dyn RegionInputs)
-        -> Result<Option<CheckVerdict>, AuthoredOutputError>
+        -> Result<(Option<CheckVerdict>, Option<wosy_syntax::SourceSpan>), AuthoredOutputError>
     {
         // Each diagnostic here is already a refuted proof obligation.
         // Open unrelated proofs cannot turn this counterexample into success.
         if let Some(first) = resolver.check_diagnostics().iter()
             .find(|row| row.severity == crate::DiagnosticSeverity::Error)
         {
-            return Ok(Some(CheckVerdict::Failure(CheckFailure::Diagnostic(first.clone()))));
+            let span = first.labels.iter().find(|label| label.kind == crate::DiagnosticLabelKind::Primary)
+                .map(|label| label.span.clone());
+            return Ok((Some(CheckVerdict::Failure(CheckFailure::Diagnostic(first.clone()))), span));
         }
         // Similarly, a concrete check failure does not need to finish an
         // unrelated call. Wait if unfinished work can still affect the
         // precision of this same structural report.
         if let Some(first) = roots.ready_witness() {
             let output = self.output_for_structural_path(roots, first)?;
-            return Ok(Some(CheckVerdict::Failure(CheckFailure::Authored(output))));
+            let span = match self.location(&first.root, first.occurrence) {
+                SemanticLookup::Found(span) => Some(span), _ => None,
+            };
+            return Ok((Some(CheckVerdict::Failure(CheckFailure::Authored(output))), span));
         }
-        if !roots.is_closed() || resolver.has_open_check_obligations() { return Ok(None); }
+        if !roots.is_closed() || resolver.has_open_check_obligations() { return Ok((None, None)); }
         if !roots.belongs_to(self.prepared) { return Err(AuthoredOutputError::MismatchedPreparedSnapshot); }
-        Ok(Some(CheckVerdict::Success))
+        Ok((Some(CheckVerdict::Success), None))
     }
 
     fn output_for_structural_path(&mut self, roots: &CheckRoots, first: &ContractFailure)
@@ -181,13 +195,16 @@ impl PreparedExecution<'_> {
         for template in dependency_order {
             if used.contains(&template) { continue; }
             let mut contexts = Vec::new();
-            if startup.is_empty() {
-                let execution = self.partition_symbolic_from(&template, None, &mut ids, resolver);
-                contexts.push(RootContext { startup_outcome: None, execution });
-            } else {
-                for (position, snapshot) in startup.iter().enumerate() {
-                    let execution = self.partition_symbolic_from(&template, Some(snapshot), &mut ids, resolver);
-                    contexts.push(RootContext { startup_outcome: Some(position), execution });
+            for (start, snapshot) in startup.iter().enumerate().map(|(index, value)| (Some(index), Some(value)))
+                .chain(startup.is_empty().then_some((None, None)))
+            {
+                let executions = self.partition_symbolic_domains_from(&template, snapshot, &mut ids, resolver);
+                match executions {
+                    SemanticLookup::Found(executions) => contexts.extend(executions.into_iter().map(|execution|
+                        RootContext { startup_outcome: start, execution: SemanticLookup::Found(execution) })),
+                    SemanticLookup::Absent => contexts.push(RootContext { startup_outcome: start, execution: SemanticLookup::Absent }),
+                    SemanticLookup::Unavailable => contexts.push(RootContext { startup_outcome: start, execution: SemanticLookup::Unavailable }),
+                    SemanticLookup::AmbiguousModule => contexts.push(RootContext { startup_outcome: start, execution: SemanticLookup::AmbiguousModule }),
                 }
             }
             // A static edge informs order only. Only an actual reachable,

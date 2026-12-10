@@ -140,6 +140,14 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub fn location(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<wosy_syntax::SourceSpan>
+    {
+        only(self.reads.read(SemanticQuery::OccurrenceLocation { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::OccurrenceLocation(span) => Some(span), _ => None,
+        })
+    }
+
     pub fn initialization_dispatch(&mut self, module: &SemanticModuleId, item: usize)
         -> SemanticLookup<Option<SemanticModuleId>>
     {

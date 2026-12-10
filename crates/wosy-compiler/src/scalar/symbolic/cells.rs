@@ -137,17 +137,27 @@ impl InitialCells {
     pub fn observe(&self, ids: &mut EvaluationIds, path: &PathCondition, index: &Term)
         -> Option<Vec<InitialCellOutcome>>
     {
-        self.memo.read(path, index).into_iter().map(|(path, read)| {
-            let outcome = match read {
-                CellContent::Known(value) => InitialCellOutcome { state: self.clone(), path, value },
+        self.observe_with(ids, path, index, |ty, path, ids|
+            Some(vec![super::evaluate::fresh_typed(ty, path, ids)?]))
+    }
+
+    pub(super) fn observe_with(
+        &self, ids: &mut EvaluationIds, path: &PathCondition, index: &Term,
+        mut complete: impl FnMut(&SemanticType, &PathCondition, &mut EvaluationIds) -> Option<Vec<(PathCondition, Value)>>,
+    ) -> Option<Vec<InitialCellOutcome>> {
+        let mut outcomes = Vec::new();
+        for (path, read) in self.memo.read(path, index) {
+            match read {
+                CellContent::Known(value) => outcomes.push(InitialCellOutcome { state: self.clone(), path, value }),
                 CellContent::Unwritten { element, index, .. } => {
-                    let (path, value) = super::evaluate::fresh_typed(&element, &path, ids)?;
-                    let state = Self { memo: self.memo.written(index, value.clone()) };
-                    InitialCellOutcome { state, path, value }
+                    for (path, value) in complete(&element, &path, ids)? {
+                        let state = Self { memo: self.memo.written(index.clone(), value.clone()) };
+                        outcomes.push(InitialCellOutcome { state, path, value });
+                    }
                 }
-            };
-            Some(outcome)
-        }).collect()
+            }
+        }
+        Some(outcomes)
     }
 }
 
