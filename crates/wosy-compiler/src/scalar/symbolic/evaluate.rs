@@ -1433,6 +1433,7 @@ fn terminal_observation_is_open(state: &Arrival, purpose: EvalPurpose) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObservedAllocatorSlot {
     pub operand: Node,
+    pub source: Node,
     pub cell: CellId,
     pub version: super::CellVersion,
 }
@@ -3243,7 +3244,7 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             };
                             let align = Value::Integer(Term::constant(layout.alignment));
-                            let allocator = self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory);
+                            let allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory);
                             for path in valid_paths {
                                 if let Some((callee, graph)) = &callee {
                                     let mut next = state.clone();
@@ -3489,7 +3490,7 @@ impl PreparedExecution<'_> {
                             allocator_operand: operand },
                         graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
                         arguments: vec![bytes, alignment], resume_at: Some(point),
-                        allocator: self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory),
+                        allocator: self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory),
                     };
                     for path in valid_paths {
                         let mut next = state.clone();
@@ -3775,7 +3776,7 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
-                                let allocator = self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory);
+                                let allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory);
                                 result.start_implicit(work, state, current_activation.as_ref(), ids, ImplicitCall {
                                     site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
                                     graph: callee_graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
@@ -4306,7 +4307,7 @@ impl PreparedExecution<'_> {
                                     if let Some(Node::Expression(operand)) = operands.iter().find(|row|
                                         row.role == Role::CallArgument(0)).map(|row| row.child)
                                     {
-                                        callback_allocator = self.allocator_slot_at(root, operand, frame, &state.modules, &state.memory);
+                                        callback_allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory);
                                     }
                                 }
                                 args.clear();
@@ -5908,10 +5909,41 @@ impl PreparedExecution<'_> {
     }
 
     fn allocator_slot_at(&mut self, root: &Root, operand: usize, frame: &Frame,
-        modules: &ModuleCells, memory: &Memory<Value>,
+        path: &PathCondition, modules: &ModuleCells, memory: &Memory<Value>,
     ) -> Option<ObservedAllocatorSlot> {
-        let SemanticLookup::Found(operation) = self.operation(root, operand) else { return None; };
-        if operation.operation != Op::ReadName { return None; }
+        let argument = Node::Expression(operand);
+        let mut source = argument;
+        let mut visited = HashSet::new();
+        let (operand, operation) = loop {
+            if !visited.insert(source) { return None; }
+            // A source is admissible only if that exact frame already
+            // produced its unique output. No array/place or call replay.
+            one(&frame.values, source)?;
+            source = match source {
+                Node::Block(block) => {
+                    let SemanticLookup::Found(outputs) = self.published_outputs(root, block) else { return None; };
+                    let [output] = outputs.as_slice() else { return None; };
+                    if output.position != 0 || output.projection != 0 { return None; }
+                    output.producer
+                }
+                Node::Expression(ordinal) => {
+                    let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
+                    if operation.operation == Op::ReadName { break (ordinal, operation); }
+                    let SemanticLookup::Found(operands) = self.operands(root, source) else { return None; };
+                    let child = |role| operands.iter().find(|entry| entry.role == role).map(|entry| entry.child);
+                    match operation.operation {
+                        Op::Block => child(Role::BlockBody)?,
+                        Op::SelectValue => {
+                            let condition = one(&frame.values, child(Role::Condition)?)?.as_bool()?;
+                            child(selected_if_role(path, condition)?)?
+                        }
+                        Op::Match => selected_match_arm(frame, child(Role::MatchScrutinee)?)?,
+                        _ => return None,
+                    }
+                }
+                Node::Place(_) => return None,
+            };
+        };
         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
         let cell = match operation.ty.substitute_arguments(arguments)? {
             SemanticType::CheckedReference { .. } => {
@@ -5937,7 +5969,7 @@ impl PreparedExecution<'_> {
             super::CellObservation { version, state: CellState::Initialized(Value::Record(_)) } => version,
             _ => return None,
         };
-        Some(ObservedAllocatorSlot { operand: Node::Expression(operand), cell: cell.clone(), version: version.clone() })
+        Some(ObservedAllocatorSlot { operand: argument, source, cell: cell.clone(), version: version.clone() })
     }
 
     fn observed_free_all(&mut self, inputs: &[SemanticType], arguments: &[Value]) -> Option<SelectedCallee> {
@@ -6776,21 +6808,9 @@ impl PreparedExecution<'_> {
                 let [(_, answer)] = partition.values.as_slice() else { return None; };
                 Some(vec![answer.clone()])
             }
-            Op::Match => {
-                let scrutinee = child(Role::MatchScrutinee)?;
-                let Node::Expression(ordinal) = scrutinee else { return None; };
-                let value = match_view(state, ordinal)?;
-                let edges = state.graph.successors(Point::Leave(scrutinee));
-                let selected = edges.iter().find(|edge| takes_match_arm(value, edge.guard, edges))?;
-                let Point::Enter(arm) = selected.to else { return None; };
-                state.values.get(&arm).cloned()
-            }
+            Op::Match => state.values.get(&selected_match_arm(state, child(Role::MatchScrutinee)?)?).cloned(),
             Op::SelectValue | Op::SelectUnit => {
-                let selected = match path.fact(boolean(Role::Condition)?) {
-                    AlwaysTrue => Role::ThenBranch,
-                    AlwaysFalse => Role::ElseBranch,
-                    BothPossible => return None,
-                };
+                let selected = selected_if_role(path, boolean(Role::Condition)?)?;
                 if op.operation == Op::SelectUnit { Some(vec![Value::Unit]) }
                 else { state.values.get(&child(selected)?).cloned() }
             }
@@ -6971,6 +6991,23 @@ fn checked_access_arguments(
             Some(vec![index.value(), extent])
         }
     }
+}
+
+fn selected_if_role(path: &PathCondition, condition: &Condition) -> Option<Role> {
+    match path.fact(condition) {
+        ConditionFact::AlwaysTrue => Some(Role::ThenBranch),
+        ConditionFact::AlwaysFalse => Some(Role::ElseBranch),
+        ConditionFact::BothPossible => None,
+    }
+}
+
+fn selected_match_arm(frame: &Frame, scrutinee: Node) -> Option<Node> {
+    let Node::Expression(ordinal) = scrutinee else { return None; };
+    let value = match_view(frame, ordinal)?;
+    let edges = frame.graph.successors(Point::Leave(scrutinee));
+    let selected = edges.iter().find(|edge| takes_match_arm(value, edge.guard, edges))?;
+    let Point::Enter(arm) = selected.to else { return None; };
+    Some(arm)
 }
 
 fn match_view(frame: &Frame, ordinal: usize) -> Option<&SymbolicEnum> {

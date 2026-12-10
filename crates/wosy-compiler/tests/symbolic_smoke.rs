@@ -4943,7 +4943,7 @@ fn successful_custom_array_initialization_uses_returned_backing_bytes() {
                 core.invalidate(&bytes);
                 result
             } };
-            core.free_all(heap);
+            core.free_all(if (true) { heap } else { heap });
             ok
         };
     %%end"#.into(), &[]);
@@ -4970,6 +4970,8 @@ fn successful_custom_array_initialization_uses_returned_backing_bytes() {
         let receiver = run.observed_allocator_slot(actual.activation.id()).expect("actual FreeAll source");
         assert_eq!((&slot.cell, &slot.version), (&receiver.cell, &receiver.version));
         assert_ne!(slot.operand, receiver.operand, "keep two separately evaluated occurrences");
+        assert_eq!(slot.source, slot.operand);
+        assert_ne!(receiver.source, receiver.operand, "record the actual selected leaf of the conditional");
     }
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
