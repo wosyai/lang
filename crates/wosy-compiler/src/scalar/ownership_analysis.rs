@@ -120,6 +120,49 @@ pub(super) struct PreparedConflictWitness {
     pub(super) through: Option<OriginPort>,
 }
 
+/// What an outstanding conflict is about, addressed in Prepare rather
+/// than by the per-run candidate number. Multiple causal witnesses may
+/// share this subject; it is not by itself a certificate or cache key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedConflictSubject {
+    pub(super) at: SemanticFlowPoint,
+    pub(super) active: OriginPort,
+    pub(super) operation: ConflictOperation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ConflictOperation {
+    Borrow { issuing: OriginPort },
+    Access {
+        intent: super::ownership_prepare::AccessIntent,
+        place: super::ownership_prepare::PreparedPlace,
+    },
+}
+
+pub(super) fn conflict_subject(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    request: ProofRequest,
+) -> Option<PreparedConflictSubject> {
+    let ports = local.origin_ports();
+    match request {
+        ProofRequest::BorrowConflict { at, candidate } => {
+            let row = observed.borrow_candidates.get(candidate)?;
+            if local.point_anchors.get(row.location.0) != Some(&at) { return None; }
+            Some(PreparedConflictSubject { at, active: ports.get(&row.existing)?.clone(),
+                operation: ConflictOperation::Borrow { issuing: ports.get(&row.issuer)?.clone() } })
+        }
+        ProofRequest::AccessConflict { at, candidate } => {
+            let row = observed.access_candidates.get(candidate)?;
+            let operation = local.places.get(row.observation)?;
+            if operation.point != at { return None; }
+            Some(PreparedConflictSubject { at, active: ports.get(&row.active)?.clone(),
+                operation: ConflictOperation::Access { intent: operation.intent, place: operation.place.clone() } })
+        }
+        _ => None,
+    }
+}
+
 pub(super) struct OwnershipWitnesses<'a> {
     local: &'a LocalOriginFacts,
     observed: &'a BodyObservations,
