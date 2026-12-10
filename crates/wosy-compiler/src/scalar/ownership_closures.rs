@@ -5,7 +5,10 @@
 use super::ownership_flow::{LocalOriginFacts, OriginKey, TransferTarget};
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point};
 use super::ownership_prepare::{PlaceRoot, ValueSource};
-use super::{SemanticClosureSite, SemanticInvocationTarget, SemanticLocalSlot, SemanticStorageFact, SemanticType};
+use super::{
+    SemanticCaptureFact, SemanticClosureSite, SemanticExecutionAddress, SemanticInvocationTarget,
+    SemanticLocalSlot, SemanticStorageFact, SemanticType,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +28,57 @@ pub(super) struct DescriptorObservation {
     /// An argument, load, nested output or context not yet resolved to
     /// a concrete descriptor. This is never evidence of local placement.
     pub(super) includes_unresolved: bool,
+}
+
+/// A cell template shared by the descriptors of one activation. Each
+/// concrete activation still owns a separate cell. Published descriptors
+/// require placement analysis; passing or embedding them is not by itself
+/// a proof of escape (nor a proof they remain local).
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct EnvironmentCell {
+    pub(super) cell: SemanticCaptureFact,
+    pub(super) descriptors: Vec<usize>,
+    pub(super) publications: Vec<usize>,
+    pub(super) pending_uses: Vec<usize>,
+}
+
+pub(super) fn environment_cells(
+    facts: &LocalOriginFacts,
+    observed: &[DescriptorObservation],
+) -> Vec<EnvironmentCell> {
+    let mut index = HashMap::<(&SemanticExecutionAddress, &SemanticStorageFact), usize>::new();
+    let mut cells = Vec::<EnvironmentCell>::new();
+    let mut captured_cells = Vec::with_capacity(facts.closures.len());
+    for (descriptor, site) in facts.closures.iter().enumerate() {
+        let mut members = Vec::new();
+        for cell in &site.construction.cells {
+            let position = *index.entry((&cell.owner, &cell.storage)).or_insert_with(|| {
+                let position = cells.len();
+                cells.push(EnvironmentCell { cell: cell.clone(),
+                    descriptors: Vec::new(), publications: Vec::new(), pending_uses: Vec::new() });
+                position
+            });
+            cells[position].descriptors.push(descriptor);
+            members.push(position);
+        }
+        captured_cells.push(members);
+    }
+    for (observation, use_site) in observed.iter().enumerate() {
+        let published = match use_site.demand {
+            DescriptorDemand::Publication { .. } => true,
+            DescriptorDemand::Pass { .. } | DescriptorDemand::Embed { .. } => false,
+            DescriptorDemand::Invocation { .. } | DescriptorDemand::ScopedYield { .. } => continue,
+        };
+        for &descriptor in &use_site.constructions {
+            for &cell in &captured_cells[descriptor] {
+                let uses = if published { &mut cells[cell].publications } else { &mut cells[cell].pending_uses };
+                if uses.last() != Some(&observation) {
+                    uses.push(observation);
+                }
+            }
+        }
+    }
+    cells
 }
 
 #[derive(Default)]

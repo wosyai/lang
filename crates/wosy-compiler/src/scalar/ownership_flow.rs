@@ -1120,6 +1120,7 @@ pub(super) struct BodyObservations {
     pub(super) call_ports: CallPorts,
     pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     pub(super) captured_call_values: Vec<CapturedCallValue>,
+    pub(super) environment_cells: Vec<super::ownership_closures::EnvironmentCell>,
     pub(super) moved_storage: Vec<MoveCandidate>,
     pub(super) unresolved_transfers: Vec<usize>,
     pub(super) moved_uses: Vec<PossibleMovedUse>,
@@ -1141,6 +1142,7 @@ pub(super) fn observe_body(
     let mut solver = Origins::new(&facts.graph);
     let descriptors = super::ownership_closures::observe_descriptors(facts);
     let captured_call_values = captured_call_values(facts, &descriptors, &mut solver);
+    let environment_cells = super::ownership_closures::environment_cells(facts, &descriptors);
     let mut borrow_candidates = Vec::new();
     for issued in &facts.sites {
         let probe = Probe { point: issued.creation, place: &issued.place,
@@ -1171,7 +1173,7 @@ pub(super) fn observe_body(
     let (moved_storage, unresolved_transfers) = move_candidates(facts);
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
+        captured_call_values, environment_cells, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]
@@ -1239,6 +1241,10 @@ i32(i32)(i32) inspect = fn(amount) {
             matches!(row.demand, super::super::ownership_closures::DescriptorDemand::Publication { .. })
                 && row.constructions == [0]
                 && !row.includes_unresolved));
+        let [environment] = observations.environment_cells.as_slice() else { panic!("expected one shared cell"); };
+        assert_eq!(&environment.cell, cell);
+        assert_eq!(environment.descriptors, [0]);
+        assert_eq!(environment.publications.len(), 1);
     }
 
     #[test]
