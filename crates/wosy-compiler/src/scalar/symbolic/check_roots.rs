@@ -157,7 +157,8 @@ impl PreparedExecution<'_> {
     {
         // Each diagnostic here is already a refuted proof obligation.
         // Open unrelated proofs cannot turn this counterexample into success.
-        if let Some(first) = resolver.check_diagnostics().iter()
+        if let Some(first) = roots.partitions().flat_map(|run| &run.parameter_diagnostics)
+            .chain(resolver.check_diagnostics())
             .find(|row| row.severity == crate::DiagnosticSeverity::Error)
         {
             let span = first.labels.iter().find(|label| label.kind == crate::DiagnosticLabelKind::Primary)
@@ -225,8 +226,8 @@ impl PreparedExecution<'_> {
             return SemanticLookup::Unavailable;
         };
         let main = match &result.main { SemanticLookup::Found(main) => Some(main), _ => None };
-        let mut used = main.into_iter().flat_map(|run| &run.calls)
-            .filter_map(|call| Some(call.activation.target.nominal()?.template.clone())).collect::<BTreeSet<_>>();
+        let mut used = main.into_iter().flat_map(ExecutionPartition::used_templates)
+            .cloned().collect::<BTreeSet<_>>();
         let startup = main.map_or(&[][..], |run| run.returns.as_slice());
         let mut candidates = BTreeSet::new();
         for body in callables {
@@ -255,8 +256,8 @@ impl PreparedExecution<'_> {
             // A static edge informs order only. Only an actual reachable,
             // selected invocation can remove a candidate's arbitrary root.
             used.extend(contexts.iter().filter_map(|ctx| match &ctx.execution {
-                SemanticLookup::Found(run) => Some(&run.calls), _ => None,
-            }).flatten().filter_map(|call| Some(call.activation.target.nominal()?.template.clone())));
+                SemanticLookup::Found(run) => Some(run), _ => None,
+            }).flat_map(ExecutionPartition::used_templates).cloned());
             result.additional.push(AdditionalRoot { template, contexts });
         }
         SemanticLookup::Found(result)

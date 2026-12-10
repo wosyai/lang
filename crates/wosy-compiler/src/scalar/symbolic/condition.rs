@@ -140,7 +140,7 @@ impl PathCondition {
     pub fn project_input_out(&self, input: &super::Value) -> Option<Self> {
         let mut projected = self.clone();
         match input {
-            super::Value::Bool(Condition::Generated(id)) => {
+            super::Value::Bool(Condition::Generated(id)) | super::Value::OpaqueRawPointer(id) => {
                 projected.booleans.remove(&BooleanName::Generated(id.clone()));
             },
             super::Value::Integer(term) | super::Value::OrderedScalar { rank: term, .. } => {

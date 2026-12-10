@@ -2,7 +2,7 @@
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
 use super::cells::ArrayInitial;
-use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue};
+use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue, SelectedCompileParameter};
 use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, Difference, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
@@ -19,6 +19,10 @@ use std::sync::Arc;
 pub enum Value {
     Bool(Condition),
     Null,
+    /// A typed raw pointer may be null or denote external/unobserved
+    /// storage. Its symbol fixes this observation's nullability, not a
+    /// particular address, distinct allocation, or permission to read it.
+    OpaqueRawPointer(GeneratedSymbol),
     GlobalRegion,
     RawAllocation(super::RawAllocation),
     Integer(Term),
@@ -257,6 +261,11 @@ impl PathCondition {
                 let (right_order, right) = FiniteOrder::observe(right)?;
                 (left_order == right_order).then(|| Condition::Compare(super::Difference::new(left, right), Relation::Eq))
             }
+            (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
+            | (Null | Place(_), OpaqueRawPointer(_)) => {
+                let rows = PureOp::ComparePointers(Relation::Eq).transfer(self, &[left.clone(), right.clone()])?;
+                match rows.values.as_slice() { [(_, Bool(test))] => Some(test.clone()), _ => None }
+            }
             _ => self.same_observed_value(left, right).then_some(Condition::Constant(true)),
         }
     }
@@ -273,6 +282,9 @@ impl PathCondition {
             use Value::*;
             match (left, right) {
                 (Unit, Unit) | (Null, Null) | (GlobalRegion, GlobalRegion) => (),
+                (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
+                | (Null | Place(_), OpaqueRawPointer(_))
+                    if entails(PureOp::ComparePointers(Relation::Eq), left, right) => (),
                 (Text(left), Text(right)) if left == right => (),
                 (Bool(_), Bool(_)) if entails(PureOp::CompareBooleans(Relation::Eq), left, right) => (),
                 (Integer(_) | IntegerDifference(_), Integer(_) | IntegerDifference(_))
@@ -780,9 +792,11 @@ pub struct ExecutionPartition {
     /// partition; the presence of an entry is not a verified proof summary.
     pub calls: Vec<ObservedCall>,
     observed_children: HashMap<ActivationId, Vec<usize>>,
+    represented_generators: BTreeSet<SemanticTemplateId>,
     pub call_returns: Vec<ReturningState<Value>>,
     pub call_completions: Vec<CallCompletion>,
     pub contract_failures: Vec<ContractFailure>,
+    pub parameter_diagnostics: Vec<crate::Diagnostic>,
     pub narrow_discards: Vec<NarrowDiscard>,
     pub deferred_cycles: Vec<DeferredCycle>,
     pub conditional_returns: Vec<ConditionedReturn>,
@@ -803,6 +817,13 @@ impl ExecutionPartition {
             self.observed_children.entry(parent.clone()).or_default().push(self.calls.len());
         }
         self.calls.push(call);
+    }
+
+    /// Named code actually reached, including a mechanically certified
+    /// nonempty factory family. No activation identity is synthesized.
+    pub(super) fn used_templates(&self) -> impl Iterator<Item = &SemanticTemplateId> {
+        self.calls.iter().filter_map(|call| Some(&call.activation.target.nominal()?.template))
+            .chain(&self.represented_generators)
     }
 
     /// Actual direct child sites of this live activation, in observation
@@ -1257,7 +1278,7 @@ impl PreparedExecution<'_> {
         }));
         let mut result = ExecutionPartition {
             root_call,
-            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), call_returns: Vec::new(), call_completions: Vec::new(), contract_failures: Vec::new(),
+            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
             proof_conditioned: purpose == EvalPurpose::ProofConditioned,
@@ -1415,7 +1436,7 @@ impl PreparedExecution<'_> {
                         let count = state.path.integers().bounds(&input.extent);
                         let exact = count.low.as_ref().filter(|low| Some(*low) == count.high.as_ref())
                             .and_then(|value| u64::try_from(value).ok());
-                        if exact.is_none() || (purpose == EvalPurpose::RuntimeObservation && exact != Some(0)) {
+                        if exact != Some(0) {
                             let certificate = if let SelectedCallee::Nominal(instance) = &input.factory {
                                 if purpose == EvalPurpose::RuntimeObservation
                                     || resolver.permits_exact_generator(instance, &input.selector)
@@ -1436,6 +1457,7 @@ impl PreparedExecution<'_> {
                                         let mut next = state.clone();
                                         next.path = path;
                                         if !empty {
+                                            result.represented_generators.insert(factory.template.clone());
                                             next.trace.push(TraceStep::ExactGenerator {
                                                 caller: root.clone(), occurrence: generator, target: factory.clone(),
                                                 extent: input.extent.clone(),
@@ -1637,23 +1659,16 @@ impl PreparedExecution<'_> {
                             // admitted package snapshot; never execute the
                             // name/default as a runtime call argument.
                             let resolved = (|| {
-                                let [ty] = outputs.as_slice() else { return None; };
-                                let SemanticLookup::Found(location) = self.location(root, occurrence) else { return None; };
-                                let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
-                                let ordinal = |slot| operands.iter().find_map(|operand| match (operand.role, operand.child) {
-                                    (Role::CallArgument(index), Node::Expression(ordinal)) if index == slot => Some(ordinal),
-                                    _ => None,
-                                });
-                                let SemanticLookup::Found(ObservedOperation { constant: Some(SemanticConstant::Utf8(name)), .. }) =
-                                    self.operation(root, ordinal(0)?) else { return None; };
-                                let name = std::str::from_utf8(&name).ok()?;
-                                let constant = match resolver.compile_parameter(CompileParameterSite {
-                                    source: &location.source, name, expected: ty,
-                                })? {
-                                    CompileParameterSelection::Configured(constant) => constant,
-                                    CompileParameterSelection::Absent => self.static_parameter_literal(root, ordinal(1)?)?,
-                                };
-                                compile_parameter_value(ty, constant)
+                                let prepared = self.prepared_compile_parameter(root, occurrence, substitutions)?;
+                                let selection = resolver.compile_parameter(prepared.site())?;
+                                let selected = prepared.resolve(self, selection);
+                                if let Some(diagnostic) = prepared.diagnostic(&selected) {
+                                    if !result.parameter_diagnostics.contains(&diagnostic) {
+                                        result.parameter_diagnostics.push(diagnostic);
+                                    }
+                                }
+                                let SelectedCompileParameter::Constant(value) = selected else { return None; };
+                                compile_parameter_value(&prepared.expected, value)
                             })();
                             if let Some(value) = resolved {
                                 let node = Node::Expression(occurrence);
@@ -2351,18 +2366,50 @@ impl PreparedExecution<'_> {
         self.readonly_template_group(template).is_some()
     }
 
+    /// Readonly eligibility for an exact instantiated ABI. This is only
+    /// an admission predicate: observing the result still requires the
+    /// complete, explicitly effect-free snapshot execution.
+    pub fn mechanically_readonly_instance(&mut self, instance: &SemanticInstanceId) -> bool {
+        self.readonly_instances(instance.clone(), true).is_some()
+    }
+
     fn readonly_template_group(&mut self, template: &SemanticTemplateId) -> Option<Vec<SemanticTemplateId>> {
-        let mut work = vec![template.clone()];
-        let mut seen = BTreeSet::new();
-        while let Some(template) = work.pop() {
-            if !seen.insert(template.clone()) { continue; }
+        self.readonly_instances(template.instance(vec![])?, false)
+    }
+
+    fn readonly_instances(
+        &mut self, initial: SemanticInstanceId, observation: bool,
+    ) -> Option<Vec<SemanticTemplateId>> {
+        enum Visit { Enter(SemanticInstanceId), Leave(SemanticTemplateId) }
+        let mut work = vec![Visit::Enter(initial)];
+        let mut seen = BTreeMap::<SemanticTemplateId, BTreeSet<Vec<SemanticType>>>::new();
+        // Reject a type-changing recursion cycle rather than silently
+        // trusting one specialization for an unbounded family of others.
+        // Independent uses of multiple concrete specializations are fine.
+        let mut active = BTreeMap::<SemanticTemplateId, Vec<SemanticType>>::new();
+        while let Some(task) = work.pop() {
+            let instance = match task {
+                Visit::Enter(instance) => instance,
+                Visit::Leave(template) => { active.remove(&template); continue; }
+            };
+            let template = instance.template.clone();
+            let arguments = instance.type_arguments.as_slice();
+            if let Some(other) = active.get(&template) {
+                if other != arguments { return None; }
+                continue;
+            }
+            if !seen.entry(template.clone()).or_default().insert(arguments.to_vec()) { continue; }
+            active.insert(template.clone(), arguments.to_vec());
+            work.push(Visit::Leave(template.clone()));
             let root = Root::Callable(template.clone());
-            let SemanticType::Callable { outputs, .. } = &template.signature else { return None; };
-            if outputs.iter().any(|ty| !matches!(ty, SemanticType::Primitive(
+            let SemanticType::Callable { outputs, .. } = template.signature.substitute_arguments(arguments)? else { return None; };
+            if outputs.iter().any(|ty| !(matches!(ty, SemanticType::Primitive(
                 SemanticPrimitive::Unit | SemanticPrimitive::Bool | SemanticPrimitive::I8 | SemanticPrimitive::I16
                 | SemanticPrimitive::I32 | SemanticPrimitive::I64 | SemanticPrimitive::I128 | SemanticPrimitive::U8
                 | SemanticPrimitive::U16 | SemanticPrimitive::U32 | SemanticPrimitive::U64 | SemanticPrimitive::U128
-            ))) { return None; }
+            )) || (observation && matches!(ty, SemanticType::Primitive(
+                SemanticPrimitive::Char | SemanticPrimitive::F32 | SemanticPrimitive::F64
+            ))))) { return None; }
             let SemanticLookup::Found(flow) = self.flow(&root) else { return None; };
             let mut visited = HashSet::new();
             for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter(|point| visited.insert(*point)) {
@@ -2370,7 +2417,13 @@ impl PreparedExecution<'_> {
                     Point::SelectInvocation { occurrence } => {
                         let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { return None; };
                         match call.target {
-                            SemanticInvocationTarget::Instance(instance) => work.push(instance.template),
+                            SemanticInvocationTarget::Instance(instance) =>
+                                work.push(Visit::Enter(instance)),
+                            SemanticInvocationTarget::Template { target, arguments: selected } if observation => {
+                                let selected = selected.iter().map(|ty| ty.substitute_arguments(arguments))
+                                    .collect::<Option<Vec<_>>>()?;
+                                work.push(Visit::Enter(target.instance(selected)?));
+                            }
                             SemanticInvocationTarget::Core(operation) if operation.integer_arithmetic().is_some()
                                 || matches!(operation, CoreOperationId::ArrayLen | CoreOperationId::IntTrunc
                                     | CoreOperationId::IntExtend | CoreOperationId::Require | CoreOperationId::Narrow
@@ -2396,7 +2449,7 @@ impl PreparedExecution<'_> {
                 }
             }
         }
-        Some(seen.into_iter().collect())
+        Some(seen.into_keys().collect())
     }
 
     fn bind_match_arm(&mut self, root: &Root, edge: SemanticFlowEdge, state: &mut Arrival, ids: &mut EvaluationIds) -> bool {
@@ -2569,7 +2622,8 @@ impl PreparedExecution<'_> {
         while point != graph.completion() {
             if !visited.insert(point) { return None; }
             match point {
-                Point::Enter(_) | Point::Leave(_) | Point::Item { .. } => (),
+                Point::Enter(_) | Point::Leave(_) => (),
+                Point::Item { block, item } if matches!(self.local_closure_binding(&root, block, item), SemanticLookup::Absent) => (),
                 Point::Execute(Node::Expression(value)) if value == ordinal && !evaluated => evaluated = true,
                 _ => return None,
             }
@@ -2642,37 +2696,6 @@ impl PreparedExecution<'_> {
         }
     }
 
-    fn static_parameter_literal(&mut self, root: &Root, occurrence: usize) -> Option<CompileParameterValue> {
-        let SemanticLookup::Found(operation) = self.operation(root, occurrence) else { return None; };
-        if let Some(scalar) = operation.constant { return Some(CompileParameterValue::Scalar(scalar)); }
-        if operation.operation == Op::Unary(UnaryOperator::Negate) {
-            // The grammar represents a signed literal as unary minus
-            // plus its magnitude. Do not evaluate an arbitrary operand.
-            let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
-            let operand = operands.into_iter().find(|operand| operand.role == Role::UnaryOperand)?;
-            let Node::Expression(operand) = operand.child else { return None; };
-            let SemanticLookup::Found(ObservedOperation { constant: Some(constant), .. }) =
-                self.operation(root, operand) else { return None; };
-            return Some(CompileParameterValue::Scalar(match constant {
-                SemanticConstant::Integer(value) => SemanticConstant::Integer(-value),
-                SemanticConstant::FloatBits(bits) => SemanticConstant::FloatBits(bits ^ (1_u64 << 63)),
-                _ => return None,
-            }));
-        }
-        if operation.operation != Op::ConstructArray { return None; }
-        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
-        let mut indexed = operands.into_iter().map(|operand| match (operand.role, operand.child) {
-            (Role::AggregateElement(position), Node::Expression(child)) => Some((position, child)),
-            _ => None,
-        }).collect::<Option<Vec<_>>>()?;
-        indexed.sort_unstable_by_key(|(position, _)| *position);
-        let mut values = Vec::with_capacity(indexed.len());
-        for (position, child) in indexed {
-            if position != values.len() { return None; }
-            values.push(self.static_parameter_literal(root, child)?);
-        }
-        Some(CompileParameterValue::Array(values))
-    }
 
     fn call_arguments(&mut self, root: &Root, ordinal: usize, frame: &Frame) -> Option<Vec<Value>> {
         let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(ordinal))
@@ -3088,8 +3111,9 @@ impl PreparedExecution<'_> {
                     (Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. },
                      Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. }) =>
                         PureOp::CompareScalars(relation),
-                    (Value::Null | Value::Place(_), Value::Null | Value::Place(_))
-                        if live_address_operand(left, memory) && live_address_operand(right, memory) =>
+                    (Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_),
+                     Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_))
+                        if observed_pointer_operand(left, memory) && observed_pointer_operand(right, memory) =>
                         PureOp::ComparePointers(relation),
                     _ => return None,
                 };
@@ -3220,8 +3244,11 @@ pub(super) fn arbitrary_scalars(
 pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds)
     -> Option<(PathCondition, Value)>
 {
-    let SemanticType::Primitive(primitive) = ty else { return None; };
-    bind_scalar(*primitive, path, || ids.next())
+    match ty {
+        SemanticType::Primitive(primitive) => bind_scalar(*primitive, path, || ids.next()),
+        SemanticType::RawPointer(_) => Some((path.clone(), Value::OpaqueRawPointer(ids.next()))),
+        _ => None,
+    }
 }
 
 pub(super) fn bind_scalar(
@@ -3251,7 +3278,10 @@ fn mechanical_core(
         return Some(vec![(path.clone(), Value::GlobalRegion)]);
     }
     if operation == CoreOperationId::PointerCast {
-        let [address @ (Value::Place(_) | Value::Null)] = arguments else { return None; };
+        let [address @ (Value::Place(_) | Value::Null | Value::OpaqueRawPointer(_))] = arguments else { return None; };
+        if matches!(address, Value::OpaqueRawPointer(_)) && !matches!(ty, SemanticType::RawPointer(_)) {
+            return None;
+        }
         return Some(vec![(path.clone(), address.clone())]);
     }
     if operation == CoreOperationId::ArrayLen {
@@ -3410,7 +3440,7 @@ fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m 
     }
 }
 
-fn live_address_operand(value: &Value, memory: &Memory<Value>) -> bool {
+fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
     fn live(place: &SymbolicPlace, memory: &Memory<Value>) -> bool {
         match place {
             SymbolicPlace::Cell(cell) | SymbolicPlace::Raw { allocation: cell, .. } => memory.observe(cell).is_some_and(|row|
@@ -3420,7 +3450,7 @@ fn live_address_operand(value: &Value, memory: &Memory<Value>) -> bool {
             SymbolicPlace::Unbound(_) => false,
         }
     }
-    match value { Value::Null => true, Value::Place(place) => live(place, memory), _ => false }
+    match value { Value::Null | Value::OpaqueRawPointer(_) => true, Value::Place(place) => live(place, memory), _ => false }
 }
 
 fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option<&'a Value> {

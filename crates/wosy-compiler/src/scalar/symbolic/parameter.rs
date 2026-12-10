@@ -1,7 +1,9 @@
 //! Contextual compile-time inputs consumed by the typed execution.
 //! This layer has no workspace, manifest, network, or runtime effects.
 
-use super::{Condition, InitializedArray, IntegerType, Term, Value};
+use super::{Condition, InitializedArray, IntegerType, ObservedOperation, Term, Value};
+use super::super::{CoreOperationId, SemanticExecutionAddress as Root, SemanticInvocationTarget, SemanticLookup,
+    SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op, UnaryOperator};
 use super::super::{SemanticConstant, SemanticPrimitive, SemanticType};
 
 pub struct CompileParameterSite<'a> {
@@ -10,11 +12,136 @@ pub struct CompileParameterSite<'a> {
     pub expected: &'a SemanticType,
 }
 
+/// Source-local typed parameter read from the same executable Prepare used
+/// by both projections. The call and default are retained independently
+/// from any selected host value or downstream Check result.
+pub struct PreparedCompileParameter {
+    pub location: wosy_syntax::SourceSpan,
+    pub name: String,
+    pub expected: SemanticType,
+    root: Root,
+    default: Option<usize>,
+    snapshot: std::sync::Arc<()>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SelectedCompileParameter {
+    Constant(CompileParameterValue),
+    EvaluateDefault { occurrence: usize },
+    Missing,
+    Invalid,
+    MismatchedSnapshot,
+}
+
+impl PreparedCompileParameter {
+    pub fn site(&self) -> CompileParameterSite<'_> {
+        CompileParameterSite { source: &self.location.source, name: &self.name, expected: &self.expected }
+    }
+
+    pub fn resolve(
+        &self, execution: &mut super::PreparedExecution<'_>, selection: CompileParameterSelection,
+    ) -> SelectedCompileParameter {
+        if !std::sync::Arc::ptr_eq(&self.snapshot, execution.prepared.live_snapshot_token()) {
+            return SelectedCompileParameter::MismatchedSnapshot;
+        }
+        let value = match selection {
+            CompileParameterSelection::Configured(value) => value,
+            CompileParameterSelection::Invalid => return SelectedCompileParameter::Invalid,
+            CompileParameterSelection::Absent => match self.default {
+                Some(occurrence) => match execution.static_parameter_literal(&self.root, occurrence) {
+                    Some(value) => value,
+                    None => return SelectedCompileParameter::EvaluateDefault { occurrence },
+                },
+                None => return SelectedCompileParameter::Missing,
+            },
+        };
+        if !value.fits_type(&self.expected) { return SelectedCompileParameter::Invalid; }
+        SelectedCompileParameter::Constant(value)
+    }
+
+    /// A static configuration error may be reported independently of any
+    /// program counterexample. Never expose the rejected value's text.
+    pub fn diagnostic(&self, selected: &SelectedCompileParameter) -> Option<crate::Diagnostic> {
+        let message = match selected {
+            SelectedCompileParameter::Missing =>
+                format!("missing compile-time parameter `{}`", self.name),
+            SelectedCompileParameter::Invalid =>
+                format!("compile-time parameter `{}` does not match its contextual type", self.name),
+            _ => return None,
+        };
+        Some(crate::Diagnostic {
+            code: "B0003".into(),
+            severity: crate::DiagnosticSeverity::Error,
+            message,
+            labels: vec![crate::DiagnosticLabel { kind: crate::DiagnosticLabelKind::Primary,
+                span: self.location.clone(), message: "parameter selected here".into() }],
+            notes: vec![],
+        })
+    }
+}
+
+impl super::PreparedExecution<'_> {
+    pub fn prepared_compile_parameter(
+        &mut self, root: &Root, occurrence: usize, type_arguments: &[SemanticType],
+    ) -> Option<PreparedCompileParameter> {
+        let SemanticLookup::Found(invocation) = self.invocation(root, occurrence) else { return None; };
+        if invocation.target != SemanticInvocationTarget::Core(CoreOperationId::CompParam) { return None; }
+        let [expected] = invocation.signature.outputs.as_slice() else { return None; };
+        let expected = expected.substitute_arguments(type_arguments)?;
+        let SemanticLookup::Found(location) = self.location(root, occurrence) else { return None; };
+        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
+        let argument = |slot| operands.iter().find_map(|operand| match (operand.role, operand.child) {
+            (Role::CallArgument(position), Node::Expression(ordinal)) if position == slot => Some(ordinal),
+            _ => None,
+        });
+        let SemanticLookup::Found(ObservedOperation { constant: Some(SemanticConstant::Utf8(name)), .. }) =
+            self.operation(root, argument(0)?) else { return None; };
+        Some(PreparedCompileParameter { location, name: String::from_utf8(name).ok()?, expected,
+            root: root.clone(), default: argument(1), snapshot: self.prepared.live_snapshot_token().clone(),
+        })
+    }
+
+    fn static_parameter_literal(&mut self, root: &Root, occurrence: usize) -> Option<CompileParameterValue> {
+        let SemanticLookup::Found(operation) = self.operation(root, occurrence) else { return None; };
+        if let Some(scalar) = operation.constant { return Some(CompileParameterValue::Scalar(scalar)); }
+        if operation.operation == Op::Unary(UnaryOperator::Negate) {
+            // The grammar represents a signed literal as unary minus
+            // plus its magnitude. Do not evaluate an arbitrary operand.
+            let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
+            let operand = operands.into_iter().find(|operand| operand.role == Role::UnaryOperand)?;
+            let Node::Expression(operand) = operand.child else { return None; };
+            let SemanticLookup::Found(ObservedOperation { constant: Some(constant), .. }) =
+                self.operation(root, operand) else { return None; };
+            return Some(CompileParameterValue::Scalar(match constant {
+                SemanticConstant::Integer(value) => SemanticConstant::Integer(-value),
+                SemanticConstant::FloatBits(bits) => SemanticConstant::FloatBits(bits ^ (1_u64 << 63)),
+                _ => return None,
+            }));
+        }
+        if operation.operation != Op::ConstructArray { return None; }
+        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
+        let mut indexed = operands.into_iter().map(|operand| match (operand.role, operand.child) {
+            (Role::AggregateElement(position), Node::Expression(child)) => Some((position, child)),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
+        indexed.sort_unstable_by_key(|(position, _)| *position);
+        let mut values = Vec::with_capacity(indexed.len());
+        for (position, child) in indexed {
+            if position != values.len() { return None; }
+            values.push(self.static_parameter_literal(root, child)?);
+        }
+        Some(CompileParameterValue::Array(values))
+    }
+}
+
 /// The selected package may supply a configured value, or certify that
 /// its own binding is absent. A source/decoder error is neither.
 pub enum CompileParameterSelection {
     Configured(CompileParameterValue),
     Absent,
+    /// Host verified that a value exists but is ill-typed. An unavailable
+    /// source still returns None rather than making either assertion.
+    Invalid,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -143,6 +270,14 @@ impl CompileParameterValue {
             }
         };
         result.fits_scalar_type(expected).then_some(result)
+    }
+
+    fn fits_type(&self, expected: &SemanticType) -> bool {
+        match (self, expected) {
+            (Self::Array(items), SemanticType::Array { element, length }) =>
+                usize::try_from(*length).ok() == Some(items.len()) && items.iter().all(|item| item.fits_type(element)),
+            _ => self.fits_scalar_type(expected),
+        }
     }
 
     fn fits_scalar_type(&self, expected: &SemanticType) -> bool {

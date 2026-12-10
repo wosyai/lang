@@ -118,6 +118,21 @@ impl PureOp {
             (ComparePointers(op @ (Relation::Eq | Relation::Ne)), [left, right]) => {
                 let same = match (left, right) {
                     (Value::Null, Value::Null) => Condition::Constant(true),
+                    (Value::OpaqueRawPointer(pointer), Value::Null) | (Value::Null, Value::OpaqueRawPointer(pointer)) =>
+                        Condition::Not(Box::new(Condition::Generated(pointer.clone()))),
+                    (Value::OpaqueRawPointer(left), Value::OpaqueRawPointer(right)) if left == right =>
+                        Condition::Constant(true),
+                    (Value::OpaqueRawPointer(left), Value::OpaqueRawPointer(right)) => {
+                        let a = Condition::Generated(left.clone());
+                        let b = Condition::Generated(right.clone());
+                        if path.fact(&a) == super::ConditionFact::AlwaysFalse { Condition::Not(Box::new(b)) }
+                        else if path.fact(&b) == super::ConditionFact::AlwaysFalse { Condition::Not(Box::new(a)) }
+                        else { return None; } // Non-null does not give alias identity.
+                    }
+                    (Value::OpaqueRawPointer(pointer), Value::Place(place))
+                    | (Value::Place(place), Value::OpaqueRawPointer(pointer))
+                        if place.has_address() && path.fact(&Condition::Generated(pointer.clone())) == super::ConditionFact::AlwaysFalse =>
+                        Condition::Constant(false),
                     (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() =>
                         Condition::Constant(false),
                     (Value::Place(a), Value::Place(b)) if a.same_address(b) => Condition::Constant(true),

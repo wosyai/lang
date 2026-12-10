@@ -2,12 +2,12 @@
 use std::sync::Arc;
 use wosy_compiler::{
     BinaryOperator, derive_scalar_declarations_from_cst, parse_source, prepare_scalar_project, ScalarPreparationInputs,
-    ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress as Root, SemanticInstanceId, SemanticInvocationTarget, SemanticLookup, SemanticPrimitive, SemanticType,
+    ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress as Root, SemanticInstanceId, SemanticInvocationTarget, SemanticLookup, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticPrimitive, SemanticQuery, SemanticType,
 };
 use wosy_compiler::symbolic::{
     AuthoredFileContent, CheckRoots, ClosedContracts, CompileParameterInput, CompileParameterSelection, CompileParameterSite,
-    CompileParameterValue, Condition, ConditionFact, EvaluationIds, IntegerType, PathCondition, PureOp, Relation, Variable, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
-    RegionInput, RegionInputs, RootCoverage, StaticSourceMetadata, Term, TraceStep, Value,
+    CompileParameterValue, Condition, ConditionFact, ConcreteCompileLiteral, Difference, EvaluationIds, IntegerType, PathCondition, PureOp, Relation, Variable, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
+    RegionInput, RegionInputs, RootCoverage, SelectedCompileParameter, StaticSourceMetadata, Term, TraceStep, Value,
 };
 use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
@@ -221,6 +221,11 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
         && matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(1))));
     assert!(run.returns.iter().any(|row|
         matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(3))));
+    let SemanticLookup::Found(large) = execution.partition_callable_with_inputs(&root, PathCondition::default(),
+        Arc::from([RegionInput::Ready(Value::Integer(Term::constant(1_000_000_000_000_000_u64)))]), &mut FactoryGate)
+    else { panic!("exact extent still symbolic storage"); };
+    assert!(large.pending.is_empty() && large.calls.is_empty());
+    assert!(matches!(large.returns[0].outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(1)));
 
     let body = SemanticBodyId { module: (&source).into(), name: "report".into() };
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed reporter"); };
@@ -233,4 +238,130 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
         else { panic!("one selected structural call count"); };
     let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed witness"); };
     assert_eq!(state["value"]["selected_count"]["value"], 1);
+}
+
+#[test]
+fn prepared_parameter_is_snapshot_bound_and_does_not_observe_unused_default() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        i32 limit = core.comp_param("limit", 7);
+        i32 mandatory = core.comp_param("mandatory");
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepare = || prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let first = prepare();
+    let second = prepare();
+    let root = Root::ModuleInitialization((&source).into());
+    let mut execution = PreparedExecution::new(&first);
+    let SemanticLookup::Found(flow) = execution.flow(&root) else { panic!("typed startup"); };
+    let mut candidates = flow.edges.iter().filter_map(|edge| match edge.from {
+        SemanticFlowPoint::SelectInvocation { occurrence } => Some(occurrence), _ => None,
+    }).filter_map(|occurrence| {
+        Some((occurrence, execution.prepared_compile_parameter(&root, occurrence, &[])?))
+    }).collect::<Vec<_>>();
+    let position = candidates.iter().position(|(_, site)| site.name == "limit").unwrap();
+    let (occurrence, prepared) = candidates.swap_remove(position);
+    let SemanticLookup::Found(operands) = execution.operands(&root, SemanticNode::Expression(occurrence))
+        else { panic!("prepared argument roles"); };
+    let Some(SemanticNode::Expression(default)) = operands.iter()
+        .find(|row| row.role == SemanticOperandRole::CallArgument(1)).map(|row| row.child)
+        else { panic!("typed default occurrence"); };
+    let configured = CompileParameterValue::contextual_input(&prepared.expected, CompileParameterInput::Integer(9)).unwrap();
+    assert_eq!(prepared.resolve(&mut execution, CompileParameterSelection::Configured(configured.clone())),
+        SelectedCompileParameter::Constant(configured.clone()));
+    let mut wrong = PreparedExecution::new(&second);
+    assert_eq!(prepared.resolve(&mut wrong, CompileParameterSelection::Configured(configured)),
+        SelectedCompileParameter::MismatchedSnapshot);
+    let (_, mandatory) = candidates.iter().find(|(_, site)| site.name == "mandatory").unwrap();
+    let missing = mandatory.resolve(&mut execution, CompileParameterSelection::Absent);
+    assert_eq!(missing, SelectedCompileParameter::Missing);
+    assert!(mandatory.diagnostic(&missing).unwrap().message.contains("mandatory"));
+    assert!(!execution.finish().receipts().any(|row| row.query == SemanticQuery::Operation {
+        root: root.clone(), ordinal: default,
+    }));
+}
+
+#[test]
+fn comptime_singleton_tuple_preserves_the_actual_path_correlation() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), "%%start\nu8 seed = 0;\n%%end".into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut execution = PreparedExecution::new(&prepared);
+    let x = Term::variable(Variable(0));
+    let y = Term::variable(Variable(1));
+    let path = PathCondition::default().constrain_integer(&x, 1, 10).unwrap();
+    let relation = Condition::Compare(Difference::new(x.clone(), y.translate(1)), Relation::Eq);
+    let path = path.refine(&relation, true).pop().unwrap();
+    let ty = SemanticType::Primitive(SemanticPrimitive::U8);
+    let lanes = || [(ty.clone(), Value::Integer(x.clone())), (ty.clone(), Value::Integer(y.clone()))];
+    assert!(execution.concrete_compile_tuple(&path, lanes()).is_none());
+    for value in [4, 8] {
+        let row = path.constrain_integer(&x, value, value).unwrap();
+        let actual = execution.concrete_compile_tuple(&row, lanes()).unwrap();
+        assert_eq!(actual.len(), 2);
+        for (lane, expected) in actual.iter().zip([value, value - 1]) {
+            assert!(matches!(&lane.value, ConcreteCompileLiteral::Scalar(wosy_compiler::SemanticConstant::Integer(n))
+                if n == &expected.into()));
+        }
+    }
+}
+
+#[test]
+fn a_checked_pointer_write_updates_the_original_cell_across_actual_calls() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(*!u8) update = fn(ptr) {
+            u8 prior = *ptr;
+            *ptr = core.add_wrapping<u8>(prior, 1);
+            prior
+        };
+        u8 cell = 7;
+        u8 first = update(&!cell);
+        u8 second = update(&!cell);
+        core.require(first == 7 && second == 8 && cell == 9,
+            {.stdout = ""; .stderr = "original cell lost"; .code = 1; .files = [];});
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("typed target"); };
+    let SemanticLookup::Found(main) = &roots.main else { panic!("typed initialization"); };
+    let observed = main.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>();
+    assert!(observed.is_empty(), "pending {observed:?}");
+    assert_eq!(engine.finish_closed_contracts(&roots).unwrap(), Some(ClosedContracts::NoViolation));
+}
+
+#[test]
+fn an_opaque_raw_pointer_proves_null_tests_but_does_not_create_an_address() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(*?u8) is_null = fn(ptr) { if (ptr == null) { true } else { false } };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let body = SemanticBodyId { module: (&source).into(), name: "is_null".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed raw-pointer domain"); };
+    let template = body.template_id().unwrap().clone();
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(&template) else { panic!("typed symbolic call"); };
+    assert!(run.pending.is_empty());
+    let Some(root) = &run.root_call else { panic!("one invocation observation"); };
+    let [Value::OpaqueRawPointer(_) ] = root.activation.arguments.as_slice() else { panic!("no fabricated address"); };
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().any(|row| row.path.fact(row.outputs[0].as_bool().unwrap()) == ConditionFact::AlwaysTrue));
+    assert!(run.returns.iter().any(|row| row.path.fact(row.outputs[0].as_bool().unwrap()) == ConditionFact::AlwaysFalse));
 }

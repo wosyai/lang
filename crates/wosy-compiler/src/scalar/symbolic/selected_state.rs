@@ -4,7 +4,7 @@
 
 use super::{ConditionFact, FiniteOrder, PathCondition, PreparedExecution, Term, Value};
 use super::super::{
-    SemanticDefinition, SemanticLookup, SemanticNominalId, SemanticNominalKind, SemanticPrimitive, SemanticType,
+    SemanticConstant, SemanticDefinition, SemanticLookup, SemanticNominalId, SemanticNominalKind, SemanticPrimitive, SemanticType,
 };
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,8 +146,13 @@ impl PreparedExecution<'_> {
             SemanticType::RawPointer(_) | SemanticType::CheckedReference { .. } => {
                 let mut null = false;
                 let mut address = false;
-                for (_, value) in values {
+                for (path, value) in values {
                     match value {
+                        Value::OpaqueRawPointer(input) if matches!(ty, SemanticType::RawPointer(_)) => {
+                            let fact = path.fact(&super::Condition::Generated(input.clone()));
+                            null |= fact != ConditionFact::AlwaysTrue;
+                            address |= fact != ConditionFact::AlwaysFalse;
+                        }
                         Value::Null if matches!(ty, SemanticType::RawPointer(_)) => null = true,
                         Value::Place(place) if place.has_address() => address = true,
                         _ => return None, // No checked address fact, no invented value.
@@ -181,6 +186,86 @@ impl PreparedExecution<'_> {
         Some(SelectedState { ty: ty.clone(), value: known })
     }
 }
+
+/// A lossless concrete compile-time observation, not a runtime identity or
+/// public witness. Fields are in their canonical declaration/output order.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConcreteCompileValue {
+    pub ty: SemanticType,
+    pub value: ConcreteCompileLiteral,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ConcreteCompileLiteral {
+    Unit,
+    Null,
+    Scalar(SemanticConstant),
+    Record(Vec<(String, ConcreteCompileValue)>),
+    Array(Vec<ConcreteCompileValue>),
+    Variant { name: String, payload: Vec<ConcreteCompileValue> },
+}
+
+impl PreparedExecution<'_> {
+    /// Recover one concrete tuple under a single actual path, preserving
+    /// its correlation. Call once per prepared observation; there is no
+    /// cross-product of individually possible values. A non-singleton lane
+    /// is unclosed work, not a proof that no finite specialization exists.
+    pub fn concrete_compile_tuple(
+        &mut self, path: &PathCondition, values: impl IntoIterator<Item = (SemanticType, Value)>,
+    ) -> Option<Vec<ConcreteCompileValue>> {
+        values.into_iter().map(|(ty, value)|
+            selected_concrete(self.select_state(&ty, &[(path.clone(), value)])?)
+        ).collect()
+    }
+}
+
+fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
+    use ConcreteCompileLiteral as Literal;
+    use SemanticConstant as Scalar;
+    fn only<T>(values: Vec<T>) -> Option<T> {
+        let [only]: [T; 1] = values.try_into().ok()?;
+        Some(only)
+    }
+    let SelectedState { ty, value } = state;
+    let value = match value {
+        SelectedValue::Unit => Literal::Unit,
+        SelectedValue::Boolean(ConditionFact::AlwaysTrue) => Literal::Scalar(Scalar::Boolean(true)),
+        SelectedValue::Boolean(ConditionFact::AlwaysFalse) => Literal::Scalar(Scalar::Boolean(false)),
+        SelectedValue::Boolean(ConditionFact::BothPossible) => return None,
+        SelectedValue::Integer(intervals) => {
+            let span = only(intervals)?;
+            if span.low != span.high { return None; }
+            Literal::Scalar(Scalar::Integer(span.low))
+        }
+        SelectedValue::Text(values) => Literal::Scalar(Scalar::Utf8(only(values)?.into_bytes())),
+        SelectedValue::Char(values) => Literal::Scalar(Scalar::Char(only(values)?)),
+        SelectedValue::Float32(values) =>
+            Literal::Scalar(Scalar::FloatBits(f64::from(f32::from_bits(only(values)?)).to_bits())),
+        SelectedValue::Float64(values) => Literal::Scalar(Scalar::FloatBits(only(values)?)),
+        SelectedValue::FiniteScalar { order, intervals } => {
+            let span = only(intervals)?;
+            if span.low != span.high { return None; }
+            match order.value_at(u64::try_from(span.low).ok()?)? {
+                Value::Char(ch) => Literal::Scalar(Scalar::Char(ch)),
+                Value::Float32(bits) => Literal::Scalar(Scalar::FloatBits(f64::from(f32::from_bits(bits)).to_bits())),
+                Value::Float64(bits) => Literal::Scalar(Scalar::FloatBits(bits)),
+                _ => return None,
+            }
+        }
+        SelectedValue::Record(fields) => Literal::Record(fields.into_iter().map(|(name, field)|
+            Some((name, selected_concrete(field)?))).collect::<Option<_>>()?),
+        SelectedValue::Array(elements) => Literal::Array(elements.into_iter().map(selected_concrete).collect::<Option<_>>()?),
+        SelectedValue::Enumeration(variants) => {
+            let row = only(variants)?;
+            Literal::Variant { name: row.name, payload: row.payload.into_iter().map(selected_concrete).collect::<Option<_>>()? }
+        }
+        SelectedValue::Pointer { null: true, address: false } => Literal::Null,
+        // No runtime address/token becomes a compile-time identity.
+        SelectedValue::Pointer { .. } => return None,
+    };
+    Some(ConcreteCompileValue { ty, value })
+}
+
 
 fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Option<SelectedValue> {
     let intervals = values.iter().map(|(path, value)| {

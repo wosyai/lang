@@ -41,7 +41,7 @@ mod evaluate;
 pub use evaluate::{RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservationEffect, ObservationEffectKind, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, PreparedSourceSite, StaticSourceMetadata, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, RegionObservedOperand, RegionOperandObservation, ReturnFacts, ReturnRefinement, RootCall, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod parameter;
-pub use parameter::{CompileParameterInput, CompileParameterSelection, CompileParameterSite, CompileParameterValue};
+pub use parameter::{CompileParameterInput, CompileParameterSelection, CompileParameterSite, CompileParameterValue, PreparedCompileParameter, SelectedCompileParameter};
 
 mod scalar_order;
 mod machine_scalar;
@@ -71,7 +71,7 @@ mod trace;
 pub use trace::{PathTrace, TraceStep};
 
 mod selected_state;
-pub use selected_state::{IntegerInterval, SelectedState, SelectedValue, SelectedVariant};
+pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, IntegerInterval, SelectedState, SelectedValue, SelectedVariant};
 
 mod check_roots;
 pub use check_roots::{AdditionalRoot, CheckFailure, CheckRoots, CheckRun, CheckVerdict, ClosedContracts, RootContext, RootCoverage};
