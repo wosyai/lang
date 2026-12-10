@@ -184,6 +184,11 @@ impl Topology {
         false
     }
 
+    pub(super) fn sole_incoming(&self, point: Point) -> Option<usize> {
+        let [(edge, _)] = self.incoming().at(point) else { return None; };
+        Some(*edge)
+    }
+
     fn incoming(&self) -> &IncomingTopology {
         self.predecessors.get_or_init(|| {
             let mut offsets = vec![0; self.offsets.len()];

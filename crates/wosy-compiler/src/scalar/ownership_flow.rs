@@ -1821,6 +1821,14 @@ u8() inspect = fn {
         assert_eq!(group.retained_aliases.len(), 2);
         assert_eq!(group.receiving_releases.len(), 1);
         assert_eq!(group.receiving_releases[0].holder, group.retained_aliases[0].1);
+        let retained = plan.projected_retained_emission_plan(&caller, selected, 0, &abi).unwrap();
+        let site = retained.retained_receivers();
+        let leave = group.receiving_releases[0].edge.to;
+        assert_eq!(site.normal_scope_retirement(&prepared, &root, None,
+            group.executed, leave, 0),
+            Some(super::super::ownership_emission::OwnerResultPresence::OnEveryNormalReturn));
+        assert!(site.normal_scope_retirement(&prepared, &root, None,
+            group.executed, group.receiving_releases[0].edge.from, 0).is_none());
         assert!(plan.returned_reference_from_abi(&caller, selected, 1, &abi).is_err());
     }
 

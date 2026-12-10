@@ -524,7 +524,7 @@ impl ProjectedRetainedReceivers<'_> {
         let read = &self.use_site.effects;
         if !std::ptr::eq(self.prepared, prepared) || &read.callee.scope != producer ||
             self.caller.instance.is_some() || read.callee.instance.is_some()
-            || !read.single_normal_scope_successor
+            || !read.single_normal_scope_ingress
         {
             return None;
         }
@@ -535,8 +535,8 @@ impl ProjectedRetainedReceivers<'_> {
         }
         let [retirement] = read.receiving_releases.as_slice() else { return None; };
         self.normal_scope_retirement(prepared, self.caller(), None,
-            read.executed, retirement.edge.from, self.use_site.owner_lane)?;
-        Some((read.executed, install?, retirement.edge.from))
+            read.executed, retirement.edge.to, self.use_site.owner_lane)?;
+        Some((read.executed, install?, retirement.edge.to))
     }
 
     pub(crate) fn normal_scope_retirement(
@@ -551,7 +551,7 @@ impl ProjectedRetainedReceivers<'_> {
         {
             return None;
         }
-        if !self.use_site.effects.single_normal_scope_successor { return None; }
+        if !self.use_site.effects.single_normal_scope_ingress { return None; }
         let [retirement] = self.use_site.effects.receiving_releases.as_slice() else { return None; };
         let bound_owner = &self.use_site.effects.receiving_backing;
         let expected = match self.use_site.presence {
@@ -560,7 +560,7 @@ impl ProjectedRetainedReceivers<'_> {
                 executed, output: owner_lane,
             },
         };
-        (retirement.edge.from == leave && retirement.edge.guard == SemanticFlowGuard::Next
+        (retirement.edge.to == leave && retirement.edge.guard == SemanticFlowGuard::Next
             && &retirement.allocation == bound_owner && retirement.guard == expected
             && self.use_site.effects.retained_aliases.iter().any(|(_, holder)| holder == &retirement.holder)
         ).then_some(self.use_site.presence)
