@@ -188,8 +188,8 @@ pub(super) struct LocalEmissionPlan<'p> {
     context: Context,
     storage: Vec<LocalStoragePlan>,
     allocators: Vec<(ResourcePort, AllocatorReceipt)>,
-    unique_scope_edges: HashMap<SemanticFlowPoint, SemanticFlowEdge>,
-    receipt_guarded: HashSet<(SemanticFlowPoint, usize)>,
+    selected_named: HashMap<(SemanticFlowPoint, usize), NamedSlot>,
+
     releases: HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<AnchoredRelease>>,
 }
 
@@ -240,6 +240,42 @@ pub(super) enum NamedDisposition {
     Retire(NamedRetirement),
 }
 
+struct NamedSlot {
+    index: usize,
+    disposition: Option<NamedDisposition>,
+}
+
+fn named_scope_disposition(
+    local: &LocalOriginFacts, resource: &ResourcePort, releases: &[AnchoredRelease],
+    receipt_guarded: bool,
+) -> Option<NamedDisposition> {
+    let ResourcePort::Binding { installed, receiver, .. } = resource else { return None; };
+    let action = match releases {
+        [] => return Some(NamedDisposition::NoImplicitRetirement),
+        [action] => action,
+        _ => return None,
+    };
+    let edge = action.edge;
+    if &action.holder != resource || edge.guard != SemanticFlowGuard::Next
+        || !matches!(edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(_)))
+    {
+        return None;
+    }
+    let &target = local.points.get(&edge.to)?;
+    let incoming = local.topology().only_reachable_incoming(target)?;
+    if local.find_emission_edge(edge).ok() != Some(incoming) { return None; }
+    let guard = if action.predecessor_partition.is_none() {
+        NamedRetirementGuard::ProvenLive
+    } else if receipt_guarded {
+        NamedRetirementGuard::ExistingMaterialized
+    } else {
+        return None;
+    };
+    Some(NamedDisposition::Retire(NamedRetirement {
+        installed: *installed, receiver: *receiver, endpoint: edge, guard,
+    }))
+}
+
 impl BoundLocalEmission<'_, '_> {
     pub(super) fn storage(&self) -> &[LocalStoragePlan] {
         &self.plan.storage
@@ -250,27 +286,11 @@ impl BoundLocalEmission<'_, '_> {
     {
         use OpenReleaseSchedule::{MissingAnchor, NoBranchPartition};
         let ResourcePort::Binding { installed, receiver, .. } = resource else { return Err(MissingAnchor); };
-        let mut requests = self.plan.storage.iter().filter(|plan| &plan.receiver == resource);
-        let request = requests.next().ok_or(MissingAnchor)?;
-        if requests.next().is_some() { return Err(NoBranchPartition); }
-        if request.placement == LocalPlacement::Value { return Ok(NamedDisposition::ValueOnly); }
-        let mut releases = self.plan.releases.values().flatten().filter(|row| &row.allocation == resource);
-        let Some(action) = releases.next() else { return Ok(NamedDisposition::NoImplicitRetirement); };
-        if releases.next().is_some() ||
-            &action.holder != resource || action.edge.guard != SemanticFlowGuard::Next
-            || self.plan.unique_scope_edges.get(&action.edge.to) != Some(&action.edge)
-        {
-            return Err(NoBranchPartition);
+        let slot = self.plan.selected_named.get(&(*installed, *receiver)).ok_or(MissingAnchor)?;
+        if self.plan.storage.get(slot.index).is_none_or(|plan| &plan.receiver != resource) {
+            return Err(MissingAnchor);
         }
-        let guard = if action.predecessor_partition.is_none() {
-            NamedRetirementGuard::ProvenLive
-        } else if self.plan.receipt_guarded.contains(&(*installed, *receiver)) {
-            NamedRetirementGuard::ExistingMaterialized
-        } else {
-            return Err(NoBranchPartition);
-        };
-        Ok(NamedDisposition::Retire(NamedRetirement { installed: *installed, receiver: *receiver,
-            endpoint: action.edge, guard }))
+        slot.disposition.ok_or(NoBranchPartition)
     }
 
     pub(super) fn captured_allocators(&self) -> &[(ResourcePort, AllocatorReceipt)] {
@@ -445,10 +465,16 @@ impl<'p> OwnershipDerivation<'p> {
         let guard_is_only_birth = !observed.resources.iter().any(|(operation, _)|
             !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })
             && local.topology().reachable_points()[operation.point.0]);
-        let mut receipt_guarded = HashSet::new();
+        let mut receipt_guarded = BTreeSet::new();
+        let mut selected_named = HashMap::with_capacity(input.len());
+        let moved = observed.moved_storage.iter().filter_map(|movement| match &movement.place.root {
+            PlaceRoot::Storage(root) => Some(root),
+            _ => None,
+        }).collect::<HashSet<_>>();
         for request in input {
             let ResourcePort::Binding { installed, receiver, .. } = &request.receiver else { return Err(open()); };
-            let &receiver = by_install.get(&(*installed, *receiver)).ok_or_else(open)?;
+            let key = (*installed, *receiver);
+            let &receiver = by_install.get(&key).ok_or_else(open)?;
             let port = ports.bindings.get(receiver).ok_or_else(open)?;
             if port != &request.receiver || !seen.insert(receiver) { return Err(open()); }
             let site = local.bindings.get(receiver).ok_or_else(open)?;
@@ -461,31 +487,29 @@ impl<'p> OwnershipDerivation<'p> {
                         allocators.push((request.receiver.clone(), local.capture_allocator(allocator, edge, materialization)?));
                     }
                     if guard_is_only_birth && site.success_edge == Some(materialization)
-                        && !observed.moved_storage.iter().any(|movement|
-                            matches!(&movement.place.root, PlaceRoot::Storage(root) if root == &site.storage))
+                        && !moved.contains(&site.storage)
                     {
-                        let ResourcePort::Binding { installed, receiver, .. } = port else { return Err(open()); };
-                        receipt_guarded.insert((*installed, *receiver));
+                        receipt_guarded.insert(receiver);
                     }
                     selected.insert(Placement { receiver, materialization });
                 }
             }
+            let disposition = (request.placement == LocalPlacement::Value).then_some(NamedDisposition::ValueOnly);
+            selected_named.insert(key, NamedSlot { index: storage.len(), disposition });
             storage.push(request.clone());
         }
         let mut releases = HashMap::<_, Vec<_>>::new();
-        for schedule in ownership_analysis::local_release_schedules(local, observed, selected).into_values() {
-            for row in schedule? {
+        for (placement, schedule) in ownership_analysis::local_release_schedules(local, observed, selected) {
+            let schedule = schedule?;
+            let port = ports.bindings.get(placement.receiver).ok_or_else(open)?;
+            let ResourcePort::Binding { installed, receiver, .. } = port else { return Err(open()); };
+            let named = selected_named.get_mut(&(*installed, *receiver)).ok_or_else(open)?;
+            named.disposition = named_scope_disposition(local, port, &schedule, receipt_guarded.contains(&placement.receiver));
+            for row in schedule {
                 releases.entry((row.edge.from, row.edge.to)).or_default().push(row);
             }
         }
-        let unique_scope_edges = releases.values().flatten().filter_map(|action| {
-            let edge = action.edge;
-            if !matches!(edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(_))) { return None; }
-            let &target = local.points.get(&edge.to)?;
-            let incoming = local.topology().only_reachable_incoming(target)?;
-            (local.find_emission_edge(edge).ok() == Some(incoming)).then_some((edge.to, edge))
-        }).collect();
         Ok(LocalEmissionPlan { prepared: self.prepared, context: context.clone(), storage, allocators,
-            unique_scope_edges, receipt_guarded, releases })
+            selected_named, releases })
     }
 }
