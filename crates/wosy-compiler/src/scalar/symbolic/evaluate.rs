@@ -3997,6 +3997,7 @@ impl PreparedExecution<'_> {
                                 };
                                 let Some((outcomes, unresolved)) = outcomes.map(|rows| (rows, Vec::new()))
                                     .or_else(|| partition_defined_division(operation, &ty, &inputs, &state.path, &args, &state.memory))
+                                    .or_else(|| partition_null_pointer_cast(operation, &ty, &state.path, &args))
                                 else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
@@ -6085,9 +6086,13 @@ fn mechanical_core(
         return Some(vec![(path.clone(), Value::GlobalRegion)]);
     }
     if operation == CoreOperationId::PointerCast {
-        let [address @ (Value::Place(_) | Value::Null | Value::OpaqueRawPointer(_))] = arguments else { return None; };
-        if matches!(address, Value::OpaqueRawPointer(_)) && !matches!(ty, SemanticType::RawPointer(_)) {
-            return None;
+        let [address @ (Value::Place(_) | Value::Null | Value::OpaqueRawPointer(_) | Value::OpaqueCheckedReference(_))] =
+            arguments else { return None; };
+        if matches!(address, Value::OpaqueCheckedReference(_))
+            || matches!(address, Value::OpaqueRawPointer(_)) && !matches!(ty, SemanticType::RawPointer(_))
+        {
+            return path.same_observed_value(address, &Value::Null)
+                .then(|| vec![(path.clone(), Value::Null)]);
         }
         let selected = match address {
             Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) && contains_array_view(place) =>
@@ -6128,6 +6133,23 @@ fn mechanical_core(
     };
     let partition = operator.transfer(path, arguments)?;
     partition.arithmetic_violation.is_empty().then_some(partition.values)
+}
+
+fn partition_null_pointer_cast(
+    operation: CoreOperationId, destination: &SemanticType, path: &PathCondition, arguments: &[Value],
+) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
+    if operation != CoreOperationId::PointerCast { return None; }
+    let [pointer] = arguments else { return None; };
+    if !matches!((pointer, destination),
+        (Value::OpaqueRawPointer(_), SemanticType::CheckedReference { .. })
+        | (Value::OpaqueCheckedReference(_), SemanticType::RawPointer(_)))
+    { return None; }
+    // Preserve the real null representation across the typed cast. A
+    // nonnull opacity port provides neither the referent of a checked
+    // cast nor an unrestricted raw address from an existing borrow.
+    let is_null = path.observed_equality_condition(pointer, &Value::Null)?;
+    Some((path.refine(&is_null, true).into_iter().map(|row| (row, Value::Null)).collect(),
+        path.refine(&is_null, false)))
 }
 
 /// Preserve defined subpartitions of one reached mechanical division

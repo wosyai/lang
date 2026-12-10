@@ -3788,6 +3788,39 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
 }
 
 #[test]
+fn pointer_casts_preserve_null_without_inventing_an_opaque_referent() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-pointer-casts.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(*u8) expose = fn(pointer) {
+            unsafe { *?u8 raw = core.pointer_cast<*?u8>(pointer); raw == null }
+        };
+        bool(*?u8) recover = fn(pointer) {
+            unsafe { *u8 checked = core.pointer_cast<*u8>(pointer); checked == null }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    for name in ["expose", "recover"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed pointer cast {name}"); };
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual opaque pointer input"); };
+        let [argument] = &run.root_call.as_ref().unwrap().activation.arguments[..] else { panic!("typed opaque value"); };
+        let [returned] = run.returns.as_slice() else { panic!("the exact null cast returns"); };
+        assert!(returned.path.same_observed_value(argument, &Value::Null));
+        assert!(matches!(&returned.outputs[..], [Value::Bool(test)] if returned.path.fact(test) == ConditionFact::AlwaysTrue));
+        let [unresolved] = run.pending.as_slice() else { panic!("no authority about the nonnull cast"); };
+        let is_null = unresolved.path.observed_equality_condition(argument, &Value::Null).unwrap();
+        assert_eq!(unresolved.path.fact(&is_null), ConditionFact::AlwaysFalse);
+    }
+}
+
+#[test]
 fn raw_free_distinguishes_null_noop_from_an_unknown_owner() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-free.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
