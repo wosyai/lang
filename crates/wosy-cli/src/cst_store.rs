@@ -21,6 +21,14 @@ struct LocalStructure {
     statements: i64,
 }
 
+/// Actual target entry chosen by project resolution, not a guessed filename.
+pub struct ToolingEntry<'a> {
+    pub package: Identity,
+    pub project_name: &'a str,
+    pub package_name: &'a str,
+    pub path: &'a str,
+}
+
 pub struct CstStore {
     nodes: PathBuf,
 }
@@ -42,8 +50,37 @@ impl CstStore {
         }).map_err(io::Error::other)
     }
 
+    /// Expose the same current.json as the stock parser through its renderer.
+    /// Only an acknowledged snapshot's exact selected entry may replace it.
+    pub fn publish_current<T: serde::Serialize>(
+        &self, state: &mut ClientState, worktree: &str, event: Identity,
+        entry: ToolingEntry<'_>,
+        canonical_publication: impl FnOnce(&wosy_syntax::CanonicalCstRoot) -> io::Result<T>,
+    ) -> io::Result<bool> {
+        state.with_acknowledged_files(worktree, event.0, |_, files| {
+            let file = files.iter().find(|file| file.package == entry.package.0 && file.path == entry.path)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tooling entry is absent from selected CST"))?;
+            let mut storage_failure = None;
+            let root = wosy_protocol::source::restore_lowered(Identity(file.executable),
+                Some(Identity(file.annotations)), |node| match self.get(node) {
+                    Ok(element) => element,
+                    Err(error) => { storage_failure = Some(error); None }
+                });
+            if let Some(error) = storage_failure { return Err(error); }
+            let source = wosy_syntax::SourceIdentity::new(entry.project_name.to_owned(), entry.package_name.to_owned(),
+                file.path.clone(), blake3::Hash::from_bytes(file.raw_content).to_hex().to_string());
+            let cst = wosy_syntax::CanonicalCstRoot::from_snapshot(wosy_syntax::CanonicalCstSnapshot { source, root: root? });
+            let mut checksum = blake3::Hasher::new();
+            cst.visit_source_tokens(|text| { checksum.update(text.as_bytes()); });
+            if checksum.finalize().as_bytes() != &file.raw_content {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "tooling CST did not recover the original bytes and positions"));
+            }
+            let publication = canonical_publication(&cst)?;
+            self.replace_view("current.json", &publication)
+        }).map_err(io::Error::other)
+    }
+
     fn write_view(&self, root: [u8; 32], event: Identity, files: &[FileRoots]) -> io::Result<()> {
-        let base = self.nodes.parent().ok_or_else(|| io::Error::other("CST node directory has no parent"))?;
         let mut rows = Vec::new();
         let hex = |id| blake3::Hash::from_bytes(id).to_hex().to_string();
         for file in files {
@@ -53,16 +90,22 @@ impl CstStore {
             }));
         }
         let view = serde_json::json!({ "schema": 1, "event": hex(event.0), "snapshot": hex(root), "files": rows });
+        self.replace_view("selection.json", &view)
+    }
+
+    fn replace_view(&self, name: &str, view: &impl serde::Serialize) -> io::Result<()> {
+        let base = self.nodes.parent().ok_or_else(|| io::Error::other("CST node directory has no parent"))?;
         static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
         let temporary = base.join(format!(".current-{}-{}", std::process::id(),
             NEXT_VIEW.fetch_add(1, Ordering::Relaxed)));
         let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
         let written = (|| -> io::Result<()> {
-            serde_json::to_writer(&mut file, &view).map_err(io::Error::other)?;
+            serde_json::to_writer_pretty(&mut file, view).map_err(io::Error::other)?;
+            file.write_all(b"\n")?;
             file.sync_all()
         })();
         drop(file);
-        let result = written.and_then(|()| fs::rename(&temporary, base.join("selection.json")));
+        let result = written.and_then(|()| fs::rename(&temporary, base.join(name)));
         if result.is_err() { let _ = fs::remove_file(&temporary); }
         result?;
         #[cfg(unix)]

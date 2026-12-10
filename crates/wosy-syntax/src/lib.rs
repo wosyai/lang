@@ -271,6 +271,37 @@ impl CanonicalCstRoot {
         }).filter_map(|node| namespace_head(&node))
     }
 
+    /// Walk stored source bytes without allocating their concatenation.
+    pub fn visit_source_tokens(&self, mut visit: impl FnMut(&str)) {
+        for token in self.root.descendants_with_tokens().filter_map(rowan::NodeOrToken::into_token) {
+            visit(token.text());
+        }
+    }
+
+    /// Decode the already isolated annotation tokens with the same comment
+    /// grammar, without running the base parser over the executable tree.
+    pub fn typed_annotations(&self, configured: &[String]) -> Result<Vec<TypedComment>, SyntaxError> {
+        let mut comments = Vec::new();
+        for token in self.root.descendants_with_tokens().filter_map(rowan::NodeOrToken::into_token)
+            .filter(|token| token.kind() == SyntaxKind::TypedComment)
+        {
+            let mut errors = Vec::new();
+            let mut parsed = scan_comments(token.text(), configured, &mut errors);
+            let start = u32::from(token.text_range().start());
+            let end = u32::from(token.text_range().end());
+            if parsed.len() != 1 || !errors.is_empty()
+                || parsed[0].span != ByteSpan::new(0, end - start)
+            {
+                return Err(SyntaxError { span: ByteSpan::new(start, end),
+                    message: "invalid or unconfigured typed comment".to_owned() });
+            }
+            let mut comment = parsed.remove(0);
+            comment.span = ByteSpan::new(start, end);
+            comments.push(comment);
+        }
+        Ok(comments)
+    }
+
     pub fn snapshot(&self) -> CanonicalCstSnapshot {
         CanonicalCstSnapshot {
             source: self.source.clone(),

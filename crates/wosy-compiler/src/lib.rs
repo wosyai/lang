@@ -430,16 +430,31 @@ fn parse_diagnostics(result: &ParseResult) -> Vec<Diagnostic> {
 }
 
 pub fn publication(output: &ParseOutput) -> CstPublication {
-    let mut comments_by_span = HashMap::with_capacity(output.result.comments.len());
-    for comment in &output.result.comments {
+    project_cst(&output.result.source, &output.result.root,
+        output.result.comments.clone(), output.diagnostics.clone())
+}
+
+/// Project the one public tooling schema from an already validated CST
+/// containing the original annotation plane, without reparsing the source.
+pub fn publication_for_validated_cst(
+    cst: &wosy_syntax::CanonicalCstRoot, configured_comments: &[String],
+) -> Result<CstPublication, wosy_syntax::SyntaxError> {
+    Ok(project_cst(&cst.source, &cst.root, cst.typed_annotations(configured_comments)?, Vec::new()))
+}
+
+fn project_cst(source: &SourceIdentity, root: &CstNode, comments: Vec<TypedComment>,
+    diagnostics: Vec<Diagnostic>,
+) -> CstPublication {
+    let mut comments_by_span = HashMap::with_capacity(comments.len());
+    for comment in &comments {
         comments_by_span.entry(comment.span).or_insert(comment);
     }
     CstPublication {
-        source: output.result.source.clone(),
-        source_revision: output.result.source.revision.clone(),
-        root: project_node(&output.result.root, &comments_by_span, "0"),
-        comments: output.result.comments.clone(),
-        diagnostics: output.diagnostics.clone(),
+        source: source.clone(),
+        source_revision: source.revision.clone(),
+        root: project_node(root, &comments_by_span, "0"),
+        comments,
+        diagnostics,
     }
 }
 
