@@ -3905,6 +3905,10 @@ fn unwritten_checked_array_slots_have_a_nullable_value_without_a_referent() {
             *u8[2] slots;
             if (choose) { slots[0] } else { slots[0] }
         };
+        *?u8(bool) same_raw_leaf = fn(choose) {
+            *?u8[2] slots;
+            if (choose) { slots[0] } else { slots[0] }
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -3934,9 +3938,19 @@ fn unwritten_checked_array_slots_have_a_nullable_value_without_a_referent() {
     let [a @ Value::OpaqueCheckedReference(_)] = first.outputs.as_slice() else { panic!("not a fabricated address"); };
     let [b @ Value::OpaqueCheckedReference(_)] = second.outputs.as_slice() else { panic!("same kind of typed value"); };
     assert!(first.path.same_observed_value(a, b));
+    assert!(first.observations.merge_initial_observations(&second.observations).is_some(),
+        "sibling reads agree on the initial memo without conflating a different slot");
     let ty = match a { Value::OpaqueCheckedReference(reference) => reference.ty(), _ => unreachable!() };
     let witness = eval.select_state(ty, &[(first.path.clone(), a.clone()), (second.path.clone(), b.clone())]).unwrap();
     assert!(matches!(witness.value, wosy_compiler::symbolic::SelectedValue::Pointer { null: true, address: true }));
+
+    let SemanticLookup::Found(raw) = eval.partition_symbolic_callable(&root("same_raw_leaf"))
+        else { panic!("same typed raw slot on both arrivals"); };
+    assert!(raw.pending.is_empty());
+    let [first, second] = raw.returns.as_slice() else { panic!("two raw observations"); };
+    assert!(matches!((first.outputs.as_slice(), second.outputs.as_slice()), (
+        [Value::OpaqueRawPointer(a)], [Value::OpaqueRawPointer(b)]) if a == b));
+    assert!(first.observations.merge_initial_observations(&second.observations).is_some());
 }
 
 #[test]

@@ -71,6 +71,7 @@ pub struct OperandObservationId(GeneratedSymbol);
 enum InitialLeaf {
     Primitive(SemanticPrimitive),
     CheckedReference,
+    RawPointer,
 }
 
 /// One fresh name space. Cloning a symbolic state does not clone this source.
@@ -150,6 +151,10 @@ impl EvaluationIds {
 
     pub(super) fn initial_checked_symbol(&mut self, array: &ArrayInstance, index: &Term) -> GeneratedSymbol {
         self.initial_leaf_symbol(array, index, InitialLeaf::CheckedReference)
+    }
+
+    pub(super) fn initial_raw_pointer_symbol(&mut self, array: &ArrayInstance, index: &Term) -> GeneratedSymbol {
+        self.initial_leaf_symbol(array, index, InitialLeaf::RawPointer)
     }
 
     fn initial_leaf_symbol(&mut self, array: &ArrayInstance, index: &Term, domain: InitialLeaf) -> GeneratedSymbol {

@@ -232,6 +232,9 @@ impl InitialCells {
                 (Value::Bool(left), Value::Bool(right)) => left == right,
                 (Value::OrderedScalar { order: left, rank: a }, Value::OrderedScalar { order: right, rank: b }) =>
                     left == right && a == b,
+                (Value::OpaqueCheckedReference(a), Value::OpaqueCheckedReference(b)) =>
+                    a.ty() == b.ty() && a.origin() == b.origin(),
+                (Value::OpaqueRawPointer(a), Value::OpaqueRawPointer(b)) => a == b,
                 (Value::Unit, Value::Unit) => true,
                 _ => false,
             })
@@ -287,6 +290,8 @@ impl InitialCells {
                         SemanticType::CheckedReference { .. } => vec![(path.clone(),
                             Value::OpaqueCheckedReference(Arc::new(super::OpaqueCheckedReference::new(
                                 &element, ids.initial_checked_symbol(&instance, &index))?)))],
+                        SemanticType::RawPointer(_) => vec![(path.clone(),
+                            Value::OpaqueRawPointer(ids.initial_raw_pointer_symbol(&instance, &index)))],
                         _ => complete(&element, &path, ids)?,
                     };
                     for (path, value) in values {
