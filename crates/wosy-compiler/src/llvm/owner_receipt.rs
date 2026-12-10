@@ -931,9 +931,9 @@ impl<'p> ProjectedProducerDefinition<'p> {
         use crate::scalar::PreparedProducerPosition as Positions;
         let exact = match (self.definition, self.scope) {
             (Positions::Callable(module, item), Scope::Callable(template)) =>
-                self.valid_nominal_position(module, item, template, true),
+                self.valid_nominal_position(module, item, template),
             (Positions::Callable(module, item), Scope::Closure { root: Root::Callable(template), path })
-                if !path.is_empty() => self.valid_nominal_position(module, item, template, false),
+                if !path.is_empty() => self.valid_nominal_position(module, item, template),
             (Positions::StartupLexical(module), Scope::Closure { root: Root::ModuleInitialization(actual), path })
                 if !path.is_empty() && self.instance.is_none() =>
                     project.modules.get(module).is_some_and(|source|
@@ -977,12 +977,12 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 ProjectedCallerDefinition::Callable(module, item) if authorization.caller_instance().is_none() =>
                     self.prepared.bind_emission_template(module, item, None).filter(|row| row.generic_arity == 0).map(Scope::Callable),
                 ProjectedCallerDefinition::Specialized(module, item) if authorization.caller_instance().is_some()
-                    && !matches!(authorization, ProjectedCallUse::Relay(_)) && self.is_named() =>
+                    && !matches!(authorization, ProjectedCallUse::Relay(_)) =>
                     self.prepared.bind_emission_template(module, item, None)
                         .filter(|row| authorization.caller_instance().is_some_and(|instance| instance.template == *row))
                         .map(Scope::Callable),
                 ProjectedCallerDefinition::Overload(module, item, arm)
-                    if !matches!(authorization, ProjectedCallUse::Relay(_)) && self.is_named() =>
+                    if !matches!(authorization, ProjectedCallUse::Relay(_)) =>
                     self.prepared.bind_emission_template(module, item, Some(arm))
                         .filter(|row| match authorization.caller_instance() {
                             None => row.generic_arity == 0,
@@ -1062,13 +1062,13 @@ impl<'p> ProjectedProducerDefinition<'p> {
     }
 
     fn valid_nominal_position(
-        &self, module: usize, item: usize, template: &crate::SemanticTemplateId, named: bool,
+        &self, module: usize, item: usize, template: &crate::SemanticTemplateId,
     ) -> bool {
         self.prepared.emission_definition_slot(template)
-            .is_some_and(|(actual_module, actual_item, arm)|
-                (actual_module, actual_item) == (module, item) && (arm.is_none() || named))
+            .is_some_and(|(actual_module, actual_item, _)|
+                (actual_module, actual_item) == (module, item))
             && match self.instance {
-                Some(instance) if named && template.generic_arity != 0 =>
+                Some(instance) if template.generic_arity != 0 =>
                     template.instance(instance.type_arguments.clone()).as_ref() == Some(instance),
                 None => template.generic_arity == 0,
                 _ => false,
@@ -1076,7 +1076,13 @@ impl<'p> ProjectedProducerDefinition<'p> {
     }
 
     fn overload_arm(&self) -> Option<usize> {
-        let crate::SemanticExecutionAddress::Callable(template) = self.scope else { return None; };
+        let template = match self.scope {
+            crate::SemanticExecutionAddress::Callable(template)
+            | crate::SemanticExecutionAddress::Closure {
+                root: crate::SemanticLexicalRoot::Callable(template), ..
+            } => template,
+            _ => return None,
+        };
         self.prepared.emission_definition_slot(template)?.2
     }
 
@@ -1176,7 +1182,8 @@ pub(super) struct ProjectedPartition<'p> {
     reserved: HashMap<(usize, usize, Option<usize>), ReservedTransport<'p>>,
     specialized: HashMap<String, &'p ProjectedProducerDefinition<'p>>,
     declared: HashMap<(&'p crate::SemanticExecutionAddress, Option<&'p crate::SemanticInstanceId>), std::sync::Arc<str>>,
-    lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
+    lexical: HashMap<(usize, usize, Option<usize>, Option<crate::SemanticInstanceId>),
+        Vec<&'p ProjectedProducerDefinition<'p>>>,
     lexical_callers: HashMap<(usize, usize, Option<usize>), ReservedCallers<'p>>,
     specialized_lexical_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
     callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
@@ -1205,17 +1212,18 @@ impl<'p> ProjectedPartition<'p> {
             use crate::scalar::PreparedProducerPosition as Positions;
             let arm = definition.overload_arm();
             match definition.definition {
+                Positions::Callable(module, item) if !definition.is_named() => {
+                    rows.lexical.entry((module, item, arm, definition.instance.cloned()))
+                        .or_default().push(definition);
+                }
                 Positions::Callable(module, item) if arm.is_some() || definition.instance.is_some() => {
                     let entries = rows.reserved.entry((module, item, arm)).or_default();
                     if let Some(instance) = definition.instance {
                         entries.generic.insert(instance, definition);
                     } else { entries.plain = Some(definition); }
                 }
-                Positions::Callable(module, item) if definition.is_named() => {
-                    rows.named.insert((module, item), definition);
-                }
                 Positions::Callable(module, item) => {
-                    rows.lexical.entry((module, item)).or_default().push(definition);
+                    rows.named.insert((module, item), definition);
                 }
                 Positions::StartupLexical(module) => {
                     rows.startup_providers.entry(module).or_default().push(definition);
@@ -1445,8 +1453,19 @@ impl<'p> ProjectedPartition<'p> {
         Ok(result)
     }
 
-    pub(super) fn lexical(&self, parent: (usize, usize)) -> Result<PreparedLexicalProviderPaths<'p>, String> {
-        PreparedLexicalProviderPaths::new(self.lexical.get(&parent).into_iter().flatten().copied())
+    pub(super) fn has_callable_lexical_providers(&self) -> bool { !self.lexical.is_empty() }
+
+    pub(super) fn take_lexical_providers(
+        &mut self, slot: (usize, usize, Option<usize>), instance: Option<&crate::SemanticInstanceId>,
+    ) -> Result<PreparedLexicalProviderPaths<'p>, String> {
+        PreparedLexicalProviderPaths::new(
+            self.lexical.remove(&(slot.0, slot.1, slot.2, instance.cloned()))
+                .into_iter().flatten())
+    }
+
+    pub(super) fn finish_lexical_providers(&self) -> Result<(), String> {
+        if self.lexical.is_empty() { Ok(()) }
+        else { Err("projected lexical provider belongs to a parent not emitted by Prepare".into()) }
     }
 }
 
@@ -1530,7 +1549,8 @@ impl<'p> ProjectedCallerCase<'p> {
         let definition = self.definition;
         let authorization = self.use_site;
         let crate::SemanticExecutionAddress::Callable(template) = definition.scope else {
-            return ProjectedCaller::bind_descriptor_call(definition.prepared, definition.scope, &definition.lanes, authorization);
+            return ProjectedCaller::bind_descriptor_call(
+                definition.prepared, definition.scope, definition.instance, &definition.lanes, authorization);
         };
         let (executed, install) = authorization.ordinary_event(definition.prepared, definition.scope, definition.instance)
             .ok_or("projected caller lacks its exact receiver installation")?;
@@ -1673,14 +1693,15 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
 impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
     pub(super) fn bind_descriptor_call(
         prepared: &'p crate::PreparedScalarProject, producer: &'p crate::SemanticExecutionAddress,
+        producer_instance: Option<&'p crate::SemanticInstanceId>,
         lanes: &'p [(usize, crate::scalar::OwnerResultSlot)], authorization: &'p ProjectedCallUse<'p>,
     ) -> Result<Self, String> {
         if !matches!(producer, crate::SemanticExecutionAddress::Closure { .. }) {
             return Err("projected descriptor path needs its resolved lexical provider".into());
         }
-        let (executed, install) = authorization.ordinary_event(prepared, producer, None)
+        let (executed, install) = authorization.ordinary_event(prepared, producer, producer_instance)
             .ok_or("projected descriptor call lacks an exact matching use")?;
-        Ok(Self { executed, install, prepared, producer, producer_instance: None,
+        Ok(Self { executed, install, prepared, producer, producer_instance,
             authorization, endpoint: ProjectedCallEndpoint::Descriptor,
             lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false, authored_releases_emitted: HashSet::new() })
     }

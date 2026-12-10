@@ -1926,19 +1926,17 @@ fn emit_project_llvm_inner<'a>(
             }
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
-        let projected_children = if original && arm.is_none() {
-            projected.lexical((ordinal, item))?
-        } else {
-            owner_receipt::PreparedLexicalProviderPaths::default()
-        };
-        let runtime_activation = runtime_exclusions.and_then(|_| {
+        let runtime_activation = (runtime_exclusions.is_some() || projected.has_callable_lexical_providers()).then(|| {
             let prepared = project_build?.prepared();
             let template = prepared.bind_emission_template(ordinal, item, arm)?;
             let instance = if template.generic_arity == 0 { None } else {
                 Some(prepared.bind_emission_instance(ordinal, item, arm, substitutions_by_symbol.get(name)?)?)
             };
             Some((template, instance))
-        });
+        }).flatten();
+        let projected_children = if let Some((_, instance)) = &runtime_activation {
+            projected.take_lexical_providers((ordinal, item, arm), instance.as_ref())?
+        } else { owner_receipt::PreparedLexicalProviderPaths::default() };
         let lexical_site = |child| nodes.as_ref()?.semantic_closure_site(child);
         let lexical_choice = |path: &[crate::SemanticClosureSite]| {
             let (template, instance) = runtime_activation.as_ref()?;
@@ -2452,6 +2450,7 @@ fn finish_partition<'ctx>(
             })
         })
         .collect();
+    projected.finish_lexical_providers()?;
     Ok(LlvmPartition {
         module_name,
         declarations,
