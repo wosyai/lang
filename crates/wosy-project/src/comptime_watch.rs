@@ -239,7 +239,7 @@ mod tests {
         fs::create_dir_all(root.join("tests")).unwrap();
         fs::write(root.join("data/input.json"), b"watch content").unwrap();
         fs::write(root.join("tests/smoke.w"), b"%%start\n%%end").unwrap();
-        let manifest = format!("{}\n[comptime.schemas]\nwatch = ['data/input.json']\n",
+        let manifest = format!("{}\n[limits]\nmax_lowered_statements_per_file = 10000\n[comptime.schemas]\nwatch = ['data/input.json']\n",
             include_str!("../../../stdlib/wosy.toml"));
         fs::write(root.join("wosy.toml"), &manifest).unwrap();
         let selected = crate::compilation_selection::Selection::load(root, None, None, &BTreeMap::new()).unwrap();
