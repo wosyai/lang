@@ -883,7 +883,7 @@ pub(super) fn local_region_lifetime(
     inventory: &RegionInventory,
     placements: LocalRegionPlacements<'_>,
     publication: Option<&RegionPublication>,
-    verified_import: bool,
+    imported_members: Option<&BTreeSet<super::ownership_origins::Loan>>,
 ) -> Result<LocalRegionRoute, PendingRoute> {
     let LocalRegionPlacements { acquisitions, members, fields, value_only } = placements;
     let region = inventory.demands.get(&instance).ok_or(PendingRoute::UnknownHolder)?;
@@ -899,11 +899,11 @@ pub(super) fn local_region_lifetime(
     let mut overlay = BTreeMap::<usize, Vec<RegionTransition>>::new();
     let holder = Holder(instance.binding);
     for &edge in acquisitions {
-        let acquire = if verified_import { RegionTransition::Receive(holder) } else { RegionTransition::Acquire(holder) };
+        let acquire = if imported_members.is_some() { RegionTransition::Receive(holder) } else { RegionTransition::Acquire(holder) };
         overlay.entry(edge).or_default().push(acquire);
     }
     let topology = Topology::prepared(&facts.graph);
-    if !verified_import {
+    if imported_members.is_none() {
         let initializer = site.initializer_construction.ok_or(PendingRoute::UnknownPlacement)?;
         if topology.reachable_avoiding(facts.graph.entry, site.install, &[initializer]) {
             return Err(PendingRoute::UnknownPlacement);
@@ -975,8 +975,9 @@ pub(super) fn local_region_lifetime(
     {
         return Err(PendingRoute::UnresolvedTransport);
     }
-    let member_loan = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0)
-        .is_some_and(|site| member_place(&site.place).unwrap_or(true));
+    let member_loan = |loan: super::ownership_origins::Loan|
+        imported_members.is_some_and(|members| members.contains(&loan))
+            || facts.sites.get(loan.0).is_some_and(|site| member_place(&site.place).unwrap_or(true));
     let mut solver = Origins::new(&facts.graph);
     solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
     solver.demand(observed.captured_publications.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));

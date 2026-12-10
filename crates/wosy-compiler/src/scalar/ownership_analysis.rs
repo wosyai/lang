@@ -951,7 +951,7 @@ pub(super) fn local_region_proof(
     let route = ownership_resources::local_region_lifetime(
         local, observed, instance, inventory, ownership_resources::LocalRegionPlacements {
             acquisitions, members, fields, value_only: scalar_placements,
-        }, published, false).map_err(OpenReleaseSchedule::Route)?;
+        }, published, None).map_err(OpenReleaseSchedule::Route)?;
     require_no_violations(local, &route.obligations)?;
     let ports = local.resource_ports();
     let owner = ports.bindings.get(instance.binding).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
@@ -987,6 +987,7 @@ pub(super) struct BoundOwnedRegionReturn {
     pub(super) receiver: ResourcePort,
     receiver_version: AllocatorVersion,
     receiver_edges: Vec<usize>,
+    member_loans: BTreeSet<Loan>,
     pub(super) installed_at: Vec<SemanticFlowEdge>,
     pub(super) member_outputs: Vec<usize>,
 }
@@ -1004,9 +1005,9 @@ impl OwnershipDerivation {
         };
         let mut calls = observed.reachable_calls.iter().filter_map(|&i| {
             let typed = &local.calls[i].invocation;
-            (typed.selection == selected).then_some(typed)
+            (typed.selection == selected).then_some((i, typed))
         });
-        let call = calls.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let (invocation, call) = calls.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
         if calls.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
         let SemanticInvocationTarget::Instance(id) = &call.call.target else {
             return Err(OpenReleaseSchedule::Route(PendingRoute::Escape));
@@ -1043,8 +1044,15 @@ impl OwnershipDerivation {
             .map(|(i, _)| i).collect::<Vec<_>>();
         let installed_at = receiver_edges.iter().map(|&i| edge_anchor(local, i)).collect::<Result<Vec<_>, _>>()?;
         if installed_at.is_empty() { return Err(OpenReleaseSchedule::MissingAnchor); }
+        let member_loans = publication.returned_checked.keys().map(|&output| {
+            let mut loans = local.call_loans.iter().filter(|row|
+                row.invocation == invocation && row.output == output && row.projection.is_none());
+            let loan = loans.next().ok_or(OpenReleaseSchedule::MissingAnchor)?.loan;
+            if loans.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+            Ok(loan)
+        }).collect::<Result<BTreeSet<_>, _>>()?;
         Ok(BoundOwnedRegionReturn { callee, selected, executed: call.execution, published_at,
-            receiver: receive, receiver_version, receiver_edges, installed_at, member_outputs: publication.returned_checked.keys().copied().collect() })
+            receiver: receive, receiver_version, receiver_edges, member_loans, installed_at, member_outputs: publication.returned_checked.keys().copied().collect() })
     }
 
     pub(super) fn discharge_received_region(
@@ -1057,18 +1065,13 @@ impl OwnershipDerivation {
         caller_fields: &[ownership_resources::FieldPlacement],
     ) -> Result<(BoundOwnedRegionReturn, Vec<SemanticFlowEdge>), OpenReleaseSchedule> {
         let handoff = self.bind_owned_region_return(caller, selected, version, callee_placements)?;
-        // Exported checked values need their bound caller dependents
-        // at the discharge edges, not merely a complete owner route.
-        if !handoff.member_outputs.is_empty() {
-            return Err(OpenReleaseSchedule::Route(PendingRoute::UnresolvedTransport));
-        }
         let Some(BodyDerivation::Observed { local, observed, regions, scalar_placements, .. }) =
             self.bodies.get(caller) else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let plan = ownership_resources::local_region_lifetime(
             local, observed, handoff.receiver_version, regions, ownership_resources::LocalRegionPlacements {
                 acquisitions: &handoff.receiver_edges, members: caller_members,
                 fields: caller_fields, value_only: scalar_placements,
-            }, None, true).map_err(OpenReleaseSchedule::Route)?;
+            }, None, Some(&handoff.member_loans)).map_err(OpenReleaseSchedule::Route)?;
         require_no_violations(local, &plan.obligations)?;
         let authored = plan.discharges.into_iter().map(|edge| edge_anchor(local, edge))
             .collect::<Result<_, _>>()?;
