@@ -2,7 +2,7 @@
 //! Observation does not serialize or write files, and never attaches unrelated
 //! compiler metadata or a replay to a user-selected state.
 
-use super::{ConditionFact, FiniteOrder, PathCondition, PreparedExecution, Term, Value};
+use super::{ConditionFact, FiniteOrder, PathCondition, PlaceObservations, PreparedExecution, Term, Value};
 use super::super::{
     SemanticConstant, SemanticDefinition, SemanticLookup, SemanticNominalId, SemanticNominalKind, SemanticPrimitive, SemanticType,
 };
@@ -72,8 +72,8 @@ pub enum SelectedValue {
     ArrayAlternatives(Vec<Vec<SelectedState>>),
     /// Distinct observed array value forms (e.g. literal and generated).
     ArrayChoices(Vec<SelectedValue>),
-    /// A complete, mechanically certified generated array and exact
-    /// later lane overrides. This is the selected value, not a trace.
+    /// A complete certified sparse shape with exact selected lanes.
+    /// The baseline is generated or fully symbolic, never a write trace.
     GeneratedArray(Vec<SelectedGeneratedArray>),
     /// An address is not a runtime integer or a diagnostic payload. Retain
     /// the established null alternatives without publishing cell identities.
@@ -92,6 +92,8 @@ pub enum GeneratedArrayBasis {
     Constant(Box<SelectedState>),
     Index,
     IndexQuotient(std::num::NonZeroU64),
+    /// The element type's full initial domain, not one shared constant.
+    Unwritten,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,16 +108,25 @@ pub struct SelectedState {
     pub value: SelectedValue,
 }
 
+type SelectionRow<'a> = (PathCondition, Value, Option<&'a PlaceObservations>);
+
 impl PreparedExecution<'_> {
     /// Observe a single explicit typed selection over its feasible values.
     /// An empty or unfinished selection is not an exported state.
     pub fn select_state(&mut self, ty: &SemanticType, values: &[(PathCondition, Value)])
         -> Option<SelectedState>
     {
+        let rows: Vec<_> = values.iter().map(|(path, value)| (path.clone(), value.clone(), None)).collect();
+        self.select_observed_state(ty, &rows)
+    }
+
+    pub(super) fn select_observed_state(&mut self, ty: &SemanticType, values: &[SelectionRow<'_>])
+        -> Option<SelectedState>
+    {
         if values.is_empty() { return None; }
         let known = match ty {
             SemanticType::Primitive(SemanticPrimitive::Unit) => {
-                if values.iter().any(|(_, value)| !matches!(value, Value::Unit)) { return None; }
+                if values.iter().any(|(_, value, _)| !matches!(value, Value::Unit)) { return None; }
                 SelectedValue::Unit
             }
             SemanticType::Primitive(SemanticPrimitive::ArtifactId) =>
@@ -125,7 +136,7 @@ impl PreparedExecution<'_> {
             SemanticType::Primitive(SemanticPrimitive::Bool) => {
                 let mut yes = false;
                 let mut no = false;
-                for (path, value) in values {
+                for (path, value, _) in values {
                     match path.fact(value.as_bool()?) {
                         ConditionFact::AlwaysTrue => yes = true,
                         ConditionFact::AlwaysFalse => no = true,
@@ -142,7 +153,7 @@ impl PreparedExecution<'_> {
                 let mut intervals = Vec::with_capacity(values.len());
                 let mut strides = BTreeSet::new();
                 let mut symbolic_bounds = Vec::new();
-                for (path, value) in values {
+                for (path, value, _) in values {
                     if let Value::MachineResidue(value) = value {
                         if let Some((bounds, step)) = value.complete_progression(path) {
                             let (low, high) = (bounds.low?, bounds.high?);
@@ -209,27 +220,27 @@ impl PreparedExecution<'_> {
                 let SemanticLookup::Found(SemanticDefinition::Enum { variants, .. }) =
                     self.nominal_definition(&owner) else { return None; };
                 let mut seen = BTreeMap::<_, Vec<_>>::new();
-                for (path, value) in values {
+                for (path, value, observations) in values {
                     let Value::Enumeration(value) = value else { return None; };
                     if value.owner != owner { return None; }
-                    seen.entry(value.tag).or_default().push((path, &value.payload));
+                    seen.entry(value.tag).or_default().push((path, &value.payload, *observations));
                 }
                 let mut selected = Vec::with_capacity(seen.len());
                 for (tag, instances) in seen {
                     let variant = variants.iter().find(|row| row.tag == tag)?;
-                    if instances.iter().any(|(_, payload)| payload.len() != variant.payload.len()) { return None; }
+                    if instances.iter().any(|(_, payload, _)| payload.len() != variant.payload.len()) { return None; }
                     let mut payload = Vec::with_capacity(variant.payload.len());
                     for (position, ty) in variant.payload.iter().enumerate() {
-                        let candidates = instances.iter().map(|(path, payload)|
-                            ((*path).clone(), payload[position].clone())).collect::<Vec<_>>();
-                        payload.push(self.select_state(ty, &candidates)?);
+                        let candidates = instances.iter().map(|(path, payload, observations)|
+                            ((*path).clone(), payload[position].clone(), *observations)).collect::<Vec<_>>();
+                        payload.push(self.select_observed_state(ty, &candidates)?);
                     }
                     selected.push(SelectedVariant { name: variant.name.clone(), payload });
                 }
                 SelectedValue::Enumeration(selected)
             }
             SemanticType::Struct { module, name } if module.package == "std" && name == "utf8"
-                && values.iter().all(|(_, value)| matches!(value, Value::Text(_))) =>
+                && values.iter().all(|(_, value, _)| matches!(value, Value::Text(_))) =>
             {
                 SelectedValue::Text(unique(values, |value| match value {
                     Value::Text(text) => Some(text.to_string()), _ => None,
@@ -241,18 +252,18 @@ impl PreparedExecution<'_> {
                     self.nominal_definition(&owner) else { return None; };
                 let mut selected = Vec::with_capacity(fields.len());
                 for field in fields {
-                    let candidates = values.iter().map(|(path, value)| {
+                    let candidates = values.iter().map(|(path, value, observations)| {
                         let Value::Record(record) = value else { return None; };
-                        Some((path.clone(), record.field(&owner, &field.name)?.clone()))
+                        Some((path.clone(), record.field(&owner, &field.name)?.clone(), *observations))
                     }).collect::<Option<Vec<_>>>()?;
-                    selected.push((field.name, self.select_state(&field.ty, &candidates)?));
+                    selected.push((field.name, self.select_observed_state(&field.ty, &candidates)?));
                 }
                 SelectedValue::Record(selected)
             }
             SemanticType::RawPointer(_) | SemanticType::CheckedReference { .. } => {
                 let mut null = false;
                 let mut address = false;
-                for (path, value) in values {
+                for (path, value, _) in values {
                     match value {
                         Value::OpaqueRawPointer(input) if matches!(ty, SemanticType::RawPointer(_)) => {
                             let fact = path.fact(&super::Condition::Generated(input.clone()));
@@ -276,23 +287,23 @@ impl PreparedExecution<'_> {
                     SemanticType::Array { length, .. } => Some(usize::try_from(*length).ok()?),
                     _ => None,
                 };
-                if values.iter().any(|(_, value)| matches!(value, Value::SparseArray(_))) {
-                    if values.iter().all(|(_, value)| matches!(value, Value::SparseArray(_))) {
+                if values.iter().any(|(_, value, _)| matches!(value, Value::SparseArray(_))) {
+                    if values.iter().all(|(_, value, _)| matches!(value, Value::SparseArray(_))) {
                         return self.select_generated_arrays(ty, element, expected_length, values);
                     }
                     let (generated, dense): (Vec<_>, Vec<_>) = values.iter().cloned()
-                        .partition(|(_, value)| matches!(value, Value::SparseArray(_)));
+                        .partition(|(_, value, _)| matches!(value, Value::SparseArray(_)));
                     let generated = self.select_generated_arrays(ty, element, expected_length, &generated)?.value;
-                    let dense = self.select_state(ty, &dense)?.value;
+                    let dense = self.select_observed_state(ty, &dense)?.value;
                     let value = if generated == dense { dense } else { SelectedValue::ArrayChoices(vec![dense, generated]) };
                     return Some(SelectedState { ty: ty.clone(), value });
                 }
                 let mut shapes = BTreeMap::<usize, Vec<_>>::new();
-                for (path, value) in values {
+                for (path, value, observations) in values {
                     let Value::Array(array) = value else { return None; };
                     let length = array.authored_length();
                     if expected_length.is_some_and(|expected| length != expected) { return None; }
-                    shapes.entry(length).or_default().push((path, array));
+                    shapes.entry(length).or_default().push((path, array, *observations));
                 }
                 let mut alternatives = Vec::with_capacity(shapes.len());
                 for (length, arrays) in shapes {
@@ -300,12 +311,12 @@ impl PreparedExecution<'_> {
                     for index in 0..length {
                         let index = Term::constant(index);
                         let mut candidates = Vec::new();
-                        for (path, array) in &arrays {
+                        for (path, array, observations) in &arrays {
                             let selected = array.project(path, &index);
                             if !selected.outside.is_empty() || !selected.unresolved.is_empty() { return None; }
-                            candidates.extend(selected.values);
+                            candidates.extend(selected.values.into_iter().map(|(path, value)| (path, value, *observations)));
                         }
-                        selected.push(self.select_state(element, &candidates)?);
+                        selected.push(self.select_observed_state(element, &candidates)?);
                     }
                     alternatives.push(selected);
                 }
@@ -321,12 +332,12 @@ impl PreparedExecution<'_> {
         ty: &SemanticType,
         element: &SemanticType,
         expected_length: Option<usize>,
-        values: &[(PathCondition, Value)],
+        values: &[SelectionRow<'_>],
     ) -> Option<SelectedState> {
         use super::cells::ArrayInitial;
         let mut alternatives = Vec::new();
         let mut empty = false;
-        for (path, value) in values {
+        for (path, value, observations) in values {
             let Value::SparseArray(array) = value else { return None; };
             if &array.cells.element != element { return None; }
             let length = array.extent.singleton(path)?;
@@ -337,26 +348,41 @@ impl PreparedExecution<'_> {
                 empty = true;
                 continue;
             }
-            let basis = match array.cells.generated_baseline()? {
-                ArrayInitial::Constant(value) => GeneratedArrayBasis::Constant(Box::new(
-                    self.select_state(element, &[(path.clone(), value.as_ref().clone())])?,
+            let basis = match array.cells.generated_baseline() {
+                Some(ArrayInitial::Constant(value)) => GeneratedArrayBasis::Constant(Box::new(
+                    self.select_observed_state(element, &[(path.clone(), value.as_ref().clone(), *observations)])?,
                 )),
-                ArrayInitial::Index if element == &SemanticType::Primitive(SemanticPrimitive::U64) =>
+                Some(ArrayInitial::Index) if element == &SemanticType::Primitive(SemanticPrimitive::U64) =>
                     GeneratedArrayBasis::Index,
-                ArrayInitial::IndexQuotient(divisor) if element == &SemanticType::Primitive(SemanticPrimitive::U64) =>
+                Some(ArrayInitial::IndexQuotient(divisor)) if element == &SemanticType::Primitive(SemanticPrimitive::U64) =>
                     GeneratedArrayBasis::IndexQuotient(*divisor),
+                None if observations.is_some() && array.cells.has_unwritten_baseline() => GeneratedArrayBasis::Unwritten,
                 _ => return None,
             };
-            let mut overrides = BTreeMap::new();
+            // Only final selected cells appear in the report, not its
+            // write history or other arrays from the same snapshot.
+            let mut final_cells = BTreeMap::<BigInt, &Value>::new();
+            let in_view = |index: &BigInt| index >= &BigInt::ZERO && index < &length;
             for (index, value) in array.cells.writes() {
                 let index = index.singleton(path)?;
-                if index < BigInt::ZERO || index >= length { return None; }
-                if !overrides.contains_key(&index) {
-                    let selected = self.select_state(element, &[(path.clone(), value.clone())])?;
-                    overrides.insert(index, selected);
-                }
+                if in_view(&index) { final_cells.entry(index).or_insert(value); }
             }
-            let selected = SelectedGeneratedArray { length, basis, overrides: overrides.into_iter().collect() };
+            if matches!(basis, GeneratedArrayBasis::Unwritten) {
+                let mut observed = BTreeMap::<BigInt, &Value>::new();
+                for read in observations.as_ref()?.report_initial_reads(&array.cells.instance) {
+                    if read.element != element { return None; }
+                    let index = read.index.singleton(path)?;
+                    if !in_view(&index) || final_cells.contains_key(&index) { continue; }
+                    if let Some(before) = observed.insert(index, read.value) {
+                        if !path.same_observed_value(before, read.value) { return None; }
+                    }
+                }
+                final_cells.extend(observed);
+            }
+            let overrides = final_cells.into_iter().map(|(index, value)| Some((index,
+                self.select_observed_state(element, &[(path.clone(), value.clone(), *observations)])?
+            ))).collect::<Option<Vec<_>>>()?;
+            let selected = SelectedGeneratedArray { length, basis, overrides };
             if !alternatives.contains(&selected) { alternatives.push(selected); }
         }
         let value = if empty && alternatives.is_empty() { SelectedValue::Array(vec![]) }
@@ -453,13 +479,13 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
 }
 
 
-fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Option<SelectedValue> {
+fn select_ranked(order: FiniteOrder, values: &[SelectionRow<'_>]) -> Option<SelectedValue> {
     let mut intervals = Vec::new();
     let mut strides = BTreeSet::new();
     let mut embedded_f32 = Vec::new();
     let mut representation_strides = BTreeSet::new();
     let mut symbolic_bounds = Vec::new();
-    for (path, value) in values {
+    for (path, value, _) in values {
         if let Value::IntegerFloat(image) = value {
             if image.order() != order { return None; }
             let integer = image.integer();
@@ -760,14 +786,14 @@ fn project_dense_truncation(order: FiniteOrder, low: BigInt, high: BigInt)
 }
 
 fn exact_float_cells<T: Ord>(
-    values: &[(PathCondition, Value)], mut pick: impl FnMut(Value) -> Option<T>,
+    values: &[SelectionRow<'_>], mut pick: impl FnMut(Value) -> Option<T>,
 ) -> Option<Vec<T>> {
-    Some(values.iter().map(|(path, value)| pick(super::machine_scalar::exact_scalar(path, value)?))
+    Some(values.iter().map(|(path, value, _)| pick(super::machine_scalar::exact_scalar(path, value)?))
         .collect::<Option<BTreeSet<_>>>()?.into_iter().collect())
 }
 
-fn unique<T: Ord>(values: &[(PathCondition, Value)], mut pick: impl FnMut(&Value) -> Option<T>) -> Option<Vec<T>> {
-    Some(values.iter().map(|(_, value)| pick(value)).collect::<Option<BTreeSet<_>>>()?.into_iter().collect())
+fn unique<T: Ord>(values: &[SelectionRow<'_>], mut pick: impl FnMut(&Value) -> Option<T>) -> Option<Vec<T>> {
+    Some(values.iter().map(|(_, value, _)| pick(value)).collect::<Option<BTreeSet<_>>>()?.into_iter().collect())
 }
 
 fn disjoint(mut values: Vec<IntegerInterval>) -> Vec<IntegerInterval> {

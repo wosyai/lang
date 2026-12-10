@@ -399,7 +399,7 @@ impl PreparedExecution<'_> {
             let paths = constrain_counts(other, counts).ok_or(AuthoredOutputError::StateNotRefined)?;
             rows.extend(paths.into_iter().map(|path| ContractFailure {
                 root: other.root.clone(), occurrence: other.occurrence, kind: other.kind,
-                path, trace: other.trace.clone(), output: other.output.clone(),
+                path, trace: other.trace.clone(), output: other.output.clone(), observations: other.observations.clone(),
             }));
         }
         self.materialize_authored_output_for_counts(&rows.iter().collect::<Vec<_>>(), Some(counts))

@@ -88,6 +88,10 @@ impl ArrayCells {
             .then_some(&self.initial)
     }
 
+    pub(super) fn has_unwritten_baseline(&self) -> bool {
+        matches!(self.initial, ArrayInitial::Arbitrary)
+    }
+
     /// Newest first. Only callers that retain the original coordinate and
     /// its bounds may reinterpret these as published array contents.
     pub(super) fn writes(&self) -> impl Iterator<Item = (&ArrayIndex, &Value)> {

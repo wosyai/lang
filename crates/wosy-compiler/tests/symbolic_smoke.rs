@@ -1806,6 +1806,49 @@ fn free_all_invokes_the_actual_allocator_field_without_an_implicit_receiver() {
 }
 
 #[test]
+fn an_authored_sparse_array_uses_only_the_frozen_report_memo_and_final_writes() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "sparse-report-memo.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit() report = fn {
+            u8[1099511627776] slots;
+            if (slots[0] == 7) {
+                u8 before = slots[1];
+                before;
+                slots[1] = 19;
+                core.require(false, {.stdout = ""; .stderr = "the chosen sparse value"; .code = 1;
+                    .files = [{.path = "selected.json"; .state = {.selected = slots;};}];});
+            };
+        };
+        report();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("actual prepared report"); };
+    let SemanticLookup::Found(main) = &roots.main else { panic!("actual startup"); };
+    assert!(main.pending.is_empty(), "{:?}", main.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the author selected this sparse value"); };
+    let [file] = output.files.as_slice() else { panic!("only the authored file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed sparse state"); };
+    let selected = &state["value"]["selected"]["value"];
+    assert_eq!(selected["kind"], "sparse_array");
+    assert_eq!(selected["length"], 1099511627776_u64);
+    assert_eq!(selected["elements"]["kind"], "unwritten");
+    let cells = selected["overrides"].as_array().expect("exact published cells");
+    assert_eq!(cells.len(), 2);
+    for (cell, index, value) in [(&cells[0], 0, 7), (&cells[1], 1, 19)] {
+        assert_eq!(cell["index"], index);
+        assert_eq!(cell["value"]["value"], value);
+    }
+    assert!(selected.to_string().len() < 1024, "neither densify nor publish nonselected state");
+}
+
+#[test]
 fn a_relational_repetition_count_is_certified_without_narrowing_the_payload() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {

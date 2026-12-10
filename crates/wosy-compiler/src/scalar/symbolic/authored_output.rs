@@ -39,7 +39,7 @@ pub enum AuthoredOutputError {
     StateNotRefined,
 }
 
-type Values = Vec<(PathCondition, AnalysisOperand)>;
+type Values<'a> = Vec<(PathCondition, AnalysisOperand, &'a super::PlaceObservations)>;
 
 impl PreparedExecution<'_> {
     pub fn materialize_authored_output(&mut self, witnesses: &[&ContractFailure])
@@ -69,7 +69,7 @@ impl PreparedExecution<'_> {
                 return Err(Error::StateNotRefined);
             }
         }
-        let values: Values = witnesses.iter().map(|w| (w.path.clone(), w.output.clone())).collect();
+        let values: Values<'_> = witnesses.iter().map(|w| (w.path.clone(), w.output.clone(), &w.observations)).collect();
         let stdout = singleton_text(&self.named(&values, "stdout")?, "stdout")?;
         let stderr = singleton_text(&self.named(&values, "stderr")?, "stderr")?;
         let codes = self.named(&values, "code")?;
@@ -96,15 +96,15 @@ impl PreparedExecution<'_> {
         Ok(AuthoredCheckOutput { stdout, stderr, code, files })
     }
 
-    fn authored_state(&mut self, values: &Values) -> Result<Json, AuthoredOutputError> {
+    fn authored_state(&mut self, values: &Values<'_>) -> Result<Json, AuthoredOutputError> {
         use AuthoredOutputError as Error;
-        let (_, first) = values.first().ok_or(Error::Empty)?;
+        let (_, first, _) = values.first().ok_or(Error::Empty)?;
         match &first.value {
             Value::Text(_) if first.ty == SemanticType::Primitive(SemanticPrimitive::Unit) => {
                 // Intrinsic source fields are diagnostic UTF-8, not values
                 // of a normal program type. Unit is only their carrier in
                 // the prepared Check containers, not their published type.
-                if values.iter().any(|(_, operand)| operand.ty != first.ty
+                if values.iter().any(|(_, operand, _)| operand.ty != first.ty
                     || !matches!(operand.value, Value::Text(_))) { return Err(Error::InvalidShape); }
                 Ok(json!({ "type": { "kind": "utf8" }, "value": singleton_text(values, "source text")? }))
             }
@@ -114,7 +114,7 @@ impl PreparedExecution<'_> {
                     let field = self.named(values, name)?;
                     output.insert(name.clone(), self.authored_state(&field)?);
                 }
-                if values.iter().any(|(_, operand)| !matches!(&operand.value,
+                if values.iter().any(|(_, operand, _)| !matches!(&operand.value,
                     Value::AnalysisRecord(other) if other.len() == fields.len())) { return Err(Error::InvalidShape); }
                 Ok(json!({ "type": { "kind": "struct" }, "value": output }))
             }
@@ -127,10 +127,10 @@ impl PreparedExecution<'_> {
                 Ok(json!({ "type": { "kind": "array", "length": len }, "value": output }))
             }
             _ => {
-                if values.iter().any(|(_, operand)| operand.ty != first.ty) { return Err(Error::InvalidShape); }
-                let paths = values.iter().map(|(path, operand)| (path.clone(), operand.value.clone()))
+                if values.iter().any(|(_, operand, _)| operand.ty != first.ty) { return Err(Error::InvalidShape); }
+                let paths = values.iter().map(|(path, operand, observations)| (path.clone(), operand.value.clone(), Some(*observations)))
                     .collect::<Vec<_>>();
-                let observed = self.select_state(&first.ty, &paths).ok_or(Error::StateNotRefined)?;
+                let observed = self.select_observed_state(&first.ty, &paths).ok_or(Error::StateNotRefined)?;
                 encode(&observed).ok_or(Error::StateNotRefined)
             }
         }
@@ -138,9 +138,9 @@ impl PreparedExecution<'_> {
 }
 
 impl PreparedExecution<'_> {
-    fn named(&mut self, values: &Values, name: &str) -> Result<Values, AuthoredOutputError> {
+    fn named<'a>(&mut self, values: &Values<'a>, name: &str) -> Result<Values<'a>, AuthoredOutputError> {
         use AuthoredOutputError as Error;
-        values.iter().map(|(path, operand)| {
+        values.iter().map(|(path, operand, observations)| {
             let value = match &operand.value {
                 Value::AnalysisRecord(fields) => fields.get(name).cloned().ok_or(Error::InvalidShape)?,
                 Value::Record(record) => {
@@ -152,17 +152,17 @@ impl PreparedExecution<'_> {
                 }
                 _ => return Err(Error::InvalidShape),
             };
-            Ok((path.clone(), value))
+            Ok((path.clone(), value, *observations))
         }).collect()
     }
 }
 
-fn list_item(values: &Values, index: usize) -> Result<Values, AuthoredOutputError> {
+fn list_item<'a>(values: &Values<'a>, index: usize) -> Result<Values<'a>, AuthoredOutputError> {
     use AuthoredOutputError as Error;
     let mut results = Vec::new();
-    for (path, value) in values {
+    for (path, value, observations) in values {
         if let Value::AnalysisList(items) = &value.value {
-            results.push((path.clone(), items.get(index).cloned().ok_or(Error::InvalidShape)?));
+            results.push((path.clone(), items.get(index).cloned().ok_or(Error::InvalidShape)?, *observations));
             continue;
         }
         let element = match &value.ty {
@@ -185,37 +185,32 @@ fn list_item(values: &Values, index: usize) -> Result<Values, AuthoredOutputErro
         };
         results.extend(selected.into_iter().map(|(path, value)| (path, AnalysisOperand {
             ty: element.as_ref().clone(), value,
-        })));
+        }, *observations)));
     }
     Ok(results)
 }
 
-fn list_length(values: &Values) -> Result<usize, AuthoredOutputError> {
+fn list_length(values: &Values<'_>) -> Result<usize, AuthoredOutputError> {
     singleton(values, |path, operand| match &operand.value {
         Value::AnalysisList(items) => Some(items.len()),
         Value::Array(items) => Some(items.authored_length()),
-        Value::SparseArray(items) => {
-            let bounds = items.extent.bounds(path);
-            let low = bounds.low?;
-            if bounds.high? != low { return None; }
-            usize::try_from(low).ok()
-        }
+        Value::SparseArray(items) => usize::try_from(items.extent.singleton(path)?).ok(),
         _ => None,
     }).ok_or(AuthoredOutputError::NonConcrete("files"))
 }
 
-fn singleton_text(values: &Values, field: &'static str) -> Result<String, AuthoredOutputError> {
+fn singleton_text(values: &Values<'_>, field: &'static str) -> Result<String, AuthoredOutputError> {
     singleton(values, |_, value| match &value.value {
         Value::Text(text) => Some(text.to_string()), _ => None,
     }).ok_or(AuthoredOutputError::NonConcrete(field))
 }
 
-fn singleton<T: Eq>(values: &Values, mut select: impl FnMut(&PathCondition, &AnalysisOperand) -> Option<T>)
+fn singleton<T: Eq>(values: &Values<'_>, mut select: impl FnMut(&PathCondition, &AnalysisOperand) -> Option<T>)
     -> Option<T>
 {
     let (first, rest) = values.split_first()?;
     let expected = select(&first.0, &first.1)?;
-    rest.iter().all(|(path, value)| select(path, value).as_ref() == Some(&expected)).then_some(expected)
+    rest.iter().all(|(path, value, _)| select(path, value).as_ref() == Some(&expected)).then_some(expected)
 }
 
 fn type_json(ty: &SemanticType) -> Option<Json> {
@@ -326,10 +321,12 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
                 GeneratedArrayBasis::Constant(value) => json!({ "kind": "constant", "element": encode(value)? }),
                 GeneratedArrayBasis::Index => json!({ "kind": "index" }),
                 GeneratedArrayBasis::IndexQuotient(divisor) => json!({ "kind": "index_quotient", "divisor": divisor.get() }),
+                GeneratedArrayBasis::Unwritten => json!({ "kind": "unwritten" }),
             };
             let overrides = array.overrides.iter().map(|(index, value)|
                 Some(json!({"index": integer_json(index)?, "value": encode(value)?}))).collect::<Option<Vec<_>>>()?;
-            Some(json!({ "kind": "generated_array", "length": integer_json(&array.length)?,
+            let kind = if matches!(array.basis, GeneratedArrayBasis::Unwritten) { "sparse_array" } else { "generated_array" };
+            Some(json!({ "kind": kind, "length": integer_json(&array.length)?,
                 "elements": basis, "overrides": overrides }))
         }))?,
         SelectedValue::Pointer { null, address } => {

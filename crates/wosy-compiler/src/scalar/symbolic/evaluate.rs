@@ -90,6 +90,9 @@ pub struct ContractFailure {
     pub path: PathCondition,
     pub trace: PathTrace,
     pub output: AnalysisOperand,
+    /// Observations from the exact state in which the authored output
+    /// finished, not a later snapshot or an additional program read.
+    pub observations: PlaceObservations,
 }
 
 pub struct NarrowDiscard {
@@ -3315,11 +3318,12 @@ impl PreparedExecution<'_> {
                     let output_type = match self.operation(root, output) {
                         SemanticLookup::Found(operation) => Some(operation.ty), _ => None,
                     };
+                    let observations = PlaceObservations::capture(&state);
                     match (kind, value, output_type) {
                         (Some(kind), Some(value @ (Value::AnalysisRecord(_) | Value::Record(_))), Some(ty)) =>
                             result.contract_failures.push(ContractFailure {
                                 root: root.clone(), occurrence, kind, path: state.path, trace: state.trace,
-                                output: AnalysisOperand { ty, value },
+                                output: AnalysisOperand { ty, value }, observations,
                             }),
                         _ => result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path }),
                     }
@@ -6332,6 +6336,10 @@ pub struct PlaceObservation {
 }
 
 impl PlaceObservations {
+    pub(super) fn report_initial_reads(&self, instance: &ArrayInstance) -> impl Iterator<Item = super::InitialRead<'_>> {
+        self.initial_arrays.get(instance).into_iter().flat_map(InitialCells::reads)
+    }
+
     fn capture(state: &Arrival) -> Self {
         Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(),
             initialized: state.initialized.clone(), evidence: Arc::clone(&state.evidence),
