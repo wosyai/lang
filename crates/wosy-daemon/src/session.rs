@@ -185,6 +185,9 @@ impl<P: CompilerProducers> Session<P> {
                     Ok(PreparationResponse::Rejected { source_snapshot, diagnostics, .. }) => {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
                     }
+                    Ok(PreparationResponse::ComptimePending { .. }) => {
+                        Err(Error::Invalid("typed comptime preparation has not been connected to evaluator scheduling"))
+                    }
                     Ok(PreparationResponse::Prepared(prepared)) => {
                         let SelectedComptime { expected, missing } = self.producers.select_comptime(&self.store, &prepared)?;
                         validate_selection(&expected, &missing)?;

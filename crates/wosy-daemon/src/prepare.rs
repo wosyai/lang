@@ -507,8 +507,14 @@ pub enum PreparationResponse {
     Prepared(PreparedRevision),
     Rejected {
         source_snapshot: crate::graph::SnapshotId,
-        draft: Option<crate::graph::SnapshotId>,
         diagnostics: Vec<wosy_protocol::Diagnostic>,
+    },
+    /// Typed, but still dependent on the client evaluator. It is neither a
+    /// rejected source program nor authority for a Build or Check result.
+    ComptimePending {
+        source_snapshot: crate::graph::SnapshotId,
+        draft: crate::graph::SnapshotId,
+        planning: Box<wosy_compiler::ScalarComptimePreparation>,
     },
     ReconcileBase,
 }
@@ -612,7 +618,7 @@ pub async fn prepare_revision(
             Ok(routing) => routing,
             Err(RoutingError::Graph(error)) => return Err(error.into()),
             Err(RoutingError::Rejected(diagnostics)) => return Ok(PreparationResponse::Rejected {
-                source_snapshot: current, draft: None, diagnostics,
+                source_snapshot: current, diagnostics,
             }),
         };
         let batch = PrepareBatch::from_source(catalog, routing.selected_files)?;
@@ -621,13 +627,16 @@ pub async fn prepare_revision(
     match batch.finish(store, prepared, routing.0, routing.1, occurrence_context).await {
         Ok(value) => Ok(PreparationResponse::Prepared(value)),
         Err(PrepareError::User(rejection)) => Ok(PreparationResponse::Rejected {
-            source_snapshot: current, draft: None,
+            source_snapshot: current,
             diagnostics: rejection.into_ordered_diagnostics().into_iter().map(compiler_diagnostic).collect(),
         }),
-        Err(PrepareError::Draft { snapshot, rejection }) => Ok(PreparationResponse::Rejected {
-            source_snapshot: current, draft: Some(snapshot),
-            diagnostics: rejection.into_ordered_diagnostics().into_iter().map(compiler_diagnostic).collect(),
-        }),
+        Err(PrepareError::Draft { snapshot, rejection }) => {
+            let planning = rejection.into_comptime_preparation()
+                .ok_or(Error::Invalid("stored comptime draft has no canonical typed plan"))?;
+            Ok(PreparationResponse::ComptimePending {
+                source_snapshot: current, draft: snapshot, planning: Box::new(planning),
+            })
+        },
         Err(error) => Err(error),
     }
 }
@@ -732,10 +741,10 @@ mod tests {
             projection: wosy_protocol::Projection::Check(wosy_protocol::CheckOptions { main_flow_only: false, dependencies: false }), base: None, revision,
             deltas: vec![structure.delta(package, "a.w".into(), None).unwrap()],
         }, &[("a.w", &structure)], package).await.unwrap();
-        let PreparationResponse::Rejected { source_snapshot, draft: Some(draft), diagnostics } = result
+        let PreparationResponse::ComptimePending { source_snapshot, draft, planning } = result
             else { panic!("unresolved comptime must retain its type observations without accepting Prepare"); };
         assert_ne!(source_snapshot, draft);
-        assert!(diagnostics.iter().any(|diag| diag.code == "B0190"));
+        assert_eq!(planning.types().len(), 1);
         store.close().await.unwrap();
         drop(store);
         let store = GraphStore::open(path, 1_048_576, 1_048_576).await.unwrap();
