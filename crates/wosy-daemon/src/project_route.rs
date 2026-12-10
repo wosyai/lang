@@ -21,6 +21,13 @@ pub struct CommandPlan {
     package_sources: BTreeMap<(String, String), Identity>,
 }
 
+pub struct ConfiguredParameter<'plan> {
+    /// Raw configured value only. The compiler applies its checked context
+    /// and source default; the selected runner never guesses a type.
+    pub value: Option<&'plan wosy_project::compile_parameters::ConfiguredValue>,
+    pub dependency: crate::graph::Node,
+}
+
 /// Build inputs established by the actual compiler and client comptime
 /// phase. These nodes cannot come directly from a transport message.
 pub struct BuildEnvironment<'a> {
@@ -99,6 +106,30 @@ impl CommandPlan {
         if !options.dependencies { return Ok(Vec::new()); }
         wosy_project::dependency_checks::PrimaryCheck::from_selection(&self.selection)
             .map_err(|message| std::io::Error::other(message).into())
+    }
+
+    /// Resolve a configured input for the attached compiler occurrence.
+    /// A configured miss is a first-class fact; an unauthenticated source
+    /// address or missing Prepare source is not a source default.
+    pub fn configured_parameter<'plan>(
+        &'plan self, selected: &crate::graph::GraphRead<'_>, source: &CompilerSource, name: &str,
+    ) -> Result<ConfiguredParameter<'plan>, Error> {
+        let package = self.package_sources.get(&(source.project.clone(), source.package.clone()))
+            .copied().ok_or(Error::Invalid("parameter source belongs to an unselected package"))?;
+        let (_, current) = selected.selected_file_provenance(
+            package, &source.path, source.project.clone(), source.package.clone(),
+        )?.ok_or(Error::Invalid("parameter source is not in the admitted Prepare input"))?;
+        if &current != source {
+            return Err(Error::Invalid("parameter source belongs to a different selected revision"));
+        }
+        let dependency = (package.0 != self.selection.local_package).then_some(source.package.as_str());
+        let value = self.selection.compile_parameters.lookup(dependency, name).map_err(std::io::Error::other)?;
+        let data = serde_json::to_vec(&("configured-parameter-v1", package,
+            &self.selection.target, &self.selection.profile, name, value))?;
+        // No whole manifest, source body or other parameter belongs to the
+        // value node. The live compiler read binds it to actual occurrence.
+        let dependency = crate::graph::Node::new(crate::graph::NodeKind::TargetInput, data, Vec::new())?;
+        Ok(ConfiguredParameter { value, dependency })
     }
 
     pub fn source_metadata<'read, 'graph>(
