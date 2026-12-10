@@ -232,13 +232,23 @@ pub(super) fn move_candidates(
     facts: &LocalOriginFacts,
 ) -> (Vec<MoveCandidate>, Vec<usize>) {
     let rows = facts.value_sources.iter().map(|row| (row.occurrence, row)).collect::<HashMap<_, _>>();
+    let typed_outputs = facts.calls.iter().filter_map(|row| {
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = row.invocation.execution else { return None; };
+        Some((producer, &row.invocation.call.signature.outputs))
+    }).collect::<HashMap<_, _>>();
     let mut ledger = BTreeMap::<usize, MoveCandidate>::new();
     let mut unresolved = Vec::new();
     for (index, transfer) in facts.transfers.iter().enumerate() {
         let Some(value) = rows.get(&transfer.producer).filter(|_| transfer.projection == 0) else {
-            // The observed channel can originate from a returned value or
-            // a temporary owning aggregate. It is not a direct source move.
-            unresolved.push(index);
+            // An exact ordinary scalar lane cannot carry a backing or
+            // a closure descriptor. This does not extend to pointers
+            // (even copyable references), which may carry a separate
+            // allocation obligation along the return boundary.
+            if !matches!(typed_outputs.get(&transfer.producer).and_then(|rows| rows.get(transfer.projection)),
+                Some(super::SemanticType::Primitive(_)))
+            {
+                unresolved.push(index);
+            }
             continue;
         };
         match value.policy {

@@ -1501,6 +1501,8 @@ u8() inspect = fn {
         let [retained, discarded] = channels.as_slice() else { panic!("one result per channel"); };
         assert!(matches!(retained.target, TransferTarget::Binding(_)) && retained.projection == 0);
         assert!(matches!(discarded.target, TransferTarget::DiscardedOutput { .. }) && discarded.projection == 1);
+        let observed = observe_body(&local, |_, _, _| IndexRelation::Unknown);
+        assert!(!observed.unresolved_transfers.iter().any(|&index| local.transfers[index].producer == producer));
     }
 
     #[test]
