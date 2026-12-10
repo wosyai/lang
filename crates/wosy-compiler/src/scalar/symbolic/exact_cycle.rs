@@ -11,9 +11,14 @@ use super::{
 use super::super::{SemanticLookup, SemanticPrimitive, SemanticTemplateId, SemanticType};
 use std::collections::BTreeSet;
 
-pub(super) struct ExactCycle {
-    pub outputs: Vec<Value>,
-    pub templates: Vec<SemanticTemplateId>,
+pub struct ExactCycleCertificate {
+    pub(super) outputs: Vec<Value>,
+    pub(super) templates: Vec<SemanticTemplateId>,
+}
+
+impl ExactCycleCertificate {
+    pub fn outputs(&self) -> &[Value] { &self.outputs }
+    pub fn covered_templates(&self) -> &[SemanticTemplateId] { &self.templates }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -62,7 +67,7 @@ impl Constant {
 
 pub(super) fn prove_exact_cycle(
     evaluator: &mut PreparedExecution<'_>, template: &SemanticTemplateId, ids: &mut EvaluationIds,
-) -> Option<ExactCycle> {
+) -> Option<ExactCycleCertificate> {
     if template.generic_arity != 0 || !evaluator.mechanically_readonly_callable(template) { return None; }
     let SemanticType::Callable { parameters, .. } = &template.signature else { return None; };
     let root = template.clone().into();
@@ -100,7 +105,7 @@ pub(super) fn prove_exact_cycle(
     // the proof observer when compressing additional recursive activations.
     let mut templates = BTreeSet::from([template.clone()]);
     templates.extend(induction.calls.iter().map(|call| call.activation.target.template.clone()));
-    Some(ExactCycle { outputs: constants.iter().map(Constant::value).collect(), templates: templates.into_iter().collect() })
+    Some(ExactCycleCertificate { outputs: constants.iter().map(Constant::value).collect(), templates: templates.into_iter().collect() })
 }
 
 struct Step<'a> {

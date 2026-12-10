@@ -5,10 +5,10 @@ use super::{ActivationId, ArrivingCondition, Contract, ContractPaths, ArrayInsta
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
-    SemanticStorageFact, SemanticDefinition, SemanticPrimitive, SemanticProjection, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
+    SemanticStorageFact, SemanticDefinition, SemanticPrimitive, SemanticProjection, SemanticBodyId, SemanticInvocation, SemanticSymbolKind, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::scheduler::CallScheduler;
-use super::exact_cycle::{prove_exact_cycle, ExactCycle};
+use super::exact_cycle::{prove_exact_cycle, ExactCycleCertificate};
 use std::sync::Arc;
 
 
@@ -26,6 +26,7 @@ pub enum Value {
     Record(SymbolicRecord),
     Enumeration(SymbolicEnum),
     Text(Arc<str>),
+    Callable(SemanticInstanceId),
     AnalysisRecord(Arc<BTreeMap<String, AnalysisOperand>>),
     AnalysisList(Arc<[AnalysisOperand]>),
     Place(SymbolicPlace),
@@ -219,6 +220,14 @@ pub trait RegionInputs {
     /// separately declared function proofs. The observer must account for
     /// every relevant declaration before sibling activations can be elided.
     fn permits_exact_cycle_summary(&self, _: &[SemanticTemplateId]) -> bool { false }
+
+    /// Covers independently declared proof obligations on an already
+    /// mechanically certified cycle; it cannot introduce a return value or
+    /// change which terminating and returning cases the model certified.
+    fn permits_proved_cycle(
+        &mut self, _: &mut PreparedExecution<'_>, _: &ExecutionPartition, _: &DeferredCycle,
+        _: &ExactCycleCertificate, _: &mut EvaluationIds,
+    ) -> bool { false }
 
     /// Invoked only by the proof-context runner and only after mechanical
     /// purity of the cycle's typed body has been established. The resolver
@@ -662,7 +671,7 @@ impl PreparedExecution<'_> {
             prepared: self.prepared.live_snapshot_token().clone(),
         };
         let mut checked_cycle_purity = HashMap::<SemanticTemplateId, bool>::new();
-        let mut exact_cycles = HashMap::<SemanticTemplateId, Option<ExactCycle>>::new();
+        let mut exact_cycles = HashMap::<SemanticTemplateId, Option<ExactCycleCertificate>>::new();
         let mut narrowed_through = HashSet::<ContractScope>::new();
         let mut narrowed_away = Vec::<(ContractScope, Point, Arrival)>::new();
         loop {
@@ -832,7 +841,7 @@ impl PreparedExecution<'_> {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     };
-                    let selected = match invocation.target {
+                    let selected = match invocation.target.clone() {
                         ref selector @ SemanticInvocationTarget::Instance(ref instance) => Selected::Concrete {
                             instance: instance.clone(), selector: selector.clone(), outputs: invocation.signature.outputs,
                         },
@@ -865,9 +874,12 @@ impl PreparedExecution<'_> {
                             };
                             Selected::Core(operation, ty)
                         }
-                        _ => {
-                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
-                            break 'step;
+                        selector => {
+                            let Some(instance) = self.observed_callable(&invocation, frame, &state.modules, &state.memory) else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            };
+                            Selected::Concrete { instance, selector, outputs: invocation.signature.outputs }
                         }
                     };
                     frame.selected.insert(occurrence, selected);
@@ -950,24 +962,33 @@ impl PreparedExecution<'_> {
                                 Some(Resume::Call { activation, .. }) => Some(activation.clone()),
                                 _ => result.root_call.as_ref().map(|call| call.activation.id().clone()),
                             };
+                            let cycle = DeferredCycle {
+                                caller: root.clone(), occurrence: ordinal,
+                                caller_activation: current_activation.clone().or_else(||
+                                    result.root_call.as_ref().map(|call| call.activation.id().clone())),
+                                previous, selector, output_types,
+                                activation: CallActivation::new(ids, callee.clone(), args, (),
+                                    state.path.clone(), &state.memory),
+                                observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                            };
                             if purpose == EvalPurpose::Check
-                                && matches!(&selector, SemanticInvocationTarget::Instance(original) if original == &callee)
+                                && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == &callee)
                             {
                                 let proved = exact_cycles.entry(callee.template.clone()).or_insert_with(||
                                     prove_exact_cycle(self, &callee.template, ids));
                                 if let Some(model) = proved.as_ref().filter(|model|
-                                    resolver.permits_exact_cycle_summary(&model.templates))
+                                    resolver.permits_exact_cycle_summary(model.covered_templates())
+                                    || resolver.permits_proved_cycle(self, &result, &cycle, model, ids))
                                 {
                                     let values = model.outputs.clone();
-                                    let activation = CallActivation::new(ids, callee.clone(), args, (),
-                                        state.path.clone(), &state.memory);
+                                    let activation = cycle.activation;
                                     let id = activation.id().clone();
                                     let observation = result.calls.len();
                                     state.trace.push(TraceStep::ExactInduction {
                                         caller: root.clone(), occurrence: ordinal, target: callee.clone(),
                                     });
                                     result.calls.push(ObservedCall {
-                                        caller: root.clone(), occurrence: ordinal, selector, activation,
+                                        caller: root.clone(), occurrence: ordinal, selector: cycle.selector, activation,
                                         parent_activation: current_activation.clone().or_else(||
                                             result.root_call.as_ref().map(|call| call.activation.id().clone())),
                                         observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
@@ -993,15 +1014,7 @@ impl PreparedExecution<'_> {
                                     break 'step;
                                 }
                             }
-                            result.deferred_cycles.push(DeferredCycle {
-                                caller: root.clone(), occurrence: ordinal,
-                                caller_activation: current_activation.clone().or_else(||
-                                    result.root_call.as_ref().map(|call| call.activation.id().clone())),
-                                previous, selector, output_types,
-                                activation: CallActivation::new(ids, callee.clone(), args, (),
-                                    state.path.clone(), &state.memory),
-                                observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
-                            });
+                            result.deferred_cycles.push(cycle);
                             if purpose == EvalPurpose::ProofConditioned
                                 && *checked_cycle_purity.entry(callee.template.clone())
                                     .or_insert_with(|| self.mechanically_readonly_callable(&callee.template))
@@ -1389,6 +1402,40 @@ impl PreparedExecution<'_> {
         read_place(place, path, memory, initial_arrays, ids, &mut |ty, path, ids| self.complete_value(ty, path, ids))
     }
 
+    fn nominal_callable(&mut self, symbol: &SemanticSymbolId, signature: &SemanticType) -> Option<SemanticInstanceId> {
+        if symbol.kind != SemanticSymbolKind::Function { return None; }
+        let id = SemanticBodyId { module: symbol.module.clone(), name: symbol.name.clone() };
+        let SemanticLookup::Found(templates) = self.callable_templates(id) else { return None; };
+        let mut candidates = templates.into_iter().filter(|template|
+            template.generic_arity == 0 && &template.signature == signature);
+        let instance = candidates.next()?.instance(vec![])?;
+        candidates.next().is_none().then_some(instance)
+    }
+
+    fn observed_callable(
+        &mut self, invocation: &SemanticInvocation, frame: &Frame,
+        modules: &HashMap<SemanticSymbolId, CellId>, memory: &Memory<Value>,
+    ) -> Option<SemanticInstanceId> {
+        let signature = SemanticType::Callable {
+            parameters: invocation.signature.inputs.clone(),
+            outputs: invocation.signature.outputs.clone(),
+        };
+        let selector = match &invocation.target {
+            SemanticInvocationTarget::Symbol(symbol) => SemanticStorageFact::Module(symbol.clone()),
+            SemanticInvocationTarget::Local(slot) => SemanticStorageFact::Local(slot.clone()),
+            _ => return None,
+        };
+        let value = match &selector {
+            SemanticStorageFact::Module(symbol) if !modules.contains_key(symbol) =>
+                return self.nominal_callable(symbol, &signature),
+            _ => stored_value(&selector, frame, modules, memory)?,
+        };
+        let Value::Callable(instance) = value else { return None; };
+        // Keep the original nominal selector on the call, independently of
+        // which exact body was selected from the observed storage.
+        (instance.template.signature == signature).then(|| instance.clone())
+    }
+
     fn call_arguments(&mut self, root: &Root, ordinal: usize, frame: &Frame) -> Option<Vec<Value>> {
         let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(ordinal))
             else { return None; };
@@ -1620,15 +1667,15 @@ impl PreparedExecution<'_> {
             let SemanticLookup::Found(storage) = self.storage(root, ordinal) else { return None; };
             if storage == SemanticStorageFact::Null { return Some(vec![Value::Null]); }
             let value = match &storage {
-                SemanticStorageFact::Local(local) => match state.locals.get(local) {
-                    Some(cell) => initialized_cell(cell, memory)?,
-                    None => {
-                        let SemanticLocalSlot::Parameter { position } = local else { return None; };
-                        state.arguments.get(*position)?.ready()?
-                    }
-                },
-                SemanticStorageFact::Module(symbol) => initialized_cell(modules.get(symbol)?, memory)?,
-                _ => return None,
+                SemanticStorageFact::Module(symbol) if !modules.contains_key(symbol) => {
+                    let instance = self.nominal_callable(symbol, &op.ty)?;
+                    return match (op.operation, self.value_projection(root, ordinal)) {
+                        (Op::ReadName, _) | (Op::ReadMember, SemanticLookup::Absent) =>
+                            Some(vec![Value::Callable(instance)]),
+                        _ => None,
+                    };
+                }
+                _ => stored_value(&storage, state, modules, memory)?,
             };
             if op.operation == Op::ReadName { return Some(vec![value.clone()]); }
             return match self.value_projection(root, ordinal) {
@@ -1899,6 +1946,23 @@ fn update_place(
         | SymbolicPlace::Payload { .. } => return false,
     };
     memory.write(ids, &cell, value)
+}
+
+fn stored_value<'a>(
+    storage: &SemanticStorageFact, frame: &'a Frame,
+    modules: &HashMap<SemanticSymbolId, CellId>, memory: &'a Memory<Value>,
+) -> Option<&'a Value> {
+    match storage {
+        SemanticStorageFact::Local(slot) => match frame.locals.get(slot) {
+            Some(cell) => initialized_cell(cell, memory),
+            None => {
+                let SemanticLocalSlot::Parameter { position } = slot else { return None; };
+                frame.arguments.get(*position)?.ready()
+            }
+        },
+        SemanticStorageFact::Module(symbol) => initialized_cell(modules.get(symbol)?, memory),
+        _ => None,
+    }
 }
 
 fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m Value> {
