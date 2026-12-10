@@ -98,97 +98,112 @@ where
     // A reconnect can lose its transient preparation while the prior
     // acknowledged source remains usable. Repeat the same observation and
     // same delta once, without forgetting its independently retained base.
-    for _ in 0..2 {
+    'reconnect: for _ in 0..2 {
         let mut response = daemon_response!(daemon.request_ref(&prepare_request));
-        let mut observed_round = None;
-        if let Response::ComptimeWatchesNeeded { challenge, lease } = response {
-            let Request::Prepare { revision, .. } = &prepare_request else { unreachable!() };
-            let Some(selection) = watch_authority(workspace, revision)? else {
-                return Ok(Attempt::Reobserve);
-            };
-            let batch = match crate::comptime_runner::observe_watch_challenge(&selection, &challenge) {
-                Ok(batch) => batch,
-                Err(error) if crate::comptime_runner::is_inputs_changed(&error) => return Ok(Attempt::Reobserve),
-                Err(error) => return Err(error),
-            };
-            let report = Request::ReportComptimeWatches { batch };
-            response = daemon_response!(daemon.request_ref(&report));
-            if let Response::Prepared { preparation, lease: acknowledged, .. } = &response {
-                if *preparation != challenge.preparation || *acknowledged != lease {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "watch response switched preparation"));
+        let mut selected_draft = None;
+        loop {
+            let mut observed_round = None;
+            if let Response::ComptimeWatchesNeeded { challenge, lease } = response {
+                let Request::Prepare { revision, .. } = &prepare_request else { unreachable!() };
+                let Some(selection) = watch_authority(workspace, revision)? else {
+                    return Ok(Attempt::Reobserve);
+                };
+                let batch = match crate::comptime_runner::observe_watch_challenge(&selection, &challenge) {
+                    Ok(batch) => batch,
+                    Err(error) if crate::comptime_runner::is_inputs_changed(&error) => return Ok(Attempt::Reobserve),
+                    Err(error) => return Err(error),
+                };
+                let report = Request::ReportComptimeWatches { batch };
+                response = daemon_response!(daemon.request_ref(&report));
+                if let Response::Prepared { preparation, lease: acknowledged, .. } = &response {
+                    if *preparation != challenge.preparation || *acknowledged != lease {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "watch response switched preparation"));
+                    }
                 }
+                let Request::ReportComptimeWatches { batch } = report else { unreachable!() };
+                observed_round = Some((selection, batch.reports));
             }
-            let Request::ReportComptimeWatches { batch } = report else { unreachable!() };
-            observed_round = Some((selection, batch.reports));
-        }
-        let (preparation, fragments) = match response {
-            Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
-            Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
-                if !acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed, lease, build_response(projection, Outcome::Rejected, &[]))? {
-                    return Ok(Attempt::Superseded);
+            let (preparation, lease, fragments) = match response {
+                Response::Prepared { preparation, lease, fragments } => (preparation, lease, fragments),
+                Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
+                    if !acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed, lease, build_response(projection, Outcome::Rejected, &[]))? {
+                        return Ok(Attempt::Superseded);
+                    }
+                    return Ok(Attempt::PreparationRejected(Published {
+                        snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics,
+                        artifacts: Vec::new(), witness: None,
+                    }));
                 }
-                return Ok(Attempt::PreparationRejected(Published {
-                    snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics,
-                    artifacts: Vec::new(), witness: None,
-                }));
-            }
-            Response::MissingBase => {
-                if let Some(base) = source.base {
-                    state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+                Response::MissingBase => {
+                    if let Some(base) = source.base {
+                        state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+                    }
+                    return Ok(Attempt::ReconcileBase);
                 }
-                return Ok(Attempt::ReconcileBase);
-            }
-            Response::MissingPreparation => continue,
-            Response::ObservationChanged => return Ok(Attempt::Reobserve),
-            Response::Failed { message } => return Err(io::Error::other(message)),
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon preparation response")),
-        };
-        let mut comptime = Vec::new();
-        for fragment in fragments {
-            let expected = (fragment.fragment, fragment.specialization, fragment.expected_inputs);
-            let value = match execute_comptime(preparation, fragment).await {
-                Ok(value) => value,
-                // Do not submit a partial batch to Derive. The command
-                // reobserves the project on a fresh authenticated connection.
-                Err(error) if crate::comptime_runner::is_inputs_changed(&error) =>
-                    return Ok(Attempt::Reobserve),
-                Err(error) => return Err(error),
+                Response::MissingPreparation => continue 'reconnect,
+                Response::ObservationChanged => return Ok(Attempt::Reobserve),
+                Response::Failed { message } => return Err(io::Error::other(message)),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon preparation response")),
             };
-            if (value.fragment, value.specialization, value.effective_inputs) != expected || value.preparation != preparation {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
-            }
-            comptime.push(value);
-        }
-        if let Some((selection, reports)) = &observed_round {
-            match crate::comptime_runner::verify_watch_round(selection, reports) {
-                Ok(()) => {},
-                Err(error) if crate::comptime_runner::is_inputs_changed(&error) => return Ok(Attempt::Reobserve),
-                Err(error) => return Err(error),
-            }
-        }
-        match daemon_response!(daemon.request(Request::Derive { preparation, comptime, projection })) {
-            Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts, witness }
-                if served == projection && match projection {
-                    Projection::Check(_) => witness.is_some() && artifacts.is_empty(),
-                    Projection::Build => witness.is_none(),
-                    Projection::Parse => false,
-                } =>
+            if selected_draft.replace((preparation, lease)).is_some_and(|(original, earlier): (Identity, RootLease)|
+                original != preparation || earlier.id != lease.id || earlier.expires_unix_millis > lease.expires_unix_millis)
             {
-                // Even rejected commands can have an accepted source snapshot.
-                // Source retention is not the command's semantic verdict.
-                let expected = artifacts.iter().map(|artifact| wosy_project::incremental_state::ArtifactExpectation {
-                    variant: artifact.variant.0, graph_key: artifact.key.0,
-                    codegen: artifact.codegen.0, partition: artifact.partition.0,
-                }).collect::<Vec<_>>();
-                if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease, build_response(projection, outcome, &expected))? {
-                    return Ok(Attempt::Superseded);
-                }
-                return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts, witness }));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime round changed its selected draft"));
             }
-            Response::MissingPreparation => continue,
-            Response::ObservationChanged => return Ok(Attempt::Reobserve),
-            Response::Failed { message } => return Err(io::Error::other(message)),
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not publish the requested projection")),
+            let mut comptime = Vec::new();
+            for fragment in fragments {
+                let expected = (fragment.fragment, fragment.specialization, fragment.expected_inputs);
+                let value = match execute_comptime(preparation, fragment).await {
+                    Ok(value) => value,
+                    // Do not submit a partial batch to Derive. The command
+                    // reobserves the project on a fresh authenticated connection.
+                    Err(error) if crate::comptime_runner::is_inputs_changed(&error) =>
+                        return Ok(Attempt::Reobserve),
+                    Err(error) => return Err(error),
+                };
+                if (value.fragment, value.specialization, value.effective_inputs) != expected || value.preparation != preparation {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
+                }
+                comptime.push(value);
+            }
+            if let Some((selection, reports)) = &observed_round {
+                match crate::comptime_runner::verify_watch_round(selection, reports) {
+                    Ok(()) => {},
+                    Err(error) if crate::comptime_runner::is_inputs_changed(&error) => return Ok(Attempt::Reobserve),
+                    Err(error) => return Err(error),
+                }
+            }
+            match daemon_response!(daemon.request(Request::Derive { preparation, comptime, projection })) {
+                Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts, witness }
+                    if served == projection && match projection {
+                        Projection::Check(_) => witness.is_some() && artifacts.is_empty(),
+                        Projection::Build => witness.is_none(),
+                        Projection::Parse => false,
+                    } =>
+                {
+                    // Even rejected commands can have an accepted source snapshot.
+                    // Source retention is not the command's semantic verdict.
+                    let expected = artifacts.iter().map(|artifact| wosy_project::incremental_state::ArtifactExpectation {
+                        variant: artifact.variant.0, graph_key: artifact.key.0,
+                        codegen: artifact.codegen.0, partition: artifact.partition.0,
+                    }).collect::<Vec<_>>();
+                    if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease, build_response(projection, outcome, &expected))? {
+                        return Ok(Attempt::Superseded);
+                    }
+                    return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts, witness }));
+                }
+                Response::ComptimeWatchesNeeded { challenge, lease: renewed }
+                    if challenge.preparation == preparation && renewed.id == lease.id
+                        && renewed.expires_unix_millis >= lease.expires_unix_millis =>
+                {
+                    response = Response::ComptimeWatchesNeeded { challenge, lease: renewed };
+                    continue;
+                }
+                Response::MissingPreparation => continue 'reconnect,
+                Response::ObservationChanged => return Ok(Attempt::Reobserve),
+                Response::Failed { message } => return Err(io::Error::other(message)),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not publish the requested projection")),
+            }
         }
     }
     Ok(Attempt::ReconcilePreparation)

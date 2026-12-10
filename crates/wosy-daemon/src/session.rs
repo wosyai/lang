@@ -111,6 +111,14 @@ pub struct ComptimeDraft {
     pub occurrence_context: crate::graph::RevisionEvent,
 }
 
+/// Only the compiler can declare closure. If evaluating one selected
+/// input exposes another demand, return the same typed draft and the
+/// cumulative selection (old bindings plus newly reached invocations).
+pub enum DraftProgress {
+    Final(PreparedRevision),
+    Next { draft: ComptimeDraft, reached: SelectedComptime },
+}
+
 enum PreparationStage {
     Ready(PreparedRevision),
     Draft(ComptimeDraft),
@@ -143,7 +151,7 @@ pub trait CompilerProducers {
 
     fn finish_draft(
         &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant,
-    ) -> impl std::future::Future<Output = Result<PreparedRevision, Error>>;
+    ) -> impl std::future::Future<Output = Result<DraftProgress, Error>>;
 
     fn admit_watches<'a>(
         &self, selected: impl IntoIterator<Item = &'a FragmentAnchor>,
@@ -177,6 +185,8 @@ struct Pending {
     invocations: Vec<ExpectedInvocation>,
     evidence: Vec<Node>,
     result_schema_slots: BTreeMap<crate::graph::NodeId, usize>,
+    prior: Option<wosy_protocol::Identity>,
+    lease: RootLease,
     sources: BTreeMap<[u8; 32], crate::graph::NodeId>,
     projection: Projection,
 }
@@ -371,6 +381,9 @@ impl<P: CompilerProducers> Session<P> {
                     ).await? else { return Ok(Response::MissingPreparation); };
                     authorized.selected_snapshot()?
                 };
+                let settled: BTreeSet<_> = if matches!(&pending.prepared, PreparationStage::Draft(_)) {
+                    pending.invocations.iter().map(|row| (row.fragment, row.inputs.specialize)).collect()
+                } else { BTreeSet::new() };
                 let (root, mut nodes) = accept_with_source(preparation, pending.invocations, comptime, &pending.sources,
                     |requested, value| {
                         let slot = *pending.result_schema_slots.get(&requested.inputs.result_schema)
@@ -399,7 +412,31 @@ impl<P: CompilerProducers> Session<P> {
                         let accepted = self.store.publish_comptime_draft_results(
                             draft.snapshot, scope.now_unix_millis, &draft_with_values, nodes, scope.source,
                         ).await?;
-                        let prepared = self.producers.finish_draft(&self.store, draft, accepted, scope.prepared).await?;
+                        let draft_id = draft.snapshot;
+                        let occurrence = draft.occurrence_context;
+                        let prepared = match self.producers.finish_draft(&self.store, draft, accepted, scope.prepared).await? {
+                            DraftProgress::Final(prepared) => prepared,
+                            DraftProgress::Next { draft, reached } => {
+                                let mut next = BTreeSet::new();
+                                for row in &reached.invocations {
+                                    next.insert((row.authored.invocation_identity()?, row.inputs.specialize));
+                                }
+                                if draft.snapshot != draft_id || draft.occurrence_context != occurrence
+                                    || !settled.is_subset(&next) || settled.len() == next.len()
+                                {
+                                    return Err(Error::Invalid("compile-time continuation must preserve earlier inputs and reach a new invocation"));
+                                }
+                                let until = pending.lease.expires_unix_millis.max(scope.prepared.expires_unix_millis);
+                                if !self.store.renew_selected(self.principal, crate::graph::LeaseId(pending.lease.id.0),
+                                    preparation, scope.now_unix_millis, until).await?
+                                {
+                                    return Ok(Response::MissingPreparation);
+                                }
+                                let lease = RootLease { expires_unix_millis: until, ..pending.lease };
+                                return self.start_watches(PreparationStage::Draft(draft), reached, pending.prior,
+                                    scope.now_unix_millis, lease, projection).await;
+                            }
+                        };
                         let Some((_, authorized)) = self.store.read_authorized(
                             prepared.snapshot.wire(), self.principal, scope.now_unix_millis,
                         ).await? else { return Err(Error::Invalid("completed draft was not retained")); };
@@ -588,7 +625,8 @@ impl<P: CompilerProducers> Session<P> {
             return Err(Error::Invalid("compile-time invocation has no staged compiler result schema"));
         }
         let preparation = prepared.snapshot().wire();
-        self.pending = Some(Pending { prepared, invocations: expected, evidence, result_schema_slots, sources, projection });
+        self.pending = Some(Pending { prepared, invocations: expected, evidence, result_schema_slots,
+            prior: base, lease, sources, projection });
         Ok(Response::Prepared { preparation, lease, fragments: missing })
     }
 

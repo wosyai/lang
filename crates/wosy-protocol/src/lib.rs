@@ -9,7 +9,7 @@ use wosy_syntax::SyntaxKind;
 pub mod comptime_key;
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 
 /// Base input can project the original source exactly from the executable
 /// CST and its annotation plane. Other lowerings need their own source map.

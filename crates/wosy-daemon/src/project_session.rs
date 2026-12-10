@@ -6,7 +6,7 @@ use crate::{
     graph::{CasStore, Error, GraphStore, LeaseGrant, Node, NodeId, SnapshotId},
     prepare::{PreparationRequest, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
     project_route::{BuildEnvironment, CommandPlan}, projection::ReadyProjection,
-    session::{CompilerProducers, ComptimeDraft, DeriveAttempt, ProjectionResult, SelectedComptime}, source_metadata::LanguageAuthority,
+    session::{CompilerProducers, ComptimeDraft, DraftProgress, DeriveAttempt, ProjectionResult, SelectedComptime}, source_metadata::LanguageAuthority,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, io, path::{Path, PathBuf}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
@@ -43,7 +43,7 @@ pub trait Engines {
         draft: &ComptimeDraft, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
     fn finish_draft(&mut self, store: &GraphStore, command: &CommandPlan,
         draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant)
-        -> impl std::future::Future<Output = Result<PreparedRevision, Error>>;
+        -> impl std::future::Future<Output = Result<DraftProgress, Error>>;
     fn validate_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
         prepared: &PreparedRevision, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
     fn build_inputs(&mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision, ready: &ReadyProjection)
@@ -114,7 +114,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
 
     async fn finish_draft(
         &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: SnapshotId, grant: LeaseGrant,
-    ) -> Result<PreparedRevision, Error> {
+    ) -> Result<DraftProgress, Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
         self.engines.finish_draft(store, plan, draft, accepted, grant).await
     }
