@@ -182,18 +182,19 @@ mod tests {
     #[test]
     fn equivalent_ir_bytes_retain_codegen_without_inheriting_old_recipe_identity() {
         let node = |label| Node::new(NodeKind::TargetInput, vec![label], vec![]).unwrap().id().unwrap();
+        let blob = |label| serde_json::from_slice::<BlobId>(&serde_json::to_vec(&[label; 32]).unwrap()).unwrap();
         let first = ArtifactInputs {
             artifact: "main".into(), profile: "debug".into(), target: "app".into(),
             backend: "llvm".into(), output: "native".into(), producer: [1; 32], compiler_rules: [2; 32],
             builder: [3; 32], builder_arguments: vec![], source: node(4), patches: vec![],
-            dependencies: node(5), partitioned_ir: node(6), ir_content: BlobId([7; 32]),
+            dependencies: node(5), partitioned_ir: node(6), ir_content: blob(7u8),
             comptime_values: node(8), build_inputs: node(9), parameters: BTreeMap::new(),
         };
         let relocated = ArtifactInputs { source: node(10), partitioned_ir: node(11), ..first.clone() };
         assert_eq!(first.codegen_identity().unwrap(), relocated.codegen_identity().unwrap());
         assert_ne!(first.key().unwrap(), relocated.key().unwrap());
         assert_ne!(first.recipe_node().unwrap().id().unwrap(), relocated.recipe_node().unwrap().id().unwrap());
-        let changed = ArtifactInputs { ir_content: BlobId([12; 32]), ..relocated };
+        let changed = ArtifactInputs { ir_content: blob(12u8), ..relocated };
         assert_ne!(first.codegen_identity().unwrap(), changed.codegen_identity().unwrap());
     }
 }
