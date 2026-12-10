@@ -67,24 +67,41 @@ impl ComptimeValue {
     }
 }
 
-pub fn result_root(results: impl IntoIterator<Item = (ComptimeKey, Node)>) -> Result<(Node, Vec<Node>), Error> {
-    let mut results: Vec<_> = results.into_iter().collect();
-    results.sort_unstable_by_key(|(key, _)| key.0);
-    if results.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(Error::Invalid("two comptime results for one selected invocation"));
-    }
-    let mut edges = Vec::new();
-    let mut nodes = Vec::new();
-    for (slot, (_, node)) in results.into_iter().enumerate() {
-        if node.kind() != NodeKind::Comptime {
+/// Keep invocation identity separate from evaluator equivalence. Two sites
+/// with the same IR, specialization and dependencies may share one value
+/// without becoming the same occurrence or losing either binding.
+type Invocation = ([u8; 32], [u8; 32]);
+
+fn result_root(results: impl IntoIterator<Item = (Invocation, ComptimeKey, Node)>) -> Result<(Node, Vec<Node>), Error> {
+    let mut bindings = BTreeMap::new();
+    let mut values = BTreeMap::new();
+    for (invocation, key, value) in results {
+        let id = value.id()?;
+        if value.kind() != NodeKind::Comptime {
             return Err(Error::Invalid("non-comptime node in result set"));
         }
+        match values.entry(key.0) {
+            std::collections::btree_map::Entry::Occupied(entry) if entry.get().0 != id =>
+                return Err(Error::Invalid("one comptime evaluator context returned different values")),
+            std::collections::btree_map::Entry::Occupied(_) => {}
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert((id, value)); }
+        }
+        if bindings.insert(invocation, (key, id)).is_some() {
+            return Err(Error::Invalid("duplicate comptime invocation binding"));
+        }
+    }
+    let mut edges = Vec::new();
+    let mut nodes: Vec<_> = values.into_values().map(|(_, value)| value).collect();
+    for (slot, (invocation, (key, id))) in bindings.into_iter().enumerate() {
+        let binding = Node::new(NodeKind::ComptimeInvocation,
+            serde_json::to_vec(&(invocation, key))?,
+            vec![Edge { kind: EdgeKind::Uses, slot: 0, to: id }])?;
         edges.push(Edge {
             kind: EdgeKind::Contains,
             slot: u32::try_from(slot).map_err(|_| Error::Invalid("comptime result index exceeds format"))?,
-            to: node.id()?,
+            to: binding.id()?,
         });
-        nodes.push(node);
+        nodes.push(binding);
     }
     Ok((Node::new(NodeKind::Comptime, Vec::new(), edges)?, nodes))
 }
@@ -113,7 +130,8 @@ pub fn accept_results(
     let mut verified = Vec::new();
     for request in expected {
         let key = request.inputs.key()?;
-        let sent = supplied.remove(&(request.fragment.0, request.inputs.specialize));
+        let invocation = (request.fragment.0, request.inputs.specialize);
+        let sent = supplied.remove(&invocation);
         let value = match (request.retained, sent) {
             (Some(value), None) => value,
             (None, Some(value)) => ComptimeValue {
@@ -123,7 +141,7 @@ pub fn accept_results(
             (Some(_), Some(_)) => return Err(Error::Invalid("client supplied a retained comptime invocation")),
             (None, None) => return Err(Error::Invalid("missing comptime result for selected invocation")),
         };
-        verified.push((key, value.verify(&request.inputs)?));
+        verified.push((invocation, key, value.verify(&request.inputs)?));
     }
     if !supplied.is_empty() {
         return Err(Error::Invalid("client supplied an invocation that Prepare did not request"));
@@ -178,5 +196,31 @@ mod tests {
         let wrong_context = ComptimeResult { effective_inputs: Identity([3; 32]), ..submitted };
         assert!(accept_results(preparation, vec![expectation(None)], vec![wrong_context]).is_err());
         assert!(accept_results(preparation, vec![expectation(None)], vec![]).is_err());
+    }
+
+    #[test]
+    fn equivalent_evaluations_retain_distinct_invocation_sites() {
+        let preparation = Identity([1; 32]);
+        let input = inputs();
+        let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
+        let invocation = |site, value: ComptimeValue| ExpectedInvocation {
+            fragment: Identity([site; 32]), inputs: input.clone(), retained: Some(value),
+        };
+        let (one, _) = accept_results(preparation, vec![invocation(8, value.clone())], vec![]).unwrap();
+        let (two, nodes) = accept_results(preparation, vec![
+            invocation(7, value.clone()), invocation(8, value.clone()),
+        ], vec![]).unwrap();
+        assert_ne!(one.id().unwrap(), two.id().unwrap());
+        assert_eq!(nodes.iter().filter(|node| node.kind() == NodeKind::Comptime).count(), 1);
+        let binds: Vec<_> = nodes.iter().filter(|node| node.kind() == NodeKind::ComptimeInvocation).collect();
+        assert_eq!(binds.len(), 2);
+        assert_ne!(binds[0].id().unwrap(), binds[1].id().unwrap());
+        assert_eq!(binds[0].edges(), binds[1].edges());
+
+        let mut divergent = value.clone();
+        divergent.value = vec![99];
+        assert!(accept_results(preparation, vec![
+            invocation(7, value), invocation(8, divergent),
+        ], vec![]).is_err());
     }
 }

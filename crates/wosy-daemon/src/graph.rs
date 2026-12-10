@@ -107,6 +107,7 @@ pub enum NodeKind {
     Provenance,
     ReadReceipt,
     PreparedFact,
+    ComptimeInvocation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
