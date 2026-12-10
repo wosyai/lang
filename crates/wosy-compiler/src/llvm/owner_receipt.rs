@@ -142,6 +142,48 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
     Ok(())
 }
 
+/// The original type is known inside the producing branch, not at the
+/// consumer of a checked reference. Encode its retirement as callable LLVM
+/// code without storing heap metadata, recomputing the base from the result,
+/// or evaluating the allocator binding a second time.
+#[cfg(test)]
+pub(super) fn projected_backing_retirement<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    allocation_type: &ScalarType,
+    has_custom_allocator: bool,
+) -> Result<FunctionValue<'ctx>, String> {
+    let parent = state.builder.get_insert_block().ok_or("projected retirement outside a function")?;
+    let mut symbol = format!("__wosy_internal_returned_backing_drop_{}_", u8::from(has_custom_allocator));
+    for byte in format!("{allocation_type:?}").bytes() {
+        use std::fmt::Write;
+        write!(&mut symbol, "{byte:02x}").expect("write in retirement name");
+    }
+    if let Some(existing) = state.module.get_function(&symbol) { return Ok(existing); }
+    let pointer = context.ptr_type(AddressSpace::default());
+    let fn_type = context.void_type().fn_type(&[pointer.into(); 4], false);
+    let routine = state.module.add_function(&symbol, fn_type, Some(Linkage::Private));
+    state.builder.position_at_end(context.append_basic_block(routine, "entry"));
+    let emit = (|| {
+        let param = |index| routine.get_nth_param(index).map(BasicValueEnum::into_pointer_value)
+            .ok_or("projected retirement missing backing parameter");
+        let base = param(0)?;
+        runtime_array::drop_inline_owners(context, state, base, allocation_type)?;
+        if has_custom_allocator {
+            let release = runtime_array::AllocatorRelease { code: param(1)?, environment: param(2)?, drop_view: param(3)? };
+            runtime_array::call_captured_release(context, state, base, release)?;
+        } else {
+            declare_core_runtime(context, state.module);
+            let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing standard owner retirement")?;
+            state.builder.build_call(free, &[base.into()], "").map_err(builder_error)?;
+        }
+        state.builder.build_return(None).map_err(builder_error)?;
+        Ok(routine)
+    })();
+    state.builder.position_at_end(parent);
+    emit
+}
+
 // Standard array memory that is still observed through a returned plain
 // carrier travels with the ordinary checked owner, not with the raw pointer.
 // Both allocations remain separate and neither changes its source layout.
