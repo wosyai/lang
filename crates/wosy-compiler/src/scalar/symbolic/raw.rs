@@ -563,17 +563,23 @@ pub(super) fn transfer(
     })
 }
 
+/// Both currently lowered default pointer address spaces also use this
+/// width for GEP indices. Do not guess a layout for a different backend.
+pub(super) fn standard_address_width(target: ScalarTargetLayout) -> Option<u32> {
+    match target {
+        ScalarTargetLayout::WASM32 => Some(32),
+        ScalarTargetLayout::NATIVE64 => Some(64),
+        _ => None,
+    }
+}
+
 /// The current raw offset lowering is an in-bounds GEP using the selected
 /// target's native index width. Its signed count and byte product must fit
 /// before we can certify an address, even if it is inside the logical extent.
 fn encoded_offset(path: &PathCondition, count: &Value, stride: u64, target: ScalarTargetLayout)
     -> Option<Condition>
 {
-    let layout_width = match target {
-        ScalarTargetLayout::WASM32 => 32_u32,
-        ScalarTargetLayout::NATIVE64 => 64_u32,
-        _ => return None,
-    };
+    let layout_width = standard_address_width(target)?;
     let half = num_bigint::BigInt::from(1_u8) << (layout_width - 1);
     // A byte displacement that fits implies that its count fits for any
     // positive stride. Zero-sized elements still have an index operand.

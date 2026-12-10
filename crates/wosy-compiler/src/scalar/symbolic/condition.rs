@@ -102,6 +102,22 @@ impl PathCondition {
         Some(Self { integers: self.integers.within(term, low, high)?, booleans: self.booleans.clone() })
     }
 
+    /// Register the address representation of a port already proved
+    /// nonnull in this row. Its generated identity is shared by all
+    /// subsequent comparisons and is never exposed as an integer Value.
+    pub(super) fn with_raw_address(&self, origin: &GeneratedSymbol, width: u32) -> Option<Self> {
+        if self.fact(&Condition::Generated(origin.clone())) != ConditionFact::AlwaysTrue { return None; }
+        let high = (num_bigint::BigInt::from(1_u8) << width) - 1_u8;
+        self.constrain_integer(&super::Term::generated(origin.clone()), 1_u8, high)
+    }
+
+    pub(super) fn raw_address(&self, origin: &GeneratedSymbol) -> Option<super::Term> {
+        if self.fact(&Condition::Generated(origin.clone())) != ConditionFact::AlwaysTrue { return None; }
+        let term = super::Term::generated(origin.clone());
+        let bounds = self.integers.bounds(&term);
+        (bounds.low? > num_bigint::BigInt::ZERO && bounds.high.is_some()).then_some(term)
+    }
+
     pub fn intersection(&self, other: &Self) -> Option<Self> {
         let mut booleans = self.booleans.clone();
         for (name, value) in &other.booleans {
@@ -157,8 +173,12 @@ impl PathCondition {
     pub fn project_input_out(&self, input: &super::Value) -> Option<Self> {
         let mut projected = self.clone();
         match input {
-            super::Value::Bool(Condition::Generated(id)) | super::Value::OpaqueRawPointer(id) => {
+            super::Value::Bool(Condition::Generated(id)) => {
                 projected.booleans.remove(&BooleanName::Generated(id.clone()));
+            },
+            super::Value::OpaqueRawPointer(id) => {
+                projected.booleans.remove(&BooleanName::Generated(id.clone()));
+                projected.integers = self.integers.project_input_out(&super::Term::generated(id.clone()))?;
             },
             super::Value::OpaqueCheckedReference(reference) => {
                 projected.booleans.remove(&BooleanName::Generated(reference.origin().clone()));

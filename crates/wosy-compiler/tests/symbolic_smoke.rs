@@ -3713,6 +3713,9 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
     let parsed = parse_source(source.clone(), r#"%%start
         bool(*?u8,*?u8) raw_equal = fn(a,b) { a == b };
         bool(*u8,*u8) checked_equal = fn(a,b) { a == b };
+        bool(*?u8,*?u8,*?u8) raw_transitive = fn(first,second,third) {
+            if (first == second && second == third) { first == third } else { true }
+        };
         bool(*u8) compare_to_live_cell = fn(a) {
             u8 cell = 7;
             a != &cell
@@ -3724,7 +3727,7 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut evaluator = PreparedExecution::new(&prepared);
-    for name in ["raw_equal", "checked_equal"] {
+    for (name, raw) in [("raw_equal", true), ("checked_equal", false)] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("real typed comparison {name}"); };
@@ -3736,18 +3739,40 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
             let equals = path.observed_equality_condition(value, &Value::Null).expect("observed nullity");
             path.fact(&equals)
         };
-        assert_eq!(run.returns.len(), 3);
+        assert_eq!(run.returns.len(), if raw { 4 } else { 3 });
         for row in run.returns {
             let [Value::Bool(result)] = &row.outputs[..] else { panic!("one Bool"); };
-            let left = nullity(&row.path, left);
-            let right = nullity(&row.path, right);
-            assert!(left == ConditionFact::AlwaysTrue || right == ConditionFact::AlwaysTrue);
-            assert_eq!(row.path.fact(result), if left == right { ConditionFact::AlwaysTrue } else { ConditionFact::AlwaysFalse });
+            let left_null = nullity(&row.path, left);
+            let right_null = nullity(&row.path, right);
+            if left_null == ConditionFact::AlwaysFalse && right_null == ConditionFact::AlwaysFalse {
+                assert!(raw, "no checked referent identity was supplied");
+                assert_eq!(row.path.fact(result), ConditionFact::BothPossible);
+                let [equal]: [PathCondition; 1] = row.path.refine(result, true).try_into().ok().expect("one equality slice");
+                let projected = equal.project_input_out(left).expect("project both pieces of the same raw binder");
+                assert_eq!(nullity(&projected, left), ConditionFact::BothPossible);
+                assert_eq!(nullity(&projected, right), ConditionFact::AlwaysFalse);
+                assert!(projected.observed_equality_condition(left, right).is_none());
+            } else {
+                assert!(left_null == ConditionFact::AlwaysTrue || right_null == ConditionFact::AlwaysTrue);
+                assert_eq!(row.path.fact(result), if left_null == right_null { ConditionFact::AlwaysTrue } else { ConditionFact::AlwaysFalse });
+            }
         }
-        let [unresolved] = run.pending.as_slice() else { panic!("only the unresolved nonnull aliases"); };
-        assert_eq!(nullity(&unresolved.path, left), ConditionFact::AlwaysFalse);
-        assert_eq!(nullity(&unresolved.path, right), ConditionFact::AlwaysFalse);
+        if raw {
+            assert!(run.pending.is_empty());
+        } else {
+            let [unresolved] = run.pending.as_slice() else { panic!("only the unresolved nonnull checked aliases"); };
+            assert_eq!(nullity(&unresolved.path, left), ConditionFact::AlwaysFalse);
+            assert_eq!(nullity(&unresolved.path, right), ConditionFact::AlwaysFalse);
+        }
     }
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "raw_transitive".into(),
+    }).result else { panic!("typed transitivity"); };
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("real raw pointer operands"); };
+    assert!(run.pending.is_empty() && run.returns.len() > 1);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)), "there is no fabricated independent alias Boolean");
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
         module: (&source).into(), name: "compare_to_live_cell".into(),
     }).result else { panic!("comparison with an actual live address"); };

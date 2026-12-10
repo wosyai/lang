@@ -150,7 +150,10 @@ impl PureOp {
                         let b = Condition::Generated(right.clone());
                         if path.fact(&a) == super::ConditionFact::AlwaysFalse { Condition::Not(Box::new(b)) }
                         else if path.fact(&b) == super::ConditionFact::AlwaysFalse { Condition::Not(Box::new(a)) }
-                        else { return None; } // Non-null does not give alias identity.
+                        else {
+                            Condition::Compare(Difference::new(path.raw_address(left)?, path.raw_address(right)?),
+                                Relation::Eq)
+                        }
                     }
                     (Value::OpaqueRawPointer(pointer), Value::Place(place))
                     | (Value::Place(place), Value::OpaqueRawPointer(pointer))

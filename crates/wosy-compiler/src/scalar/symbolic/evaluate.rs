@@ -5599,8 +5599,8 @@ impl PreparedExecution<'_> {
 
     /// A nonnull alias relation may still be unresolved. Its absence does
     /// not erase the exact both-null/one-null arrivals of this comparison.
-    /// Leave the residual open and never use it as an ownership or liveness
-    /// fact, or replace it with a fresh independent equality Boolean.
+    /// Two opaque raw addresses may acquire a correlated representation at
+    /// the real target. It is never an ownership or liveness fact.
     fn partition_opaque_pointer_nullity(
         &mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition, memory: &Memory<Value>,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
@@ -5623,6 +5623,12 @@ impl PreparedExecution<'_> {
             }
         };
         let (left_null, right_null) = (is_null(left)?, is_null(right)?);
+        let raw_width = if matches!((left, right), (Value::OpaqueRawPointer(_), Value::OpaqueRawPointer(_))) {
+            match self.target_layout(root) {
+                SemanticLookup::Found(layout) => super::raw::standard_address_width(layout),
+                _ => None,
+            }
+        } else { None };
         let args = [left.clone(), right.clone()];
         let operation = PureOp::ComparePointers(relation);
         let mut known = Vec::new();
@@ -5630,7 +5636,17 @@ impl PreparedExecution<'_> {
         for left_is_null in [true, false] {
             for arrived in path.refine(&left_null, left_is_null) {
                 for right_is_null in [true, false] {
-                    for row in arrived.refine(&right_null, right_is_null) {
+                    for mut row in arrived.refine(&right_null, right_is_null) {
+                        if !left_is_null && !right_is_null {
+                            if let (Some(width), [Value::OpaqueRawPointer(left), Value::OpaqueRawPointer(right)]) =
+                                (raw_width, &args)
+                            {
+                                let Some(represented) = row.with_raw_address(left, width)
+                                    .and_then(|row| row.with_raw_address(right, width))
+                                else { unresolved.push(row); continue; };
+                                row = represented;
+                            }
+                        }
                         if let Some(result) = operation.transfer(&row, &args) {
                             known.extend(result.values);
                             unresolved.extend(result.arithmetic_violation);
