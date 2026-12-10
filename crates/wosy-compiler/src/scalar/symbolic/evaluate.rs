@@ -6125,6 +6125,8 @@ fn checked_access_arguments(
                 Some(vec![observed.clone()]),
             _ => None,
         },
+        Access::FixedAssignmentExtent { index, length, .. } =>
+            Some(vec![one(&frame.values, index)?.clone(), Value::Integer(Term::constant(length))]),
         Access::RuntimeExtent { .. } => {
             let Value::Place(SymbolicPlace::Index { source, index }) = one(&frame.values, Node::Place(occurrence))?
                 else { return None; };

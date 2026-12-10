@@ -160,6 +160,7 @@ pub enum SemanticFact {
 pub enum SemanticCheckedAccessSite {
     NonNull { pointer: SemanticNode },
     RuntimeExtent { base: SemanticNode, index: SemanticNode },
+    FixedAssignmentExtent { base: SemanticNode, index: SemanticNode, length: u64 },
 }
 
 impl SemanticCheckedAccessSite {
@@ -167,14 +168,14 @@ impl SemanticCheckedAccessSite {
         let place = SemanticNode::Place(occurrence);
         match self {
             Self::NonNull { .. } => SemanticFlowPoint::Execute(place),
-            Self::RuntimeExtent { .. } => SemanticFlowPoint::Leave(place),
+            Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } => SemanticFlowPoint::Leave(place),
         }
     }
 
     pub fn target(self, policy: SemanticCheckedAccessPolicy) -> SemanticInstanceId {
         match self {
             Self::NonNull { .. } => policy.non_null,
-            Self::RuntimeExtent { .. } => policy.in_extent,
+            Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } => policy.in_extent,
         }
     }
 }
@@ -658,7 +659,7 @@ impl<'a> Execution<'a> {
     ) -> SemanticLookup<SemanticCheckedAccessSite> {
         use SemanticCheckedAccessSite as Access;
         use SemanticOperation as Op;
-        let (_, occurrences) = self.structure();
+        let (structure, occurrences) = self.structure();
         let Some(row) = occurrences.get(ordinal).filter(|row|
             row.role == reference::OccurrenceRole::Place) else { return SemanticLookup::Absent; };
         if !matches!(row.operation, Op::IndexedPlace | Op::IndirectPlace { explicit_raw: false }) {
@@ -679,6 +680,21 @@ impl<'a> Execution<'a> {
                     Some(SemanticType::RuntimeArray { .. }) => {
                         if ty(index) != Some(SemanticType::Primitive(SemanticPrimitive::U64)) { return SemanticLookup::Unavailable; }
                         SemanticLookup::Found(Access::RuntimeExtent { base, index })
+                    }
+                    Some(SemanticType::Array { length, .. }) if super::assignment_places(structure).contains(&ordinal) => {
+                        // The ordinary fixed aggregate assignment emits
+                        // a guard for a direct indexed aggregate destination,
+                        // not for every fixed-array pointer computation.
+                        match ty(SemanticNode::Place(ordinal)) {
+                            Some(SemanticType::Struct { .. } | SemanticType::Array { .. }) => {
+                                if ty(index) != Some(SemanticType::Primitive(SemanticPrimitive::U64)) {
+                                    return SemanticLookup::Unavailable;
+                                }
+                                SemanticLookup::Found(Access::FixedAssignmentExtent { base, index, length })
+                            }
+                            Some(_) => SemanticLookup::Absent,
+                            None => SemanticLookup::Unavailable,
+                        }
                     }
                     Some(_) => SemanticLookup::Absent,
                     None => SemanticLookup::Unavailable,

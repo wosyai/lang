@@ -409,6 +409,49 @@ env.tick();", 1)
 }
 
 #[test]
+fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body() {
+    use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
+    use wosy_compiler::symbolic::ObservedCallSite;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "fixed-assignment-access.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Packet { u8 value; }
+        bool(u64) replace = fn(index) {
+            Packet[2] values = [{.value = 1;}, {.value = 2;}];
+            Packet replacement = {.value = 7;};
+            values[index] = replacement;
+            core.array_len(&values) == 2
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+        text: include_str!("../../../stdlib/src/checked_access.w")
+            .replace("checked index outside its extent", "patched fixed aggregate extent"),
+        comment_categories: Vec::new(), used: Default::default(),
+    }).expect("selected checked access source");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("prepared assignment root"); };
+    let additional = roots.additional.iter().find(|root| root.template.function.name == "replace").unwrap();
+    let [context] = additional.contexts.as_slice() else { panic!("one reached assignment root"); };
+    let SemanticLookup::Found(run) = &context.execution else { panic!("selected assignment execution"); };
+    let (call, occurrence) = run.calls.iter().find_map(|call| match call.site {
+        ObservedCallSite::CheckedAccess { occurrence } => Some((call, occurrence)), _ => None,
+    }).expect("real fixed destination guard invocation");
+    assert!(matches!(prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
+        root: call.caller.clone(), occurrence, type_arguments: Vec::new(),
+    }), SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedAssignmentExtent { length: 2, .. }))));
+    assert!(run.pending.is_empty() && !run.returns.is_empty());
+    let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+        else { panic!("out-of-extent state reaches the actual patched rule"); };
+    assert_eq!(output.stderr, "patched fixed aggregate extent");
+}
+
+#[test]
 fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {
