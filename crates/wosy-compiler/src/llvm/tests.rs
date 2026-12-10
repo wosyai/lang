@@ -378,7 +378,7 @@ u8() inspect = fn {
             matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
         let make = definition("make");
         let inspect = definition("inspect");
-        let fixture = crate::scalar::ProjectedRepeatedDiscardFixture::derive(&prepared, make, inspect).unwrap();
+        let fixture = crate::scalar::ProjectedRepeatedCallFixture::derive(&prepared, make, inspect).unwrap();
         let layout = fixture.layout().unwrap();
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: fixture.scope(),
@@ -386,6 +386,54 @@ u8() inspect = fn {
             ordinary_callers: fixture.discards().unwrap().into_iter().map(|discard|(
                 super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
                 super::owner_receipt::ProjectedCallUse::Discard(discard),
+            )).collect(),
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
+        let symbol = project_function_name(&prepared.project().modules[make.0].source, "make");
+        let steps: Vec<_> = ir.lines().filter_map(|line| {
+            if line.contains("call ") && line.contains(&symbol) { Some("call") }
+            else if line.contains("call void %returned_backing_drop") { Some("drop") }
+            else { None }
+        }).collect();
+        assert_eq!(steps, ["call", "drop", "call", "drop"], "{target:?}: {ir}");
+    }
+}
+
+#[test]
+fn prepared_projected_repeated_retention_retires_each_distinct_scope() {
+    let text = r#"%%start
+struct Packet { u8 first; u32 payload; }
+*u32() make = fn {
+    Packet packet = { .first = 3; .payload = 7; };
+    &packet.payload
+};
+u8() inspect = fn {
+    u8 first = {
+        *u32 value = make();
+        if (value == null) { 0 } else { 1 }
+    };
+    u8 second = {
+        *u32 value = make();
+        if (value == null) { 0 } else { 1 }
+    };
+    first + second
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedRepeatedCallFixture::derive(&prepared, make, inspect).unwrap();
+        let layout = fixture.layout().unwrap();
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: fixture.scope(),
+            lanes: layout.lanes, sites: layout.projected_sites,
+            ordinary_callers: fixture.retained().unwrap().into_iter().map(|retained|(
+                super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                super::owner_receipt::ProjectedCallUse::Retain(retained),
             )).collect(),
         };
         let ir = render_prepared_projected_case(&prepared, &plan).unwrap();

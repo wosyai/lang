@@ -270,14 +270,14 @@ fn selected_inventory<'p, 'a>(
     Ok((producer, callers, inventory))
 }
 
-pub(crate) struct ProjectedRepeatedDiscardFixture<'p> {
+pub(crate) struct ProjectedRepeatedCallFixture<'p> {
     prepared: &'p PreparedScalarProject,
     producer: Context,
     caller: Context,
     inventory: ProjectedTransportInventory<'p>,
 }
 
-impl<'p> ProjectedRepeatedDiscardFixture<'p> {
+impl<'p> ProjectedRepeatedCallFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
     ) -> Result<Self, String> {
@@ -299,6 +299,14 @@ impl<'p> ProjectedRepeatedDiscardFixture<'p> {
             let Ok(ProjectedInvocationUse::Discard(call)) = event else { return Err("expected a discarded return".into()); };
             if context != &self.caller { return Err("discard is not in the selected prepared caller".into()); }
             call.single_release_edge().map_err(|why| format!("{why:?}"))
+        }).collect()
+    }
+
+    pub(crate) fn retained(&self) -> Result<Vec<ProjectedRetainedReceivers<'_>>, String> {
+        self.inventory.invocations.iter().map(|((context, _, _), event)| {
+            let Ok(ProjectedInvocationUse::Retain(call)) = event else { return Err("expected a retained result".into()); };
+            if context != &self.caller { return Err("retention is not in the selected prepared caller".into()); }
+            Ok(call.retained_receivers())
         }).collect()
     }
 }
