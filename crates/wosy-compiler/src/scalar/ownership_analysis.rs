@@ -562,7 +562,7 @@ pub(super) struct BorrowedDischargeBoundary {
     pub(super) invoked: SemanticFlowPoint,
     pub(super) actual: ResourcePort,
     local_version: Option<AllocatorVersion>,
-    pub(super) authored: Vec<SemanticFlowEdge>,
+    pub(super) authored: Vec<(Context, SemanticFlowEdge)>,
 }
 
 impl OwnershipDerivation {
@@ -575,7 +575,7 @@ impl OwnershipDerivation {
         &self,
         from: &Context,
         position: usize,
-    ) -> Result<Vec<SemanticFlowEdge>, OpenReleaseSchedule> {
+    ) -> Result<Vec<(Context, SemanticFlowEdge)>, OpenReleaseSchedule> {
         use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount, Topology};
         type Port = (Context, usize);
         type Counts = BTreeSet<EffectCount>;
@@ -605,7 +605,7 @@ impl OwnershipDerivation {
                     *states = states.iter().map(|&count| count.then(EffectCount::Once)).collect();
                 }).or_insert_with(|| BTreeSet::from([EffectCount::Once]));
             }
-            if port == root { authored = summary.operations; }
+            authored.extend(summary.operations.into_iter().map(|edge| (port.0.clone(), edge)));
             let mut forwarded = BTreeMap::new();
             let resolver = ActualRegionArguments::new(local, observed);
             for &index in &observed.reachable_calls {
