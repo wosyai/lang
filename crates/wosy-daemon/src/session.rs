@@ -5,7 +5,7 @@ use crate::{
     comptime::{accept_results, ExpectedInvocation},
     graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
-    prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
+    prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, SourceCatalog},
 };
 use std::collections::BTreeSet;
 use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response, RootLease};
@@ -30,7 +30,9 @@ pub struct DeriveAttempt {
 }
 
 pub trait CompilerProducers {
-    fn resolve(&mut self, request: &PreparationRequest) -> Result<ResolvedInputs, Error>;
+    fn configuration(&mut self, request: &PreparationRequest) -> Result<ResolvedConfiguration, Error>;
+
+    fn route(&mut self, accepted: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, Error>;
 
     fn select_comptime(&mut self, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
 
@@ -138,10 +140,10 @@ impl<P: CompilerProducers> Session<P> {
                     return Err(Error::Invalid("prior preparation has not been consumed"));
                 }
                 let request = PreparationRequest { base, revision, deltas: lowered };
-                let inputs = self.producers.resolve(&request)?;
+                let inputs = self.producers.configuration(&request)?;
                 let source_lease = wire_lease(scope.source);
                 let prepared_lease = wire_lease(scope.prepared);
-                match prepare_revision(&self.store, scope, request, inputs).await {
+                match prepare_revision(&self.store, scope, request, inputs, |catalog| self.producers.route(catalog)).await {
                     Ok(PreparationResponse::ReconcileBase) => Ok(Response::MissingBase),
                     Ok(PreparationResponse::Rejected { source_snapshot, diagnostics }) => {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })

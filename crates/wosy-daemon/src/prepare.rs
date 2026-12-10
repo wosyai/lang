@@ -129,6 +129,53 @@ pub struct SelectedSource {
     pub bindings: Vec<ScalarNamespaceBinding>,
 }
 
+type SourceKey = (wosy_protocol::Identity, String, String, String);
+
+/// A grounded source selector for namespace resolution. The resolver starts
+/// at the target's real entry and follows the namespaces it finds here.
+/// Typed Prepare consumes these same cached declarations, not a second
+/// interpretation of imports or a file list asserted by the client.
+pub struct SourceCatalog<'read, 'store> {
+    current: &'read crate::graph::GraphRead<'store>,
+    producer: [u8; 32],
+    files: std::collections::BTreeMap<SourceKey, LoweredFile>,
+}
+
+impl SourceCatalog<'_, '_> {
+    fn key(source: &SelectedSource) -> SourceKey {
+        (source.package, source.path.clone(), source.project_name.clone(), source.package_name.clone())
+    }
+
+    pub fn declarations(&mut self, selected: &SelectedSource) -> Result<Option<&ScalarSourceDeclarations>, Error> {
+        use std::collections::btree_map::Entry;
+        let output = match self.files.entry(Self::key(selected)) {
+            Entry::Occupied(ready) => ready.into_mut(),
+            Entry::Vacant(open) => {
+                let Some((file_id, source, candidate)) = self.current.selected_file_ast(
+                    selected.package, &selected.path, selected.project_name.clone(), selected.package_name.clone(),
+                    self.producer,
+                )? else { return Ok(None); };
+                let ast = if let Some(cached) = retained_file(file_id, &source, self.producer, candidate.as_ref())? {
+                    cached
+                } else {
+                    let file = self.current.selected_file(selected.package, &selected.path)?
+                        .ok_or(Error::Invalid("accepted source header has no complete file"))?;
+                    derive_file(&file, source, self.producer, None)?
+                };
+                open.insert(ast)
+            }
+        };
+        Ok(Some(&output.ast))
+    }
+
+    fn take(&mut self, selected: &SelectedSource) -> Result<LoweredFile, Error> {
+        if self.declarations(selected)?.is_none() {
+            return Err(Error::Invalid("resolved source is absent from the accepted snapshot"));
+        }
+        self.files.remove(&Self::key(selected)).ok_or(Error::Invalid("accepted file lacks its derived AST"))
+    }
+}
+
 pub struct PrepareBatch {
     source: crate::graph::Snapshot,
     producer: [u8; 32],
@@ -144,25 +191,22 @@ impl PrepareBatch {
     /// Every file is selected through a source capability; candidates in
     /// the global store are valid only for the exact file and AST producer.
     fn from_source(
-        current: &crate::graph::GraphRead<'_>,
+        mut catalog: SourceCatalog<'_, '_>,
         validated_previous: Option<crate::graph::NodeId>,
-        producer: [u8; 32],
         files: impl IntoIterator<Item = SelectedSource>,
     ) -> Result<Self, Error> {
-        let mut batch = Self::new(current.selected_snapshot()?, producer);
+        let mut batch = Self::new(catalog.current.selected_snapshot()?, catalog.producer);
         batch.validated_previous = validated_previous;
+        let mut routed = std::collections::BTreeSet::new();
         for entry in files {
-            let (file_id, source, candidate) = current.selected_file_ast(
-                entry.package, &entry.path, entry.project_name, entry.package_name, producer,
-            )?.ok_or(Error::Invalid("resolved source is absent from the accepted snapshot"))?;
-            let ast = if let Some(cached) = retained_file(file_id, &source, producer, candidate.as_ref())? {
-                cached
-            } else {
-                let file = current.selected_file(entry.package, &entry.path)?
-                    .ok_or(Error::Invalid("accepted source header has no complete file"))?;
-                derive_file(&file, source, producer, None)?
-            };
+            if !routed.insert((entry.package, entry.path.clone())) {
+                return Err(Error::Invalid("namespace resolution selected the same source more than once"));
+            }
+            let ast = catalog.take(&entry)?;
             batch.add(ast, entry.bindings);
+        }
+        if routed.is_empty() {
+            return Err(Error::Invalid("namespace resolution selected no target source"));
         }
         Ok(batch)
     }
@@ -235,9 +279,12 @@ pub struct ResolutionIdentity {
     pub profile: wosy_protocol::Identity,
 }
 
-pub struct ResolvedInputs {
+pub struct ResolvedConfiguration {
     pub identity: ResolutionIdentity,
     pub dependency_roots: Vec<crate::graph::NodeId>,
+}
+
+pub struct ResolvedRouting {
     pub selected_files: Vec<SelectedSource>,
     pub initialization_order: Vec<SourceIdentity>,
     pub target: ScalarPreparationInputs,
@@ -276,7 +323,8 @@ pub async fn prepare_revision(
     store: &crate::graph::GraphStore,
     scope: PreparationScope,
     request: PreparationRequest,
-    inputs: ResolvedInputs,
+    inputs: ResolvedConfiguration,
+    route: impl FnOnce(&mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, Error>,
 ) -> Result<PreparationResponse, PrepareError> {
     use crate::source_revision::SourcePublication;
     let PreparationScope { source, prepared, now_unix_millis, schema, prepare_producer, .. } = scope;
@@ -308,12 +356,16 @@ pub async fn prepare_revision(
         .transpose()?.flatten().as_ref().map(Node::id).transpose()?;
     let occurrence_context = publication.occurrence_context;
     let current = publication.publish_for_session(store, source).await?;
-    let batch = {
+    let (batch, routing) = {
         let Some((_, read)) = store.read_authorized(current.wire(), source.principal, now_unix_millis).await?
             else { return Ok(PreparationResponse::ReconcileBase); };
-        PrepareBatch::from_source(&read, validated_previous, prepare_producer, inputs.selected_files)?
+        let mut catalog = SourceCatalog { current: &read, producer: prepare_producer,
+            files: std::collections::BTreeMap::new() };
+        let routing = route(&mut catalog)?;
+        let batch = PrepareBatch::from_source(catalog, validated_previous, routing.selected_files)?;
+        (batch, (routing.initialization_order, routing.target))
     };
-    match batch.finish(store, prepared, inputs.initialization_order, inputs.target, occurrence_context).await {
+    match batch.finish(store, prepared, routing.0, routing.1, occurrence_context).await {
         Ok(value) => Ok(PreparationResponse::Prepared(value)),
         Err(PrepareError::User(rejection)) => Ok(PreparationResponse::Rejected {
             source_snapshot: current,
@@ -357,22 +409,35 @@ mod tests {
         FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
     }
 
-    fn plan(files: &[(&str, &FileStructure)], package: Identity) -> ResolvedInputs {
-        ResolvedInputs {
+    async fn prepare_fixture(
+        store: &GraphStore, scope: PreparationScope, request: PreparationRequest,
+        files: &[(&str, &FileStructure)], package: Identity,
+    ) -> Result<PreparationResponse, PrepareError> {
+        let configuration = ResolvedConfiguration {
             identity: ResolutionIdentity {
                 project_config: Identity([1; 32]), dependencies: Identity([2; 32]), profile: Identity([3; 32]),
             },
             dependency_roots: vec![],
-            selected_files: files.iter().map(|(path, _)| SelectedSource {
-                package, path: (*path).into(), project_name: "worktree".into(),
-                package_name: "main".into(), bindings: vec![],
-            }).collect(),
-            initialization_order: files.iter().map(|(path, structure)| SourceIdentity::new(
-                "worktree".into(), "main".into(), (*path).into(),
-                blake3::Hash::from_bytes(structure.executable.0).to_hex().to_string(),
-            )).collect(),
-            target: ScalarPreparationInputs { target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64 },
-        }
+        };
+        let mut selected_files = files.iter().map(|(path, _)| SelectedSource {
+            package, path: (*path).into(), project_name: "worktree".into(),
+            package_name: "main".into(), bindings: vec![],
+        }).collect::<Vec<_>>();
+        let initialization_order = files.iter().map(|(path, structure)| SourceIdentity::new(
+            "worktree".into(), "main".into(), (*path).into(),
+            blake3::Hash::from_bytes(structure.executable.0).to_hex().to_string(),
+        )).collect();
+        prepare_revision(store, scope, request, configuration, |catalog| {
+            for selected in &mut selected_files {
+                let declarations = catalog.declarations(selected)?
+                    .ok_or(Error::Invalid("fixture file missing from the accepted graph"))?;
+                assert!(declarations.namespaces().is_empty());
+            }
+            Ok(ResolvedRouting {
+                selected_files, initialization_order,
+                target: ScalarPreparationInputs { target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64 },
+            })
+        }).await
     }
 
     #[tokio::test]
@@ -406,33 +471,33 @@ mod tests {
             project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
             grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
         };
-        let PreparationResponse::Prepared(cold) = prepare_revision(&store, scope(1), PreparationRequest {
+        let PreparationResponse::Prepared(cold) = prepare_fixture(&store, scope(1), PreparationRequest {
             base: None, revision: revision(1), deltas: vec![
                 a.delta(package, "a.w".into(), None).unwrap(),
                 b.delta(package, "b.w".into(), None).unwrap(),
             ],
-        }, plan(&[("a.w", &a), ("b.w", &b)], package)).await.unwrap() else { panic!("initial Prepare was rejected"); };
+        }, &[("a.w", &a), ("b.w", &b)], package).await.unwrap() else { panic!("initial Prepare was rejected"); };
         assert_eq!((cold.files_rederived, cold.files_reused), (2, 0));
         let base = cold.snapshot.wire();
         drop(cold);
         store.close().await.unwrap();
         drop(store);
         let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
-        let PreparationResponse::Prepared(warm) = prepare_revision(&store, scope(2), PreparationRequest {
+        let PreparationResponse::Prepared(warm) = prepare_fixture(&store, scope(2), PreparationRequest {
             base: Some(base), revision: revision(2),
             deltas: vec![edited.delta(package, "b.w".into(), Some(&b)).unwrap()],
-        }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("edited Prepare was rejected"); };
+        }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("edited Prepare was rejected"); };
         assert_eq!((warm.files_rederived, warm.files_reused), (1, 1));
         assert!(warm.typed_is_resident());
-        let PreparationResponse::Prepared(same_inputs) = prepare_revision(&store, scope(3), PreparationRequest {
+        let PreparationResponse::Prepared(same_inputs) = prepare_fixture(&store, scope(3), PreparationRequest {
             base: Some(warm.snapshot.wire()), revision: revision(3), deltas: vec![],
-        }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("unchanged Prepare lost its root"); };
+        }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("unchanged Prepare lost its root"); };
         assert_eq!((same_inputs.files_rederived, same_inputs.files_reused), (0, 2));
         assert!(!same_inputs.typed_is_resident());
         assert_eq!(same_inputs.occurrence_context, warm.occurrence_context);
-        let PreparationResponse::Prepared(after_gap) = prepare_revision(&store, scope(5), PreparationRequest {
+        let PreparationResponse::Prepared(after_gap) = prepare_fixture(&store, scope(5), PreparationRequest {
             base: Some(same_inputs.snapshot.wire()), revision: revision(5), deltas: vec![],
-        }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("retained CST was not accepted after an observation without a CST"); };
+        }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("retained CST was not accepted after an observation without a CST"); };
         assert_eq!((after_gap.files_rederived, after_gap.files_reused), (0, 2));
         assert!(!after_gap.typed_is_resident());
         assert_ne!(after_gap.occurrence_context, same_inputs.occurrence_context);
