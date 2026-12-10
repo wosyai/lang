@@ -248,6 +248,9 @@ fn encode(state: &SelectedState) -> Option<Json> {
             Number::from_f64(f64::from_bits(*bits)).map(Json::Number)))?,
         SelectedValue::FiniteScalar { order, intervals } =>
             alternatives(intervals.iter().map(|interval| ranked_interval_json(*order, interval)))?,
+        SelectedValue::FloatProgressions { order, intervals, strides } =>
+            alternatives(intervals.iter().map(|interval| ranked_interval_json(*order, interval))
+                .chain(strides.iter().map(progression_json)))?,
         SelectedValue::Enumeration(variants) => alternatives(variants.iter().map(|variant| {
             let payload = variant.payload.iter().map(encode).collect::<Option<Vec<_>>>()?;
             Some(json!({ "variant": variant.name, "payload": payload }))
@@ -258,12 +261,7 @@ fn encode(state: &SelectedState) -> Option<Json> {
             several => json!({ "kind": "alternatives", "values": several.iter().map(interval_json).collect::<Option<Vec<_>>>()? }),
         },
         SelectedValue::IntegerProgressions { intervals, strides } =>
-            alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(|value| {
-                let mut range = interval_json(&IntegerInterval { low: value.low.clone(), high: value.high.clone() })?;
-                range.as_object_mut()?.insert("stride".into(),
-                    Json::Number(Number::from_str(&value.step.to_str_radix(10)).ok()?));
-                Some(range)
-            })))?,
+            alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(progression_json)))?,
         SelectedValue::Record(fields) => Json::Object(fields.iter().map(|(name, field)|
             Some((name.clone(), encode(field)?))).collect::<Option<Map<_, _>>>()?),
         SelectedValue::Array(elements) => Json::Array(elements.iter().map(encode).collect::<Option<Vec<_>>>()?),
@@ -297,6 +295,14 @@ fn ranked_interval_json(order: FiniteOrder, interval: &IntegerInterval) -> Optio
     if interval.low == interval.high { return Some(minimum); }
     let maximum = literal(&interval.high)?;
     Some(json!({ "kind": "range", "minimum": minimum, "maximum": maximum }))
+}
+
+fn progression_json(value: &super::IntegerProgression) -> Option<Json> {
+    let mut range = interval_json(&IntegerInterval { low: value.low.clone(), high: value.high.clone() })?;
+    if let Some(object) = range.as_object_mut() {
+        object.insert("stride".into(), Json::Number(Number::from_str(&value.step.to_str_radix(10)).ok()?));
+    }
+    Some(range)
 }
 
 fn interval_json(interval: &IntegerInterval) -> Option<Json> {

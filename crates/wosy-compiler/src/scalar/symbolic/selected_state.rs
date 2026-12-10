@@ -30,6 +30,9 @@ pub enum SelectedValue {
     Float32(Vec<u32>),
     Float64(Vec<u64>),
     FiniteScalar { order: FiniteOrder, intervals: Vec<IntegerInterval> },
+    /// Ranked intervals union exact, integer-valued IEEE progressions.
+    /// Fractional values between progression points are not feasible.
+    FloatProgressions { order: FiniteOrder, intervals: Vec<IntegerInterval>, strides: Vec<IntegerProgression> },
     Text(Vec<String>),
     ArtifactId(Vec<String>),
     Enumeration(Vec<SelectedVariant>),
@@ -289,20 +292,38 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
         }
         SelectedValue::Pointer { null: true, address: false } => Literal::Null,
         // No runtime address/token becomes a compile-time identity.
-        SelectedValue::Pointer { .. } => return None,
+        // A non-singleton IEEE image is diagnostic state, not a concrete
+        // compile-argument value. Singleton paths were already projected to bits.
+        SelectedValue::FloatProgressions { .. } | SelectedValue::Pointer { .. } => return None,
     };
     Some(ConcreteCompileValue { ty, value })
 }
 
 
 fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Option<SelectedValue> {
-    let intervals = values.iter().map(|(path, value)| {
-        let (actual, rank) = FiniteOrder::rank_expression(value)?;
-        if actual != order { return None; }
-        let bounds = super::pure::integer_bounds(path, &rank)?;
-        Some(IntegerInterval { low: bounds.low?, high: bounds.high? })
-    }).collect::<Option<Vec<_>>>()?;
-    Some(SelectedValue::FiniteScalar { order, intervals: disjoint(intervals) })
+    let mut intervals = Vec::new();
+    let mut strides = BTreeSet::new();
+    for (path, value) in values {
+        if let Value::IntegerFloat(image) = value {
+            if image.order() != order { return None; }
+            let integer = image.integer();
+            let bounds = super::pure::integer_bounds(path, integer)?;
+            let step = match integer {
+                Value::ScaledInteger(value) if value.scale < BigInt::ZERO => -&value.scale,
+                Value::ScaledInteger(value) if value.scale > BigInt::ZERO => value.scale.clone(),
+                _ => BigInt::from(1),
+            };
+            strides.insert(IntegerProgression { low: bounds.low?, high: bounds.high?, step });
+        } else {
+            let (actual, rank) = FiniteOrder::rank_expression(value)?;
+            if actual != order { return None; }
+            let bounds = super::pure::integer_bounds(path, &rank)?;
+            intervals.push(IntegerInterval { low: bounds.low?, high: bounds.high? });
+        }
+    }
+    let intervals = disjoint(intervals);
+    Some(if strides.is_empty() { SelectedValue::FiniteScalar { order, intervals } }
+        else { SelectedValue::FloatProgressions { order, intervals, strides: strides.into_iter().collect() } })
 }
 
 fn exact_float_cells<T: Ord>(

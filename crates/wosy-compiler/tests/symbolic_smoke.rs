@@ -3158,9 +3158,9 @@ fn quantifier_projection_only_drops_the_local_opaque_type_origin() {
 fn a_callable_input_can_be_transported_without_supposing_its_body() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-callable.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
-        u8()((u8())) transport = fn(code) { code };
+        (u8())((u8())) transport = fn(code) { code };
         u8((u8())) invoke = fn(code) { code() };
-        u8()((u8())[1]) select_code = fn(codes) { codes[0] };
+        (u8())((u8())[1]) select_code = fn(codes) { codes[0] };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -3249,6 +3249,13 @@ fn an_exact_integer_float_image_keeps_the_full_integer_domain_and_real_zero_bits
     let [Value::Integer(input)] = &root.activation.arguments[..] else { panic!("canonical u16 input"); };
     let [row] = &projection.returns[..] else { panic!("one injective finite image"); };
     let [value @ Value::IntegerFloat(_)] = &row.outputs[..] else { panic!("retain the real integer"); };
+    let state = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32),
+        &[(row.path.clone(), value.clone())]).expect("exact selected progression");
+    assert!(matches!(state.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions {
+        order: wosy_compiler::symbolic::FiniteOrder::F32, intervals, strides,
+    } if intervals.is_empty() && matches!(&strides[..], [row]
+        if row.low == num_bigint::BigInt::ZERO && row.high == num_bigint::BigInt::from(65535)
+            && row.step == num_bigint::BigInt::from(1))));
     let zero = row.path.constrain_integer(input, 0, 0).expect("input zero is admissible");
     assert!(zero.same_observed_value(value, &Value::Float32(0.0f32.to_bits())));
     assert!(!zero.same_observed_value(value, &Value::Float32((-0.0f32).to_bits())));
