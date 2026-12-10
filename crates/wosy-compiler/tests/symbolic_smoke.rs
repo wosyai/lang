@@ -4752,12 +4752,18 @@ fn integer_division_uses_exact_inverse_cuts_and_never_enumerates_the_input_domai
         u64(u64) half = fn(input) { core.div_trunc<u64>(input, 2) };
         bool(u64) unsigned_cut = fn(input) {
             u64 quotient = half(input);
-            ((quotient <= 4) == (input <= 9)) && ((quotient == 5) == (input >= 10 && input <= 11))
+            u64 quarter = core.div_trunc<u64>(quotient, 2);
+            u64 wrapped = core.add_wrapping<u64>(quotient, 18446744073709551613);
+            ((quotient <= 4) == (input <= 9)) && ((quotient == 5) == (input >= 10 && input <= 11)) &&
+                ((quarter >= 5) == (input >= 20)) &&
+                ((wrapped <= 1) == (input >= 6 && input <= 9))
         };
         bool(i64) signed_cut = fn(input) {
             i64 quotient = core.div_trunc<i64>(input, 2);
             i64 reversed = core.div_trunc<i64>(input, -2);
-            ((quotient >= -1) == (input >= -3)) &&
+            i64 shifted = core.sub_wrapping<i64>(1, quotient);
+            ((shifted >= 0) == (input <= 3)) &&
+                ((quotient >= -1) == (input >= -3)) &&
                 ((quotient == 0) == (input > -2 && input < 2)) &&
                 ((reversed >= 1) == (input <= -2))
         };

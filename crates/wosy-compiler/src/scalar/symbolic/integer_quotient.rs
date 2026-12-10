@@ -9,26 +9,41 @@ use super::{Condition, ConditionFact, Difference, IntegerBounds, PathCondition, 
 pub struct IntegerQuotient {
     numerator: Difference,
     divisor: BigInt,
+    offset: BigInt,
 }
 
 impl IntegerQuotient {
     pub(super) fn new(numerator: Difference, divisor: BigInt) -> Option<Self> {
         let (numerator, divisor) = if divisor < BigInt::ZERO { (numerator.negate(), -divisor) }
             else { (numerator, divisor) };
-        (divisor > BigInt::from(1_u8)).then_some(Self { numerator, divisor })
+        (divisor > BigInt::from(1_u8)).then_some(Self { numerator, divisor, offset: BigInt::ZERO })
+    }
+
+    pub(super) fn translated(&self, offset: BigInt) -> Self {
+        Self { offset: &self.offset + offset, ..self.clone() }
+    }
+
+    pub(super) fn negated(&self) -> Self {
+        Self { numerator: self.numerator.negate(), offset: -&self.offset, ..self.clone() }
+    }
+
+    pub(super) fn divided(&self, divisor: BigInt) -> Option<Self> {
+        if self.offset != BigInt::ZERO { return None; }
+        Self::new(self.numerator.clone(), &self.divisor * divisor)
     }
 
     pub(super) fn bounds(&self, path: &PathCondition) -> IntegerBounds {
         let bounds = path.integers().difference_bounds(&self.numerator);
         IntegerBounds {
-            low: bounds.low.map(|value| value / &self.divisor),
-            high: bounds.high.map(|value| value / &self.divisor),
+            low: bounds.low.map(|value| value / &self.divisor + &self.offset),
+            high: bounds.high.map(|value| value / &self.divisor + &self.offset),
         }
     }
 
     fn at_least(&self, quotient: &BigInt) -> Condition {
-        let mut cut = &self.divisor * quotient;
-        if quotient <= &BigInt::ZERO { cut -= &self.divisor - 1_u8; }
+        let quotient = quotient - &self.offset;
+        let mut cut = &self.divisor * &quotient;
+        if quotient <= BigInt::ZERO { cut -= &self.divisor - 1_u8; }
         Condition::Compare(self.numerator.translate(-cut), Relation::Ge)
     }
 
@@ -53,7 +68,7 @@ impl IntegerQuotient {
         use Relation::*;
         if let (Value::IntegerQuotient(a), Value::IntegerQuotient(b)) = (left, right) {
             if a == b { return Some(Condition::Constant(matches!(relation, Eq | Le | Ge))); }
-            if a.divisor == b.divisor {
+            if a.divisor == b.divisor && a.offset == b.offset {
                 let fact = |check| super::pure::integer_comparison(path,
                     &Value::IntegerDifference(a.numerator.clone()),
                     &Value::IntegerDifference(b.numerator.clone()), check)

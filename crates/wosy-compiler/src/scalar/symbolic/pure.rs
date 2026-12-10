@@ -213,6 +213,18 @@ impl PureOp {
                     }
                 }
 
+                let quotient = match (left, right) {
+                    (Value::IntegerQuotient(quotient), other) => exact_integer_value(path, other)
+                        .map(|value| quotient.translated(if subtract { -value } else { value })),
+                    (other, Value::IntegerQuotient(quotient)) => exact_integer_value(path, other).map(|value|
+                        if subtract { quotient.negated().translated(value) } else { quotient.translated(value) }),
+                    _ => None,
+                };
+                if let Some(quotient) = quotient {
+                    return if wraps { wrap_quotient(ty, path, quotient) }
+                        else { Some(checked_quotient(ty, path, quotient)) };
+                }
+
                 let ordinary = if subtract { difference(path, left, right) } else { sum(path, left, right) };
                 if let Some(arithmetic) = ordinary {
                     return if wraps { wrap_difference(ty, path, arithmetic) }
@@ -241,6 +253,7 @@ impl PureOp {
                 }
                 if factor == BigInt::from(-1) {
                     if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }
+                    if let Value::IntegerQuotient(quotient) = other { return wrap_quotient(ty, path, quotient.negated()); }
                 }
                 let (term, scale, bias) = match other {
                     Value::ScaledInteger(value) => (value.term.clone(), &value.scale * &factor, &value.bias * &factor),
@@ -291,6 +304,7 @@ impl PureOp {
                     }
                     return one(if remainder { zero } else { match left {
                         Value::ScaledInteger(value) => scaled_value(path, &value.negated()),
+                        Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated()),
                         _ => difference_value(path, &as_difference(left)?.negate()),
                     } });
                 }
@@ -298,8 +312,12 @@ impl PureOp {
                     if let Some(affine) = divide_affine(path, value, &right, remainder) { return Some(affine); }
                 }
                 if !remainder {
-                    if let Some(quotient) = as_difference(left)
-                        .and_then(|numerator| super::IntegerQuotient::new(numerator, right.clone()))
+                    let observed = match left {
+                        Value::IntegerQuotient(inner) => inner.divided(right.clone()),
+                        value => as_difference(value)
+                            .and_then(|numerator| super::IntegerQuotient::new(numerator, right.clone())),
+                    };
+                    if let Some(quotient) = observed
                     {
                         let bounds = quotient.bounds(path);
                         if &bounds.low? >= ty.low() && &bounds.high? <= ty.high() {
@@ -711,7 +729,40 @@ fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger
     };
     scaled.scale = centered(&scaled.scale);
     scaled.bias = centered(&scaled.bias);
-    let bounds = scaled.bounds(path);
+    wrap_monotone_integer(ty, path, scaled, ScaledInteger::bounds,
+        ScaledInteger::translated, ScaledInteger::compare_to, scaled_value)
+}
+
+fn checked_quotient(ty: &IntegerType, path: &PathCondition, quotient: super::IntegerQuotient) -> PurePartition {
+    let invalid = Condition::Or(
+        Box::new(quotient.against_constant(ty.low(), Relation::Lt)),
+        Box::new(quotient.against_constant(ty.high(), Relation::Gt)),
+    );
+    PurePartition {
+        values: path.refine(&invalid, false).into_iter().map(|path| (path, Value::IntegerQuotient(quotient.clone()))).collect(),
+        arithmetic_violation: path.refine(&invalid, true),
+    }
+}
+
+fn wrap_quotient(ty: &IntegerType, path: &PathCondition, quotient: super::IntegerQuotient) -> Option<PurePartition> {
+    use super::IntegerQuotient;
+    wrap_monotone_integer(ty, path, quotient, IntegerQuotient::bounds,
+        IntegerQuotient::translated, IntegerQuotient::against_constant, |_, value| Value::IntegerQuotient(value.clone()))
+}
+
+// Wrap after partitioning the original numeric coordinate. Both scalar
+// affine values and observed quotients keep their relationship to input.
+fn wrap_monotone_integer<T>(
+    ty: &IntegerType,
+    path: &PathCondition,
+    expression: T,
+    bounds: impl Fn(&T, &PathCondition) -> super::IntegerBounds,
+    translate: impl Fn(&T, BigInt) -> T,
+    compare: impl Fn(&T, &BigInt, Relation) -> Condition,
+    observed: impl Fn(&PathCondition, &T) -> Value,
+) -> Option<PurePartition> {
+    let cardinality = ty.high() - ty.low() + 1_u8;
+    let bounds = bounds(&expression, path);
     let first = bounds.low?;
     let last = bounds.high?;
     if first == last {
@@ -722,20 +773,21 @@ fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger
     let upper = wrap_constant(ty, last.clone());
     let low_shift = lower.exact_constant()? - first;
     let high_shift = upper.exact_constant()? - last;
-    let low_band = scaled.translated(low_shift.clone());
+    let low_band = translate(&expression, low_shift.clone());
     if high_shift == low_shift {
-        return Some(PurePartition { values: vec![(path.clone(), scaled_value(path, &low_band))],
+        return Some(PurePartition { values: vec![(path.clone(), observed(path, &low_band))],
             arithmetic_violation: vec![] });
     }
-    // A proved single modular boundary can be split without enumerating
-    // inputs. More general periodic relations need a stronger domain.
+    // A proved single modular boundary splits without enumerating
+    // inputs. Quotients of the same actual machine type always have
+    // domain width no greater than its cardinality.
     if &low_shift - high_shift != cardinality { return None; }
-    let before = low_band.compare_to(ty.high(), Relation::Le);
-    let high_band = low_band.translated(-cardinality);
+    let before = compare(&low_band, ty.high(), Relation::Le);
+    let high_band = translate(&low_band, -cardinality);
     let mut values = Vec::new();
     for (when, value) in [(true, low_band), (false, high_band)] {
         values.extend(path.refine(&before, when).into_iter().map(|row| {
-            let output = scaled_value(&row, &value);
+            let output = observed(&row, &value);
             (row, output)
         }));
     }
