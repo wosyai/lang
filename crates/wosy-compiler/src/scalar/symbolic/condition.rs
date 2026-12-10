@@ -51,6 +51,34 @@ impl PathCondition {
 
     pub fn integers(&self) -> &IntegerSpace { &self.integers }
 
+    /// Add the declared domain of the same observed scalar identity.
+    /// No fresh input is created and the current branch's observations
+    /// are not widened or discarded.
+    pub fn with_typed_observed_domain(
+        &self, ty: &super::super::SemanticType, value: &super::Value,
+    ) -> Option<Self> {
+        use super::super::{SemanticPrimitive as Primitive, SemanticType};
+        let SemanticType::Primitive(primitive) = ty else { return None; };
+        if let Some(integer) = super::IntegerType::from_primitive(*primitive) {
+            let super::Value::Integer(term) = value else { return None; };
+            return self.constrain_integer(term, integer.low().clone(), integer.high().clone());
+        }
+        if *primitive == Primitive::Bool { return value.as_bool().map(|_| self.clone()); }
+        if *primitive == Primitive::Unit {
+            return matches!(value, super::Value::Unit).then(|| self.clone());
+        }
+        let expected = match primitive {
+            Primitive::Char => super::FiniteOrder::Char,
+            Primitive::F32 => super::FiniteOrder::F32,
+            Primitive::F64 => super::FiniteOrder::F64,
+            _ => return None,
+        };
+        let (order, term) = super::FiniteOrder::observe(value)?;
+        if order != expected { return None; }
+        let (low, high) = order.domain();
+        self.constrain_integer(&term, low, high)
+    }
+
     pub fn constrain_integer(
         &self, term: &super::Term, low: impl Into<num_bigint::BigInt>, high: impl Into<num_bigint::BigInt>,
     ) -> Option<Self> {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TraceStep {
+    ProvenNonReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     ExactInduction { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     ConditionalReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     Contract { root: SemanticExecutionAddress, occurrence: usize, kind: super::Contract },

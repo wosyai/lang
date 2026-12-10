@@ -31,14 +31,14 @@ pub use flow::{EdgePath, ExecutionGraph};
 
 mod state;
 
-pub use state::{ActivationId, ActivationTarget, CallActivation, ClosureId, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, MemoryChange, MemoryChangeKind, RefinementEvidence, ReturningState};
+pub use state::{ActivationId, ActivationTarget, CallActivation, ClosureId, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, MemoryChange, MemoryChangeKind, OperandObservationId, RefinementEvidence, ReturningState};
 
 mod scheduler;
 mod exact_cycle;
 pub use exact_cycle::ExactCycleCertificate;
 mod evaluate;
 
-pub use evaluate::{RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservationEffect, ObservationEffectKind, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
+pub use evaluate::{RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservationEffect, ObservationEffectKind, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, RegionObservedOperand, RegionOperandObservation, ReturnFacts, ReturnRefinement, RootCall, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod scalar_order;
 pub use scalar_order::FiniteOrder;
@@ -53,7 +53,7 @@ pub use array::{ArrayProjection, InitializedArray, SparseArray};
 
 mod cells;
 
-pub use cells::{ArrayCells, CellContent, InitialCellOutcome, InitialCells};
+pub use cells::{ArrayCells, CellContent, InitialCellOutcome, InitialCells, InitialRead};
 
 mod precision;
 

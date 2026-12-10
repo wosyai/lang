@@ -127,6 +127,16 @@ impl WriteHistory {
 #[derive(Clone, Debug)]
 pub struct InitialCells { memo: ArrayCells }
 
+/// An observed initial cell at a pre-existing array/index. The value may
+/// have received a fresh symbol on the first read; this receipt is not
+/// authority to existentially erase that symbol.
+pub struct InitialRead<'a> {
+    pub instance: &'a ArrayInstance,
+    pub element: &'a SemanticType,
+    pub index: &'a Term,
+    pub value: &'a Value,
+}
+
 pub struct InitialCellOutcome {
     pub state: InitialCells,
     pub path: PathCondition,
@@ -136,6 +146,16 @@ pub struct InitialCellOutcome {
 impl InitialCells {
     pub fn empty(instance: ArrayInstance, element: SemanticType) -> Self {
         Self { memo: ArrayCells::unwritten(instance, element) }
+    }
+
+    pub(super) fn independent_reads<'a>(
+        &'a self, boundary: &'a super::InputBoundary,
+    ) -> impl Iterator<Item = InitialRead<'a>> + 'a {
+        let existing = boundary.predates(&self.memo.instance.0);
+        std::iter::successors(self.memo.history.0.as_deref(), |write| write.before.as_deref())
+            .filter(move |write| existing && write.index.uses_preexisting_inputs(boundary))
+            .map(|write| InitialRead { instance: &self.memo.instance, element: &self.memo.element,
+                index: &write.index, value: &write.value })
     }
 
     pub(super) fn merge_ancestral(&self, other: &Self) -> Option<Self> {

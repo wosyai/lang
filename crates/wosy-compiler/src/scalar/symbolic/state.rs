@@ -49,6 +49,10 @@ impl InputBoundary {
     pub(crate) fn includes(&self, symbol: &GeneratedSymbol) -> bool {
         symbol.scope == self.scope && symbol.ordinal > self.through
     }
+
+    pub(crate) fn predates(&self, symbol: &GeneratedSymbol) -> bool {
+        symbol.scope == self.scope && symbol.ordinal <= self.through
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -59,6 +63,9 @@ pub struct CellVersion(GeneratedSymbol);
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ActivationId(GeneratedSymbol);
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OperandObservationId(GeneratedSymbol);
 
 /// One fresh name space. Cloning a symbolic state does not clone this source.
 #[derive(Debug)]
@@ -76,6 +83,8 @@ impl EvaluationIds {
         self.sequence += 1_u32;
         GeneratedSymbol { scope: self.scope.clone(), ordinal: self.sequence.clone() }
     }
+
+    pub(super) fn operand_observation(&mut self) -> OperandObservationId { OperandObservationId(self.next()) }
 
     pub fn refinement_evidence(&mut self) -> RefinementEvidence {
         RefinementEvidence(self.next())

@@ -8,7 +8,7 @@ use super::{Condition, Difference, EvaluationIds, PathCondition, Relation, Term,
 pub enum FiniteOrder { Char, F32, F64 }
 
 impl FiniteOrder {
-    fn domain(self) -> (u64, u64) {
+    pub(super) fn domain(self) -> (u64, u64) {
         match self {
             Self::Char => (0, 0x10_f7ff),
             Self::F32 => (0x0080_0000, 0xff7f_ffff),

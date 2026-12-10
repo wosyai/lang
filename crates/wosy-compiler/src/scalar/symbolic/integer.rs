@@ -38,6 +38,13 @@ impl Term {
         self.variable.is_none().then_some(&self.offset)
     }
 
+    pub(super) fn uses_preexisting_inputs(&self, boundary: &super::InputBoundary) -> bool {
+        match &self.variable {
+            None | Some(Symbol::Input(_)) => true,
+            Some(Symbol::Generated(symbol)) => boundary.predates(symbol),
+        }
+    }
+
     /// Valid only once a caller has established mathematical addition, or for
     /// internal comparison terms which are not language numeric operations.
     pub fn translate(&self, offset: impl Into<BigInt>) -> Self {

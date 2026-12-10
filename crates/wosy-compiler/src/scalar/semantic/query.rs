@@ -13,6 +13,7 @@ pub enum SemanticQuery {
     TargetLayout(SemanticModuleId),
     NominalDefinition(SemanticNominalId),
     NominalLayout(SemanticNominalId),
+    TypeLayout { module: SemanticModuleId, ty: SemanticType },
     /// An operation at a snapshot-relative position, not a claim that the
     /// occurrence itself survives a structural edit.
     Operation { root: SemanticExecutionAddress, ordinal: usize },
@@ -84,6 +85,7 @@ pub enum SemanticFact {
     TargetLayout(ScalarTargetLayout),
     Definition(SemanticDefinition),
     Layout(SemanticLayout),
+    TypeLayout(ScalarLayout),
     Operation { operation: SemanticOperation, ty: SemanticType, constant: Option<SemanticConstant> },
     Invocation(SemanticInvocation),
     Projection(SemanticProjection),
@@ -613,6 +615,42 @@ fn capture_fact(
     SemanticLookup::Unavailable
 }
 
+fn normalized_type_layout(
+    prepared: &PreparedScalarProject, target: ScalarTargetLayout, ty: &SemanticType,
+) -> Option<ScalarLayout> {
+    use SemanticPrimitive as P;
+    Some(match ty {
+        SemanticType::Primitive(primitive) => super::super::primitive_layout_for_query(&match primitive {
+            P::Unit => ScalarType::Unit, P::Bool => ScalarType::Bool, P::I8 => ScalarType::I8,
+            P::I16 => ScalarType::I16, P::I32 => ScalarType::I32, P::I64 => ScalarType::I64,
+            P::I128 => ScalarType::I128, P::U8 => ScalarType::U8, P::U16 => ScalarType::U16,
+            P::U32 => ScalarType::U32, P::U64 => ScalarType::U64, P::U128 => ScalarType::U128,
+            P::F32 => ScalarType::F32, P::F64 => ScalarType::F64, P::Char => ScalarType::Char,
+            P::ArtifactId => ScalarType::ArtifactId, P::StorageRegion => ScalarType::StorageRegion,
+        }, target)?,
+        SemanticType::RawPointer(_) | SemanticType::CheckedReference { .. } =>
+            ScalarLayout { size: target.pointer_size, alignment: target.pointer_alignment },
+        SemanticType::Callable { .. } => super::super::callable_descriptor_layout(target),
+        SemanticType::RuntimeArray { .. } => super::super::runtime_array_descriptor_layout(target),
+        SemanticType::Array { element, length } => {
+            let element = normalized_type_layout(prepared, target, element)?;
+            ScalarLayout { size: element.size.checked_mul(*length)?, alignment: element.alignment }
+        }
+        SemanticType::Struct { module, name } | SemanticType::Enum { module, name } => {
+            let kind = if matches!(ty, SemanticType::Struct { .. }) {
+                SemanticNominalKind::Struct
+            } else { SemanticNominalKind::Enum };
+            let id = SemanticNominalId { module: module.clone(), name: name.clone(), kind };
+            match prepared.semantic_layout(&id) {
+                SemanticLookup::Found(SemanticLayout::Struct { target: given, layout: Some(layout), .. }
+                    | SemanticLayout::Enum { target: given, layout, .. }) if given == target => layout,
+                _ => return None,
+            }
+        }
+        SemanticType::TypeParameter(_) => return None,
+    })
+}
+
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
@@ -654,6 +692,8 @@ fn compare_query(
             prepared.semantic_definition(id).map(SemanticFact::Definition),
         SemanticQuery::NominalLayout(id) =>
             prepared.semantic_layout(id).map(SemanticFact::Layout),
+        SemanticQuery::TypeLayout { module, ty } => prepared.semantic_target_layout(module)
+            .and_then(|target| normalized_type_layout(prepared, target, ty).map(SemanticFact::TypeLayout)),
         SemanticQuery::Operation { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 let (structure, occurrences) = body.structure();

@@ -108,7 +108,7 @@ fn uses_unexpanded_summary(witness: &ContractFailure) -> bool {
 impl PreparedExecution<'_> {
     /// Use the same resolver for evaluation, evidence refinement and
     /// diagnostics. A resolver from another run cannot certify these roots.
-    pub fn run_check(
+    pub(crate) fn run_check(
         &mut self, root: &SemanticModuleId, coverage: RootCoverage, resolver: &mut dyn RegionInputs,
     ) -> Result<SemanticLookup<CheckRun>, AuthoredOutputError> {
         let roots = match self.check_roots(root, coverage, resolver) {

@@ -4,7 +4,7 @@
 use super::super::semantic::AnalysisContainer;
 
 use super::super::{
-    PreparedScalarProject, SemanticCaptureFact, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticClosureSite, SemanticLexicalRoot, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
+    PreparedScalarProject, ScalarLayout, SemanticCaptureFact, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticClosureSite, SemanticLexicalRoot, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticInvocation, SemanticLocalSlot, SemanticLookup, SemanticModuleId, SemanticNode, SemanticNominalId, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticTemplateId, SemanticType,
@@ -27,6 +27,23 @@ pub struct PreparedExecution<'p> {
 impl<'p> PreparedExecution<'p> {
     pub fn new(project: &'p PreparedScalarProject) -> Self {
         Self { reads: project.semantic_queries(), prepared: project }
+    }
+
+    pub(super) fn type_layout(&mut self, root: &SemanticExecutionAddress, ty: &SemanticType)
+        -> SemanticLookup<ScalarLayout>
+    {
+        use SemanticExecutionAddress as Root;
+        let module = match root {
+            Root::Callable(template) => &template.function.module,
+            Root::ModuleInitialization(module) => module,
+            Root::Closure { root: SemanticLexicalRoot::Callable(template), .. } => &template.function.module,
+            Root::Closure { root: SemanticLexicalRoot::ModuleInitialization(module), .. } => module,
+            #[allow(unreachable_patterns)]
+            _ => return SemanticLookup::Unavailable,
+        };
+        only(self.reads.read(SemanticQuery::TypeLayout { module: module.clone(), ty: ty.clone() }), |fact| match fact {
+            SemanticFact::TypeLayout(layout) => Some(layout), _ => None,
+        })
     }
 
     pub fn flow(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<SemanticFlow> {
