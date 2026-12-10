@@ -361,6 +361,43 @@ if (inspect<u8>(0) != 7 || inspect<i8>(0) != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_generic_descriptor_is_reserved_per_exact_parent_instance() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+generic Z;
+u8(Z) inspect = fn(tag) {
+    tag;
+    *u8() make = fn {
+        Packet packet = { .pad = 2; .value = 7; };
+        &packet.value
+    };
+    *u8 item = make();
+    if (item != null) { *item } else { 0 }
+};
+if (inspect<u8>(0) != 7 || inspect<i8>(0) != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 2, "{target:?}");
+        assert_eq!(rows.iter().filter_map(|row| row.instance).collect::<std::collections::BTreeSet<_>>().len(), 2);
+        assert!(rows.iter().all(|row| matches!(row.scope, crate::SemanticExecutionAddress::Closure { .. })
+            && row.calls.len() == 1 && matches!(row.calls[0].0, crate::scalar::PreparedTransportCaller::Specialized(..))));
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row))
+            .collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        run_linked_ownership_fixture("specialized-lexical-provider", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_authored_null_has_no_producer_or_backing_slot() {
     let source = r#"%%start
 *u8(bool) missing = fn(flag) {
