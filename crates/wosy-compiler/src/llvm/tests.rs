@@ -336,9 +336,10 @@ u8() inspect = fn {
 fn prepared_projected_formal_output_does_not_take_the_callers_backing() {
     let text = r#"%%start
 struct Packet { u8 first; u32 payload; }
-(*u32, *u32)(*u32) make = fn(input) {
+(*u32, *u32)(bool, *u32, *u32) make = fn(flag, left, right) {
     Packet packet = { .first = 3; .payload = 7; };
-    input, &packet.payload
+    *u32 selected = if (flag) { left } else { right };
+    selected, &packet.payload
 };
 %%end
 "#;

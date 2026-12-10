@@ -1098,19 +1098,17 @@ impl BoundLocalEmission<'_, '_> {
 /// A checked formal can publish its existing observation alongside
 /// a separately owned local result. Its caller already owns the
 /// backing; do not make the forwarded pointer into another owner.
-fn published_formal_loan(
-    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations, output: usize,
-) -> Option<super::ownership_origins::Loan> {
-    use super::ownership_flow::IncomingSource;
-    let [loan] = observed.call_ports.outputs.get(&output)?.as_slice() else { return None; };
-    local.incoming_loans.iter().any(|input| input.loan == *loan &&
-        matches!(input.source, IncomingSource::Parameter { ty: SemanticType::CheckedReference { .. }, .. }))
-        .then_some(*loan)
+fn published_formal_loans<'a>(
+    observed: &'a super::ownership_flow::BodyObservations, output: usize,
+    formals: &HashSet<super::ownership_origins::Loan>,
+) -> Option<&'a [super::ownership_origins::Loan]> {
+    let loans = observed.call_ports.outputs.get(&output)?;
+    (!loans.is_empty() && loans.iter().all(|loan| formals.contains(loan))).then_some(loans)
 }
 
 fn borrowed_formal_return(
     local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations, output: usize,
-    loan: super::ownership_origins::Loan, solver: &super::ownership_origins::Origins<'_>,
+    loans: &[super::ownership_origins::Loan], solver: &super::ownership_origins::Origins<'_>,
 ) -> bool {
     let mut returned = local.checked_returns.iter().filter(|row| row.0 == output);
     let Some(&(_, at, origin)) = returned.next() else { return false; };
@@ -1120,7 +1118,7 @@ fn borrowed_formal_return(
     if !observed.reachable_calls.is_empty() || !observed.resources.is_empty() {
         return false;
     }
-    solver.always_carried_by(at, origin, &HashSet::from([loan]))
+    solver.always_carried_by(at, origin, &loans.iter().copied().collect())
 }
 
 fn direct_local_return_placement(
@@ -1203,11 +1201,16 @@ impl<'p> OwnershipDerivation<'p> {
         let requested = requested.into_iter().collect::<BTreeSet<_>>();
         let mut outputs = BTreeMap::new();
         let mut formal_solver = None;
+        use super::ownership_flow::IncomingSource;
+        let formals = local.incoming_loans.iter().filter_map(|input| {
+            matches!(input.source, IncomingSource::Parameter { ty: SemanticType::CheckedReference { .. }, .. })
+                .then_some(input.loan)
+        }).collect();
         for output in requested {
             if outputs.contains_key(&output) { continue; }
-            if let Some(loan) = published_formal_loan(local, observed, output) {
+            if let Some(loans) = published_formal_loans(observed, output, &formals) {
                 let solver = formal_solver.get_or_insert_with(|| super::ownership_origins::Origins::new(&local.graph));
-                if !borrowed_formal_return(local, observed, output, loan, solver) {
+                if !borrowed_formal_return(local, observed, output, loans, solver) {
                     return Err(OpenReleaseSchedule::NoBranchPartition);
                 }
                 continue;
