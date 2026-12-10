@@ -118,6 +118,22 @@ impl MachineResidue {
         Self { step: &self.step * factor, phase: &self.phase * factor, ..self.clone() }
     }
 
+    /// Transport the actual result to another integer range when the
+    /// complete observed envelope rules out a machine overflow.
+    pub(super) fn mathematical_affine(&self, ty: &IntegerType, path: &PathCondition,
+        factor: &BigInt, bias: &BigInt) -> Option<Self>
+    {
+        if factor == &BigInt::ZERO { return None; }
+        let limits = self.bounds(path);
+        let (first, last) = (factor * limits.low? + bias, factor * limits.high? + bias);
+        if [&first, &last].into_iter().any(|bound| bound < ty.low() || bound > ty.high()) { return None; }
+        let modulus = &self.modulus * BigInt::from(factor.magnitude().clone());
+        let low = factor * if factor < &BigInt::ZERO { &self.high } else { &self.low } + bias;
+        let high = &low + &modulus - 1_u8;
+        Some(Self { basis: Arc::clone(&self.basis), step: factor * &self.step,
+            phase: factor * &self.phase + bias, low, high, modulus })
+    }
+
     pub(super) fn wrapping_step(&self) -> BigInt {
         gcd(self.modulus.clone(), BigInt::from(self.step.magnitude().clone()))
     }
@@ -263,11 +279,13 @@ impl MachineResidue {
     {
         use Relation::*;
         if let (Value::MachineResidue(a), Value::MachineResidue(b)) = (left, right) {
-            if a.low == b.low && a.high == b.high && a.basis == b.basis
+            if a.modulus == b.modulus && a.basis == b.basis
                 && (&a.step - &b.step) % &a.modulus == BigInt::ZERO
-                && (&a.phase - &b.phase) % &a.modulus == BigInt::ZERO
+                && ((&a.phase - &a.low) - (&b.phase - &b.low)) % &a.modulus == BigInt::ZERO
             {
-                return Some(Condition::Constant(matches!(relation, Eq | Le | Ge)));
+                let delta = &a.low - &b.low;
+                return Some(Condition::Constant(IntegerBounds { low: Some(delta.clone()), high: Some(delta) }
+                    .decide_zero(relation)?));
             }
             if matches!(relation, Eq | Ne) {
                 if let Some(equals) = a.combine(b, true)

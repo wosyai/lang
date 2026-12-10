@@ -237,6 +237,14 @@ impl PureOp {
                     };
                     if let Some(value) = modular { return one(Value::MachineResidue(value)); }
                 }
+                let translated_residue = match (left, right) {
+                    (Value::MachineResidue(value), other) => exact_integer_value(path, other).and_then(|delta|
+                        value.mathematical_affine(ty, path, &BigInt::from(1), &if subtract { -delta } else { delta })),
+                    (other, Value::MachineResidue(value)) => exact_integer_value(path, other).and_then(|delta|
+                        value.mathematical_affine(ty, path, &BigInt::from(if subtract { -1 } else { 1 }), &delta)),
+                    _ => None,
+                };
+                if let Some(residue) = translated_residue { return one(Value::MachineResidue(residue)); }
                 if let (Value::IntegerQuotient(left), Value::IntegerQuotient(right)) = (left, right) {
                     if let Some(combined) = left.combine(right, subtract) {
                         return match combined {
@@ -305,8 +313,9 @@ impl PureOp {
                     return wrap_quotient(ty, path, quotient.scaled(&factor)?);
                 }
                 if let Value::MachineResidue(value) = other {
-                    if !value.same_type(ty) { return None; }
-                    return one(Value::MachineResidue(value.scaled(&factor)));
+                    let product = if value.same_type(ty) { value.scaled(&factor) }
+                        else { value.mathematical_affine(ty, path, &factor, &BigInt::ZERO)? };
+                    return one(Value::MachineResidue(product));
                 }
                 if factor == BigInt::from(-1) {
                     if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }

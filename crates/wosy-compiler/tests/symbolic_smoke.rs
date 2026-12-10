@@ -5829,3 +5829,32 @@ fn a_runtime_edge_backed_by_the_same_cfg_is_not_blocked_by_a_later_open_point() 
             vec![evidence == Evidence::Impossible, false], "{name}");
     }
 }
+
+#[test]
+fn ordinary_arithmetic_preserves_the_sign_and_source_of_a_periodic_result() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "shifted-remainder.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) move_residual = fn(input) {
+            i64 residue = core.rem<i64>(input, 5);
+            i64 shifted = core.add_wrapping<i64>(residue, 9);
+            i64 reflected = core.sub_wrapping<i64>(0, residue);
+            i64 doubled = core.mul_wrapping<i64>(residue, 2);
+            shifted > residue && shifted >= 5 && shifted <= 13
+                && reflected >= -4 && reflected <= 4 && doubled >= -8 && doubled <= 8
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "move_residual".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed residual"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("symbolic residual"); };
+    assert!(run.pending.is_empty(), "{} pending", run.pending.len());
+    assert!(!run.returns.is_empty());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
