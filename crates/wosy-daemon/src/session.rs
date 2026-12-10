@@ -174,7 +174,7 @@ impl<P: CompilerProducers> Session<P> {
                 nodes.push(root);
                 let ready = admit_projection(
                     &self.store, prepared_snapshot.clone(), scope.derive_inputs, projection,
-                    self.producers.projection_version(projection), root_id, nodes,
+                    self.producers.projection_version(projection), pending.prepared.occurrence_context, root_id, nodes,
                 ).await?;
                 let result = match restore_projection(
                     &self.store, &ready, scope.result, scope.now_unix_millis,

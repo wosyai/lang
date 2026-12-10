@@ -98,10 +98,16 @@ pub struct Revision {
 }
 
 impl Revision {
-    pub fn event_id(&self) -> Identity {
+    pub fn event_id(&self) -> Identity { self.identity_at(self.event) }
+
+    pub fn previous_observation(&self) -> Option<Identity> {
+        (self.event > 1).then(|| self.identity_at(self.event - 1))
+    }
+
+    fn identity_at(&self, event: i64) -> Identity {
         let mut hash = blake3::Hasher::new_derive_key("Wosy workspace revision event v1");
         hash.update(self.lineage.as_bytes());
-        hash.update(&self.event.to_be_bytes());
+        hash.update(&event.to_be_bytes());
         *hash.finalize().as_bytes()
     }
 }

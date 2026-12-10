@@ -86,6 +86,7 @@ type KernelInputs = (
 
 pub struct PreparedRevision {
     pub snapshot: crate::graph::SnapshotId,
+    pub occurrence_context: crate::graph::RevisionEvent,
     prepared: OnceLock<Result<PreparedScalarProject, ScalarProjectPreparationRejection>>,
     pending: Mutex<Option<KernelInputs>>,
     pub files_rederived: usize,
@@ -176,6 +177,7 @@ impl PrepareBatch {
         grant: crate::graph::LeaseGrant,
         initialization_order: Vec<SourceIdentity>,
         options: ScalarPreparationInputs,
+        occurrence_context: crate::graph::RevisionEvent,
     ) -> Result<PreparedRevision, PrepareError> {
         use crate::graph::RootKind;
         let mut source = self.source;
@@ -222,7 +224,7 @@ impl PrepareBatch {
         source.roots.insert(RootKind::Preparation, root_id);
         ast_nodes.push(root);
         let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
-        Ok(PreparedRevision { snapshot, prepared, pending: Mutex::new(pending), files_rederived, files_reused })
+        Ok(PreparedRevision { snapshot, occurrence_context, prepared, pending: Mutex::new(pending), files_rederived, files_reused })
     }
 }
 
@@ -288,13 +290,14 @@ pub async fn prepare_revision(
     )?;
     let validated_previous = base.map(|read| read.component(crate::graph::RootKind::Preparation))
         .transpose()?.flatten().as_ref().map(Node::id).transpose()?;
+    let occurrence_context = publication.occurrence_context;
     let current = publication.publish_for_session(store, source).await?;
     let batch = {
         let Some((_, read)) = store.read_authorized(current.wire(), source.principal, now_unix_millis).await?
             else { return Ok(PreparationResponse::ReconcileBase); };
         PrepareBatch::from_source(&read, validated_previous, prepare_producer, inputs.selected_files)?
     };
-    match batch.finish(store, prepared, inputs.initialization_order, inputs.target).await {
+    match batch.finish(store, prepared, inputs.initialization_order, inputs.target, occurrence_context).await {
         Ok(value) => Ok(PreparationResponse::Prepared(value)),
         Err(PrepareError::User(rejection)) => Ok(PreparationResponse::Rejected {
             source_snapshot: current,
@@ -378,7 +381,9 @@ mod tests {
             schema, prepare_producer: [12; 32],
         };
         let revision = |event: u8| WorkspaceRevision {
-            event: Identity([event; 32]), executable_inputs: Identity([event; 32]), git: None,
+            event: Identity([event; 32]),
+            previous_observation: (event > 1).then(|| Identity([event - 1; 32])),
+            executable_inputs: Identity([event; 32]), git: None,
             project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
             grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
         };
@@ -405,6 +410,7 @@ mod tests {
         }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("unchanged Prepare lost its root"); };
         assert_eq!((same_inputs.files_rederived, same_inputs.files_reused), (0, 2));
         assert!(!same_inputs.typed_is_resident());
+        assert_eq!(same_inputs.occurrence_context, warm.occurrence_context);
         store.close().await.unwrap();
     }
 }

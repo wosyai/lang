@@ -4,7 +4,7 @@ use crate::graph::{
     Edge, EdgeKind, Error, GitPackageKey, GraphRead, GraphStore, Node, NodeId, NodeKind, RevisionEvent, RootKind,
     Snapshot, SnapshotId, SourceForest,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use wosy_protocol::{CstDelta, Identity, WorkspaceRevision};
 
@@ -22,8 +22,9 @@ struct Configuration {
     lowering: Identity,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Provenance {
+    occurrence_context: RevisionEvent,
     effective_inputs: Identity,
     git: Option<GitPackageKey>,
 }
@@ -31,6 +32,7 @@ struct Provenance {
 pub struct SourcePublication {
     snapshot: Snapshot,
     nodes: Vec<Node>,
+    pub(crate) occurrence_context: RevisionEvent,
 }
 
 impl SourcePublication {
@@ -61,7 +63,33 @@ impl SourcePublication {
         let config = configuration.id()?;
         nodes.push(configuration);
 
+        let edges = dependency_roots.into_iter().enumerate().map(|(slot, to)|
+            Ok(Edge { kind: EdgeKind::Contains, to, slot: u32::try_from(slot)
+                .map_err(|_| Error::Invalid("dependency index exceeds graph format"))? }))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let dependencies = Node::new(NodeKind::Dependency, revision.dependencies.0.to_vec(), edges)?;
+        let dep_root = dependencies.id()?;
+        nodes.push(dependencies);
+
+        let event = RevisionEvent::from_producer_event(revision.event.0);
+        let occurrence_context = if let Some(base) = base {
+            let prior = base.selected_snapshot()?;
+            if (prior.event == event || Some(prior.event.wire()) == revision.previous_observation)
+                && prior.roots.get(&RootKind::ExecutableSource) == Some(&source.executable)
+                && prior.roots.get(&RootKind::ProjectConfig) == Some(&config)
+                && prior.roots.get(&RootKind::Dependencies) == Some(&dep_root)
+            {
+                base.component(RootKind::Provenance)?.map(|node| {
+                    serde_json::from_slice::<Provenance>(node.data()).map(|value| value.occurrence_context)
+                }).transpose()?.unwrap_or(prior.event)
+            } else {
+                event
+            }
+        } else {
+            event
+        };
         let provenance = Node::new(NodeKind::Provenance, serde_json::to_vec(&Provenance {
+            occurrence_context,
             effective_inputs: revision.executable_inputs,
             git: revision.git.as_ref().map(|git|
                 GitPackageKey::from_canonical_origin(&git.origin, &git.revision, &git.tree))
@@ -73,16 +101,8 @@ impl SourcePublication {
         let provenance_id = provenance.id()?;
         nodes.push(provenance);
 
-        let edges = dependency_roots.into_iter().enumerate().map(|(slot, to)|
-            Ok(Edge { kind: EdgeKind::Contains, to, slot: u32::try_from(slot)
-                .map_err(|_| Error::Invalid("dependency index exceeds graph format"))? }))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let dependencies = Node::new(NodeKind::Dependency, revision.dependencies.0.to_vec(), edges)?;
-        let dep_root = dependencies.id()?;
-        nodes.push(dependencies);
-
         let snapshot = Snapshot {
-            event: RevisionEvent::from_producer_event(revision.event.0),
+            event,
             roots: BTreeMap::from([
                 (RootKind::ProjectConfig, config),
                 (RootKind::ExecutableSource, source.executable),
@@ -91,7 +111,7 @@ impl SourcePublication {
                 (RootKind::Provenance, provenance_id),
             ]),
         };
-        Ok(Self { snapshot, nodes })
+        Ok(Self { snapshot, nodes, occurrence_context })
     }
 
     pub async fn publish_for_session(

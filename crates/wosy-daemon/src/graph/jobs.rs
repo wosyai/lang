@@ -30,6 +30,9 @@ pub struct JobRequest {
     pub phase: JobPhase,
     /// Version of the exact producer, including rules/schema and target-dependent inputs.
     pub producer: [u8; 32],
+    /// Retained projection answers must not migrate to a different
+    /// occurrence history just because their executable inputs are equal.
+    pub occurrence_context: Option<super::RevisionEvent>,
     /// Ordered identities of all typed prerequisite nodes. Whole snapshot IDs
     /// are not part of the job identity; unchanged inputs are shareable.
     pub inputs: Vec<NodeId>,
@@ -230,6 +233,7 @@ pub(crate) struct Completion {
     pub id: JobId,
     pub claim: JobClaim,
     pub inputs_snapshot: SnapshotId,
+    pub occurrence_context: super::RevisionEvent,
     pub now: u64,
 }
 
@@ -241,6 +245,7 @@ pub(crate) fn finish_projection(
     let bytes = tx.get_for_update(&address)?.ok_or(Error::Invalid("projection job was not retained"))?;
     let mut job: Job = serde_json::from_slice(&bytes)?;
     if job.request.id()? != completion.id || job.status != JobStatus::Running(completion.claim)
+        || job.request.occurrence_context != Some(completion.occurrence_context)
         || completion.claim.expires_unix_millis <= completion.now
         || tx.get(consumer_key(completion.id, completion.inputs_snapshot))?.is_none()
     {

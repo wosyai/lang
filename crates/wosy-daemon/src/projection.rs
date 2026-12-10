@@ -114,7 +114,7 @@ impl ProjectionPublication {
     ) -> Result<SnapshotId, Error> {
         let id = ready.job.ok_or(Error::Invalid("projection was not scheduled"))?;
         store.publish_completed_job(&self.snapshot, self.nodes, grant, crate::graph::jobs::Completion {
-            id, claim, inputs_snapshot: ready.inputs, now,
+            id, claim, inputs_snapshot: ready.inputs, occurrence_context: ready.occurrence_context, now,
         }).await
     }
 
@@ -127,6 +127,7 @@ pub struct ReadyProjection {
     pub inputs: SnapshotId,
     pub job: Option<crate::graph::JobId>,
     pub projection: wosy_protocol::Projection,
+    occurrence_context: crate::graph::RevisionEvent,
 }
 
 pub async fn admit_projection(
@@ -135,6 +136,7 @@ pub async fn admit_projection(
     grant: LeaseGrant,
     projection: wosy_protocol::Projection,
     producer_version: Option<[u8; 32]>,
+    occurrence_context: crate::graph::RevisionEvent,
     comptime: NodeId,
     nodes: Vec<Node>,
 ) -> Result<ReadyProjection, Error> {
@@ -154,12 +156,14 @@ pub async fn admit_projection(
     }
     let inputs = store.publish_with_lease(&snapshot, nodes, Some(grant)).await?;
     let job = if let Some((phase, producer)) = job {
-        let request = JobRequest { phase, producer, inputs: vec![prepare, comptime] };
+        let request = JobRequest {
+            phase, producer, occurrence_context: Some(occurrence_context), inputs: vec![prepare, comptime],
+        };
         Some(store.enqueue(inputs, request, JobPriority::Requested).await?)
     } else {
         None
     };
-    Ok(ReadyProjection { inputs, job, projection })
+    Ok(ReadyProjection { inputs, job, projection, occurrence_context })
 }
 
 /// Reattach completed work only to the same immutable compiler inputs and
@@ -198,6 +202,7 @@ pub async fn restore_projection(
         Edge { kind: EdgeKind::DerivedFrom, slot: 1, to: comptime },
     ];
     if saved.kind() != kind || request.phase != phase || request.inputs != [prepare, comptime]
+        || request.occurrence_context != Some(ready.occurrence_context)
         || !saved.edges().iter().filter(|edge| edge.kind == EdgeKind::DerivedFrom).eq(inputs.iter())
     {
         return Err(Error::Invalid("completed projection job does not apply to these compiler inputs"));

@@ -119,6 +119,7 @@ pub fn observe_base_sources(
     }
     let wire = WorkspaceRevision {
         event: Identity(local.event_id()),
+        previous_observation: local.previous_observation().map(Identity),
         executable_inputs: Identity(local.roots.input),
         git: inputs.git, project_config: inputs.project_config, dependencies: inputs.dependencies,
         grammar: inputs.grammar, lowering: inputs.lowering, profile: inputs.profile,
