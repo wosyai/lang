@@ -934,7 +934,7 @@ pub(super) fn discarded_previous_owner_schedule(
         snapshot: *local.point_anchors.get(discarded.previous.0).ok_or(OpenReleaseSchedule::MissingAnchor)?, storage: source.storage.clone(),
     };
     let mut inputs = ReleaseInputs::new(local, observed);
-    let plan = ownership_resources::previous::standard_discarded_previous(&mut inputs, placement, discarded)
+    let plan = ownership_resources::previous::discarded_previous(&mut inputs, placement, discarded)
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = ResourcePorts { bindings: vec![allocation.clone(), saved], formals: Vec::new(),
         fields: Vec::new(), explicit: Vec::new() };

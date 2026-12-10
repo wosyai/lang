@@ -5,7 +5,7 @@
 use super::*;
 use super::super::ownership_transport::OldValueDiscard;
 
-pub(in crate::scalar) fn standard_discarded_previous(
+pub(in crate::scalar) fn discarded_previous(
     input: &mut ReleaseInputs<'_>,
     placement: Placement,
     discard: &OldValueDiscard,
@@ -14,7 +14,13 @@ pub(in crate::scalar) fn standard_discarded_previous(
     let observed = input.observed;
     let site = facts.bindings.get(placement.receiver).ok_or(PendingRoute::UnknownHolder)?;
     let end = site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?;
-    if site.allocator.is_some() || !matches!(site.storage, SemanticStorageFact::Local(_))
+    let policy = match site.allocator.as_ref().map(|row| &row.protocol) {
+        None => ReleasePolicy::Individual,
+        Some(row) if row.free.is_some() && row.free_all.is_some() => ReleasePolicy::IndividualAndRegion,
+        Some(row) if row.free.is_some() => ReleasePolicy::Individual,
+        Some(_) => return Err(PendingRoute::UnresolvedRelease),
+    };
+    if !matches!(site.storage, SemanticStorageFact::Local(_))
         || discard.source != Path::stored(&site.storage)
         || !facts.old_value_discards.contains(discard)
     {
@@ -68,7 +74,7 @@ pub(in crate::scalar) fn standard_discarded_previous(
             overlay.entry(edge).or_default().push(Effect::EndScope(owner));
         }
     }
-    let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
+    let obligations = validate_anchored(input.topology, State::Unmaterialized, policy,
         &[facts.completion], &overlay);
     if !obligations.release.iter().any(|action| action.holder == saved) {
         return Err(PendingRoute::UnresolvedRelease);

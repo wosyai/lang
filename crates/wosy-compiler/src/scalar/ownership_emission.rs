@@ -91,15 +91,21 @@ pub(super) struct OwnedArgumentPlacement {
 pub(super) struct PreviousEmissionPlan<'p> {
     prepared: &'p PreparedScalarProject,
     context: Context,
+    allocator: Option<AllocatorReceipt>,
     rows: Vec<AnchoredRelease>,
+}
+
+pub(super) struct BoundPreviousEmission<'a> {
+    pub(super) allocator: Option<&'a AllocatorReceipt>,
+    pub(super) releases: &'a [AnchoredRelease],
 }
 
 impl PreviousEmissionPlan<'_> {
     pub(super) fn bind(&self, prepared: &PreparedScalarProject, context: &Context)
-        -> Result<&[AnchoredRelease], OpenReleaseSchedule>
+        -> Result<BoundPreviousEmission<'_>, OpenReleaseSchedule>
     {
         if std::ptr::eq(self.prepared, prepared) && &self.context == context {
-            Ok(&self.rows)
+            Ok(BoundPreviousEmission { allocator: self.allocator.as_ref(), releases: &self.rows })
         } else {
             Err(OpenReleaseSchedule::MissingAnchor)
         }
@@ -405,7 +411,9 @@ impl<'p> OwnershipDerivation<'p> {
         if discards.next().is_some() { return Err(MissingAnchor); }
         let rows = ownership_analysis::discarded_previous_owner_schedule(local, observed,
             Placement { receiver, materialization }, discard)?;
-        Ok(PreviousEmissionPlan { prepared: self.prepared, context: context.clone(), rows })
+        let allocator = local.bindings[receiver].allocator.as_ref()
+            .map(|selection| local.capture_allocator(selection, edge, materialization)).transpose()?;
+        Ok(PreviousEmissionPlan { prepared: self.prepared, context: context.clone(), allocator, rows })
     }
 
     pub(super) fn qualified_field_emission_plan(
