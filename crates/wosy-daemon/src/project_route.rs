@@ -216,6 +216,22 @@ impl CommandPlan {
         Ok(wosy_project::comptime_config::ComptimeCommandEvidence::selected(&self.selection, &commands)?)
     }
 
+    /// The daemon knows the package-local and consumer watch rules before
+    /// any files are observed. This does not invent an empty observation.
+    pub(crate) fn comptime_watch_policy(
+        &self, anchor: &crate::comptime::FragmentAnchor,
+    ) -> Result<crate::graph::Node, Error> {
+        let authored = anchor.authored();
+        let binding = (authored.package.0 != self.selection.local_package)
+            .then_some(authored.source.package.as_str());
+        if !self.selection.comptime_package_matches(authored.package.0, binding) {
+            return Err(Error::Invalid("comptime watch policy belongs to an unselected declaration"));
+        }
+        let selected = self.selection.comptime_watches(binding, &authored.identifier)
+            .map_err(std::io::Error::other)?;
+        crate::comptime::watch_policy(anchor, Identity(self.selection.local_package), selected.rules())
+    }
+
     /// Admit a complete watch round for exactly the declarations reached
     /// by this draft. Multiple specializations of the same authored block
     /// share one observation, but neither omission nor an extra declaration

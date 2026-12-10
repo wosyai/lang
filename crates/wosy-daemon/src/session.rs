@@ -339,6 +339,9 @@ impl<P: CompilerProducers> Session<P> {
                 for row in &mut pending.selected.invocations {
                     let evidence = admitted.get(&row.inputs.declaration())
                         .ok_or(Error::Invalid("verified watch reports lost a selected declaration"))?;
+                    if row.inputs.watch_rules != evidence.rules {
+                        return Ok(Response::ObservationChanged);
+                    }
                     row.inputs.apply_watches(evidence);
                 }
                 pending.selected.evidence.extend(admitted.into_values().flat_map(|row| row.nodes));

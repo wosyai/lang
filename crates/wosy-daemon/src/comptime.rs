@@ -134,6 +134,17 @@ pub fn package_fragments(
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
 enum WatchSide { Owner, Consumer }
 
+#[cfg(feature = "compiler-kernel")]
+pub(crate) fn watch_policy(
+    anchor: &FragmentAnchor, consumer: wosy_protocol::Identity,
+    rules: &wosy_project::comptime_watch::WatchRules,
+) -> Result<Node, Error> {
+    let fragment = anchor.authored();
+    Node::new(NodeKind::ComptimeWatchPolicy,
+        serde_json::to_vec(&("comptime-watch-policy-v1", fragment.package, consumer, &fragment.identifier, rules))?,
+        vec![])
+}
+
 /// Content identities observed by the client for an authenticated package
 /// and identifier. This does not create mounts, copy watched files into the
 /// daemon, or grant authority to re-read them.
@@ -157,9 +168,7 @@ pub fn watch_evidence(
         identifier: authored.identifier.clone(), dependency_binding: binding.map(str::to_owned) };
     let fingerprints = wosy_protocol::comptime_key::WatchIdentities::observed(&declaration,
         consumer, &rules.owner, &rules.consumer, &observed.owner, &observed.consumer)?;
-    let policy = Node::new(NodeKind::ComptimeWatchPolicy,
-        serde_json::to_vec(&("comptime-watch-policy-v1", authored.package, consumer, &authored.identifier, rules))?,
-        vec![])?;
+    let policy = watch_policy(anchor, consumer, rules)?;
     let rules = policy.id()?;
     let mut nodes = vec![policy];
     let mut files = BTreeMap::new();
