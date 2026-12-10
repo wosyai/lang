@@ -59,16 +59,25 @@ pub fn evaluate(
     preparation: Identity,
     fragment: ComptimeFragment,
     emit_llvm: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
+    reobserve_inputs: impl Fn() -> io::Result<Identity>,
     validate_value: impl Fn(&[u8]) -> io::Result<()>,
 ) -> io::Result<ComptimeResult> {
-    if fragment.expected_inputs != selected.effective_inputs {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "comptime inputs changed before evaluation"));
+    if !selected.root.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "comptime requires the resolved consuming project directory"));
     }
+    let verify_inputs = || -> io::Result<()> {
+        if fragment.expected_inputs != selected.effective_inputs || reobserve_inputs()? != selected.effective_inputs {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "effective comptime inputs changed"));
+        }
+        Ok(())
+    };
+    verify_inputs()?;
     let key = blake3::Hash::from_bytes(selected.effective_inputs.0).to_hex().to_string();
     let cache = selected.root.join(".wosy/comptime");
     let destination = cache.join(key);
     if let Some(bytes) = read_existing(&destination, selected.max_result_bytes)? {
         validate_value(&bytes)?;
+        verify_inputs()?;
         return Ok(value(preparation, &fragment, bytes));
     }
     fs::create_dir_all(&cache)?;
@@ -100,6 +109,9 @@ pub fn evaluate(
     let status = runner.wait()?;
     if !status.success() { return Err(io::Error::other(format!("comptime runner exited {status}"))); }
     validate_value(&bytes)?;
+    // Do not label the result with identities observed before a toolchain,
+    // permission or watched-input change while the evaluator was running.
+    verify_inputs()?;
     let stored = Stored { module: module_hash, value: Identity(*blake3::hash(&bytes).as_bytes()) };
     fs::write(temporary.0.join("value"), &bytes)?;
     fs::write(temporary.0.join("digests.json"), serde_json::to_vec(&stored).map_err(io::Error::other)?)?;
