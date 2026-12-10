@@ -1066,6 +1066,42 @@ pub(crate) enum PreparedTransportUse<'a> {
     Relay(ProjectedRelaySite<'a>),
 }
 
+/// A pending ownership projection is not a program violation by itself.
+/// Keep the exact subject for Build to attach a real occurrence instead
+/// of letting LLVM interpret a missing result as an empty transport.
+#[derive(Debug)]
+pub(crate) struct PreparedTransportIssue<'a> {
+    cause: TransportIssue<'a>,
+}
+
+#[derive(Debug)]
+enum TransportIssue<'a> {
+    OpenBody(&'a Context, super::ownership_flow::LoweringError),
+    Provider(&'a Context, SemanticFlowPoint),
+    Receiver(&'a Context, usize, usize, &'a OpenArgumentHandoff),
+    Producer(&'a Context, &'a OpenReleaseSchedule),
+    Layout(&'a Context, OpenReleaseSchedule),
+    MissingAnchor(&'static str),
+}
+
+impl From<&'static str> for PreparedTransportIssue<'_> {
+    fn from(message: &'static str) -> Self { Self { cause: TransportIssue::MissingAnchor(message) } }
+}
+
+impl std::fmt::Display for PreparedTransportIssue<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cause {
+            TransportIssue::OpenBody(context, cause) => write!(f, "prepared ownership body remains open: {:?}: {cause:?}", context.scope),
+            TransportIssue::Provider(context, at) => write!(f, "an ownership-bearing invocation has no exact producer at {:?} {at:?}", context.scope),
+            TransportIssue::Receiver(context, occurrence, lane, cause) =>
+                write!(f, "ownership receiver at {:?}, call {occurrence}, output {lane}: {cause:?}", context.scope),
+            TransportIssue::Producer(context, cause) => write!(f, "ownership producer at {:?}: {cause:?}", context.scope),
+            TransportIssue::Layout(context, cause) => write!(f, "ownership layout at {:?}: {cause:?}", context.scope),
+            TransportIssue::MissingAnchor(message) => f.write_str(message),
+        }
+    }
+}
+
 impl<'p> PreparedProjectedTransport<'p> {
     pub(super) fn from_ownership(
         prepared: &'p PreparedScalarProject, roots: impl IntoIterator<Item = Context>,
@@ -1109,13 +1145,16 @@ impl<'p> PreparedProjectedTransport<'p> {
 
     pub(crate) fn prepared(&self) -> &'p PreparedScalarProject { self.prepared }
 
-    pub(crate) fn rows(&self) -> Result<Vec<PreparedTransportProducer<'_>>, String> {
+    pub(crate) fn rows(&self) -> Result<Vec<PreparedTransportProducer<'_>>, PreparedTransportIssue<'_>> {
         use super::{SemanticExecutionAddress as Scope, SemanticLexicalRoot};
         if let Some((context, cause)) = self.open_bodies.first() {
-            return Err(format!("prepared ownership body remains open: {:?}: {cause:?}", context.scope));
+            return Err(PreparedTransportIssue { cause: TransportIssue::OpenBody(context, *cause) });
         }
-        if !self.inventory.opaque_providers.is_empty() {
-            return Err("an ownership-bearing invocation has no exact producer".into());
+        if let Some((context, at)) = self.inventory.opaque_providers.iter().min_by_key(|(context, at)| {
+            let occurrence = if let SemanticFlowPoint::SelectInvocation { occurrence } = *at { occurrence } else { usize::MAX };
+            (context, occurrence)
+        }) {
+            return Err(PreparedTransportIssue { cause: TransportIssue::Provider(context, *at) });
         }
         let mut calls = BTreeMap::<_, Vec<_>>::new();
         let mut invocations = self.inventory.invocations.iter().map(|((caller, point, lane), route)| {
@@ -1127,11 +1166,15 @@ impl<'p> PreparedProjectedTransport<'p> {
         // This stabilizes presentation only. Runtime settlement remains
         // attached to the exact prepared edges of each route.
         invocations.sort_unstable_by_key(|(anchor, _)| *anchor);
-        for ((caller, _, _), route) in invocations {
-            let route = route.as_ref().map_err(|why| format!("ownership receiver: {why:?}"))?;
+        for ((caller, occurrence, lane), route) in invocations {
+            let route = route.as_ref().map_err(|why| PreparedTransportIssue {
+                cause: TransportIssue::Receiver(caller, occurrence, lane, why),
+            })?;
             let (callee, use_site) = match route {
                 ProjectedInvocationUse::Discard(row) => (&row.effects.effects.callee, PreparedTransportUse::Discard(
-                    row.single_release_edge().map_err(|why| format!("ownership discard: {why:?}"))?)),
+                    row.single_release_edge().map_err(|why| PreparedTransportIssue {
+                        cause: TransportIssue::Layout(caller, why),
+                    })?)),
                 ProjectedInvocationUse::Retain(row) => (&row.effects.effects.callee,
                     PreparedTransportUse::Retain(row.retained_receivers())),
                 ProjectedInvocationUse::Relay(row) => (&row.effects.callee, PreparedTransportUse::Relay(row.relay_site())),
@@ -1163,8 +1206,11 @@ impl<'p> PreparedProjectedTransport<'p> {
         }
         let mut rows = Vec::new();
         for (context, layout) in &self.inventory.producers {
-            let layout = layout.as_ref().map_err(|why| format!("ownership producer: {why:?}"))?
-                .transport(self.prepared, context).map_err(|why| format!("ownership layout: {why:?}"))?;
+            let layout = layout.as_ref().map_err(|why| PreparedTransportIssue {
+                cause: TransportIssue::Producer(context, why),
+            })?.transport(self.prepared, context).map_err(|why| PreparedTransportIssue {
+                cause: TransportIssue::Layout(context, why),
+            })?;
             if layout.projected_sites.is_empty() && layout.projected_fields.is_empty() { continue; }
             let template = match &context.scope {
                 Scope::Callable(id) => id,

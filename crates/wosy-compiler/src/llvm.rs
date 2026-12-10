@@ -1389,7 +1389,7 @@ pub(crate) fn emit_prepared_owner_transport(
     // by their project identity. The export wrapper must use that map.
     let exports = root_exports.map(|(root, requested)|
         prepare_wasm_root_export_rows(prepared, root, requested, false)).transpose()?.unwrap_or_default();
-    let definitions = transport.rows()?.into_iter().map(|row|
+    let definitions = transport.rows().map_err(|issue| issue.to_string())?.into_iter().map(|row|
         owner_receipt::ProjectedProducerDefinition::from_prepared_row(prepared, row)).collect::<Vec<_>>();
     let definitions = definitions.iter().collect::<Vec<_>>();
     emit_project_llvm_inner(
