@@ -25,7 +25,7 @@ pub use nominal::{
 };
 pub use projection::SemanticProjection;
 pub use query::{
-    SemanticCaptureFact, SemanticPublishedOutput, SemanticCheckedAccessPolicy, SemanticCheckedAccessSite, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
+    SemanticAuthoredIndexedPlace, SemanticAuthoredIndexUse, SemanticCaptureFact, SemanticPublishedOutput, SemanticCheckedAccessPolicy, SemanticCheckedAccessSite, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
     SemanticReceipt, SemanticStorageFact, SemanticExecutionAddress, SemanticLexicalRoot, SEMANTIC_QUERY_CONTRACT,
 };
 pub use roots::{SemanticClosureSnapshot, SemanticInitializationSnapshot};
@@ -296,6 +296,7 @@ pub struct SemanticOperand {
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
     assignment_places: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
+    authored_indexed_places: std::sync::OnceLock<BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>>>,
     binding_allocator_sites: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     match_scrutinees: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
     value_field_indices: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize)>>>,
@@ -348,6 +349,49 @@ fn assignment_places(structure: &reference::OccurrenceStructure) -> &std::collec
              reference::OccurrenceNode::Place(place)) => Some(place.0),
             _ => None,
         }).collect()
+    })
+}
+
+fn authored_indexed_places<'a>(
+    structure: &'a reference::OccurrenceStructure, occurrences: &[reference::OccurrenceMetadata],
+) -> &'a BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>> {
+    use reference::{OccurrenceNode as N, OccurrenceParent as P};
+    use SemanticOperandRole as Role;
+    use SemanticOperation as Op;
+    structure.semantic_operands.authored_indexed_places.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            let N::Place(outer) = child else { continue; };
+            let origin = match (parent, role) {
+                (P::Block(block), Role::AssignmentDestination { item, destination }) =>
+                    SemanticAuthoredIndexUse::BlockAssignment { block: block.0, item: *item, destination: *destination },
+                (P::Expression(expression), Role::AssignmentExpressionDestination(destination)) =>
+                    SemanticAuthoredIndexUse::ExpressionAssignment { expression: expression.0, destination: *destination },
+                (P::Expression(expression), Role::IndexedCallablePlace)
+                    if occurrences.get(expression.0).is_some_and(|row| row.operation == Op::InvokePlace) =>
+                    SemanticAuthoredIndexUse::IndexedCall { expression: expression.0 },
+                (P::Expression(expression), Role::ExpressionPlace) =>
+                    match occurrences.get(expression.0).map(|row| row.operation) {
+                        Some(Op::LoadIndexedPlace) => SemanticAuthoredIndexUse::IndexedRead { expression: expression.0 },
+                        Some(Op::CheckedAddress(_)) => SemanticAuthoredIndexUse::CheckedAddress { expression: expression.0 },
+                        _ => continue,
+                    },
+                _ => continue,
+            };
+            // The emitter's place path descends into PlaceBase only.
+            // DereferencePointer/PlaceIndex expressions are independent
+            // authored evaluations, never places on this path.
+            let mut cursor = *outer;
+            loop {
+                if occurrences.get(cursor.0).is_some_and(|row| row.operation == Op::IndexedPlace) {
+                    let use_site = SemanticAuthoredIndexedPlace { outer_place: outer.0, origin };
+                    index.entry(cursor.0).and_modify(|existing| *existing = None).or_insert(Some(use_site));
+                }
+                let Some(N::Place(base)) = structure.edges.get(&(P::Place(cursor), Role::PlaceBase)) else { break; };
+                cursor = *base;
+            }
+        }
+        index
     })
 }
 

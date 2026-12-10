@@ -48,6 +48,7 @@ pub enum SemanticQuery {
     EffectiveCheckedAccessPolicy,
     CheckedAccessSite { root: SemanticExecutionAddress, occurrence: usize, type_arguments: Vec<SemanticType> },
     CheckedAccessExpressionLeaves(SemanticExecutionAddress),
+    AuthoredIndexedPlace { root: SemanticExecutionAddress, ordinal: usize },
 }
 
 impl SemanticQuery {
@@ -61,7 +62,7 @@ impl SemanticQuery {
             | Q::Operands { root, .. } | Q::Flow(root) | Q::Capture { root, .. }
             | Q::LocalClosureBinding { root, .. } | Q::AssignmentGroup { root, .. } | Q::ExpressionAssignment { root, .. }
             | Q::BindingInstall { root, .. } | Q::PublishedOutputs { root, .. } | Q::AnalysisContainer { root, .. }
-            | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
+            | Q::AuthoredIndexedPlace { root, .. } | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
             Q::OrdinaryBody(body) | Q::CallableTemplates(body) => return Some(&body.module),
             Q::ModuleMember { module, .. } | Q::ModuleInitialization(module) | Q::InitializationSteps(module)
             | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
@@ -154,6 +155,25 @@ pub enum SemanticFact {
     EffectiveCheckedAccessPolicy(SemanticCheckedAccessPolicy),
     CheckedAccessSite(SemanticCheckedAccessSite),
     CheckedAccessExpressionLeaves(Vec<usize>),
+    AuthoredIndexedPlace(SemanticAuthoredIndexedPlace),
+}
+
+/// The exact ordinary source role that traverses an indexed place.
+/// This describes authored syntax; it does not assert that a target emits
+/// physical storage or that a selected std guard has run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticAuthoredIndexUse {
+    IndexedRead { expression: usize },
+    IndexedCall { expression: usize },
+    CheckedAddress { expression: usize },
+    BlockAssignment { block: usize, item: usize, destination: usize },
+    ExpressionAssignment { expression: usize, destination: usize },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticAuthoredIndexedPlace {
+    pub outer_place: usize,
+    pub origin: SemanticAuthoredIndexUse,
 }
 
 /// A guard demanded by this exact prepared place, independent of its
@@ -977,6 +997,15 @@ fn compare_query(
     let prepared = prepared.checked_access_policy().and_then(|policy|
         query.exact_module().and_then(|module| policy.companion_for(module))).unwrap_or(prepared);
     match query {
+        SemanticQuery::AuthoredIndexedPlace { root, ordinal } => execution(prepared, root).bind(|body| {
+            let (structure, occurrences) = body.structure();
+            if occurrences.get(*ordinal).is_none() { return SemanticLookup::Unavailable; }
+            match super::authored_indexed_places(structure, occurrences).get(ordinal) {
+                Some(Some(site)) => SemanticLookup::Found(SemanticFact::AuthoredIndexedPlace(*site)),
+                Some(None) => SemanticLookup::Unavailable,
+                None => SemanticLookup::Absent,
+            }
+        }),
         SemanticQuery::CheckedAccessSite { root, occurrence, type_arguments } => execution(prepared, root)
             .bind(|body| body.checked_access_site(prepared, *occurrence, type_arguments).map(SemanticFact::CheckedAccessSite)),
         SemanticQuery::CheckedAccessExpressionLeaves(root) => execution(prepared, root)
