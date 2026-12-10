@@ -184,14 +184,20 @@ impl RawAllocation {
                     Some(apply(array.clone()))
                 }
                 RawWriteValue::Typed { ty: SemanticType::Array { element: item, length }, width, value }
-                    if same_start && item.as_ref() == element && *width == layout.size.checked_mul(*length)?
-                        && extent.singleton(path)? == (*length).into() =>
+                    if item.as_ref() == element && *width == layout.size.checked_mul(*length)? =>
                 {
                     match value {
-                        Value::Array(array) if u64::try_from(array.authored_length()).ok()? == *length =>
-                            Some(Value::Array(overlays.into_iter().rev().fold(array.clone(),
-                                |array, (index, value)| array.written(index, value)))),
-                        Value::SparseArray(array) if &array.cells.element == element
+                        Value::Array(array) if u64::try_from(array.authored_length()).ok()? == *length => {
+                            let start = if same_start { 0 } else {
+                                usize::try_from(base.relative_element(&write.offset, path, layout.size)?
+                                    .singleton(path)?).ok()?
+                            };
+                            let count = usize::try_from(extent.singleton(path)?).ok()?;
+                            let window = array.subview(path, start, count)?;
+                            Some(Value::Array(overlays.into_iter().rev().fold(window,
+                                |array, (index, value)| array.written(index, value))))
+                        }
+                        Value::SparseArray(array) if same_start && &array.cells.element == element
                             && array.extent.singleton(path)? == (*length).into() =>
                             Some(apply(array.clone())),
                         _ => None,
@@ -252,7 +258,7 @@ impl RawAllocation {
             let mut unresolved = Vec::new();
             for path in open {
                 if let Some(array) = self.read_array_with_overlays(&path, offset, layout, element, *length) {
-                    values.push((path, Value::Array(array)));
+                    values.push((path, array));
                 } else {
                     unresolved.push(path);
                 }
@@ -307,7 +313,7 @@ impl RawAllocation {
     fn read_array_with_overlays(
         &self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout,
         element: &SemanticType, length: u64,
-    ) -> Option<super::InitializedArray> {
+    ) -> Option<Value> {
         use super::ConditionFact::AlwaysTrue;
         // Canonical fixed-array layout is the element's ABI size multiplied
         // by its declared extent, with no header or extra trailing padding.
@@ -316,9 +322,7 @@ impl RawAllocation {
             || path.fact(&self.span(path, offset, layout)?) != AlwaysTrue
         { return None; }
         let element_layout = ScalarLayout { size: stride, alignment: layout.alignment };
-        let Value::Array(array) = self.complete_typed_array_view(path, offset, &Term::constant(length).into(),
-            element, &element_layout)? else { return None; };
-        Some(array)
+        self.complete_typed_array_view(path, offset, &Term::constant(length).into(), element, &element_layout)
     }
 
     fn read_projected(

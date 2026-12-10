@@ -6,7 +6,11 @@ use super::cells::{ArrayInitial, HistoryRead, WriteHistory};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub struct InitializedArray { elements: Arc<[Value]>, writes: WriteHistory }
+pub struct InitializedArray {
+    elements: Arc<[Value]>,
+    window: std::ops::Range<usize>,
+    writes: WriteHistory,
+}
 
 /// Array storage with authored runtime extent. No vector of that extent is
 /// allocated by the checker. Contents are read from the sparse write history.
@@ -37,16 +41,31 @@ pub struct ArrayProjection {
 }
 
 impl InitializedArray {
-    pub fn from_values(elements: Vec<Value>) -> Self { Self { elements: elements.into(), writes: WriteHistory::default() } }
-    pub(super) fn authored_length(&self) -> usize { self.elements.len() }
-    pub fn length(&self) -> Term { Term::constant(self.elements.len()) }
+    pub fn from_values(elements: Vec<Value>) -> Self {
+        Self { window: 0..elements.len(), elements: elements.into(), writes: WriteHistory::default() }
+    }
+    pub(super) fn authored_length(&self) -> usize { self.window.len() }
+    pub fn length(&self) -> Term { Term::constant(self.authored_length()) }
+
+    /// Only a previously authored dense image can provide this window.
+    /// The source lanes are shared, and the only analytic work is
+    /// rebasing observable memory writes that have reached known slots.
+    pub(super) fn subview(&self, path: &PathCondition, start: usize, count: usize) -> Option<Self> {
+        let end = start.checked_add(count)?;
+        if end > self.authored_length() { return None; }
+        if start == 0 && end == self.authored_length() { return Some(self.clone()); }
+        let window = (self.window.start + start)..(self.window.start + end);
+        let writes = self.writes.rebased_at(path, start, end)?;
+        Some(Self { elements: Arc::clone(&self.elements), window, writes })
+    }
 
     pub(super) fn same_snapshot(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.elements, &other.elements) && self.writes.same_snapshot(&other.writes)
+        Arc::ptr_eq(&self.elements, &other.elements) && self.window == other.window
+            && self.writes.same_snapshot(&other.writes)
     }
 
     pub(crate) fn written(&self, index: impl Into<ArrayIndex>, value: Value) -> Self {
-        Self { elements: Arc::clone(&self.elements), writes: self.writes.written(index, value) }
+        Self { elements: Arc::clone(&self.elements), window: self.window.clone(), writes: self.writes.written(index, value) }
     }
 
     /// Split a symbolic index on the authored, initialized positions. This
@@ -72,12 +91,12 @@ impl InitializedArray {
                 // Inspect only authored positions inside the proved arrival
                 // interval. Narrowed selectors do not scan unrelated lanes.
                 let bounds = index.bounds(&path);
-                let extent = self.elements.len();
+                let extent = self.authored_length();
                 let first = bounds.low.as_ref().and_then(|bound| usize::try_from(bound).ok())
                     .unwrap_or(0).min(extent);
                 let limit = bounds.high.as_ref().and_then(|bound| usize::try_from(bound).ok())
                     .and_then(|last| last.checked_add(1)).unwrap_or(extent).min(extent);
-                let Some(candidates) = self.elements.get(first..limit) else { continue; };
+                let Some(candidates) = self.elements[self.window.clone()].get(first..limit) else { continue; };
                 if let [only] = candidates {
                     result.values.push((path, only.clone()));
                     continue;

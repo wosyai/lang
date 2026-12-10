@@ -2944,16 +2944,19 @@ fn raw_load_of_one_element_projects_the_latest_typed_array_store() {
             unsafe {
                 *?u8 raw = core.alloc(3, 1, core.global_region());
                 if (raw == null) { true } else {
-                    u8[3] values = [17, 23, 29];
+                    u8[3] values = [17, 21, 29];
+                    values[1] = 23;
                     store_array<u8[3]>(raw, values);
                     u8 before = core.load<u8>(core.offset<u8>(raw, 1));
                     core.store<u8>(raw, 31);
                     u8 latest = core.load<u8>(raw);
                     u8 untouched = core.load<u8>(core.offset<u8>(raw, 2));
                     u8[3] restored = load_array<u8[3]>(raw);
+                    u8[2] tail = load_array<u8[2]>(core.offset<u8>(raw, 1));
                     core.free(raw, core.global_region());
                     before == 23 && latest == 31 && untouched == 29
                         && restored[0] == 31 && restored[1] == 23 && restored[2] == 29
+                        && tail[0] == 23 && tail[1] == 29
                 }
             }
         };

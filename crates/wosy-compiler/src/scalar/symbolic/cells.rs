@@ -154,6 +154,22 @@ pub(super) struct HistoryRead {
 }
 
 impl WriteHistory {
+    pub(super) fn rebased_at(&self, path: &PathCondition, start: usize, end: usize) -> Option<Self> {
+        let start = num_bigint::BigInt::from(start);
+        let end = num_bigint::BigInt::from(end);
+        let mut reverse = Vec::new();
+        for write in std::iter::successors(self.0.as_deref(), |node| node.before.as_deref()) {
+            let bounds = write.index.bounds(path);
+            if bounds.high.as_ref().is_some_and(|high| high < &start)
+                || bounds.low.as_ref().is_some_and(|low| low >= &end)
+            { continue; }
+            let exact = write.index.singleton(path)?;
+            if exact < start || exact >= end { continue; }
+            reverse.push((ArrayIndex::from(Term::constant(exact - &start)), write.value.clone()));
+        }
+        Some(reverse.into_iter().rev().fold(Self::default(), |history, (index, value)| history.written(index, value)))
+    }
+
     pub(super) fn same_snapshot(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
