@@ -219,6 +219,12 @@ u8(*u8) relay = fn(value) { read(carry(value)) };
             &prepared, [carry.clone(), read.clone(), relay.clone()],
             |_, _| crate::scalar::ownership_prepare::IndexRelation::Unknown,
         );
+        let anchored = result.invocation_effects(&relay);
+        assert_eq!(anchored.len(), 2);
+        assert!(anchored.iter().all(|row| !row.opaque_target && row.selected != row.executed));
+        assert_eq!(anchored.iter().filter(|row| row.referents.is_empty()).count(), 1);
+        assert!(anchored.iter().any(|row| matches!(row.referents.as_slice(),
+            [(ReferentIntent::Read, Some(crate::scalar::ownership_analysis::OriginPort::InvocationOutput { .. }))])));
         let effects = result.referent_effects;
         assert!(effects.bodies[&carry].is_empty());
         let exact = BTreeSet::from([Effect {

@@ -295,6 +295,42 @@ fn ownership_transfers(
     result
 }
 
+/// An actual, reached invocation boundary as represented by Prepare.
+/// A grant designates the reference value that traveled to the selected
+/// callable; it does not itself clear interference or prove validity of
+/// the backing. Opaque alternatives remain visible even when one known
+/// selected target contributed a grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredInvocationEffects {
+    pub(super) selected: SemanticFlowPoint,
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) opaque_target: bool,
+    pub(super) referents: Vec<(ownership_flow::ReferentIntent, Option<OriginPort>)>,
+}
+
+impl OwnershipDerivation {
+    pub(super) fn invocation_effects(&self, context: &Context) -> Vec<AnchoredInvocationEffects> {
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context) else {
+            return Vec::new();
+        };
+        let loans = local.origin_ports();
+        observed.reachable_calls.iter().filter_map(|&index| {
+            let call = &local.calls.get(index)?.invocation;
+            if matches!(call.call.target, SemanticInvocationTarget::Core(_)) {
+                return None; // explicit allocator/resource effects use their own evidence
+            }
+            let key = (context.clone(), index);
+            let referents = self.referent_effects.applied.get(&key).into_iter().flatten()
+                .map(|effect| (effect.mode, effect.grant.and_then(|loan| loans.get(&loan).cloned())))
+                .collect();
+            Some(AnchoredInvocationEffects {
+                selected: call.selection, executed: call.execution, referents,
+                opaque_target: self.referent_effects.opaque_calls.contains(&key),
+            })
+        }).collect()
+    }
+}
+
 /// A caller's logical movement and the exact value formal receiving
 /// it. This does not itself demonstrate physical materialization or
 /// that its allocator can cross the call.
