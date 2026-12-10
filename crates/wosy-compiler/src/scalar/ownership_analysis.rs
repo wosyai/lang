@@ -25,6 +25,7 @@ pub(super) enum BodyDerivation {
 pub(super) struct OwnershipDerivation {
     pub(super) bodies: BTreeMap<Context, BodyDerivation>,
     pub(super) returns: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
+    pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
 }
 
 /// Derive ownership only for the authoritative selected contexts. An
@@ -105,7 +106,7 @@ pub(super) fn derive(
         BodyDerivation::Open { .. } => None,
     }).collect();
     let returns = ownership_summaries::summarize_calls(&available);
-    OwnershipDerivation { bodies, returns }
+    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected }
 }
 
 /// These demands identify the evaluated actual argument and the callee's

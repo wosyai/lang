@@ -758,7 +758,7 @@ pub(super) struct ResourceProvenance {
     pub(super) incomplete: bool,
 }
 
-fn reaching_loans(solver: &mut Origins<'_>, point: Point, origin: Origin) -> Vec<Loan> {
+pub(super) fn reaching_loans(solver: &mut Origins<'_>, point: Point, origin: Origin) -> Vec<Loan> {
     let proposed = solver.candidate_loans(point, origin).collect::<Vec<_>>();
     proposed.into_iter().filter(|&loan|
         solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint

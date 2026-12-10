@@ -17,7 +17,7 @@ pub(super) enum PathRoot {
     Value { occurrence: usize, output: usize },
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum Segment {
     Field { owner: SemanticNominalId, name: String },
     Index(BigInt),

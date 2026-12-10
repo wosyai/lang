@@ -3,8 +3,9 @@
 //! obligations, and dynamic dispatch cannot be inferred from them.
 
 use super::ownership_closures::DescriptorDemand;
-use super::ownership_flow::{BodyObservations, IncomingSource, LocalOriginFacts};
-use super::ownership_origins::Loan;
+use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts};
+use super::ownership_origins::{Loan, Origins};
+use super::ownership_subplaces::Segment;
 use super::ownership_specialization::Context;
 use super::{SemanticExecutionAddress, SemanticInvocationTarget};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum SummarySource {
     Formal(usize),
+    ProjectedFormal(Loan),
     LocalBorrow(Loan),
     Context(Loan),
     FromInvocation(Loan),
@@ -21,13 +23,19 @@ pub(super) enum SummarySource {
 }
 
 type Port = usize;
-type Output = (Context, usize);
+type Output = (Context, usize, Vec<Segment>);
+
+pub(super) struct SummaryReturns {
+    pub(super) scalar: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
+    pub(super) projected: BTreeMap<Output, BTreeSet<SummarySource>>,
+}
 
 struct CallRule {
     destination: Port,
     label: Loan,
     arguments: Arc<BTreeMap<usize, Vec<Port>>>,
     captured: BTreeMap<Loan, Vec<Port>>,
+    projected: BTreeMap<Loan, Vec<Port>>,
 }
 
 struct SummaryWorklist {
@@ -88,8 +96,13 @@ impl SummaryWorklist {
                     }
                     SummarySource::LocalBorrow(_) | SummarySource::FromInvocation(_) =>
                         self.add(destination, SummarySource::FromInvocation(rule.label)),
-                    SummarySource::Context(port) => {
-                        let Some(actual) = rule.captured.get(&port).cloned() else {
+                    SummarySource::Context(port) | SummarySource::ProjectedFormal(port) => {
+                        let available = if matches!(fact, SummarySource::ProjectedFormal(_)) {
+                            &rule.projected
+                        } else {
+                            &rule.captured
+                        };
+                        let Some(actual) = available.get(&port).cloned() else {
                             self.add(destination, SummarySource::PendingInvocation(rule.label));
                             continue;
                         };
@@ -145,7 +158,7 @@ pub(super) fn invocation_targets(
 /// not evidence of non-nullness, release, or termination.
 pub(super) fn summarize_calls(
     bodies: &BTreeMap<Context, (&LocalOriginFacts, &BodyObservations)>,
-) -> BTreeMap<Output, BTreeSet<SummarySource>> {
+) -> SummaryReturns {
     let mut size = 0;
     let mut base = BTreeMap::new();
     for (body, (facts, _)) in bodies {
@@ -167,13 +180,19 @@ pub(super) fn summarize_calls(
                 IncomingSource::Capture(_) | IncomingSource::Module { .. } =>
                     SummarySource::Context(port.loan),
                 IncomingSource::ProjectedParameter(_) =>
-                    SummarySource::PendingInvocation(port.loan),
+                    SummarySource::ProjectedFormal(port.loan),
             };
             state.add(start + port.loan.0, source);
         }
         for (&position, loans) in &summary.outputs {
             let ports = loans.iter().map(|loan| start + loan.0).collect();
-            outputs.insert((body.clone(), position), ports);
+            outputs.insert((body.clone(), position, Vec::new()), ports);
+        }
+        let mut solver = Origins::new(&facts.graph);
+        for (output, point, origin) in &facts.projected_returns {
+            let ports = ownership_flow::reaching_loans(&mut solver, *point, *origin)
+                .into_iter().map(|loan| start + loan.0).collect();
+            outputs.insert((body.clone(), output.output, output.suffix.clone()), ports);
         }
         for (index, ordered) in summary.arguments.iter().enumerate() {
             let arguments = ordered.iter().map(|(&position, loans)| {
@@ -188,17 +207,18 @@ pub(super) fn summarize_calls(
             DescriptorDemand::Invocation { index } => Some((index, row)),
             _ => None,
         }).collect::<BTreeMap<_, _>>();
+        let mut solver = Origins::new(&facts.graph);
+        let projected_arguments = facts.projected_arguments.iter().map(|(input, point, origin)| {
+            let ports = ownership_flow::reaching_loans(&mut solver, *point, *origin)
+                .into_iter().map(|loan| start + loan.0).collect::<Vec<_>>();
+            ((input.invocation, input.position, &input.suffix), ports)
+        }).collect::<BTreeMap<_, _>>();
         for loan in &facts.call_loans {
             let destination = start + loan.loan.0;
-            if loan.projection.is_some() {
-                // A scalar result summary cannot justify a selected field.
-                state.add(destination, SummarySource::PendingInvocation(loan.loan));
-                continue;
-            }
             let (targets, mut unresolved) =
                 invocation_targets(facts, body, loan.invocation, descriptors.get(&loan.invocation).copied());
             for target in targets {
-                let Some(root) = outputs.get(&(target.clone(), loan.output)) else {
+                let Some(root) = outputs.get(&(target.clone(), loan.output, loan.projection.clone().unwrap_or_default())) else {
                     unresolved = true;
                     continue;
                 };
@@ -219,10 +239,15 @@ pub(super) fn summarize_calls(
                         }
                     }
                 }
+                let projected = callee.incoming_loans.iter().filter_map(|port| {
+                    let IncomingSource::ProjectedParameter(input) = &port.source else { return None; };
+                    let actual = projected_arguments.get(&(loan.invocation, input.position, &input.suffix))?;
+                    Some((port.loan, actual.clone()))
+                }).collect();
                 let index = state.rules.len();
                 state.rules.push(CallRule {
                     destination, label: loan.loan, arguments: actual_arguments[&(body.clone(), loan.invocation)].clone(),
-                    captured,
+                    captured, projected,
                 });
                 for &port in root {
                     state.calls[port].push(index);
@@ -234,10 +259,16 @@ pub(super) fn summarize_calls(
         }
     }
     let relation = state.finish();
-    outputs.into_iter().map(|(output, ports)| {
+    let mut result = SummaryReturns { scalar: BTreeMap::new(), projected: BTreeMap::new() };
+    for ((body, position, suffix), ports) in outputs {
         let sources = ports.into_iter().flat_map(|port| relation[port].iter().copied()).collect();
-        (output, sources)
-    }).collect()
+        if suffix.is_empty() {
+            result.scalar.insert((body, position), sources);
+        } else {
+            result.projected.insert((body, position, suffix), sources);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
