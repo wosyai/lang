@@ -117,6 +117,35 @@ Z(Z) choose = fn(value) { value };
 }
 
 #[test]
+fn prepared_projected_discard_binds_only_the_actual_generic_producer() {
+    let prepared = prepare_initializer_test(r#"%%start
+struct Packet { u8 first; u32 payload; }
+generic Z;
+(Z, *u32)(Z) make = fn(tag) {
+    Packet packet = { .first = 3; .payload = 7; };
+    tag, &packet.payload
+};
+u8() inspect = fn {
+    u8 result = make<u8>(1);
+    result
+};
+%%end
+"#, ScalarTargetLayout::NATIVE64);
+    let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+        matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+    let make = definition("make");
+    let fixture = crate::scalar::ProjectedDiscardFixture::derive(&prepared, make, definition("inspect"), 1).unwrap();
+    let discard = fixture.authorization().unwrap();
+    let producer = &fixture.body.scope;
+    let instance = |argument| prepared.bind_emission_instance(make.0, make.1, None, &BTreeMap::from([
+        ("Z".into(), argument),
+    ])).unwrap();
+    assert!(discard.exact_binding(&prepared, producer, None, Some(&instance(ScalarType::U8))).is_some());
+    assert!(discard.exact_binding(&prepared, producer, None, Some(&instance(ScalarType::I8))).is_none());
+    assert!(discard.ordinary_binding(&prepared, producer).is_none());
+}
+
+#[test]
 fn prepared_projected_producer_publishes_the_original_record_before_scope_cleanup() {
     let text = r#"%%start
 struct Packet { u8 prefix; u32 payload; }

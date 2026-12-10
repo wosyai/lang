@@ -648,8 +648,15 @@ impl ProjectedDiscardEdge<'_> {
     pub(crate) fn ordinary_binding(
         &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
     ) -> Option<(SemanticFlowPoint, SemanticFlowEdge)> {
+        self.exact_binding(prepared, producer, None, None)
+    }
+
+    pub(crate) fn exact_binding(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+        caller_instance: Option<&super::SemanticInstanceId>, producer_instance: Option<&super::SemanticInstanceId>,
+    ) -> Option<(SemanticFlowPoint, SemanticFlowEdge)> {
         if !self.single_commit_successor || !std::ptr::eq(self.prepared, prepared) || &self.callee.scope != producer ||
-            self.caller.instance.is_some() || self.callee.instance.is_some()
+            self.caller.instance.as_ref() != caller_instance || self.callee.instance.as_ref() != producer_instance
             || !matches!(self.edge.from, SemanticFlowPoint::Install { .. })
             || self.edge.guard != SemanticFlowGuard::Next
         {
@@ -726,9 +733,16 @@ impl ProjectedRetainedReceivers<'_> {
     pub(crate) fn ordinary_binding(
         &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
     ) -> Option<(SemanticFlowPoint, SemanticFlowPoint, SemanticFlowPoint)> {
+        self.exact_binding(prepared, producer, None, None)
+    }
+
+    pub(crate) fn exact_binding(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+        caller_instance: Option<&super::SemanticInstanceId>, producer_instance: Option<&super::SemanticInstanceId>,
+    ) -> Option<(SemanticFlowPoint, SemanticFlowPoint, SemanticFlowPoint)> {
         let read = &self.use_site.effects;
         if !std::ptr::eq(self.prepared, prepared) || &read.callee.scope != producer ||
-            self.caller.instance.is_some() || read.callee.instance.is_some()
+            self.caller.instance.as_ref() != caller_instance || read.callee.instance.as_ref() != producer_instance
             || !read.single_normal_scope_ingress
         {
             return None;
@@ -739,7 +753,7 @@ impl ProjectedRetainedReceivers<'_> {
             if install.replace(*installed).is_some_and(|prior| prior != *installed) { return None; }
         }
         let [retirement] = read.receiving_releases.as_slice() else { return None; };
-        self.normal_scope_retirement(prepared, self.caller(), None,
+        self.normal_scope_retirement(prepared, self.caller(), caller_instance,
             read.executed, retirement.edge.to, self.use_site.owner_lane)?;
         Some((read.executed, install?, retirement.edge.to))
     }
@@ -823,8 +837,15 @@ impl ProjectedRelaySite<'_> {
     pub(crate) fn ordinary_return(
         &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
     ) -> Option<(SemanticFlowPoint, SemanticFlowPoint)> {
+        self.exact_return(prepared, producer, None, None)
+    }
+
+    pub(crate) fn exact_return(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+        caller_instance: Option<&super::SemanticInstanceId>, producer_instance: Option<&super::SemanticInstanceId>,
+    ) -> Option<(SemanticFlowPoint, SemanticFlowPoint)> {
         (std::ptr::eq(self.prepared, prepared) && &self.relay.callee.scope == producer
-            && self.caller.instance.is_none() && self.relay.callee.instance.is_none())
+            && self.caller.instance.as_ref() == caller_instance && self.relay.callee.instance.as_ref() == producer_instance)
             .then_some((self.relay.executed, self.relay.exit))
     }
 
