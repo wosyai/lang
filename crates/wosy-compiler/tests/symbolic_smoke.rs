@@ -4794,3 +4794,42 @@ fn integer_division_uses_exact_inverse_cuts_and_never_enumerates_the_input_domai
     assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::Integer(intervals)
         if matches!(&intervals[..], [interval] if interval.low == 0.into() && interval.high == (u64::MAX / 2).into())));
 }
+
+#[test]
+fn signed_shift_uses_floor_and_exact_quotient_counts_keep_their_original_path() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "integer-shift-floor.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) signed = fn(input) {
+            i64 shifted = input >> 1;
+            i64 again = shifted >> 1;
+            i64 mask = ~shifted;
+            ((shifted >= -1) == (input >= -2)) &&
+                ((shifted == 0) == (input >= 0 && input <= 1)) &&
+                (again == (input >> 2)) &&
+                ((mask == 0) == (input >= -2 && input <= -1))
+        };
+        bool(u64) observed_count = fn(input) {
+            if (input < 8) {
+                u64 count = core.div_trunc<u64>(input, 2);
+                u64 raw = 128;
+                ((raw >> count) == 16) == (input >= 6)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    for name in ["signed", "observed_count"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed shifted observation {name}"); };
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("prepared shift flow {name}"); };
+        assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+            matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+}

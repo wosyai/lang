@@ -10,13 +10,31 @@ pub struct IntegerQuotient {
     numerator: Difference,
     divisor: BigInt,
     offset: BigInt,
+    rounding: QuotientRounding,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum QuotientRounding { Trunc, Floor, Ceil }
 
 impl IntegerQuotient {
     pub(super) fn new(numerator: Difference, divisor: BigInt) -> Option<Self> {
         let (numerator, divisor) = if divisor < BigInt::ZERO { (numerator.negate(), -divisor) }
             else { (numerator, divisor) };
-        (divisor > BigInt::from(1_u8)).then_some(Self { numerator, divisor, offset: BigInt::ZERO })
+        (divisor > BigInt::from(1_u8)).then_some(Self { numerator, divisor, offset: BigInt::ZERO, rounding: QuotientRounding::Trunc })
+    }
+
+    /// Arithmetic right shift corresponds to mathematical floor, not
+    /// signed truncation. On unsigned inputs the same formula is exact.
+    pub(super) fn floor(numerator: Difference, divisor: BigInt) -> Option<Self> {
+        if divisor <= BigInt::from(1_u8) { return None; }
+        Some(Self { numerator, divisor, offset: BigInt::ZERO, rounding: QuotientRounding::Floor })
+    }
+
+    pub(super) fn floor_again(&self, divisor: BigInt) -> Option<Self> {
+        if self.offset != BigInt::ZERO || self.rounding != QuotientRounding::Floor || divisor <= BigInt::ZERO {
+            return None;
+        }
+        Self::floor(self.numerator.clone(), &self.divisor * divisor)
     }
 
     pub(super) fn translated(&self, offset: BigInt) -> Self {
@@ -24,26 +42,39 @@ impl IntegerQuotient {
     }
 
     pub(super) fn negated(&self) -> Self {
-        Self { numerator: self.numerator.negate(), offset: -&self.offset, ..self.clone() }
+        let rounding = match self.rounding {
+            QuotientRounding::Trunc => QuotientRounding::Trunc,
+            QuotientRounding::Floor => QuotientRounding::Ceil,
+            QuotientRounding::Ceil => QuotientRounding::Floor,
+        };
+        Self { numerator: self.numerator.negate(), offset: -&self.offset, rounding, ..self.clone() }
     }
 
     pub(super) fn divided(&self, divisor: BigInt) -> Option<Self> {
-        if self.offset != BigInt::ZERO { return None; }
+        if self.offset != BigInt::ZERO || self.rounding != QuotientRounding::Trunc { return None; }
         Self::new(self.numerator.clone(), &self.divisor * divisor)
     }
 
     pub(super) fn bounds(&self, path: &PathCondition) -> IntegerBounds {
         let bounds = path.integers().difference_bounds(&self.numerator);
-        IntegerBounds {
-            low: bounds.low.map(|value| value / &self.divisor + &self.offset),
-            high: bounds.high.map(|value| value / &self.divisor + &self.offset),
-        }
+        let round = |value: BigInt| {
+            let truncated = &value / &self.divisor;
+            let correction = match self.rounding {
+                QuotientRounding::Floor if value < BigInt::ZERO && &value % &self.divisor != BigInt::ZERO => -1_i8,
+                QuotientRounding::Ceil if value > BigInt::ZERO && &value % &self.divisor != BigInt::ZERO => 1_i8,
+                _ => 0,
+            };
+            truncated + correction + &self.offset
+        };
+        IntegerBounds { low: bounds.low.map(round), high: bounds.high.map(round) }
     }
 
     fn at_least(&self, quotient: &BigInt) -> Condition {
         let quotient = quotient - &self.offset;
         let mut cut = &self.divisor * &quotient;
-        if quotient <= BigInt::ZERO { cut -= &self.divisor - 1_u8; }
+        if self.rounding == QuotientRounding::Ceil ||
+            (self.rounding == QuotientRounding::Trunc && quotient <= BigInt::ZERO)
+        { cut -= &self.divisor - 1_u8; }
         Condition::Compare(self.numerator.translate(-cut), Relation::Ge)
     }
 
@@ -68,7 +99,7 @@ impl IntegerQuotient {
         use Relation::*;
         if let (Value::IntegerQuotient(a), Value::IntegerQuotient(b)) = (left, right) {
             if a == b { return Some(Condition::Constant(matches!(relation, Eq | Le | Ge))); }
-            if a.divisor == b.divisor && a.offset == b.offset {
+            if a.divisor == b.divisor && a.offset == b.offset && a.rounding == b.rounding {
                 let fact = |check| super::pure::integer_comparison(path,
                     &Value::IntegerDifference(a.numerator.clone()),
                     &Value::IntegerDifference(b.numerator.clone()), check)

@@ -56,6 +56,7 @@ impl PureOp {
                 let bias = ty.low() + ty.high();
                 one(match operand {
                     Value::ScaledInteger(value) => scaled_value(path, &value.negated().translated(bias)),
+                    Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated().translated(bias)),
                     _ => difference_value(path, &as_difference(operand)?.negate().translate(bias)),
                 })
             },
@@ -529,7 +530,7 @@ fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
     if high >= width { return None; }
     let mut rows = PurePartition::default();
     for count in low..=high {
-        let selected = Condition::Compare(as_difference(right)?.translate(-BigInt::from(count)), Relation::Eq);
+        let selected = integer_comparison(path, right, &Value::Integer(Term::constant(count)), Relation::Eq)?;
         for path in path.refine(&selected, true) {
             if count != 0 && operator == BinaryOperator::ShiftLeft {
                 let factor = Value::Integer(Term::constant(BigInt::from(1) << count));
@@ -543,8 +544,15 @@ fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
                     BinaryOperator::ShiftRight => {
                         let bounds = integer_bounds(&path, left)?;
                         let (min, max) = (bounds.low? >> count, bounds.high? >> count);
-                        if min != max { return None; }
-                        min
+                        if min == max { min } else {
+                            let divisor = BigInt::from(1_u8) << count;
+                            let floor = match left {
+                                Value::IntegerQuotient(quotient) => quotient.floor_again(divisor),
+                                value => super::IntegerQuotient::floor(as_difference(value)?, divisor),
+                            }?;
+                            rows.values.push((path, Value::IntegerQuotient(floor)));
+                            continue;
+                        }
                     }
                     _ => return None,
                 };
