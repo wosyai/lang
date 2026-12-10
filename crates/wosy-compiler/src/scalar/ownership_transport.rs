@@ -55,10 +55,17 @@ pub(super) fn transfer_uses(
     points: &HashMap<SemanticFlowPoint, Point>,
 ) -> Result<Vec<TransferUse>, LoweringError> {
     let point = |key| points.get(&key).copied().ok_or(LoweringError::InvalidPoint);
-    let mut output_sources = HashMap::with_capacity(access.calls.len());
+    let mut output_sources = HashMap::with_capacity(access.calls.len() + access.expression_assignments.len());
     for call in &access.calls {
         if let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution {
-            if output_sources.insert(producer, call).is_some() { return Err(LoweringError::InvalidPoint); }
+            if output_sources.insert(producer, call.call.signature.outputs.len()).is_some() { return Err(LoweringError::InvalidPoint); }
+        }
+    }
+    for assignment in &access.expression_assignments {
+        // This expression produces previous values, one for each typed
+        // destination, regardless of how many RHS lanes it consumed.
+        if output_sources.insert(assignment.occurrence, assignment.destinations.len()).is_some() {
+            return Err(LoweringError::InvalidPoint);
         }
     }
     let mut records = Vec::new();
@@ -80,8 +87,8 @@ pub(super) fn transfer_uses(
             SemanticBindingValue::Evaluate { occurrence, .. } => Some(*occurrence),
             SemanticBindingValue::Project { .. } => None,
         })) {
-            let Some(call) = output_sources.get(&producer) else { continue; };
-            for projection in 0..call.call.signature.outputs.len() {
+            let Some(&output_count) = output_sources.get(&producer) else { continue; };
+            for projection in 0..output_count {
                 if !used.contains(&(producer, projection)) {
                     records.push(TransferUse { producer, projection, commit,
                         target: TransferTarget::DiscardedOutput { occurrence: producer } });
@@ -121,9 +128,9 @@ pub(super) fn transfer_uses(
         }
     }
     let discard_single_receiver_surplus = |producer, records: &mut Vec<TransferUse>| -> Result<(), LoweringError> {
-        let Some(call) = output_sources.get(&producer) else { return Ok(()); };
+        let Some(&output_count) = output_sources.get(&producer) else { return Ok(()); };
         let discarded_at = point(SemanticFlowPoint::Leave(SemanticNode::Expression(producer)))?;
-        for projection in 1..call.call.signature.outputs.len() {
+        for projection in 1..output_count {
             records.push(TransferUse { producer, projection, commit: discarded_at,
                 target: TransferTarget::DiscardedOutput { occurrence: producer } });
         }
@@ -170,9 +177,9 @@ pub(super) fn transfer_uses(
                 }
                 let SemanticNode::Expression(producer) = operand.child else { continue; };
                 if !seen.insert(producer) { continue; }
-                let Some(call) = output_sources.get(&producer) else { continue; };
+                let Some(&output_count) = output_sources.get(&producer) else { continue; };
                 let commit = point(SemanticFlowPoint::Leave(operand.child))?;
-                for projection in 0..call.call.signature.outputs.len() {
+                for projection in 0..output_count {
                     if !published.contains(&(operand.child, projection)) {
                         records.push(TransferUse { producer, projection, commit,
                             target: TransferTarget::DiscardedOutput { occurrence: producer } });
@@ -322,6 +329,67 @@ pub(super) fn retained_owner_snapshots(
                 else { continue; };
             rows.push(OldValueBackingMove { from, into: Path::stored(receiver), previous,
                 overwritten, installed: use_site.commit });
+        }
+    }
+    rows
+}
+
+/// A move-only previous value that the receiver actually discarded.
+/// Its snapshot, overwrite and discard are distinct semantically; a
+/// later physical-placement proof must select which backing it owned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct OldValueDiscard {
+    pub(super) source: super::ownership_subplaces::Path,
+    pub(super) previous: Point,
+    pub(super) overwritten: Point,
+    pub(super) discarded: Point,
+}
+
+pub(super) fn discarded_owner_snapshots(
+    session: &mut SemanticQuerySession<'_>,
+    access: &ownership_prepare::PreparedAccesses,
+    transfers: &[TransferUse],
+    points: &HashMap<SemanticFlowPoint, Point>,
+) -> Vec<OldValueDiscard> {
+    use super::ownership_subplaces::place_path;
+    let mut consumers = HashMap::<_, Option<&TransferUse>>::new();
+    if !access.expression_assignments.is_empty() {
+        for transfer in transfers {
+            consumers.entry((transfer.producer, transfer.projection))
+                .and_modify(|old| *old = None).or_insert(Some(transfer));
+        }
+    }
+    let mut rows = Vec::new();
+    let mut record = |places: &[PreparedPlace], previous, install, producer: Option<usize>| {
+        let Some(paths) = places.iter().map(place_path).collect::<Option<Vec<_>>>()
+            else { return; };
+        if paths.iter().enumerate().any(|(index, path)| paths[..index].iter().any(|other| path.overlaps(other))) {
+            return;
+        }
+        let (Some(&previous), Some(&overwritten)) = (points.get(&previous), points.get(&install))
+            else { return; };
+        for (projection, (place, source)) in places.iter().zip(paths).enumerate() {
+            if super::ownership_specialization::concrete_policy(session, &place.ty).ok() != Some(CopyPolicy::Move) {
+                continue;
+            }
+            let discarded = if let Some(producer) = producer {
+                let Some(Some(consumer)) = consumers.get(&(producer, projection)) else { continue; };
+                if !matches!(consumer.target, TransferTarget::DiscardedOutput { .. }) { continue; }
+                consumer.commit
+            } else {
+                overwritten  // statement assignments have no previous-value receiver
+            };
+            rows.push(OldValueDiscard { source, previous, overwritten, discarded });
+        }
+    };
+    for group in &access.block_assignments {
+        if group.evaluations.compound.is_none() {
+            record(&group.destinations, group.previous, group.install, None);
+        }
+    }
+    for group in &access.expression_assignments {
+        if group.compound.is_none() {
+            record(&group.destinations, group.previous, group.install, Some(group.occurrence));
         }
     }
     rows

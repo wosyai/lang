@@ -102,6 +102,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) descriptor_subplaces: super::ownership_subplaces::DescriptorSubplaces,
     pub(super) transfers: Vec<TransferUse>,
     pub(super) old_value_backing_moves: Vec<super::ownership_transport::OldValueBackingMove>,
+    pub(super) old_value_discards: Vec<super::ownership_transport::OldValueDiscard>,
     pub(super) closures: Vec<ClosureConnection>,
 }
 
@@ -428,6 +429,7 @@ pub(super) fn lower_origins_with_demand(
 
     let transports = transfer_uses(session, root, &access, &points)?;
     let old_value_backing_moves = super::ownership_transport::retained_owner_snapshots(session, &access, &transports, &points);
+    let old_value_discards = super::ownership_transport::discarded_owner_snapshots(session, &access, &transports, &points);
     let projected_returns = if projected_outputs.is_empty() {
         Vec::new()
     } else {
@@ -774,7 +776,7 @@ pub(super) fn lower_origins_with_demand(
         root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, old_value_discards, closures,
     })
 }
 
@@ -1576,6 +1578,26 @@ u8() inspect = fn {{
             assert_eq!(plan.placement, expected);
             assert_eq!(plan.confined_passes.len(), usize::from(expected == CellPlacement::Local));
         }
+    }
+
+    #[test]
+    fn a_statement_discards_the_frozen_previous_move_only_value_before_leaving_its_scope() {
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8 first = 1;
+    u8 second = 2;
+    *!u8 writable = &!first;
+    writable = &!second;
+    7
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let local = lower_local_origins(&mut query, &root).expect("closed assignment transfer");
+        let [old] = local.old_value_discards.as_slice() else { panic!("one authored previous-value discard"); };
+        assert!(matches!(old.source.storage_root(), Some(SemanticStorageFact::Local(_))));
+        assert!(matches!(local.point_anchors[old.previous.0], SemanticFlowPoint::PreviousValues(_)));
+        assert!(matches!(local.point_anchors[old.overwritten.0], SemanticFlowPoint::Install { .. }));
+        assert_eq!(old.discarded, old.overwritten);
     }
 
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
