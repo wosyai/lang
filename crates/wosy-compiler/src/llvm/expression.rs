@@ -229,7 +229,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
             memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Single, None)
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
-            emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Single),
+            emit_indexed_callable(context, state, expression, place, arguments, *span, ExpressionPath::Single),
         ScalarExpression::IndexedRead { place, .. } => emit_place_value(context, state, place),
         ScalarExpression::Integer { value, .. } => Ok(EmitValue::Basic(
             context
@@ -451,6 +451,7 @@ fn checked_fallible_array_address<'ctx>(
 fn emit_indexed_callable<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
     place: &crate::ScalarPlace,
     arguments: &[ScalarExpression],
     span: wosy_syntax::ByteSpan,
@@ -466,7 +467,7 @@ fn emit_indexed_callable<'ctx, 'module>(
             .ok_or("indexed call lacks the checked place type")?,
     };
     let location = place_pointer(context, state, place, project)?;
-    callable_value::invoke(context, state, location, &signature, span, arguments, project)
+    invoke_prepared_descriptor(context, state, expression, location, &signature, span, arguments, project)
 }
 
 pub(super) fn emit_contextual_aggregate<'ctx, 'module>(
@@ -736,7 +737,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Project { module, modules }, None)
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
-            emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Project { module, modules }),
+            emit_indexed_callable(context, state, expression, place, arguments, *span, ExpressionPath::Project { module, modules }),
         ScalarExpression::IndexedRead { place, .. } => emit_place_value_in_project(
             context,
             state,
@@ -1100,6 +1101,24 @@ fn projected_execution_site(
         .or_else(|| state.projected_callers.startup()?.startup_call_site(state.initializer_nodes?, expression))
 }
 
+fn invoke_prepared_descriptor<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    address: PointerValue<'ctx>,
+    signature: &ScalarType,
+    span: wosy_syntax::ByteSpan,
+    arguments: &[ScalarExpression],
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<EmitValue<'ctx>, String> {
+    if let Some((site, lanes)) = projected_execution_site(state, expression)
+        .and_then(|site| state.projected_callers.call(site)?.descriptor_lanes(site))
+    {
+        return callable_value::invoke_projected_descriptor(context, state, address, signature, site, lanes, arguments, project);
+    }
+    callable_value::invoke(context, state, address, signature, span, arguments, project)
+}
+
 fn emit_prepared_call<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -1123,12 +1142,7 @@ fn emit_prepared_call<'ctx, 'module>(
             if !crate::scalar::scalar_type_equal(&actual, &expected) {
                 return Err("indirect callable storage differs from the exact checked signature".into());
             }
-            if let Some((site, lanes)) = projected_execution_site(state, expression)
-                .and_then(|site| state.projected_callers.call(site)?.descriptor_lanes(site))
-            {
-                return callable_value::invoke_projected_descriptor(context, state, address, &expected, site, lanes, arguments, project);
-            }
-            return callable_value::invoke(context, state, address, &expected, span, arguments, project);
+            return invoke_prepared_descriptor(context, state, expression, address, &expected, span, arguments, project);
         }
     }
     let Some(target) = selected.symbol() else {
