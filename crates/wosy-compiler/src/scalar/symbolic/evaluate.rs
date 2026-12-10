@@ -3107,7 +3107,7 @@ impl PreparedExecution<'_> {
                             }
                             let frame = state.frames.last_mut().expect("generator acquisition frame");
                             let callee = if valid_paths.is_empty() { None } else { (|| {
-                                let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
+                                let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.modules, &state.memory)?;
                                 let callee = self.allocator_callback(&ty, value, AllocatorField::Allocate)?;
                                 if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
                                     frame.allocator_release.insert(AllocatorSlot::Binding { block, item }, release);
@@ -3284,7 +3284,7 @@ impl PreparedExecution<'_> {
                     }
                     let frame = state.frames.last_mut().expect("qualified array acquisition frame");
                     let selection = (|| {
-                        let (ty, instance) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
+                        let (ty, instance) = self.selected_allocator_value(root, operand, frame, &state.modules, &state.memory)?;
                         let callee = self.allocator_callback(&ty, instance, AllocatorField::Allocate)?;
                         let release = self.allocator_callback(&ty, instance, AllocatorField::Free);
                         let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
@@ -3573,7 +3573,7 @@ impl PreparedExecution<'_> {
                                     }
                                 }
                                 let frame = state.frames.last_mut().expect("binding acquisition frame");
-                                let Some((ty, value)) = self.selected_allocator_value(root, operand, frame, &state.memory) else {
+                                let Some((ty, value)) = self.selected_allocator_value(root, operand, frame, &state.modules, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
@@ -5524,15 +5524,28 @@ impl PreparedExecution<'_> {
     }
 
     fn selected_allocator_value<'a>(
-        &mut self, root: &Root, operand: usize, frame: &'a Frame, memory: &'a Memory<Value>,
+        &mut self, root: &Root, operand: usize, frame: &'a Frame, modules: &ModuleCells, memory: &'a Memory<Value>,
     ) -> Option<(SemanticType, &'a Value)> {
-        let value = one(&frame.values, Node::Expression(operand))?;
-        let value = match value { Value::Place(place) => observe_place(place, memory)?, value => value };
+        let observed = one(&frame.values, Node::Expression(operand))?;
         let SemanticLookup::Found(operation) = self.operation(root, operand) else { return None; };
+        if operation.operation != Op::ReadName { return None; }
         let args = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
-        let mut ty = operation.ty.substitute_arguments(args)?;
-        if let SemanticType::CheckedReference { inner, .. } = ty { ty = *inner; }
-        Some((ty, value))
+        match operation.ty.substitute_arguments(args)? {
+            SemanticType::CheckedReference { inner, .. } => {
+                // Selection freezes a borrowed allocator's address before
+                // factory/extent evaluation, not the record at that address.
+                let Value::Place(place) = observed else { return None; };
+                Some((*inner, observe_place(place, memory)?))
+            }
+            ty @ SemanticType::Struct { .. } => {
+                // Ordinary selection of an owned allocator holds its slot.
+                // The actual callbacks are loaded at acquisition, after an
+                // extent or factory expression could have replaced them.
+                let SemanticLookup::Found(storage) = self.storage(root, operand) else { return None; };
+                Some((ty, stored_value(&storage, frame, modules, memory)?))
+            }
+            _ => None,
+        }
     }
 
     fn observed_free_all(&mut self, inputs: &[SemanticType], arguments: &[Value]) -> Option<SelectedCallee> {
