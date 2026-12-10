@@ -792,6 +792,65 @@ impl BoundLocalEmission<'_, '_> {
     }
 }
 
+fn direct_local_return_placement(
+    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations,
+    output: usize,
+) -> Result<Placement, OpenReleaseSchedule> {
+    use super::ownership_prepare::PlaceRoot;
+    let loans = observed.call_ports.outputs.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let mut root = None;
+    let mut count = 0;
+    let one = (loans.len() == 1).then(|| loans[0]);
+    let many = one.is_none().then(|| loans.iter().copied().collect::<HashSet<_>>());
+    for site in local.sites.iter().filter(|site| one == Some(site.loan)
+        || many.as_ref().is_some_and(|members| members.contains(&site.loan)))
+    {
+        let PlaceRoot::Storage(storage) = &site.place.root else {
+            return Err(OpenReleaseSchedule::MissingAnchor);
+        };
+        if root.replace(storage).is_some_and(|old| old != storage) {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        }
+        count += 1;
+    }
+    if count != loans.len() {
+        return Err(OpenReleaseSchedule::MissingAnchor);
+    }
+    let root = root.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let mut installed = local.bindings.iter().enumerate().filter(|(_, binding)| &binding.storage == root);
+    let (receiver, site) = installed.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    if !site.initializes_value {
+        return Err(OpenReleaseSchedule::MissingAnchor);
+    }
+    if installed.next().is_some() {
+        return Err(OpenReleaseSchedule::NoBranchPartition);
+    }
+    let materialization = if let Some(success) = site.success_edge {
+        success
+    } else {
+        let [next] = local.topology().outgoing(site.install) else {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        };
+        *next
+    };
+    Ok(Placement { receiver, materialization })
+}
+
+fn add_producer_family(
+    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations, placement: Placement, output: usize,
+    outputs: &mut BTreeMap<usize, std::sync::Arc<ownership_analysis::PlannedOwnerHandoff>>,
+) -> Result<(), OpenReleaseSchedule> {
+    let derived = std::sync::Arc::new(
+        ownership_analysis::local_reference_owner_handoff(local, observed, placement, output)?
+    );
+    for &alias in &derived.returned_alias_outputs {
+        if outputs.insert(alias, derived.clone()).is_some() {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        }
+    }
+    Ok(())
+}
+
 impl<'p> OwnershipDerivation<'p> {
     /// Resolve a materialization from the actual local storage root of
     /// all reaching returned loans. This is a placement candidate, not
@@ -799,51 +858,25 @@ impl<'p> OwnershipDerivation<'p> {
     pub(super) fn owner_result_abi_for_direct_local_return(
         &self, callee: &Context, output: usize,
     ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
-        use super::ownership_prepare::PlaceRoot;
+        self.owner_result_abi_for_direct_local_returns(callee, [output])
+    }
+
+    /// Names, receiver order and caller retention choices cannot pick an
+    /// ABI layout. Distinct backings and shared alias lanes are assembled
+    /// once for all requested outputs in this exact prepared producer.
+    pub(super) fn owner_result_abi_for_direct_local_returns(
+        &self, callee: &Context, requested: impl IntoIterator<Item = usize>,
+    ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(callee)
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let loans = observed.call_ports.outputs.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        let mut root = None;
-        let mut count = 0;
-        let one = (loans.len() == 1).then(|| loans[0]);
-        let many = one.is_none().then(|| loans.iter().copied().collect::<HashSet<_>>());
-        for site in local.sites.iter().filter(|site| one == Some(site.loan)
-            || many.as_ref().is_some_and(|members| members.contains(&site.loan)))
-        {
-            let PlaceRoot::Storage(storage) = &site.place.root else {
-                return Err(OpenReleaseSchedule::MissingAnchor);
-            };
-            if root.replace(storage).is_some_and(|old| old != storage) {
-                return Err(OpenReleaseSchedule::NoBranchPartition);
-            }
-            count += 1;
+        let requested = requested.into_iter().collect::<BTreeSet<_>>();
+        let mut outputs = BTreeMap::new();
+        for output in requested {
+            if outputs.contains_key(&output) { continue; }
+            let placement = direct_local_return_placement(local, observed, output)?;
+            add_producer_family(local, observed, placement, output, &mut outputs)?;
         }
-        if count != loans.len() {
-            return Err(OpenReleaseSchedule::MissingAnchor);
-        }
-        let root = root.ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        let mut installed = local.bindings.iter().enumerate().filter(|(_, binding)| &binding.storage == root);
-        let (receiver, site) = installed.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        if !site.initializes_value {
-            return Err(OpenReleaseSchedule::MissingAnchor);
-        }
-        if installed.next().is_some() {
-            return Err(OpenReleaseSchedule::NoBranchPartition);
-        }
-        let materialization = if let Some(success) = site.success_edge {
-            success
-        } else {
-            let [next] = local.topology().outgoing(site.install) else {
-                return Err(OpenReleaseSchedule::NoBranchPartition);
-            };
-            *next
-        };
-        let receiver = local.resource_ports().bindings.get(receiver).cloned()
-            .ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        self.owner_result_abi(callee, &[OwnerResultPlacement {
-            output, allocation: LocalStoragePlan { receiver,
-                placement: LocalPlacement::Owned(ownership_analysis::edge_anchor(local, materialization)?) },
-        }])
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })
     }
 
     pub(super) fn owner_result_abi(
@@ -857,14 +890,7 @@ impl<'p> OwnershipDerivation<'p> {
                 return Err(OpenReleaseSchedule::NoBranchPartition);
             }
             let request = placement_for_binding(local, &row.allocation)?;
-            let derived = std::sync::Arc::new(
-                ownership_analysis::local_reference_owner_handoff(local, observed, request, row.output)?
-            );
-            for &output in &derived.returned_alias_outputs {
-                if outputs.insert(output, derived.clone()).is_some() {
-                    return Err(OpenReleaseSchedule::NoBranchPartition);
-                }
-            }
+            add_producer_family(local, observed, request, row.output, &mut outputs)?;
         }
         Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })
     }
