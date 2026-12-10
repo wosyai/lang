@@ -8,9 +8,9 @@ use super::ownership_closures::{CellPlacement, DescriptorDemand, EnvironmentCell
 use super::ownership_flow::{BodyObservations, LocalOriginFacts, TransferTarget};
 use super::ownership_origins::Loan;
 use super::ownership_subplaces::{place_path, Path};
-use super::ownership_prepare::PlaceRoot;
+use super::ownership_prepare::{PlaceRoot, PreparedPlace};
 use std::collections::BTreeSet;
-use super::{SemanticCaptureFact, SemanticFlowPoint, SemanticLocalSlot, SemanticStorageFact};
+use super::{SemanticCaptureFact, SemanticFlowPoint, SemanticLocalSlot, SemanticStorageFact, SemanticSymbolId};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum EnvironmentChannel {
@@ -33,6 +33,8 @@ pub(super) struct EnvironmentBoundary {
 pub(super) enum CaptureDependency {
     ExternalOrigin(OriginPort),
     LocalBacking { source: OriginPort, allocation: Option<ResourcePort>, place: Path },
+    ModuleBacking { source: OriginPort, storage: SemanticSymbolId, place: Path },
+    InheritedBacking { source: OriginPort, owner: SemanticCaptureFact, place: PreparedPlace },
     Unresolved,
 }
 
@@ -97,9 +99,13 @@ pub(super) fn ownership_environments(
     for (index, row) in local.bindings.iter().enumerate() {
         by_storage.entry(&row.storage).and_modify(|entry| *entry = None).or_insert(Some(index));
     }
-    let backing = |storage: &SemanticStorageFact| {
-        let index = by_storage.get(storage).copied().flatten()?;
-        ports.bindings.get(index).cloned()
+    let backing = |storage: &SemanticStorageFact| match storage {
+        SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position }) =>
+            ports.formals.get(*position).cloned(),
+        _ => {
+            let index = by_storage.get(storage).copied().flatten()?;
+            ports.bindings.get(index).cloned()
+        }
     };
     let dependencies = |reached: &[Loan]| {
         let mut result = Vec::new();
@@ -138,11 +144,21 @@ pub(super) fn ownership_environments(
                         result.push(CaptureDependency::Unresolved);
                         continue;
                     }
-                    match place_path(&site.place) {
-                        Some(place) => CaptureDependency::LocalBacking {
-                            source: origin.clone(), allocation: place.storage_root().and_then(backing), place,
+                    match &site.place.root {
+                        PlaceRoot::Captured(owner) => CaptureDependency::InheritedBacking {
+                            source: origin.clone(), owner: owner.clone(), place: site.place.clone(),
                         },
-                        None => CaptureDependency::Unresolved,
+                        PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_)) =>
+                            place_path(&site.place).map_or(CaptureDependency::Unresolved, |place|
+                                CaptureDependency::LocalBacking {
+                                    source: origin.clone(), allocation: backing(storage), place,
+                                }),
+                        PlaceRoot::Storage(SemanticStorageFact::Module(storage)) =>
+                            place_path(&site.place).map_or(CaptureDependency::Unresolved, |place|
+                                CaptureDependency::ModuleBacking {
+                                    source: origin.clone(), storage: storage.clone(), place,
+                                }),
+                        _ => CaptureDependency::Unresolved,
                     }
                 }
                 Some(OriginPort::DynamicSubplace { .. }) | None => CaptureDependency::Unresolved,
