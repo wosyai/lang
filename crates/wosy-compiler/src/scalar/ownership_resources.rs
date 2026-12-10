@@ -346,6 +346,55 @@ pub(super) fn validate_anchored(
         |edge| actions.get(&edge).map_or(&[], Vec::as_slice))
 }
 
+/// Finite cardinality for an authored effect on one resource identity.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum EffectCount {
+    None,
+    Once,
+    Multiple,
+}
+
+impl EffectCount {
+    pub(super) fn then(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::None, count) | (count, Self::None) => count,
+            _ => Self::Multiple,
+        }
+    }
+}
+
+impl Topology {
+    /// Compose positive producer counts along prepared edges. Missing
+    /// events mean no *selected* effect; callers must supply all live
+    /// opaque alternatives separately and cannot use this as their proof.
+    /// Loops converge on the same three states; no trip-count ceiling.
+    pub(super) fn counts_by_exit(
+        &self,
+        effects: &BTreeMap<usize, BTreeSet<EffectCount>>,
+        exits: &[Point],
+    ) -> BTreeMap<Point, BTreeSet<EffectCount>> {
+        let mut reached = vec![BTreeSet::new(); self.offsets.len() - 1];
+        reached[self.entry.0].insert(EffectCount::None);
+        let mut queue = VecDeque::from([(self.entry, EffectCount::None)]);
+        while let Some((point, previous)) = queue.pop_front() {
+            for &edge in self.outgoing(point) {
+                let receiver = self.destinations[edge];
+                let selected = effects.get(&edge);
+                for effect in selected.into_iter().flatten().copied()
+                    .chain(selected.is_none().then_some(EffectCount::None))
+                {
+                    let count = previous.then(effect);
+                    if reached[receiver.0].insert(count) {
+                        queue.push_back((receiver, count));
+                    }
+                }
+            }
+        }
+        exits.iter().map(|&point| (point, reached[point.0].clone())).collect()
+    }
+}
+
+
 /// Exactly-once resource obligations for the allocator instance, not
 /// the number of allocations in it. Every transition is anchored by the
 /// caller's independent identity/ownership evidence before use.
@@ -1798,6 +1847,21 @@ mod tests {
 
     fn edge(from: usize, to: usize, effects: Vec<Effect>) -> Edge {
         Edge { from: Point(from), to: Point(to), effects }
+    }
+
+    #[test]
+    fn effect_count_composes_an_optional_continuation_and_a_repeatable_edge() {
+        let topology = Topology::from_edges(5, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(2)), (Point(1), Point(3)),
+            (Point(2), Point(2)), (Point(2), Point(4)),
+        ].into_iter());
+        let selected = BTreeMap::from([
+            (1, BTreeSet::from([EffectCount::Once])),
+            (3, BTreeSet::from([EffectCount::None, EffectCount::Once])),
+        ]);
+        let result = topology.counts_by_exit(&selected, &[Point(3), Point(4)]);
+        assert_eq!(result[&Point(3)], BTreeSet::from([EffectCount::None]));
+        assert_eq!(result[&Point(4)], BTreeSet::from([EffectCount::Once, EffectCount::Multiple]));
     }
 
     #[test]
