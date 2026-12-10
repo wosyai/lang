@@ -13,6 +13,10 @@ use std::{
 use wosy_project::{comptime_config::ComptimeMount, BuilderConfig, RunnerConfig};
 use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity};
 
+// A builder always emits to the manifest's module path, regardless of its
+// object format. A selected runner receives that same manifest.
+const MODULE_NAME: &str = "evaluator";
+
 pub struct SelectedEnvironment<'a> {
     pub root: &'a Path,
     pub builder: &'a BuilderConfig,
@@ -78,7 +82,7 @@ pub fn evaluate(
     };
     verify_inputs()?;
     let key = blake3::Hash::from_bytes(selected.effective_inputs.0).to_hex().to_string();
-    let cache = selected.root.join(".wosy/comptime");
+    let cache = selected.root.join(".wosy/comptime/v2");
     let destination = cache.join(key);
     if let Some(bytes) = read_existing(&destination, selected.max_result_bytes)? {
         validate_value(&bytes)?;
@@ -89,7 +93,7 @@ pub fn evaluate(
     let temporary = Staging::create(&cache)?;
     let ir = temporary.0.join("evaluator.ll");
     let manifest_path = temporary.0.join("comptime-manifest.json");
-    let module = temporary.0.join("evaluator.wasm");
+    let module = temporary.0.join(MODULE_NAME);
     fs::write(&ir, emit_llvm(&fragment.evaluator_ir)?)?;
     let manifest = Manifest {
         module: &module, parameters: selected.parameters, permissions: selected.permissions,
@@ -158,7 +162,7 @@ fn read_existing(directory: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> 
     let stored: Stored = serde_json::from_slice(&metadata).map_err(io::Error::other)?;
     let bytes = read_bounded(fs::File::open(directory.join("value"))?, limit)?;
     if stored.value.0 != *blake3::hash(&bytes).as_bytes()
-        || stored.module != digest(fs::File::open(directory.join("evaluator.wasm"))?)?
+        || stored.module != digest(fs::File::open(directory.join(MODULE_NAME))?)?
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "retained evaluator or value digest mismatch"));
     }
