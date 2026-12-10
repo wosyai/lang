@@ -39,6 +39,22 @@ CREATE TABLE IF NOT EXISTS incremental_file_base_v3 (
     syntax_context BLOB NOT NULL,
     PRIMARY KEY (workspace, package, path)
 );
+CREATE TABLE IF NOT EXISTS incremental_observed_revision_v1 (
+    workspace TEXT PRIMARY KEY,
+    lineage TEXT NOT NULL,
+    event INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS incremental_observed_file_v1 (
+    workspace TEXT NOT NULL,
+    package BLOB NOT NULL,
+    path TEXT NOT NULL,
+    executable BLOB NOT NULL,
+    annotations BLOB NOT NULL,
+    statements INTEGER NOT NULL CHECK(statements >= 0),
+    raw_content BLOB NOT NULL,
+    syntax_context BLOB NOT NULL,
+    PRIMARY KEY(workspace,package,path)
+);
 CREATE TABLE IF NOT EXISTS incremental_artifact_v1 (
     worktree TEXT NOT NULL,
     variant BLOB NOT NULL,
@@ -264,6 +280,62 @@ impl ClientState {
         Ok(true)
     }
 
+    /// The latest complete observed CST catalog is separate from daemon
+    /// acknowledgements, so restart can resume an unacknowledged source edit.
+    pub fn observed_files(&self, worktree: &str) -> Result<Vec<FileRoots>, Error> {
+        let mut query = self.db.prepare(
+            "SELECT f.package,f.path,f.executable,f.annotations,f.statements,f.raw_content,f.syntax_context
+             FROM incremental_observed_file_v1 f
+             JOIN incremental_observed_revision_v1 observed ON observed.workspace=f.workspace
+             JOIN incremental_worktree_v1 current ON current.name=f.workspace
+             WHERE f.workspace=?1 AND observed.event=current.event AND observed.lineage=current.lineage
+             ORDER BY f.package,f.path",
+        )?;
+        let files = query.query_map(params![worktree], read_file)?;
+        Ok(files.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The CST nodes are installed before the catalog. A newer observation
+    /// may supersede this caller; never overwrite that caller's catalog.
+    pub fn stage_observed_files<'a>(
+        &mut self, worktree: &str, revision: &Revision, files: impl IntoIterator<Item = &'a FileRoots>,
+    ) -> Result<bool, Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(current) = tx.query_row(SELECT, params![worktree], read_revision).optional()?
+            else { return Ok(false); };
+        if current.event_id() != revision.event_id() { return Ok(false); }
+        let mut stale = {
+            let mut query = tx.prepare("SELECT package,path FROM incremental_observed_file_v1 WHERE workspace=?1")?;
+            let keys = query.query_map(params![worktree], |row| Ok((row.get::<_, Identity>(0)?, row.get::<_, String>(1)?)))?;
+            keys.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?
+        };
+        for file in files {
+            stale.remove(&(file.package, file.path.clone()));
+            tx.execute(
+                "INSERT INTO incremental_observed_file_v1
+                 (workspace,package,path,executable,annotations,statements,raw_content,syntax_context)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(workspace,package,path) DO UPDATE SET
+                 executable=excluded.executable,annotations=excluded.annotations,statements=excluded.statements,
+                 raw_content=excluded.raw_content,syntax_context=excluded.syntax_context
+                 WHERE raw_content!=excluded.raw_content OR syntax_context!=excluded.syntax_context
+                 OR executable!=excluded.executable OR annotations!=excluded.annotations OR statements!=excluded.statements",
+                params![worktree, &file.package, &file.path, &file.executable, &file.annotations,
+                    file.statements, &file.raw_content, &file.syntax_context],
+            )?;
+        }
+        for (package, path) in stale {
+            tx.execute("DELETE FROM incremental_observed_file_v1 WHERE workspace=?1 AND package=?2 AND path=?3",
+                params![worktree, package, path])?;
+        }
+        tx.execute(
+            "INSERT INTO incremental_observed_revision_v1 (workspace,lineage,event)
+             VALUES(?1,?2,?3) ON CONFLICT(workspace) DO UPDATE SET lineage=excluded.lineage,event=excluded.event",
+            params![worktree, &revision.lineage, revision.event],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn artifact_selection(&self, worktree: &str, variant: Identity) -> Result<Option<ArtifactSelection>, Error> {
         Ok(self.db.query_row(
             "SELECT graph_key,codegen,partition,binary FROM incremental_artifact_v1
@@ -384,16 +456,20 @@ impl ClientState {
 
 }
 
+fn read_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRoots> {
+    Ok(FileRoots {
+        package: row.get(0)?, path: row.get(1)?, executable: row.get(2)?, annotations: row.get(3)?,
+        statements: row.get(4)?, raw_content: row.get(5)?, syntax_context: row.get(6)?,
+    })
+}
+
 fn accepted_files(db: &Connection, worktree: &str, root: Identity) -> Result<Vec<FileRoots>, Error> {
     let mut stmt = db.prepare(
         "SELECT f.package,f.path,f.executable,f.annotations,f.statements,f.raw_content,f.syntax_context FROM incremental_file_base_v3 f
          JOIN incremental_worktree_v1 w ON w.name=f.workspace
          WHERE f.workspace=?1 AND w.delta_base=?2 ORDER BY f.package,f.path",
     )?;
-    let rows = stmt.query_map(params![worktree, &root], |row| Ok(FileRoots {
-        package: row.get(0)?, path: row.get(1)?, executable: row.get(2)?, annotations: row.get(3)?,
-        statements: row.get(4)?, raw_content: row.get(5)?, syntax_context: row.get(6)?,
-    }))?;
+    let rows = stmt.query_map(params![worktree, &root], read_file)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
