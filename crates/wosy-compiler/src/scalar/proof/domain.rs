@@ -32,7 +32,7 @@ pub trait ProofDomainEngine {
 #[derive(Debug, Eq, PartialEq)]
 pub enum ProofDomainFailure<F> {
     NotPrepared,
-    Engine(F),
+    Engine { term: Option<usize>, failure: F },
 }
 
 /// Where is measured at the entry of this activation and does not narrow
@@ -54,16 +54,18 @@ fn restrict_plan<E: ProofDomainEngine>(
         return Err(ProofDomainFailure::NotPrepared);
     }
     let mut states = if let Some(condition) = plan.applicability {
-        engine.restrict(returned, condition, ProofReadPhase::CallEntry).map_err(ProofDomainFailure::Engine)?
+        engine.restrict(returned, condition, ProofReadPhase::CallEntry)
+            .map_err(|failure| ProofDomainFailure::Engine { term: Some(condition), failure })?
     } else { vec![returned] };
     for (ordinal, (ty, condition)) in quantifiers.iter().zip(&plan.universal_domains).enumerate() {
         let mut partition = Vec::new();
         for state in states {
-            let symbolic = engine.bind_universal(state, ordinal, ty).map_err(ProofDomainFailure::Engine)?;
+            let symbolic = engine.bind_universal(state, ordinal, ty)
+                .map_err(|failure| ProofDomainFailure::Engine { term: None, failure })?;
             if let Some(condition) = *condition {
                 partition.extend(
                     engine.restrict(symbolic, condition, ProofReadPhase::CallReturn)
-                        .map_err(ProofDomainFailure::Engine)?,
+                        .map_err(|failure| ProofDomainFailure::Engine { term: Some(condition), failure })?,
                 );
             } else {
                 partition.push(symbolic);
@@ -85,7 +87,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Probe { events: Vec<Event>, reject_entry: bool }
+    struct Probe { events: Vec<Event>, reject_entry: bool, broken_term: Option<usize> }
 
     impl ProofDomainEngine for Probe {
         type State = ();
@@ -98,6 +100,7 @@ mod tests {
 
         fn restrict(&mut self, _: (), condition: usize, phase: ProofReadPhase) -> Result<Vec<()>, ()> {
             self.events.push(Event::Domain(condition, phase));
+            if self.broken_term == Some(condition) { return Err(()); }
             if self.reject_entry && phase == ProofReadPhase::CallEntry { Ok(vec![]) }
             else { Ok(vec![()]) }
         }
@@ -121,8 +124,12 @@ mod tests {
             Event::Domain(6, ProofReadPhase::CallReturn),
         ]);
 
-        let mut probe = Probe { events: Vec::new(), reject_entry: true };
+        let mut probe = Probe { reject_entry: true, ..Probe::default() };
         assert_eq!(restrict_plan(&mut probe, &plan, &[ScalarType::U8, ScalarType::U16], ()), Ok(vec![]));
         assert_eq!(probe.events, [Event::Domain(5, ProofReadPhase::CallEntry)]);
+
+        let mut probe = Probe { broken_term: Some(6), ..Probe::default() };
+        assert_eq!(restrict_plan(&mut probe, &plan, &[ScalarType::U8, ScalarType::U16], ()),
+            Err(ProofDomainFailure::Engine { term: Some(6), failure: () }));
     }
 }
