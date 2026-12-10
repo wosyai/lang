@@ -473,6 +473,7 @@ if (inspect() != 7) { core.system_panic(); };
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         assert!(!ir.contains("forwarded_original_backing"), "{target:?}: {ir}");
+        assert!(!ir.contains("return_result_release.live"), "{target:?}: {ir}");
         run_linked_ownership_fixture("replacement-expression-original", target, &ir);
     }
 }

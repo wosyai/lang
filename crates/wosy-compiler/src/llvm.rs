@@ -6474,6 +6474,12 @@ fn emit_project_assignment<'ctx, 'module>(
             context, state, assignment, &compound.operator, Some(ProjectCallScope { module, modules }), previous_count,
         );
     }
+    let installation = match state.body_call_nodes {
+        Some(nodes) => nodes.semantic_assignment_install(assignment),
+        None => state.initializer_nodes.and_then(|nodes| nodes.semantic_assignment_install(assignment)),
+    };
+    let projected_installation = installation.and_then(|install|
+        state.projected_callers.installed_at(install).map(|site| (install, site)));
     let names = state.project_names.expect("project emission names");
     let scope = names.for_module(module);
     let expected = assignment
@@ -6627,7 +6633,13 @@ fn emit_project_assignment<'ctx, 'module>(
             joined_owner,
         )?;
         transition_runtime_array_assignment(context, state, target, runtime_array)?;
-        if previous_count > 0 {
+        // The previous output and the new destination have independent
+        // ownership. Its exact prepared receipt retires the new backing;
+        // the old convention must not enroll the same lane a second time.
+        let prepared_owner = projected_installation
+            .and_then(|(install, site)| state.projected_callers.call(site).map(|caller| (install, caller)))
+            .is_some_and(|(install, caller)| caller.owns_binding_receiver(install, position));
+        if previous_count > 0 && !prepared_owner {
             install_checked_replacement_for_previous_assignment(state, target, &ty, checked_replacement_owner);
         }
         if let Some(CaptureAssignment::ExternalDirect(footprint)) = &capture {
@@ -6657,12 +6669,7 @@ fn emit_project_assignment<'ctx, 'module>(
         release_discarded_assignment_output(context, state, &assignment.values[value.source_expression],
             value.source_output, &value.ty, value.value)?;
     }
-    let installation = match state.body_call_nodes {
-        Some(nodes) => nodes.semantic_assignment_install(assignment),
-        None => state.initializer_nodes.and_then(|nodes| nodes.semantic_assignment_install(assignment)),
-    };
-    if let Some((install, site)) = installation.and_then(|install|
-        state.projected_callers.installed_at(install).map(|site| (install, site))) {
+    if let Some((install, site)) = projected_installation {
         let caller = state.projected_callers.call_mut(site).ok_or("missing anchored projected assignment")?;
         caller.finish_binding(context, state.builder, install, assignment.targets.len())?;
     }
