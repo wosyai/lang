@@ -742,17 +742,58 @@ impl<'p> ProjectedProducerDefinition<'p> {
     pub(super) fn bind_body<'ctx>(
         &self, nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
     ) -> Result<ProjectedProducer<'ctx, 'p>, String> {
-        let root = nodes.block_ordinal(body).ok_or("missing original projected body anchor")?;
-        for site in &self.sites {
-            let Some((crate::SemanticFlowPoint::Install { block, .. }, 0)) =
-                site.producer_install(self.prepared, self.scope, None)
-                else { return Err("this projected producer needs an exact named materialization".into()); };
-            if block != root {
-                return Err("nested original storage requires an edge-specific scope handoff".into());
-            }
-        }
-        ProjectedProducer::new(self.prepared, self.scope, None, self.sites.iter().copied())
+        bind_projected_producer_body(self.prepared, self.scope, None, &self.sites, nodes, body)
     }
+}
+
+#[cfg(test)]
+pub(super) fn bind_projected_lexical_body<'ctx, 'p>(
+    prepared: &'p crate::PreparedScalarProject,
+    parent: &crate::SemanticExecutionAddress,
+    parent_nodes: &CallableBodyCallNodes<'_>,
+    occurrence: crate::scalar::control::AuthoredLexicalOccurrence<'_>,
+    nodes: &CallableBodyCallNodes<'_>,
+    scope: &'p crate::SemanticExecutionAddress,
+    instance: Option<&'p crate::SemanticInstanceId>,
+    sites: &[crate::scalar::ProjectedOwnerSite<'p>],
+) -> Result<ProjectedProducer<'ctx, 'p>, String> {
+    use crate::SemanticExecutionAddress as Address;
+    use crate::SemanticLexicalRoot as Root;
+    let site = parent_nodes.semantic_closure_site(occurrence)
+        .ok_or("projected lexical producer has no exact prepared construction")?;
+    let Address::Closure { root, path } = scope
+        else { return Err("projected lexical producer expected a closure address".into()); };
+    let Some((last, enclosing)) = path.split_last()
+        else { return Err("projected lexical producer lacks a closure path".into()); };
+    let same_enclosing = match (parent, root) {
+        (Address::Callable(expected), Root::Callable(actual)) => enclosing.is_empty() && expected == actual,
+        (Address::ModuleInitialization(expected), Root::ModuleInitialization(actual)) =>
+            enclosing.is_empty() && expected == actual,
+        (Address::Closure { root: expected, path }, _) => expected == root && enclosing == path,
+        _ => false,
+    };
+    if *last != site || !same_enclosing {
+        return Err("projected lexical producer has a different prepared closure path".into());
+    }
+    bind_projected_producer_body(prepared, scope, instance, sites, nodes, occurrence.body())
+}
+
+#[cfg(test)]
+fn bind_projected_producer_body<'ctx, 'p>(
+    prepared: &'p crate::PreparedScalarProject, scope: &'p crate::SemanticExecutionAddress,
+    instance: Option<&'p crate::SemanticInstanceId>, sites: &[crate::scalar::ProjectedOwnerSite<'p>],
+    nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
+) -> Result<ProjectedProducer<'ctx, 'p>, String> {
+    let root = nodes.block_ordinal(body).ok_or("missing original projected body anchor")?;
+    for site in sites {
+        let Some((crate::SemanticFlowPoint::Install { block, .. }, 0)) =
+            site.producer_install(prepared, scope, instance)
+            else { return Err("projected producer needs an exact materialization".into()); };
+        if block != root {
+            return Err("nested original storage requires an edge-specific scope handoff".into());
+        }
+    }
+    ProjectedProducer::new(prepared, scope, instance, sites.iter().copied())
 }
 
 #[cfg(test)]
