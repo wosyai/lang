@@ -4,7 +4,7 @@
 use super::{AuthoredCheckOutput, AuthoredOutputError, ContractFailure, EvaluationIds,
     ClosedReturn, ExecutionPartition, PreparedExecution, RegionInputs};
 use super::super::{
-    SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
+    BinaryOperator, CoreOperationId, SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
     SemanticNode, SemanticOperation, SemanticStorageFact, SemanticSymbolKind,
     SemanticLookup, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType,
 };
@@ -361,8 +361,11 @@ impl PreparedExecution<'_> {
                 used.extend(run.used_templates().cloned());
                 used_bindings.extend(run.used_callable_bindings().cloned());
             }
-            let reachability_open = contexts.iter().any(|ctx| !matches!(&ctx.execution,
-                SemanticLookup::Found(run) if run.pending.is_empty()));
+            let reachability_open = contexts.iter().any(|ctx| match &ctx.execution {
+                SemanticLookup::Found(run) if run.pending.is_empty() => false,
+                SemanticLookup::Found(run) => !self.open_leaf_cannot_reach_a_later_root(run),
+                _ => true,
+            });
             match candidate {
                 CandidateRoot::Template(template) => result.additional.push(AdditionalRoot { template, contexts }),
                 CandidateRoot::Binding(symbol) => result.additional_bindings.push(AdditionalBindingRoot { symbol, contexts }),
@@ -375,6 +378,35 @@ impl PreparedExecution<'_> {
 
         }
         SemanticLookup::Found(result)
+    }
+
+    /// Continue other roots only when Prepare proves an open callable
+    /// has no outgoing callable discovery at all. This is deliberately
+    /// not a guess about an open child, indirect call, allocator/factory,
+    /// std-mode helper or unresolved operator. Its own result stays open.
+    fn open_leaf_cannot_reach_a_later_root(&mut self, execution: &ExecutionPartition) -> bool {
+        let Some(call) = &execution.root_call else { return false; };
+        let root = call.activation.target.root();
+        if !execution.calls.is_empty() || !execution.deferred_cycles.is_empty()
+            || execution.pending.iter().any(|pending| pending.root != root)
+        {
+            return false;
+        }
+        let SemanticLookup::Found(flow) = self.flow(&root) else { return false; };
+        let mut seen = std::collections::HashSet::new();
+        flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).chain([flow.entry, flow.completion])
+            .filter(|point| seen.insert(*point)).all(|point| match point {
+            SemanticFlowPoint::Enter(_) | SemanticFlowPoint::Leave(_) | SemanticFlowPoint::Item { .. }
+            | SemanticFlowPoint::Terminal => true,
+            SemanticFlowPoint::SelectInvocation { occurrence } =>
+                matches!(self.invocation(&root, occurrence), SemanticLookup::Found(invocation)
+                    if matches!(invocation.target, SemanticInvocationTarget::Core(CoreOperationId::SizeOf | CoreOperationId::AlignOf))),
+            SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) =>
+                matches!(self.operation(&root, ordinal), SemanticLookup::Found(operation)
+                    if !matches!(operation.operation, SemanticOperation::Binary(BinaryOperator::IntegerMode(..))
+                        | SemanticOperation::Assign(_) | SemanticOperation::ConstructCallable | SemanticOperation::GenerateArray)),
+            _ => false,
+        })
     }
 
     fn root_order(

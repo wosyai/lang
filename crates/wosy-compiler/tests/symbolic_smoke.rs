@@ -3073,3 +3073,28 @@ fn a_parametric_layout_query_does_not_guess_a_concrete_size() {
     assert!(run.returns.is_empty());
     assert!(!run.pending.is_empty());
 }
+
+#[test]
+fn a_prepared_open_layout_leaf_does_not_fabricate_elsewhere_reachability() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "open-leaf-root.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        u64(T) z_layout = fn(_) { core.size_of<T>() };
+        u8() a_independent = fn { 7 };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("actual package"); };
+    let [layout, independent] = &roots.additional[..] else { panic!("both independent authored roots scheduled"); };
+    assert_eq!(layout.template.function.name, "z_layout");
+    assert_eq!(independent.template.function.name, "a_independent");
+    assert!(matches!(&layout.contexts[0].execution, SemanticLookup::Found(run) if !run.pending.is_empty()));
+    assert!(matches!(&independent.contexts[0].execution, SemanticLookup::Found(run) if run.pending.is_empty()
+        && matches!(&run.returns[..], [row] if matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(7)))));
+    assert!(!roots.is_closed(), "an open root remains open even after its neighbors run");
+}
