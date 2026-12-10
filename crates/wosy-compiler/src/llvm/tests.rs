@@ -944,7 +944,11 @@ unit(u64, u8) update = fn(index, value) {
 unit(u64) set_ready = fn(index) { ready[select_index(index)] = true; };
 update(1, 7);
 set_ready(1);
+u8[2] bytes = [3, 7];
+*u8 selected = &bytes[1];
+u8()[2] handlers = [fn() { 3 }, fn() { 7 }];
 if (selectors != 2 || entries[1].value != 7 || !ready[1]) { core.system_panic(); };
+if (selected == null || *selected != 7 || handlers[1]() != 7) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
