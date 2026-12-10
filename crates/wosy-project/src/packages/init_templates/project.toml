@@ -7,6 +7,9 @@ default_target = "app"
 git = "@stdlib_origin@"
 path = "stdlib"
 
+[limits]
+max_lowered_statements_per_file = 65536
+
 [comments]
 categories = [
     "INTENT", "WHY", "ASSUMPTION", "RISK", "SOURCE", "WORKAROUND", "TODO",

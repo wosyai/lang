@@ -1,0 +1,82 @@
+//! Common client and daemon interpretation of a resolved target. The host
+//! must still authenticate the workspace before comparing a wire request.
+use crate::{comptime_config, CompilationMetadata, ProjectConfiguration, ProjectContext, ResolvedPackage, TargetLayout};
+use std::{collections::BTreeMap, path::Path};
+
+pub struct Selection {
+    pub project: ProjectContext,
+    pub configuration: ProjectConfiguration,
+    pub target: String,
+    pub profile: String,
+    pub target_layout: TargetLayout,
+    pub statement_limit: i64,
+    pub parameter_overrides: BTreeMap<String, String>,
+    pub project_configuration: [u8; 32],
+    pub dependency_inputs: [u8; 32],
+    pub profile_inputs: [u8; 32],
+    /// Stable within one local workspace; the revision is a separate event.
+    pub local_package: [u8; 32],
+    /// Git dependencies are addressed by their verified pin plus exact patch
+    /// and source root. Local dependencies belong to the actual resolved path.
+    pub package_sources: BTreeMap<(String, String), [u8; 32]>,
+}
+
+impl Selection {
+    pub fn load(
+        root: &Path, target: Option<&str>, profile: Option<&str>, overrides: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let root = root.canonicalize().map_err(|error| format!("cannot resolve workspace root: {error}"))?;
+        let (configuration, manifest, metadata) = ProjectConfiguration::load_compilation_metadata(&root)?;
+        let target = configuration.resolve_target(target)?;
+        let selected = manifest.as_table().get("targets").and_then(|targets| targets.as_table())
+            .and_then(|targets| targets.get(&target)).and_then(|target| target.as_table())
+            .ok_or_else(|| "resolved target has no declaration".to_owned())?;
+        let profile = profile.or_else(|| selected.get("default_profile").and_then(|value| value.as_str()))
+            .filter(|value| !value.is_empty()).ok_or_else(|| "selected target has no default profile".to_owned())?;
+        let profile = profile.to_owned();
+        let (_target, _artifact, artifact_profile, target_profile) =
+            configuration.artifact_profile(&target, &profile)?;
+        let target_layout = artifact_profile.target_layout()?;
+        let profile_inputs = fingerprint("Wosy selected compilation profile v1",
+            &(&target, &profile, target_profile, artifact_profile, overrides))?;
+        let statement_limit = comptime_config::lowered_statement_limit(manifest.as_table())?;
+        let project = ProjectContext::from_manifest(&root, &target, manifest.as_table())?;
+        let root_name = root.to_str().ok_or_else(|| "workspace identity is not UTF-8".to_owned())?;
+        let local_package = fingerprint("Wosy workspace package identity v1", &(root_name, &project.package))?;
+        let mut package_sources = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
+        for (binding, resolved) in &configuration.resolved_packages {
+            let address = package_address(resolved)?;
+            package_sources.insert((resolved.identity.project.clone(), binding.clone()), address);
+            dependencies.insert(binding, (address, &resolved.dependencies, &resolved.comment_categories));
+        }
+        let project_configuration = match metadata {
+            CompilationMetadata { manifest, lock, metadata } =>
+                fingerprint("Wosy project compiler metadata v1", &(manifest, lock, metadata))?,
+        };
+        let dependency_inputs = fingerprint("Wosy selected dependency closure v1", &(&metadata.lock, dependencies))?;
+        package_sources.insert((root_name.to_owned(), project.package.clone()), local_package);
+        Ok(Self { project, configuration, target, profile, target_layout, statement_limit,
+            parameter_overrides: overrides.clone(), project_configuration, dependency_inputs,
+            profile_inputs, local_package, package_sources })
+    }
+}
+
+fn package_address(package: &ResolvedPackage) -> Result<[u8; 32], String> {
+    if let Some(pin) = &package.git_pin_identity {
+        let patch = package.patch_stack_id.ok_or_else(|| format!("package {} has no patch identity", package.name))?;
+        fingerprint("Wosy pinned package source address v1",
+            &(pin.as_bytes(), patch.as_bytes(), package.identity.path.as_path()))
+    } else {
+        let local = package.local_root_identity.as_ref()
+            .ok_or_else(|| format!("package {} has no resolved local root", package.name))?;
+        fingerprint("Wosy local package source address v1", &(local, &package.identity.path))
+    }
+}
+
+fn fingerprint(domain: &'static str, value: &impl serde::Serialize) -> Result<[u8; 32], String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let mut digest = blake3::Hasher::new_derive_key(domain);
+    digest.update(&bytes);
+    Ok(*digest.finalize().as_bytes())
+}

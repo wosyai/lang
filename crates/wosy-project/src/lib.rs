@@ -562,6 +562,14 @@ pub struct ProjectConfiguration {
     pub resolved_packages: BTreeMap<String, ResolvedPackage>,
 }
 
+/// Identity of the actual project metadata generation selected by PackageManager.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CompilationMetadata {
+    pub manifest: [u8; 32],
+    pub lock: Option<[u8; 32]>,
+    pub metadata: Option<[u8; 32]>,
+}
+
 impl ProjectConfiguration {
     pub fn load(root: &Path) -> Result<Self, String> {
         Self::load_with_manifest(root).map(|(configuration, _)| configuration)
@@ -569,6 +577,22 @@ impl ProjectConfiguration {
 
     pub fn load_with_manifest(root: &Path) -> Result<(Self, toml_edit::ImDocument<String>), String> {
         let snapshot = packages::ProjectSnapshot::reader(root)?;
+        Self::from_metadata_snapshot(root, &snapshot)
+    }
+
+    pub fn load_compilation_metadata(
+        root: &Path,
+    ) -> Result<(Self, toml_edit::ImDocument<String>, CompilationMetadata), String> {
+        let snapshot = packages::ProjectSnapshot::reader(root)?;
+        let (configuration, document) = Self::from_metadata_snapshot(root, &snapshot)?;
+        let (lock, metadata) = snapshot.compile_metadata()?;
+        let manifest = *blake3::hash(document.raw().as_bytes()).as_bytes();
+        Ok((configuration, document, CompilationMetadata { manifest, lock, metadata }))
+    }
+
+    fn from_metadata_snapshot(
+        root: &Path, snapshot: &packages::ProjectSnapshot,
+    ) -> Result<(Self, toml_edit::ImDocument<String>), String> {
         let document =
             toml_edit::ImDocument::parse(snapshot.manifest()?).map_err(|error| error.to_string())?;
         let package = document
@@ -587,7 +611,7 @@ impl ProjectConfiguration {
             })
             .transpose()?;
         let dependencies = project_dependencies(root, &package_name, &document)?;
-        let resolved_packages = packages::resolve_installed(&snapshot, root, &package_name, &dependencies)?;
+        let resolved_packages = packages::resolve_installed(snapshot, root, &package_name, &dependencies)?;
         let default_target = scalar_string(package, "default_target")?;
         let builders = named_commands(document.get("builders"), "builder")?;
         let runners = named_runners(document.get("runners"))?;
@@ -1960,5 +1984,6 @@ mod tests {
 #[cfg(feature = "local-client")]
 pub mod incremental_state;
 
+pub mod compilation_selection;
 pub mod comptime_config;
 pub mod comptime_watch;

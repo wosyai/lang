@@ -23,6 +23,25 @@ pub struct SelectedProject {
     pub package_sources: BTreeMap<(String, String), Identity>,
 }
 
+impl SelectedProject {
+    /// Adapt the same target resolution that an authenticated daemon host
+    /// compares; options irrelevant to executable inputs stay outside.
+    pub fn from_compilation(
+        selected: wosy_project::compilation_selection::Selection,
+        git: Option<wosy_protocol::GitSource>, grammar: Identity, lowering: Identity,
+    ) -> Self {
+        Self {
+            project: selected.project, configuration: selected.configuration,
+            inputs: Inputs {
+                git, grammar, lowering, project_config: Identity(selected.project_configuration),
+                dependencies: Identity(selected.dependency_inputs), profile: Identity(selected.profile_inputs),
+                statement_limit: selected.statement_limit, parameter_overrides: selected.parameter_overrides,
+            },
+            package_sources: selected.package_sources.into_iter().map(|(name, address)| (name, Identity(address))).collect(),
+        }
+    }
+}
+
 pub(crate) fn observe_target(
     cst: &CstStore, state: &mut ClientState, worktree: &str, plan: SelectedProject, projection: Projection,
 ) -> Result<(Inputs, Vec<ObservedSource>), ObservationError> {

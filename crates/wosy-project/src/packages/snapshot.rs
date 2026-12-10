@@ -121,6 +121,17 @@ impl ProjectSnapshot {
         String::from_utf8(bytes).map_err(|_| format!("{MANIFEST} is not UTF-8"))
     }
 
+    /// Capture effective compiler metadata while holding the ordinary
+    /// project generation guard. Retain fingerprints, not textual secrets.
+    pub(crate) fn compile_metadata(
+        &self,
+    ) -> Result<(Option<[u8; 32]>, Option<[u8; 32]>), String> {
+        let lock = self.lock_bytes()?.map(|bytes| *blake3::hash(bytes).as_bytes());
+        let metadata = self.read_bytes("wosy.meta.json")?
+            .map(|bytes| *blake3::hash(&bytes).as_bytes());
+        Ok((lock, metadata))
+    }
+
     pub(super) fn root(&self) -> &Path {
         &self.root
     }
