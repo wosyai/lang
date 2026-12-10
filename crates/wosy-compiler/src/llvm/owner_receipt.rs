@@ -845,6 +845,7 @@ pub(super) enum ProjectedCallerDefinition {
     Callable(usize, usize),
     Specialized(usize, usize),
     Overload(usize, usize, usize),
+    Lexical(usize, usize),
     Startup(usize),
 }
 
@@ -920,6 +921,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 Caller::Ordinary(module, item) => ProjectedCallerDefinition::Callable(module, item),
                 Caller::Specialized(module, item) => ProjectedCallerDefinition::Specialized(module, item),
                 Caller::Overload(module, item, arm) => ProjectedCallerDefinition::Overload(module, item, arm),
+                Caller::Lexical(module, item) => ProjectedCallerDefinition::Lexical(module, item),
                 Caller::Startup(module) => ProjectedCallerDefinition::Startup(module),
             };
             let use_site = match use_site {
@@ -1000,6 +1002,19 @@ impl<'p> ProjectedProducerDefinition<'p> {
                         }).map(Scope::Callable),
                 ProjectedCallerDefinition::Callable(..) | ProjectedCallerDefinition::Specialized(..) | ProjectedCallerDefinition::Overload(..) =>
                     return Err("projected caller requires an exact supported prepared template instance".into()),
+                ProjectedCallerDefinition::Lexical(module, item)
+                    if authorization.caller_instance().is_none() && self.is_named()
+                    && !matches!(authorization, ProjectedCallUse::Relay(_)) => {
+                    let parent = self.prepared.bind_emission_template(module, item, None)
+                        .filter(|row| row.generic_arity == 0);
+                    match (parent, authorization.caller()) {
+                        (Some(expected), Scope::Closure { root: crate::SemanticLexicalRoot::Callable(actual), path })
+                            if expected == *actual && path.len() == 1 => Some(authorization.caller().clone()),
+                        _ => None,
+                    }
+                }
+                ProjectedCallerDefinition::Lexical(..) =>
+                    return Err("projected lexical caller has no exact supported entry".into()),
                 ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_))
                     && authorization.caller_instance().is_none() => {
                     self.prepared.project().modules.get(module).map(|row| Scope::ModuleInitialization((&row.source).into()))
@@ -1141,6 +1156,7 @@ pub(super) struct ProjectedPartition<'p> {
     specialized: HashMap<String, &'p ProjectedProducerDefinition<'p>>,
     declared: HashMap<(&'p crate::SemanticExecutionAddress, Option<&'p crate::SemanticInstanceId>), std::sync::Arc<str>>,
     lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
+    lexical_callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
     callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
     reserved_callers: HashMap<(usize, usize, Option<usize>), ReservedCallers<'p>>,
     specialized_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
@@ -1153,7 +1169,7 @@ impl<'p> ProjectedPartition<'p> {
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
     ) -> Result<Self, String> {
         let mut rows = Self { named: HashMap::new(), reserved: HashMap::new(), specialized: HashMap::new(),
-            declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), reserved_callers: HashMap::new(),
+            declared: HashMap::new(), lexical: HashMap::new(), lexical_callers: HashMap::new(), callers: HashMap::new(), reserved_callers: HashMap::new(),
             specialized_callers: HashMap::new(), startup: HashMap::new() };
         let mut scopes = HashSet::new();
         for &definition in definitions {
@@ -1189,6 +1205,8 @@ impl<'p> ProjectedPartition<'p> {
                             row.generic.entry(instance).or_default().push(case);
                         } else { row.plain.push(case); }
                     }
+                    ProjectedCallerDefinition::Lexical(module, item) =>
+                        rows.lexical_callers.entry((module, item)).or_default().push(case),
                     ProjectedCallerDefinition::Startup(_) => {}
                 }
             }
@@ -1266,7 +1284,7 @@ impl<'p> ProjectedPartition<'p> {
         if self.reserved_callers.values().any(|row| !row.plain.is_empty() || !row.generic.is_empty()) {
             return Err("projected call belongs to a specialization not emitted by Prepare".into());
         }
-        for case in self.callers.values_mut().chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
+        for case in self.callers.values_mut().chain(self.lexical_callers.values_mut()).chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
             let key = (case.definition.scope, case.definition.instance);
             if let Some(symbol) = self.declared.get(&key) {
                 case.specialized_symbol = Some(symbol.clone());
@@ -1285,6 +1303,30 @@ impl<'p> ProjectedPartition<'p> {
 
     pub(super) fn callers(&self, site: (usize, usize)) -> &[ProjectedCallerCase<'p>] {
         self.callers.get(&site).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub(super) fn lexical_caller_bodies(
+        &self, parent: (usize, usize), nodes: &CallableBodyCallNodes<'_>,
+    ) -> Result<HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>, String> {
+        let mut result = HashMap::<_, Vec<_>>::new();
+        let Some(cases) = self.lexical_callers.get(&parent) else { return Ok(result); };
+        let mut actual = HashMap::new();
+        for &child in nodes.lexical_constructions() {
+            if let Some(site) = nodes.semantic_closure_site(child) {
+                if actual.insert(site, std::ptr::from_ref(child.body())).is_some() {
+                    return Err("multiple emitted lexical callers share one prepared construction".into());
+                }
+            }
+        }
+        for case in cases {
+            let crate::SemanticExecutionAddress::Closure { path, .. } = case.use_site.caller() else {
+                return Err("prepared lexical caller lost its invocation scope".into());
+            };
+            let [site] = path.as_slice() else { return Err("unexpected prepared lexical caller depth".into()); };
+            let body = actual.get(site).ok_or("missing exact emitted lexical caller construction")?;
+            result.entry(*body).or_default().push(case.clone());
+        }
+        Ok(result)
     }
 
     pub(super) fn lexical(

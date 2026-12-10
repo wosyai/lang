@@ -129,6 +129,45 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_named_result_routes_to_each_exact_lexical_caller() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+*u8() make = fn {
+    Packet packet = { .pad = 2; .value = 7; };
+    &packet.value
+};
+u8() inspect = fn {
+    u8() first = fn {
+        *u8 value = make();
+        if (value != null) { *value } else { 0 }
+    };
+    u8() second = fn {
+        *u8 value = make();
+        if (value != null && *value == 7) { 1 } else { 0 }
+    };
+    if (first() == 7 && second() == 1) { 1 } else { 0 }
+};
+if (inspect() != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        assert_eq!(rows[0].calls.len(), 2, "{target:?}");
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        run_linked_ownership_fixture("separate-lexical-transport", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_emission_instance_distinguishes_same_width_types() {
     let prepared = prepare_initializer_test(r#"%%start
 generic Z;

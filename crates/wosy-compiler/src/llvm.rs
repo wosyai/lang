@@ -1869,6 +1869,11 @@ fn emit_project_llvm_inner<'a>(
             Some(nodes) if original && arm.is_none() => projected.lexical((ordinal, item), nodes)?,
             _ => HashMap::new(),
         };
+        #[cfg(test)]
+        let mut projected_child_callers = match nodes.as_ref() {
+            Some(nodes) if original && arm.is_none() => projected.lexical_caller_bodies((ordinal, item), nodes)?,
+            _ => HashMap::new(),
+        };
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
@@ -1938,7 +1943,7 @@ fn emit_project_llvm_inner<'a>(
                     None,
                     #[cfg(test)] (
                         projected_children.get(&std::ptr::from_ref(child.occurrence.body())).copied(),
-                        Vec::new(),
+                        projected_child_callers.remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default(),
                     ),
                     &context,
                     &builder,
@@ -1967,6 +1972,10 @@ fn emit_project_llvm_inner<'a>(
                     target_layout,
                 )?;
             }
+        }
+        #[cfg(test)]
+        if !projected_child_callers.is_empty() {
+            return Err("projected lexical caller has no emitted body".into());
         }
     }
     let mut startup_promotions = closure_cells::CapturePromotionIndex::default();
