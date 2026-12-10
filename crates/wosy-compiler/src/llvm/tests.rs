@@ -11969,25 +11969,24 @@ shapes.Measure(u64) second = fn(position) { second_values[position] };
                 .expect("checked internal snapshot producer").1.split_once("\n}").unwrap().0;
             let (arguments, body) = function.split_once(')').unwrap();
             let destination = arguments.split_once(", ptr ").expect("fixed destination").1;
-            let guard = body.lines().find(|line| line.contains("icmp uge i64") && line.ends_with(", 2"))
-                .expect("one full-width bounded check");
-            assert_eq!(body.matches("icmp uge i64").count(), 1);
-            let continue_at = body.lines().find(|line| line.starts_with("snapshot_index_continue:"))
-                .expect("checked continuation");
+            let std_check = "call void @__wosy_std_check_index_in_extent(i64";
+            let guard = body.lines().find(|line| line.contains(std_check) && line.ends_with(", i64 2)"))
+                .expect("one full-width call to the selected bounded policy");
+            assert_eq!(body.matches(std_check).count(), 1);
+            assert!(!body.contains("snapshot_index_continue:"));
             let element = body.lines().find(|line| line.contains(" = getelementptr inbounds")
                 && line.contains("array_element")).expect("checked fixed array address");
             let transfer = body.lines().find(|line| line.contains("@llvm.memmove.")
                 && line.contains(&format!("ptr align 1 {destination},"))
                 && (line.contains("i32 16, i1 false") || line.contains("i64 16, i1 false")))
                 .expect("fixed transfer into caller storage");
-            assert!(body.find(guard) < body.find(continue_at));
-            assert!(body.find(continue_at) < body.find(element));
+            assert!(body.find(guard) < body.find(element));
             assert!(body.find(element) < body.find(transfer));
             assert!(body.find(transfer) < body.find("ret void"));
             if target_layout == ScalarTargetLayout::WASM32 {
                 let narrow = body.lines().find(|line| line.contains("trunc i64") && line.ends_with(" to i32"))
                     .expect("wasm32 address-width normalization");
-                assert!(body.find(continue_at) < body.find(narrow) && body.find(narrow) < body.find(element));
+                assert!(body.find(guard) < body.find(narrow) && body.find(narrow) < body.find(element));
             }
         }
         let choose = project_function_name(&main, "choose");
