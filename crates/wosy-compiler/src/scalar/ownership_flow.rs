@@ -599,6 +599,9 @@ pub(super) fn lower_local_origins(
                     lower.assignment(point, destination, vec![source])?;
                 }
             }
+            // The expression's checked results are its saved previous
+            // destinations, installed by the staged group below.
+            SemanticOperation::Assign(_) => {}
             // Do not equate an unmodeled producer with the empty origin.
             _ => { lower.unresolved.insert(destination); }
         }
@@ -633,6 +636,29 @@ pub(super) fn lower_local_origins(
             }
             let value = lower.value(occurrence, output);
             lower.assignment(group.install, OriginKey::Slot(storage.clone()), vec![value])?;
+        }
+    }
+
+    for group in &access.expression_assignments {
+        for (output, (place, &(producer, projection))) in group.destinations.iter()
+            .zip(&group.replacements).enumerate()
+        {
+            if !matches!(place.ty, SemanticType::CheckedReference { .. }) {
+                continue;
+            }
+            let PlaceRoot::Storage(storage) = &place.root else {
+                return Err(LoweringError::UnsupportedReferenceTransport);
+            };
+            if !place.steps.is_empty() || group.compound.is_some() {
+                return Err(LoweringError::UnsupportedReferenceTransport);
+            }
+            let slot = OriginKey::Slot(storage.clone());
+            let previous = lower.origin(slot.clone());
+            lower.uses.insert((group.previous, previous));
+            lower.assignment(group.previous, OriginKey::Value { occurrence: group.occurrence, output },
+                vec![previous])?;
+            let replacement = lower.value(producer, projection);
+            lower.assignment(group.install, slot, vec![replacement])?;
         }
     }
 
@@ -965,6 +991,9 @@ fn moved_accesses(
     moves: &[MoveCandidate],
     compare: &mut impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
 ) -> Vec<PossibleMovedUse> {
+    if moves.is_empty() {
+        return Vec::new();
+    }
     let rows = facts.value_sources.iter().map(|row| (row.occurrence, row)).collect::<HashMap<_, _>>();
     let mut observations = facts.places.iter().filter(|row| matches!(row.intent,
         AccessIntent::Observe | AccessIntent::Borrow(_) | AccessIntent::CallThroughPlace | AccessIntent::ExposeRawAddress))
@@ -1305,6 +1334,25 @@ u8() inspect = fn {
             observe_body(&facts, |_, _, _| IndexRelation::Unknown);
         assert!(candidates.is_empty());
         assert_eq!(stats.candidates_refined, 0);
+    }
+
+    #[test]
+    fn assignment_expression_result_keeps_the_previous_reference() {
+        let (facts, point, origin) = borrow_probe(r#"
+u8() inspect = fn {
+    u8 first = 4;
+    u8 second = 5;
+    *u8 alias = &first;
+    *u8 previous = (alias = &second);
+    *previous
+};
+"#);
+        let [earlier, replacement] = facts.sites.as_slice() else { panic!("expected both shared references"); };
+        let mut solver = Origins::new(&facts.graph);
+        assert_eq!(solver.resolve_live(Candidate { point, origin, loan: earlier.loan }),
+            OriginVerdict::ReachesPoint);
+        assert_ne!(solver.resolve_live(Candidate { point, origin, loan: replacement.loan }),
+            OriginVerdict::ReachesPoint);
     }
 
     #[test]
