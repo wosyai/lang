@@ -25,6 +25,7 @@ pub enum SemanticQuery {
     Capture { root: SemanticExecutionAddress, slot: usize },
     /// Actual prepared projections, not a new traversal of the assignment.
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
+    ExpressionAssignment { root: SemanticExecutionAddress, ordinal: usize },
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
     AllocatorProtocol(SemanticNominalId),
@@ -89,6 +90,7 @@ pub enum SemanticFact {
     Flow(SemanticFlow),
     Capture(SemanticCaptureFact),
     AssignmentGroup(SemanticAssignment),
+    ExpressionAssignment(SemanticExpressionAssignment),
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
     AllocatorProtocol(SemanticAllocatorProtocol),
@@ -672,6 +674,9 @@ fn compare_query(
             capture_fact(prepared, root, *slot).map(SemanticFact::Capture),
         SemanticQuery::AssignmentGroup { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.assignment_group(*block, *item).map(SemanticFact::AssignmentGroup)),
+        SemanticQuery::ExpressionAssignment { root, ordinal } => execution(prepared, root)
+            .bind(|scope| scope.structure().0.expression_assignments.get(&reference::OccurrenceOrdinal(*ordinal))
+                .cloned().map_or(SemanticLookup::Absent, |row| SemanticLookup::Found(SemanticFact::ExpressionAssignment(row)))),
         SemanticQuery::BindingInstall { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.binding_install(*block, *item).map(SemanticFact::BindingInstall)),
         SemanticQuery::PublishedOutputs { root, block } => execution(prepared, root)

@@ -4702,10 +4702,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         if evaluation.output_count != 0 && values.len() < assignment.targets.len() {
                             values.push((result, rhs_point));
                         }
-                        for projection in group.projected_outputs().filter(|projection| projection.producer == *evaluation) {
+                        for lane in 1..evaluation.output_count {
                             let projected = match self.projected_expression_outputs.get(&evaluation.expression) {
-                                Some(outputs) => outputs[projection.output],
-                                None => self.project_call_output(rhs_point, projection.output),
+                                Some(outputs) => outputs[lane],
+                                None => self.project_call_output(rhs_point, lane),
                             };
                             values.push((ReferenceValue::Uncomputed, projected));
                         }
@@ -7815,6 +7815,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) resolved_namespace_places: HashMap<OccurrenceOrdinal, SourceIdentity>,
     pub(super) folded_expressions: HashMap<OccurrenceOrdinal, FoldedOccurrence>,
     pub(super) synthetic_expressions: HashMap<OccurrenceOrdinal, SyntheticOccurrence>,
+    pub(super) expression_assignments: HashMap<OccurrenceOrdinal, super::semantic::SemanticExpressionAssignment>,
     pub(super) conditional_output_projections:
         HashMap<OccurrenceOrdinal, ConditionalOutputProjection>,
 }
@@ -7855,6 +7856,7 @@ impl OccurrenceStructure {
             resolved_namespace_places: HashMap::new(),
             folded_expressions: HashMap::new(),
             synthetic_expressions: HashMap::new(),
+            expression_assignments: HashMap::new(),
             conditional_output_projections: HashMap::new(),
         }
     }
@@ -9285,6 +9287,31 @@ fn initialization_call_target(
 }
 
 impl StructuralWalker<'_, '_> {
+    fn prepare_assignment_lanes(
+        &self,
+        assignment: &ScalarAssignment,
+        evaluations: &mut [AssignmentEvaluation],
+    ) {
+        let mut remaining = assignment.targets.len();
+        for (producer, expression) in evaluations.iter_mut().zip(&assignment.values) {
+            let lanes = match expression {
+                ScalarExpression::Assignment(previous) => previous.targets.len(),
+                ScalarExpression::Match { .. } | ScalarExpression::If { .. } => self.structure.conditional_output_projections
+                    .get(&producer.expression).map_or(1, |row| row.types.len()),
+                ScalarExpression::Call { .. } => self.checked_call_signatures.get(&producer.expression)
+                    .map(|signature| signature.outputs.outputs.len())
+                    .unwrap_or_else(|| {
+                        if assignment.values.len() == 1 {
+                            assignment.rhs().projected_outputs().len() + 1
+                        } else { 1 }
+                    }),
+                _ => 1,
+            }.min(remaining);
+            producer.output_count = lanes;
+            remaining -= lanes;
+        }
+    }
+
     fn expression_children(
         &mut self,
         expression: &ScalarExpression,
@@ -9338,14 +9365,22 @@ impl StructuralWalker<'_, '_> {
                 }
             }
             ScalarExpression::Assignment(assignment) => {
+                let mut evaluations = Vec::new();
                 for (output, value) in assignment.rhs().evaluations() {
-                    self.expression_at(value, names, types,
+                    let expression = self.expression_at(value, names, types,
                         OccurrenceParent::Expression(ordinal), OccurrenceEdge::AssignmentExpressionRhs(output))?;
+                    evaluations.push(AssignmentEvaluation { position: output, expression, output_count: 0 });
                 }
+                self.prepare_assignment_lanes(assignment, &mut evaluations);
+                let mut destinations = Vec::new();
                 for (position, target) in assignment.targets.iter().enumerate() {
-                    self.place_at(&target.place, names, types, OccurrenceParent::Expression(ordinal),
-                        OccurrenceEdge::AssignmentExpressionDestination(position), ModuleStorageRole::Replace)?;
+                    destinations.push(self.place_at(&target.place, names, types, OccurrenceParent::Expression(ordinal),
+                        OccurrenceEdge::AssignmentExpressionDestination(position), ModuleStorageRole::Replace)?);
                 }
+                self.structure.expression_assignments.insert(ordinal,
+                    super::semantic::SemanticExpressionAssignment::from_prepared(
+                        assignment.compound.as_ref().map(|operator| operator.operator), evaluations, destinations));
+
             }
 
             ScalarExpression::Call { arguments, type_arguments, .. } => {
@@ -10106,24 +10141,7 @@ impl StructuralWalker<'_, '_> {
                         output_count: 0,
                     });
                 }
-                let mut remaining = assignment.targets.len();
-                for (producer, expression) in evaluations.iter_mut().zip(&assignment.values) {
-                    let lanes = match expression {
-                        ScalarExpression::Assignment(previous) => previous.targets.len(),
-                        ScalarExpression::Match { .. } | ScalarExpression::If { .. } => self.structure.conditional_output_projections
-                            .get(&producer.expression).map_or(1, |row| row.types.len()),
-                        ScalarExpression::Call { .. } => self.checked_call_signatures.get(&producer.expression)
-                            .map(|signature| signature.outputs.outputs.len())
-                            .unwrap_or_else(|| {
-                                if assignment.values.len() == 1 {
-                                    assignment.rhs().projected_outputs().len() + 1
-                                } else { 1 }
-                            }),
-                        _ => 1,
-                    }.min(remaining);
-                    producer.output_count = lanes;
-                    remaining -= lanes;
-                }
+                self.prepare_assignment_lanes(assignment, &mut evaluations);
                 let mut module_outputs = match &mut self.mode {
                     WalkMode::ModuleInitialization { .. } => {
                         self.occurrence_typing.take_assignment(assignment)

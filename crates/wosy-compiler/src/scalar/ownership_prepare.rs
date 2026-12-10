@@ -695,59 +695,21 @@ fn prepare_expression_assignment(
     occurrence: usize,
     compound: Option<super::BinaryOperator>,
 ) -> Result<ExpressionAssignment, MissingPlaceFact> {
-    use SemanticOperandRole as Role;
     let node = SemanticNode::Expression(occurrence);
-    let SemanticFact::Operands(operands) = read(session, SemanticQuery::Operands {
-        root: root.clone(), parent: node,
+    let SemanticFact::ExpressionAssignment(assignment) = read(session, SemanticQuery::ExpressionAssignment {
+        root: root.clone(), ordinal: occurrence,
     })? else { return Err(MissingPlaceFact::InvalidShape); };
-    let mut destinations = Vec::new();
-    let mut ordered_values = Vec::new();
-    for operand in operands {
-        match (operand.role, operand.child) {
-            (Role::AssignmentExpressionDestination(position), SemanticNode::Place(place)) =>
-                destinations.push((position, prepare_place(session, root, place)?)),
-            (Role::AssignmentExpressionRhs(position), SemanticNode::Expression(value)) =>
-                ordered_values.push((position, value)),
-            _ => return Err(MissingPlaceFact::InvalidShape),
-        }
-    }
-    destinations.sort_unstable_by_key(|row| row.0);
-    ordered_values.sort_unstable_by_key(|row| row.0);
-    if destinations.iter().enumerate().any(|(index, row)| row.0 != index)
-        || ordered_values.iter().enumerate().any(|(index, row)| row.0 != index)
-    {
+    if assignment.compound != compound || assignment.outputs.len() != assignment.destinations.len() {
         return Err(MissingPlaceFact::InvalidShape);
     }
-    let mut replacements = Vec::new();
-    for (_, producer) in ordered_values {
-        let node = SemanticNode::Expression(producer);
-        let (tag, _, _) = operation(session, root, producer)?;
-        let outputs = match tag {
-            SemanticOperation::InvokeName => {
-                let SemanticFact::Invocation(invocation) = read(session, SemanticQuery::Invocation {
-                    root: root.clone(), ordinal: producer,
-                })? else { return Err(MissingPlaceFact::InvalidShape); };
-                invocation.signature.outputs.len()
-            }
-            SemanticOperation::Assign(_) => {
-                let SemanticFact::Operands(nested) = read(session, SemanticQuery::Operands {
-                    root: root.clone(), parent: node,
-                })? else { return Err(MissingPlaceFact::InvalidShape); };
-                nested.iter().filter(|row| matches!(row.role, Role::AssignmentExpressionDestination(_))).count()
-            }
-            _ => 1,
-        };
-        replacements.extend((0..outputs).map(|projection| (producer, projection)));
-    }
-    if replacements.len() < destinations.len() {
-        return Err(MissingPlaceFact::Unavailable);
-    }
+    let destinations = assignment.destinations.iter().map(|&ordinal| prepare_place(session, root, ordinal))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ExpressionAssignment {
         occurrence, compound,
         previous: SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Expression { occurrence }),
         install: SemanticFlowPoint::Execute(node),
-        destinations: destinations.into_iter().map(|(_, place)| place).collect(),
-        replacements,
+        destinations,
+        replacements: assignment.outputs,
     })
 }
 
