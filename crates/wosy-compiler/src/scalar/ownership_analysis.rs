@@ -976,6 +976,76 @@ pub(super) fn local_region_proof(
     Ok(AnchoredRegionProof { owner, acquired, members, authored_discharges, published_owner })
 }
 
+/// An owned-region transfer at a reached call is not a fresh allocation
+/// and must not inherit the callee's dense holder or loan indices.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BoundOwnedRegionReturn {
+    pub(super) callee: Context,
+    pub(super) selected: SemanticFlowPoint,
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) published_at: Vec<SemanticFlowEdge>,
+    pub(super) receiver: ResourcePort,
+    pub(super) receiver_version: AllocatorVersion,
+    pub(super) installed_at: Vec<SemanticFlowEdge>,
+    pub(super) member_outputs: Vec<usize>,
+}
+
+impl OwnershipDerivation {
+    pub(super) fn bind_owned_region_return(
+        &self,
+        caller: &Context,
+        selected: SemanticFlowPoint,
+        version: AllocatorVersion,
+        placements: ownership_resources::LocalRegionPlacements<'_>,
+    ) -> Result<BoundOwnedRegionReturn, OpenReleaseSchedule> {
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller) else {
+            return Err(OpenReleaseSchedule::MissingAnchor);
+        };
+        let mut calls = observed.reachable_calls.iter().filter_map(|&i| {
+            let typed = &local.calls[i].invocation;
+            (typed.selection == selected).then_some(typed)
+        });
+        let call = calls.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if calls.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+        let SemanticInvocationTarget::Instance(id) = &call.call.target else {
+            return Err(OpenReleaseSchedule::Route(PendingRoute::Escape));
+        };
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+            (id.template.generic_arity != 0).then_some(id)).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
+        let Some(BodyDerivation::Observed { local: body, observed: actions, ownership_transfers, regions, .. }) =
+            self.bodies.get(&callee) else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let publication = select_local_region_publication(body, actions, ownership_transfers, regions, version)?;
+        let proof = local_region_proof(body, actions, version, regions, placements.acquisitions,
+            placements.members, placements.fields, placements.value_only, Some(&publication))?;
+        let (output, published_at) = proof.published_owner.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution else {
+            return Err(OpenReleaseSchedule::MissingAnchor);
+        };
+        let mut uses = local.transfers.iter().filter(|row| row.producer == producer && row.projection == output);
+        let receiver = uses.next().ok_or(OpenReleaseSchedule::Route(PendingRoute::Escape))?;
+        if uses.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+        let TransferTarget::Binding(storage) = &receiver.target else {
+            return Err(OpenReleaseSchedule::Route(PendingRoute::Escape));
+        };
+        let (index, binding) = local.bindings.iter().enumerate()
+            .find(|(_, site)| site.install == receiver.commit && &site.storage == storage)
+            .ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let receiver_version = AllocatorVersion { binding: index, installed_at: binding.install };
+        let receive = local.resource_ports().bindings.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+        let got = *local.points.get(&call.execution).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let topology = ownership_resources::Topology::prepared(&local.graph);
+        if topology.reachable_avoiding(local.graph.entry, binding.install, &[got]) {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        }
+        let installed_at = local.graph.edges.iter().enumerate().filter(|(i, edge)|
+            edge.from == binding.install && binding.success_edge.is_none_or(|success| success == *i))
+            .map(|(i, _)| edge_anchor(local, i)).collect::<Result<Vec<_>, _>>()?;
+        if installed_at.is_empty() { return Err(OpenReleaseSchedule::MissingAnchor); }
+        Ok(BoundOwnedRegionReturn { callee, selected, executed: call.execution, published_at,
+            receiver: receive, receiver_version, installed_at, member_outputs: publication.returned_checked.keys().copied().collect() })
+    }
+}
+
 fn require_no_violations(
     local: &LocalOriginFacts,
     rows: &ownership_resources::Obligations,

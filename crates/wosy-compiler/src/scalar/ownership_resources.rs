@@ -144,7 +144,7 @@ impl Topology {
         reached
     }
 
-    fn reachable_avoiding(&self, from: Point, to: Point, cut: &[Point]) -> bool {
+    pub(super) fn reachable_avoiding(&self, from: Point, to: Point, cut: &[Point]) -> bool {
         let mut queue = VecDeque::from([from]);
         let mut reached = BTreeSet::new();
         while let Some(point) = queue.pop_front() {
