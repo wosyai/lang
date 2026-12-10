@@ -119,6 +119,7 @@ pub enum NodeKind {
     ComptimeLexicalAst,
     ComptimeWatchPolicy,
     ComptimeWatchedFile,
+    ComptimeResultSchema,
     FileLineageIndex,
     FileIncarnation,
 }
