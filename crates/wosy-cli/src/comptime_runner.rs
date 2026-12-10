@@ -80,8 +80,14 @@ fn admitted_declaration<'a>(
     if !selection.comptime_package_matches(authored.package.0, binding) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime declaration is not in the admitted package resolution"));
     }
-    let commands = selection.comptime_commands().map_err(io::Error::other)?;
-    let watches = selection.comptime_watches(binding, &authored.identifier).map_err(io::Error::other)?;
+    let configuration_error = |error: String| match selection.comptime_manifest_is_current() {
+        Ok(false) => inputs_changed(),
+        // Do not treat failed reads or invalid declarations as evidence of
+        // a changed input. They retain the real underlying diagnostic.
+        _ => io::Error::other(error),
+    };
+    let commands = selection.comptime_commands().map_err(configuration_error)?;
+    let watches = selection.comptime_watches(binding, &authored.identifier).map_err(configuration_error)?;
     Ok((commands, watches))
 }
 
@@ -295,6 +301,9 @@ mod tests {
         let result = evaluate(&selection, Identity([6; 32]), fragment,
             |_| panic!("compiler ran for superseded evaluator inputs"), || Ok(changed.clone()),
             |_| panic!("no evaluator result exists for superseded inputs"));
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(is_inputs_changed(&error));
+        assert!(!is_inputs_changed(&io::Error::new(io::ErrorKind::Interrupted, "an unrelated OS interruption")));
     }
 }

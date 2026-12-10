@@ -110,6 +110,13 @@ impl Selection {
             &self.target, &self.profile).map(comptime_config::ComptimeProfile::commands)
     }
 
+    /// Recheck only the configuration identity captured in this selection.
+    /// A missing/invalid observation is different from a known change.
+    pub fn comptime_manifest_is_current(&self) -> Result<bool, String> {
+        let snapshot = crate::packages::ProjectSnapshot::reader(&self.project.root)?;
+        Ok(*blake3::hash(snapshot.manifest()?.as_bytes()).as_bytes() == self.manifest_digest)
+    }
+
     fn reopen_selected_manifest(&self) -> Result<toml_edit::ImDocument<String>, String> {
         let snapshot = crate::packages::ProjectSnapshot::reader(&self.project.root)?;
         let manifest = snapshot.manifest()?;
