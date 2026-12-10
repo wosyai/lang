@@ -524,8 +524,7 @@ struct Packet { u8 pad; u8 value; }
 u8(u8) inspect = fn(remaining) {
     *u8 item = make();
     u8 value = if (item != null) { *item } else { 0 };
-    if (value != 7) { core.system_panic(); };
-    if (remaining == 0) { value } else { inspect(remaining - 1) }
+    if (remaining == 0 || value != 7) { value } else { inspect(remaining - 1) }
 };
 if (inspect(3) != 7) { core.system_panic(); };
 %%end
