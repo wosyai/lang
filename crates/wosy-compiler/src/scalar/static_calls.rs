@@ -687,6 +687,14 @@ impl<'p> OwnerTransportInput<'p, '_> {
 }
 
 impl<'p, 't> PreparedOwnerBuild<'p, 't> {
+    /// Derive once from the exact prepared source and retain the admitted
+    /// product. Export and command hosts can carry this result, not a
+    /// second invocation of the ownership solver after validation.
+    pub(crate) fn derive(prepared: &'p PreparedScalarProject) -> Result<Self, String> {
+        let transport = super::ownership_emission::PreparedProjectedTransport::derive_for_validation(prepared)?;
+        Self::admit_owned(prepared, transport)
+    }
+
     pub(crate) fn admit(
         prepared: &'p PreparedScalarProject,
         transport: &'t super::ownership_emission::PreparedProjectedTransport<'p>,
@@ -718,6 +726,12 @@ impl<'p, 't> PreparedOwnerBuild<'p, 't> {
             ));
         }
         Ok(Self { layout, transport })
+    }
+
+    /// Read evidence from the accepted derivation, not a second analysis
+    /// or a serialized layout. The caller must preserve Prepare identity.
+    pub(crate) fn ownership_read_sets(&self) -> impl Iterator<Item = &super::SemanticReads> {
+        self.transport.plan().read_sets()
     }
 
     pub(crate) fn inputs(&self) -> Result<(

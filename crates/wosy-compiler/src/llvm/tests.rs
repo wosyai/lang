@@ -472,9 +472,9 @@ if (inspect<i8>(0) != 7 || retired != 2) { core.system_panic(); };
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_initializer_test(source, target);
-        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+        let admitted = crate::scalar::PreparedOwnerBuild::derive(&prepared)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
-        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let (_, _, rows) = admitted.inputs().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         assert_eq!(rows.len(), 2, "{target:?}");
         assert_eq!(rows.iter().filter_map(|row| row.instance).collect::<std::collections::BTreeSet<_>>().len(), 2);
         for row in &rows {
@@ -484,8 +484,10 @@ if (inspect<i8>(0) != 7 || retired != 2) { core.system_panic(); };
                 crate::scalar::PreparedTransportUse::Retain(_))]));
         }
         let (checked_access, integer_modes) = super::test_stdlib_policies();
-        let admitted = crate::scalar::PreparedOwnerBuild::admit_owned(&prepared, transport)
-            .unwrap_or_else(|why| panic!("{target:?}: {why}"));
+        drop(rows);
+        assert!(admitted.ownership_read_sets().any(|set|
+            set.reads().any(|(query, _)| matches!(query, crate::SemanticQuery::BuildInventory))),
+            "{target:?}: the same admitted Build retains the actual Prepare inventory receipt");
         let ir = super::emit_admitted_owner_build(admitted,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
             None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
