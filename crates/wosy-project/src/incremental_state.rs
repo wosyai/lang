@@ -17,6 +17,11 @@ CREATE TABLE IF NOT EXISTS incremental_worktree_v1 (
     delta_base BLOB,
     CHECK (event > 0)
 );
+CREATE TABLE IF NOT EXISTS incremental_base_lease_v1 (
+    workspace TEXT PRIMARY KEY,
+    root BLOB NOT NULL,
+    lease BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS incremental_pending_v1 (
     id BLOB PRIMARY KEY,
     worktree TEXT NOT NULL,
@@ -222,6 +227,7 @@ impl ClientState {
     pub fn acknowledge_files(
         &mut self, worktree: &str, revision: &Revision, root: Identity,
         edited_files: &[FileRoots], removed: &[(Identity, String)],
+        lease: Identity,
     ) -> Result<bool, Error> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count = tx.execute(
@@ -234,6 +240,11 @@ impl ClientState {
             ],
         )?;
         if count != 1 { return Ok(false); }
+        tx.execute(
+            "INSERT INTO incremental_base_lease_v1(workspace,root,lease) VALUES(?1,?2,?3)
+             ON CONFLICT(workspace) DO UPDATE SET root=excluded.root,lease=excluded.lease",
+            params![worktree, &root, &lease],
+        )?;
         if revision.delta_base.is_none() {
             tx.execute("DELETE FROM incremental_file_base_v3 WHERE workspace=?1", params![worktree])?;
         }
@@ -254,6 +265,15 @@ impl ClientState {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    pub fn base_lease(&self, worktree: &str, selected_root: Identity) -> Result<Option<Identity>, Error> {
+        Ok(self.db.query_row(
+            "SELECT l.lease FROM incremental_base_lease_v1 l
+             JOIN incremental_worktree_v1 w ON w.name=l.workspace AND w.delta_base=l.root
+             WHERE l.workspace=?1 AND l.root=?2",
+            params![worktree, &selected_root], |row| row.get(0),
+        ).optional()?)
     }
 
     pub fn accepted_files(&self, worktree: &str, delta_base: Identity) -> Result<Vec<FileRoots>, Error> {

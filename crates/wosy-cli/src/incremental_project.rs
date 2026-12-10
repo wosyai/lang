@@ -66,6 +66,16 @@ where
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some(base) = observation.request.source.base {
+            match crate::retention::renew_base(&mut daemon, &state, command.worktree, base).await {
+                Ok(_) => {} // Prepare/Parse authoritatively reconciles a missing base.
+                Err(error) if incremental_session::transient_connection_error(&error) => {
+                    last_retry = error;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let outcome = incremental_session::execute(
             &mut daemon, &mut state, command.worktree, observation.request, &mut execute_comptime,
         ).await?;
@@ -74,6 +84,11 @@ where
             Attempt::PreparationRejected(result) => (result, true),
             Attempt::DaemonUnavailable(error) => {
                 last_retry = error;
+                continue;
+            }
+            Attempt::Superseded => {
+                last_retry = io::Error::new(io::ErrorKind::Interrupted,
+                    "another command updated the active workspace selection");
                 continue;
             }
             Attempt::ReconcileBase | Attempt::ReconcilePreparation => {

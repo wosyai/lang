@@ -31,3 +31,18 @@ fn retained(reply: Response) -> io::Result<()> {
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "no retention acknowledgement")),
     }
 }
+
+/// Renew the exact acknowledged base, even while newer source is being
+/// observed, without giving a stale response authority to change selection.
+pub async fn renew_base(
+    daemon: &mut DaemonClient, client: &ClientState, worktree: &str, root: Identity,
+) -> io::Result<bool> {
+    let Some(lease) = client.base_lease(worktree, root.0).map_err(io::Error::other)?
+        else { return Ok(false); };
+    match daemon.request(Request::Renew { root, lease: Identity(lease) }).await? {
+        Response::Retained => Ok(true),
+        Response::MissingBase => Ok(false),
+        Response::Failed { message } => Err(io::Error::other(message)),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid response renewing the active base")),
+    }
+}

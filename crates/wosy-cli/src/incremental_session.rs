@@ -20,6 +20,7 @@ pub enum Attempt {
     Published(Published),
     PreparationRejected(Published),
     ReconcileBase,
+    Superseded,
     ReconcilePreparation,
     DaemonUnavailable(io::Error),
 }
@@ -74,7 +75,9 @@ where
             Response::Published { snapshot, lease, projection: Projection::Parse, outcome, diagnostics, artifacts }
                 if artifacts.is_empty() =>
             {
-                acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed)?;
+                if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease)? {
+                    return Ok(Attempt::Superseded);
+                }
                 Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }))
             }
             Response::MissingBase => {
@@ -96,7 +99,9 @@ where
         let (preparation, fragments) = match response {
             Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
             Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
-                acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed)?;
+                if !acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed, lease)? {
+                    return Ok(Attempt::Superseded);
+                }
                 return Ok(Attempt::PreparationRejected(Published {
                     snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics, artifacts: Vec::new(),
                 }));
@@ -125,7 +130,9 @@ where
             {
                 // Even rejected commands can have an accepted source snapshot.
                 // Source retention is not the command's semantic verdict.
-                acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed)?;
+                if !acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed, lease)? {
+                    return Ok(Attempt::Superseded);
+                }
                 return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }));
             }
             Response::MissingPreparation => continue,
@@ -143,9 +150,8 @@ fn acknowledge(
     snapshot: Identity,
     edits: &[wosy_project::incremental_state::FileRoots],
     removals: &[([u8; 32], String)],
-) -> io::Result<()> {
-    if state.acknowledge_files(worktree, revision, snapshot.0, edits, removals).map_err(io::Error::other)? {
-        return Ok(());
-    }
-    Err(io::Error::new(io::ErrorKind::Interrupted, "a newer workspace observation replaced this command"))
+    lease: RootLease,
+) -> io::Result<bool> {
+    state.acknowledge_files(worktree, revision, snapshot.0, edits, removals, lease.id.0)
+        .map_err(io::Error::other)
 }
