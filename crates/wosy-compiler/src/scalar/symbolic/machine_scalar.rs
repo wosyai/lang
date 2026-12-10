@@ -16,7 +16,7 @@ fn bits(primitive: P) -> Option<u32> {
     })
 }
 
-fn exact_scalar(path: &PathCondition, value: &Value) -> Option<Value> {
+pub(super) fn exact_scalar(path: &PathCondition, value: &Value) -> Option<Value> {
     let (order, term) = FiniteOrder::observe(value)?;
     let bounds = path.integers().bounds(&term);
     let low = bounds.low?;

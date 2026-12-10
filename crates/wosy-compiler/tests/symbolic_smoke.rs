@@ -2655,3 +2655,36 @@ fn a_custom_fixed_array_reads_and_writes_the_frozen_backing_lane() {
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn rank_refinement_enables_exact_negation_and_preserves_signed_zero() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-negate.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f64) checked = fn(value) {
+            if (value == 2.0) {
+                -value < 0.0
+            } else {
+                if (core.bitcast<u64>(value) == 0) {
+                    core.bitcast<u64>(-value) == 9223372036854775808
+                } else {
+                    true
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "checked".into(),
+    }).result else { panic!("typed float test"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual float flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 3);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}

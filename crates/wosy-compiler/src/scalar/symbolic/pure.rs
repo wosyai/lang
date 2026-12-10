@@ -98,8 +98,11 @@ impl PureOp {
                 };
                 one(Value::Integer(wrap_constant(ty, value)))
             },
-            (NegateFloat, [Value::Float32(bits)]) => one(Value::Float32(*bits ^ (1 << 31))),
-            (NegateFloat, [Value::Float64(bits)]) => one(Value::Float64(*bits ^ (1 << 63))),
+            (NegateFloat, [value]) => match super::machine_scalar::exact_scalar(path, value)? {
+                Value::Float32(bits) => one(Value::Float32(bits ^ (1 << 31))),
+                Value::Float64(bits) => one(Value::Float64(bits ^ (1 << 63))),
+                _ => None,
+            },
             (And, [Value::Bool(left), Value::Bool(right)]) =>
                 one(Value::Bool(Condition::And(Box::new(left.clone()), Box::new(right.clone())))),
             (Or, [Value::Bool(left), Value::Bool(right)]) =>
