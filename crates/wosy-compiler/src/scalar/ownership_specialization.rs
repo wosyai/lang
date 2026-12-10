@@ -21,6 +21,15 @@ impl Context {
         scope: &SemanticExecutionAddress,
         instance: Option<&SemanticInstanceId>,
     ) -> Result<Self, LoweringError> {
+        let arity = match scope {
+            SemanticExecutionAddress::Callable(template)
+            | SemanticExecutionAddress::Closure { root: SemanticLexicalRoot::Callable(template), .. }
+                => template.generic_arity,
+            _ => 0,
+        };
+        if arity != 0 && instance.is_none() {
+            return Err(LoweringError::UnsupportedReferenceTransport);
+        }
         if let Some(instance) = instance {
             let same = match scope {
                 SemanticExecutionAddress::Callable(template) => template == &instance.template,

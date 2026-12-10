@@ -4,7 +4,7 @@
 use super::ownership_conflicts::{refine_conflicts, resolved_loan_place, PotentialAccessConflict,
     PotentialBorrowConflict, Probe};
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
-use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexComparison, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
+use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexComparison, IndexRelation, MissingPlaceFact, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,

@@ -39,7 +39,7 @@ pub(super) fn derive(
     selected: impl IntoIterator<Item = Context>,
     mut compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
 ) -> OwnershipDerivation {
-    let selected = selected.into_iter().collect::<BTreeSet<_>>();
+    let mut selected = selected.into_iter().collect::<BTreeSet<_>>();
     let mut pending = selected.clone();
     let mut projected = BTreeMap::<Context, Vec<ProjectedReturnDemand>>::new();
     let mut arguments = BTreeMap::<Context, Vec<ProjectedArgumentDemand>>::new();
@@ -54,6 +54,17 @@ pub(super) fn derive(
             arguments.get(&context).map(Vec::as_slice).unwrap_or_default(),
         );
         if let Ok(local) = &local {
+            // A lexical construction is part of an already-selected
+            // execution, including startup and concrete generic bodies.
+            // Only that same instantiation is inherited; a foreign
+            // generic callable is still selected by the caller/Build.
+            for closure in &local.closures {
+                if let Ok(child) = Context::validated(&closure.construction.invocation_root, context.instance.as_ref()) {
+                    if selected.insert(child.clone()) {
+                        pending.insert(child);
+                    }
+                }
+            }
             let descriptors = observe_descriptors(local);
             let inputs = formals.entry(context.clone()).or_default();
             for formal in &local.projected_formal_inputs {
