@@ -463,6 +463,53 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
 }
 
 #[test]
+fn nested_index_paths_retain_their_exact_author_even_when_place_shapes_match() {
+    use wosy_compiler::{SemanticAuthoredIndexUse as Origin, SemanticFlowPoint};
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "authored-index-paths.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8() probe = fn {
+            u8[2][2] values = [[1, 2], [3, 4]];
+            values[0][1] = 6;
+            *u8 ptr = &values[1][0];
+            if (ptr != null) { values[0][1] } else { 0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "probe".into(),
+    }).result else { panic!("typed probe"); };
+    let root = Root::Callable(body.template_id().unwrap().clone());
+    let mut queries = prepared.semantic_queries();
+    let SemanticLookup::Found(SemanticFact::Flow(flow)) = queries.read(SemanticQuery::Flow(root.clone()))
+        else { panic!("exact flow"); };
+    let points = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| match point {
+        SemanticFlowPoint::Leave(SemanticNode::Place(ordinal)) => Some(ordinal),
+        _ => None,
+    }).collect::<std::collections::BTreeSet<_>>();
+    let mut roles = std::collections::BTreeMap::<_, (usize, Vec<usize>)>::new();
+    for ordinal in points {
+        let SemanticLookup::Found(SemanticFact::AuthoredIndexedPlace(row)) =
+            queries.read(SemanticQuery::AuthoredIndexedPlace { root: root.clone(), ordinal }) else { continue; };
+        let group = match row.origin {
+            Origin::BlockAssignment { .. } => "assignment",
+            Origin::CheckedAddress { .. } => "address",
+            Origin::IndexedRead { .. } => "read",
+            _ => panic!("unrelated origin: {:?}", row.origin),
+        };
+        let entry = roles.entry(group).or_insert_with(|| (row.outer_place, Vec::new()));
+        assert_eq!(row.outer_place, entry.0);
+        entry.1.push(ordinal);
+    }
+    assert_eq!(roles.len(), 3);
+    assert!(roles.values().all(|(outer, path)| path.len() == 2 && path.contains(outer)));
+    assert_eq!(roles.values().map(|(outer, _)| *outer).collect::<std::collections::BTreeSet<_>>().len(), 3);
+}
+
+#[test]
 fn borrowed_allocators_are_guarded_at_the_actual_acquisition_not_before_overflow() {
     use wosy_compiler::{SemanticCheckedAccessSite, SemanticFlowPoint, StdlibPolicySource};
     use wosy_compiler::symbolic::ObservedCallSite;
