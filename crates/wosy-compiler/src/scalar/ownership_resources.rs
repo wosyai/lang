@@ -876,6 +876,29 @@ pub(super) struct LocalRegionRoute {
     pub(super) discharges: BTreeSet<usize>,
 }
 
+// Known grants keep the whole region's backing alive. A child with
+// several possible parents is a potential dependency of every parent;
+// the anchored use/release check still tests flow reachability.
+fn region_loan_family(
+    issued: impl IntoIterator<Item = super::ownership_origins::Loan>,
+    parents: &BTreeMap<super::ownership_origins::Loan, Vec<super::ownership_origins::Loan>>,
+) -> BTreeSet<super::ownership_origins::Loan> {
+    let mut family = issued.into_iter().collect::<BTreeSet<_>>();
+    let mut pending = VecDeque::from_iter(family.iter().copied());
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for (&child, grants) in parents {
+        for &parent in grants {
+            children.entry(parent).or_default().push(child);
+        }
+    }
+    while let Some(parent) = pending.pop_front() {
+        for &child in children.get(&parent).into_iter().flatten() {
+            if family.insert(child) { pending.push_back(child); }
+        }
+    }
+    family
+}
+
 pub(super) fn local_region_lifetime(
     facts: &LocalOriginFacts,
     observed: &BodyObservations,
@@ -975,9 +998,11 @@ pub(super) fn local_region_lifetime(
     {
         return Err(PendingRoute::UnresolvedTransport);
     }
-    let member_loan = |loan: super::ownership_origins::Loan|
-        imported_members.is_some_and(|members| members.contains(&loan))
-            || facts.sites.get(loan.0).is_some_and(|site| member_place(&site.place).unwrap_or(true));
+    let direct_members = facts.sites.iter()
+        .filter(|site| member_place(&site.place).unwrap_or(true)).map(|site| site.loan)
+        .chain(imported_members.into_iter().flatten().copied());
+    let member_loans = region_loan_family(direct_members, &observed.reborrow_grants);
+    let member_loan = |loan: super::ownership_origins::Loan| member_loans.contains(&loan);
     let mut solver = Origins::new(&facts.graph);
     solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
     solver.demand(observed.captured_publications.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
