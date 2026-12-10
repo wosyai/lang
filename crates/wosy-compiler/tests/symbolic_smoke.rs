@@ -8113,13 +8113,15 @@ fn an_unused_package_root_reads_the_runtime_startup_default_without_check_assump
         }
     }
     let source = SourceIdentity::new("project".into(), "fixture".into(), "package-default.w".into(), "r1".into());
-    for (expression, available) in [
-        ("core.add_wrapping<u8>(initial, 10)", true),
-        ("core.add_wrapping<u8>(input, initial)", false),
+    for (expression, abstract_helper, available) in [
+        ("core.add_wrapping<u8>(initial, 10)", "", true),
+        ("core.add_wrapping<u8>(input, initial)", "", false),
+        ("core.add_wrapping<u8>(initial, 10)", "generic T; T(T) identity = fn(value) { value };", true),
     ] {
         let authored = format!(r#"%%start
             std = namespace std "bootstrap.w";
             u8 initial = 9;
+            {abstract_helper}
             u8(u8) observe = fn(input) {{
                 core.narrow(input == 10, {{.stdout = ""; .stderr = ""; .code = 0; .files = [];}});
                 core.comp_param("value", {expression})

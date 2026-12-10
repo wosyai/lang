@@ -239,9 +239,15 @@ fn observe_package_defaults(
     let SemanticLookup::Found(bodies) = evaluator.package_callables(root) else { return None; };
     let SemanticLookup::Found(bindings) = evaluator.package_callable_bindings(root) else { return None; };
     let mut templates = Vec::new();
+    let mut no_parameter_cone = BTreeMap::new();
     for body in bodies {
         let SemanticLookup::Found(variants) = evaluator.callable_templates(body) else { return None; };
-        templates.extend(variants);
+        for template in variants {
+            let entry = SemanticExecutionAddress::Callable(template.clone());
+            let no_defaults = locally_excludes_defaults(evaluator, &entry);
+            no_parameter_cone.insert(entry, no_defaults);
+            if !no_defaults { templates.push(template); }
+        }
     }
     // Do not eliminate a single root based on which calls were reached
     // by startup or another ordinary root. The narrower Check analysis
@@ -271,12 +277,45 @@ fn observe_package_defaults(
             accept(evaluator, runs)?;
         }
         for (symbol, ty) in &bindings {
+            let entry = evaluator.observed_binding_target(symbol, ty, row)?.root();
+            if *no_parameter_cone.entry(entry.clone())
+                .or_insert_with(|| locally_excludes_defaults(evaluator, &entry)) { continue; }
             let runs = evaluator.partition_binding_domains(EvalPurpose::RuntimeObservation, symbol, ty,
                 row, ids, resolver);
             accept(evaluator, runs)?;
         }
     }
     Some(sites.into_values().flatten().collect())
+}
+
+/// A reachable Prepare graph can certify that a root cannot demand a
+/// parameter even when an input domain is not available (such as a
+/// generic template). Missing or externally dispatched operations do
+/// not qualify, and the callable is not removed from Check coverage.
+fn locally_excludes_defaults(evaluator: &mut PreparedExecution<'_>, entry: &SemanticExecutionAddress) -> bool {
+    let SemanticLookup::Found(graph) = evaluator.graph(entry) else { return false; };
+    let local = graph.entry_points().all(|point| flow_point_excludes_default(evaluator, entry, point).is_some());
+    local
+}
+
+fn flow_point_excludes_default(
+    evaluator: &mut PreparedExecution<'_>, entry: &SemanticExecutionAddress, point: SemanticFlowPoint,
+) -> Option<bool> {
+    if evaluator.flow_point_stays_in_frame(entry, point) { return Some(true); }
+    if let SemanticFlowPoint::Install { block, item } = point {
+        if matches!(evaluator.binding_install(entry, block, item), SemanticLookup::Found(binding)
+            if binding.materialization == SemanticMaterialization::Infallible
+                && binding.receivers.iter().all(|receiver| receiver.allocator.is_none()))
+        { return Some(true); }
+    }
+    if let SemanticFlowPoint::SelectInvocation { occurrence }
+        | SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)) = point
+    {
+        if matches!(evaluator.invocation(entry, occurrence), SemanticLookup::Found(invocation)
+            if invocation.target == SemanticInvocationTarget::Core(CoreOperationId::DeclareArtifact))
+        { return Some(false); }
+    }
+    None
 }
 
 /// Independently classify the artifact/default producers in the shared
@@ -299,26 +338,8 @@ fn projection_closure_beyond_pending(
     let mut artifacts_closed = true;
     for point in graph.entry_points().filter(|point| points.contains(point)) {
         classified += 1;
-        if evaluator.flow_point_stays_in_frame(entry, point) { continue; }
-        if let SemanticFlowPoint::Install { block, item } = point {
-            if matches!(evaluator.binding_install(entry, block, item), SemanticLookup::Found(binding)
-                if binding.materialization == SemanticMaterialization::Infallible
-                    && binding.receivers.iter().all(|receiver| receiver.allocator.is_none()))
-            {
-                continue;
-            }
-        }
-        if let SemanticFlowPoint::SelectInvocation { occurrence }
-            | SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)) = point
-        {
-            if matches!(evaluator.invocation(entry, occurrence), SemanticLookup::Found(invocation)
-                if invocation.target == SemanticInvocationTarget::Core(CoreOperationId::DeclareArtifact))
-            {
-                artifacts_closed = false;
-                continue;
-            }
-        }
-        return OPEN;
+        let Some(excludes_artifact) = flow_point_excludes_default(evaluator, entry, point) else { return OPEN; };
+        artifacts_closed &= excludes_artifact;
     }
     if classified == points.len() { (artifacts_closed, true) } else { OPEN }
 }
