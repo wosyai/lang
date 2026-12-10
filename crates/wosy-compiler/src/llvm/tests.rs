@@ -92,7 +92,8 @@ fn run_linked_ownership_fixture(name: &str, target: ScalarTargetLayout, ir: &str
     } else {
         Command::new("wasmtime").current_dir(&root).args(["run", "main"]).output().unwrap()
     };
-    assert!(run.status.success(), "{name}/{suffix}: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success(), "{name}/{suffix}: {}\nstdout: {}\nstderr: {}\n{ir}",
+        run.status, String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
     println!("linked ownership fixture {name}: {suffix} ran successfully");
 }
 
