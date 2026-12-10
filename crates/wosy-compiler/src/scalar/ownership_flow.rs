@@ -1459,6 +1459,26 @@ u8() inspect = fn {
         assert!(matches!(discarded.target, TransferTarget::DiscardedOutput { .. }) && discarded.projection == 1);
     }
 
+    #[test]
+    fn a_single_argument_consumes_only_one_nested_call_lane() {
+        let (prepared, root) = prepare(r#"
+(u8, u8)() pair = fn { 3, 4 };
+u8(u8) identity = fn(value) { value };
+u8() inspect = fn { identity(pair()) };
+"#);
+        let mut query = prepared.semantic_queries();
+        let local = lower_local_origins(&mut query, &root).expect("closed argument evaluations");
+        let pair = local.calls.iter().find(|row| row.invocation.call.signature.outputs.len() == 2)
+            .expect("selected multi-output producer");
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = pair.invocation.execution
+            else { panic!("expected exact call occurrence"); };
+        let channels = local.transfers.iter().filter(|row| row.producer == producer).collect::<Vec<_>>();
+        let [retained, discarded] = channels.as_slice() else { panic!("one result per channel"); };
+        assert!(matches!(retained.target, TransferTarget::Argument { position: 0, .. }) && retained.projection == 0);
+        assert!(matches!(discarded.target, TransferTarget::DiscardedOutput { .. }) && discarded.projection == 1);
+        assert_eq!(local.point_anchors[discarded.commit.0], SemanticFlowPoint::Leave(SemanticNode::Expression(producer)));
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();

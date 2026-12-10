@@ -120,11 +120,21 @@ pub(super) fn transfer_uses(
                 target: TransferTarget::DiscardedOutput { occurrence: group.occurrence } });
         }
     }
+    let discard_single_receiver_surplus = |producer, records: &mut Vec<TransferUse>| -> Result<(), LoweringError> {
+        let Some(call) = output_sources.get(&producer) else { return Ok(()); };
+        let discarded_at = point(SemanticFlowPoint::Leave(SemanticNode::Expression(producer)))?;
+        for projection in 1..call.call.signature.outputs.len() {
+            records.push(TransferUse { producer, projection, commit: discarded_at,
+                target: TransferTarget::DiscardedOutput { occurrence: producer } });
+        }
+        Ok(())
+    };
     for row in &access.aggregate_inputs {
         let commit = point(SemanticFlowPoint::Execute(SemanticNode::Expression(row.consumer)))?;
         records.push(TransferUse { producer: row.producer, projection: 0, commit,
             target: TransferTarget::Aggregate { occurrence: row.consumer, member: row.member },
         });
+        discard_single_receiver_surplus(row.producer, &mut records)?;
     }
     for call in &access.calls {
         let selection = point(call.selection)?;
@@ -133,6 +143,7 @@ pub(super) fn transfer_uses(
             let SemanticNode::Expression(producer) = value else { return Err(LoweringError::InvalidPoint); };
             records.push(TransferUse { producer: *producer, projection: 0, commit,
                 target: TransferTarget::Argument { selection, position: *position } });
+            discard_single_receiver_surplus(*producer, &mut records)?;
         }
     }
     let blocks = points.keys().filter_map(|event| match event {
