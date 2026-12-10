@@ -415,6 +415,15 @@ impl IntegerSpace {
     }
 }
 
+/// Euclidean GCD of nonnegative exact quantities.
+pub(super) fn nonnegative_gcd(mut left: BigInt, mut right: BigInt) -> BigInt {
+    while right != BigInt::ZERO {
+        let next = &left % &right;
+        left = right;
+        right = next;
+    }
+    left
+}
 #[cfg(test)]
 mod tests {
     use super::*;

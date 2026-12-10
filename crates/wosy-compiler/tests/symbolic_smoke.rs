@@ -1818,12 +1818,13 @@ fn a_relational_repetition_count_is_certified_without_narrowing_the_payload() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "relational-count.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         u64(u64) factory = fn(index) { index };
-        unit(u64, u8) report = fn(divisor, payload) {
-            if (divisor >= 2 && divisor < 1000000000000000) {
-                u64 dividend = core.add_wrapping<u64>(divisor, 1);
+        unit(u64, u64, u8) report = fn(divisor, adjustment, payload) {
+            if (divisor >= 100 && divisor <= 140 && adjustment >= 1 && adjustment <= 2) {
+                u64 reduced = core.sub_wrapping<u64>(divisor, adjustment);
+                u64 dividend = core.mul_wrapping<u64>(reduced, 3);
                 u64 count = core.div_trunc<u64>(dividend, divisor);
                 u64[] sequence = [factory; count];
-                core.require(core.array_len(&sequence) == 0, {.stdout = ""; .stderr = "one callback"; .code = 1;
+                core.require(core.array_len(&sequence) == 0, {.stdout = ""; .stderr = "two callbacks"; .code = 1;
                     .files = [{.path = "selected.json"; .state = {.payload = payload;};}];});
             };
         };
@@ -1843,8 +1844,8 @@ fn a_relational_repetition_count_is_certified_without_narrowing_the_payload() {
         .any(|step| matches!(step, TraceStep::ExactGenerator { .. }))));
     let roots = CheckRoots { main, target_main: None, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
     let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
-        else { panic!("the exact relation certifies one callback without materializing the extent"); };
-    assert_eq!(output.stderr, "one callback");
+        else { panic!("the exact relation certifies two callbacks without materializing the extent"); };
+    assert_eq!(output.stderr, "two callbacks");
     let AuthoredFileContent::State(state) = &output.files[0].content else { panic!("typed witness"); };
     assert_eq!(state["value"]["payload"]["value"]["minimum"], 0);
     assert_eq!(state["value"]["payload"]["value"]["maximum"], 255);
@@ -6149,6 +6150,39 @@ fn an_index_factory_with_an_authored_gate_keeps_its_real_failure() {
 }
 
 #[test]
+fn common_scale_cancellation_does_not_rewrite_the_original_divisor() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "proportional-quotients.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64,u64) observe = fn(numerator, width) {
+            if (numerator <= 1000000000000000 && width > 0 && width <= 1000000000000000) {
+                u64 original = core.div_trunc<u64>(numerator, width);
+                u64 scaled_numerator = core.mul_wrapping<u64>(numerator, 4);
+                u64 scaled_width = core.mul_wrapping<u64>(width, 4);
+                u64 scaled = core.div_trunc<u64>(scaled_numerator, scaled_width);
+                u64 rest = core.rem<u64>(scaled_numerator, scaled_width);
+                u64 multiple = core.mul_wrapping<u64>(scaled, scaled_width);
+                original == scaled && core.sub_wrapping<u64>(original, scaled) == 0
+                    && rest < scaled_width && core.add_wrapping<u64>(multiple, rest) == scaled_numerator
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("the original prepared function"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("symbolic root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 2 && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn quotient_arithmetic_uses_operand_equality_and_sign_proved_in_this_row() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "related-signed-quotients.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
@@ -7003,6 +7037,7 @@ fn computed_parameter_cycles_cross_islands_only_at_an_exact_repeated_frame() {
     struct Missing(Vec<String>);
     impl RuntimeArtifactInputs for Missing {
         fn compile_parameter(&mut self, site: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            assert!(self.0.len() < 3, "the test has re-entered the same default again");
             self.0.push(site.name.to_owned());
             Some(CompileParameterSelection::Absent)
         }

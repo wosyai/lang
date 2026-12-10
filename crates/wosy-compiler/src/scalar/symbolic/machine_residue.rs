@@ -3,6 +3,7 @@
 //! keeps the input coordinate, the machine period, and its exact phase.
 
 use super::{Condition, Difference, IntegerBounds, IntegerQuotient, IntegerType, PathCondition, Relation, ScaledInteger, Value};
+use super::integer::nonnegative_gcd as gcd;
 use num_bigint::BigInt;
 use std::sync::Arc;
 
@@ -58,14 +59,6 @@ fn residue(value: &BigInt, modulus: &BigInt) -> BigInt {
     ((value % modulus) + modulus) % modulus
 }
 
-fn gcd(mut left: BigInt, mut right: BigInt) -> BigInt {
-    while right != BigInt::ZERO {
-        let next = &left % &right;
-        left = right;
-        right = next;
-    }
-    left
-}
 
 impl MachineResidue {
     // Additions which have already partitioned their wrap can arrive as an
