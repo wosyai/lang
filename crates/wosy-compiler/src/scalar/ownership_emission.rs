@@ -1089,18 +1089,25 @@ impl<'p> OwnershipDerivation<'p> {
         let group = &body.get(&owner).ok_or(Open::OpaqueCall)?.returned_alias_outputs;
         let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution
             else { return Err(Open::OpaqueCall); };
-        let mut retained = None;
+        let mut retained: Option<usize> = None;
         let mut returned = 0;
-        for &lane in group {
-            let mut uses = local.transfers.iter().filter(|row| row.producer == producer && row.projection == lane);
-            let use_site = uses.next().ok_or(Open::OpaqueCall)?;
-            if uses.next().is_some() { return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition)); }
+        let mut consumed = BTreeSet::new();
+        for use_site in local.transfers.iter().filter(|row|
+            row.producer == producer && group.binary_search(&row.projection).is_ok())
+        {
+            if !consumed.insert(use_site.projection) {
+                return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
+            }
             match use_site.target {
                 TransferTarget::DiscardedOutput { .. } => {}
-                TransferTarget::Binding(_) => { retained.get_or_insert(lane); }
+                TransferTarget::Binding(_) =>
+                    retained = Some(retained.map_or(use_site.projection, |prior| prior.min(use_site.projection))),
                 TransferTarget::Published { .. } => returned += 1,
                 _ => return Err(Open::Caller(OpenReleaseSchedule::Route(PendingRoute::UnresolvedTransport))),
             }
+        }
+        if consumed.len() != group.len() {
+            return Err(Open::OpaqueCall);
         }
         if returned == group.len() {
             self.projected_direct_relay(caller, selection, owner, abi).map(ProjectedInvocationUse::Relay)
