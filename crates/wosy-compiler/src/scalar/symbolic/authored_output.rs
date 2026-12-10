@@ -213,8 +213,18 @@ fn type_json(ty: &SemanticType) -> Option<Json> {
         } }),
         SemanticType::Struct { name, .. } => json!({ "kind": "struct", "name": name }),
         SemanticType::Enum { name, .. } => json!({ "kind": "enum", "name": name }),
+        SemanticType::RawPointer(target) =>
+            json!({ "kind": "raw_pointer", "target": type_json(target)? }),
+        SemanticType::CheckedReference { mutability, inner } => {
+            use super::super::ScalarReferenceMutability::{Mutable, Shared};
+            json!({ "kind": "checked_reference", "target": type_json(inner)?,
+                "mutability": match mutability { Shared => "shared", Mutable => "mutable" },
+            })
+        }
         SemanticType::Array { element, length } =>
             json!({ "kind": "array", "length": length, "element": type_json(element)? }),
+        SemanticType::RuntimeArray { element } =>
+            json!({ "kind": "runtime_array", "element": type_json(element)? }),
         _ => return None,
     })
 }
@@ -245,6 +255,12 @@ fn encode(state: &SelectedState) -> Option<Json> {
         SelectedValue::Record(fields) => Json::Object(fields.iter().map(|(name, field)|
             Some((name.clone(), encode(field)?))).collect::<Option<Map<_, _>>>()?),
         SelectedValue::Array(elements) => Json::Array(elements.iter().map(encode).collect::<Option<Vec<_>>>()?),
+        SelectedValue::Pointer { null, address } => {
+            let mut possibilities = Vec::new();
+            if *null { possibilities.push(Some(Json::Null)); }
+            if *address { possibilities.push(Some(json!({ "kind": "symbolic_address", "non_null": true }))); }
+            alternatives(possibilities)?
+        }
     };
     Some(json!({ "type": type_json(&state.ty)?, "value": value }))
 }

@@ -30,6 +30,9 @@ pub enum SelectedValue {
     Integer(Vec<IntegerInterval>),
     Record(Vec<(String, SelectedState)>),
     Array(Vec<SelectedState>),
+    /// An address is not a runtime integer or a diagnostic payload. Retain
+    /// the established null alternatives without publishing cell identities.
+    Pointer { null: bool, address: bool },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -139,6 +142,18 @@ impl PreparedExecution<'_> {
                     selected.push((field.name, self.select_state(&field.ty, &candidates)?));
                 }
                 SelectedValue::Record(selected)
+            }
+            SemanticType::RawPointer(_) | SemanticType::CheckedReference { .. } => {
+                let mut null = false;
+                let mut address = false;
+                for (_, value) in values {
+                    match value {
+                        Value::Null if matches!(ty, SemanticType::RawPointer(_)) => null = true,
+                        Value::Place(place) if place.has_address() => address = true,
+                        _ => return None, // No checked address fact, no invented value.
+                    }
+                }
+                SelectedValue::Pointer { null, address }
             }
             SemanticType::Array { element, length } => {
                 let mut arrays = Vec::with_capacity(values.len());

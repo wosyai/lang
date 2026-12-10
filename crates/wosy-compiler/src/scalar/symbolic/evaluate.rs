@@ -1,8 +1,9 @@
 //! Transfer of typed values over the prepared CFG. Unhandled transfer is
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
+use super::cells::ArrayInitial;
 use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue};
-use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, Difference, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
@@ -525,6 +526,11 @@ pub trait RegionInputs {
     /// separately declared function proofs. The observer must account for
     /// every relevant declaration before sibling activations can be elided.
     fn permits_exact_cycle_summary(&self, _: &[SemanticTemplateId]) -> bool { false }
+    /// Must exclude proof declarations on both the selected original binding
+    /// and the actual body. The mechanically proved family cannot silently
+    /// bypass proof-visible activations.
+    fn permits_exact_generator(&self, _: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool { false }
+
 
     /// Covers independently declared proof obligations on an already
     /// mechanically certified cycle; it cannot introduce a return value or
@@ -603,6 +609,13 @@ enum FrozenIndex {
     NotReached,
     Captured(Value),
     Ambiguous,
+}
+
+struct GenerationInputs {
+    factory: SelectedCallee,
+    selector: SemanticInvocationTarget,
+    element: SemanticType,
+    extent: Term,
 }
 
 #[derive(Clone)]
@@ -1368,11 +1381,74 @@ impl PreparedExecution<'_> {
                 }
                 if let Point::Iterate { generator } = point {
                     if !frame.generations.contains_key(&generator) {
-                        let Some(generation) = self.begin_generation(root, generator, frame, &state.path, ids) else {
+                        let Some(input) = self.generation_inputs(root, generator, frame, &state.path) else {
                             result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                             break 'step;
                         };
-                        frame.generations.insert(generator, generation);
+                        let count = state.path.integers().bounds(&input.extent);
+                        let exact = count.low.as_ref().filter(|low| Some(*low) == count.high.as_ref())
+                            .and_then(|value| u64::try_from(value).ok());
+                        if exact.is_none() || (purpose == EvalPurpose::RuntimeObservation && exact != Some(0)) {
+                            let certificate = if let SelectedCallee::Nominal(instance) = &input.factory {
+                                if purpose == EvalPurpose::RuntimeObservation
+                                    || resolver.permits_exact_generator(instance, &input.selector)
+                                {
+                                    self.exact_generator_initial(instance, &input.element)
+                                        .map(|initial| (instance.clone(), initial))
+                                } else { None }
+                            } else { None };
+                            let done = graph.successors(point).iter().find(|edge|
+                                edge.guard == (Guard::Iteration { generator, more: false }));
+                            if let (Some((factory, initial)), Some(done)) = (certificate, done) {
+                                let is_empty = Condition::Compare(Difference::new(input.extent.clone(), Term::constant(0)), Relation::Eq);
+                                let array = SparseArray { extent: input.extent.clone(), cells: super::ArrayCells::with_initial(
+                                    ids.array_instance(), input.element.clone(), initial,
+                                ) };
+                                for empty in [true, false] {
+                                    for path in state.path.refine(&is_empty, empty) {
+                                        let mut next = state.clone();
+                                        next.path = path;
+                                        if !empty {
+                                            next.trace.push(TraceStep::ExactGenerator {
+                                                caller: root.clone(), occurrence: generator, target: factory.clone(),
+                                                extent: input.extent.clone(),
+                                            });
+                                        }
+                                        next.frames.last_mut().expect("generated family result").values
+                                            .insert(Node::Expression(generator), vec![Value::SparseArray(array.clone())]);
+                                        work.schedule((done.to, next), current_activation.as_ref());
+                                    }
+                                }
+                                break 'step;
+                            }
+                        }
+                        let Some(count) = exact else {
+                            // Even when the nonempty family still needs
+                            // refinement, no factory invocation is reachable
+                            // under the empty-array condition. Keep that
+                            // path available to the downstream checker.
+                            let Some(done) = graph.successors(point).iter().find(|edge|
+                                edge.guard == (Guard::Iteration { generator, more: false })) else {
+                                result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                                break 'step;
+                            };
+                            let is_empty = Condition::Compare(Difference::new(input.extent, Term::constant(0)), Relation::Eq);
+                            for path in state.path.refine(&is_empty, true) {
+                                let mut next = state.clone();
+                                next.path = path;
+                                let array = SparseArray::unwritten(ids.array_instance(), input.element.clone(), Term::constant(0));
+                                next.frames.last_mut().expect("empty generated array").values
+                                    .insert(Node::Expression(generator), vec![Value::SparseArray(array)]);
+                                work.schedule((done.to, next), current_activation.as_ref());
+                            }
+                            result.pending.extend(state.path.refine(&is_empty, false).into_iter().map(|path| PendingExecution {
+                                root: root.clone(), point, trace: state.trace.clone(), path,
+                            }));
+                            break 'step;
+                        };
+                        let array = SparseArray::unwritten(ids.array_instance(), input.element.clone(), input.extent);
+                        frame.generations.insert(generator, Generation { factory: input.factory, selector: input.selector,
+                            array, element: input.element, next: 0, count });
                     }
                     let generation = &frame.generations[&generator];
                     let more = generation.next < generation.count;
@@ -2409,9 +2485,7 @@ impl PreparedExecution<'_> {
         read_place(place, path, memory, initial_arrays, ids, &mut |ty, path, ids| self.complete_value(ty, path, ids))
     }
 
-    fn begin_generation(
-        &mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition, ids: &mut EvaluationIds,
-    ) -> Option<Generation> {
+    fn generation_inputs(&mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition) -> Option<GenerationInputs> {
         let node = Node::Expression(ordinal);
         let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
         let source = |role| operands.iter().find(|row| row.role == role).map(|row| row.child);
@@ -2422,10 +2496,11 @@ impl PreparedExecution<'_> {
             Value::Closure(closure) => SelectedCallee::Lexical(Arc::clone(closure)),
             _ => return None,
         };
-        let count = one(&frame.values, source(Role::GeneratedArrayExtent)?)?;
-        // Do not invent a single count or walk an entire u64 domain.
-        // A non-singleton extent needs a symbolic iteration relation.
-        let count = u64::try_from(super::pure::exact_integer_value(path, count)?).ok()?;
+        let extent_value = one(&frame.values, source(Role::GeneratedArrayExtent)?)?;
+        let extent = match extent_value {
+            Value::Integer(extent) => extent.clone(),
+            _ => Term::constant(super::pure::exact_integer_value(path, extent_value)?),
+        };
         let selector = match self.storage(root, factory_ordinal) {
             SemanticLookup::Found(SemanticStorageFact::Module(symbol)) => SemanticInvocationTarget::Symbol(symbol),
             SemanticLookup::Found(SemanticStorageFact::Local(slot)) => SemanticInvocationTarget::Local(slot),
@@ -2438,8 +2513,54 @@ impl PreparedExecution<'_> {
             SemanticType::Array { element, .. } | SemanticType::RuntimeArray { element } => *element,
             _ => return None,
         };
-        let array = SparseArray::unwritten(ids.array_instance(), element.clone(), Term::constant(count));
-        Some(Generation { factory: effect, selector, element, array, next: 0, count })
+        Some(GenerationInputs { factory: effect, selector, element, extent })
+    }
+
+    /// This closed family is an exact transfer for every represented index.
+    /// Trace records a compact family; failure reporting must refine that
+    /// family before publishing a concrete structural path.
+    fn exact_generator_initial(&mut self, instance: &SemanticInstanceId, expected: &SemanticType) -> Option<ArrayInitial> {
+        let SemanticType::Callable { parameters, outputs } = &instance.template.signature else { return None; };
+        let index_type = SemanticType::Primitive(SemanticPrimitive::U64);
+        if parameters.as_slice() != [index_type.clone()] { return None; }
+        let [output] = outputs.as_slice() else { return None; };
+        if &output.substitute_arguments(&instance.type_arguments)? != expected { return None; }
+        let root = Root::Callable(instance.template.clone());
+        let SemanticLookup::Found(graph) = self.graph(&root) else { return None; };
+        let Point::Enter(Node::Block(block)) = graph.entry() else { return None; };
+        let SemanticLookup::Found(outputs) = self.published_outputs(&root, block) else { return None; };
+        let [output] = outputs.as_slice() else { return None; };
+        let Node::Expression(ordinal) = output.producer else { return None; };
+        if output.position != 0 || output.projection != 0 { return None; }
+
+        // Entire reachable corridor, not a pattern on a function's last
+        // expression. No effect, call, branch, gate, loop or other value may
+        // be discarded by replacing its evaluation with the family fact.
+        let mut visited = HashSet::new();
+        let mut point = graph.entry();
+        let mut evaluated = false;
+        while point != graph.completion() {
+            if !visited.insert(point) { return None; }
+            match point {
+                Point::Enter(_) | Point::Leave(_) | Point::Item { .. } => (),
+                Point::Execute(Node::Expression(value)) if value == ordinal && !evaluated => evaluated = true,
+                _ => return None,
+            }
+            let [edge] = graph.successors(point) else { return None; };
+            if edge.guard != Guard::Next { return None; }
+            point = edge.to;
+        }
+        if !evaluated { return None; }
+        let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
+        if &operation.ty.substitute_arguments(&instance.type_arguments)? != expected { return None; }
+        if let Some(constant) = operation.constant {
+            let value = compile_parameter_value(expected, CompileParameterValue::Scalar(constant))?;
+            return Some(ArrayInitial::Constant(Arc::new(value)));
+        }
+        (expected == &index_type && operation.operation == Op::ReadName
+            && matches!(self.storage(&root, ordinal), SemanticLookup::Found(
+                SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position: 0 })
+            ))).then_some(ArrayInitial::Index)
     }
 
     fn nominal_callable(&mut self, symbol: &SemanticSymbolId, signature: &SemanticType) -> Option<SemanticInstanceId> {

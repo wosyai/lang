@@ -102,6 +102,7 @@ impl CheckRoots {
     fn ready_witness(&self) -> Option<&ContractFailure> {
         self.partitions().find_map(|execution| execution.contract_failures.iter().find(|witness|
             !uses_unexpanded_summary(witness)
+                && generator_counts(witness).is_some()
                 && !execution.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
     }
 
@@ -109,6 +110,28 @@ impl CheckRoots {
 
 fn uses_unexpanded_summary(witness: &ContractFailure) -> bool {
     witness.trace.steps().iter().any(|step| matches!(step, super::TraceStep::ExactInduction { .. }))
+}
+
+fn generator_extents(trace: &super::PathTrace) -> Vec<super::Term> {
+    trace.steps().into_iter().filter_map(|step| match step {
+        super::TraceStep::ExactGenerator { extent, .. } => Some(extent.clone()),
+        _ => None,
+    }).collect()
+}
+
+/// Selecting an actual iteration count chooses a structural path, not
+/// concrete values for the otherwise unconstrained selected state. Each
+/// subsequent family is constrained in the already narrowed feasible cell.
+fn generator_counts(row: &ContractFailure) -> Option<Vec<num_bigint::BigInt>> {
+    let mut path = row.path.clone();
+    let mut counts = Vec::new();
+    for extent in generator_extents(&row.trace) {
+        let count = path.integers().bounds(&extent).low?;
+        if count <= num_bigint::BigInt::ZERO { return None; }
+        path = path.constrain_integer(&extent, count.clone(), count.clone())?;
+        counts.push(count);
+    }
+    Some(counts)
 }
 
 impl PreparedExecution<'_> {
@@ -159,11 +182,24 @@ impl PreparedExecution<'_> {
     fn output_for_structural_path(&mut self, roots: &CheckRoots, first: &ContractFailure)
         -> Result<AuthoredCheckOutput, AuthoredOutputError>
     {
-        let trace = first.trace.steps();
+        let counts = generator_counts(first).ok_or(AuthoredOutputError::StateNotRefined)?;
         let same = roots.violations().filter(|other|
             other.root == first.root && other.occurrence == first.occurrence && other.kind == first.kind
-            && other.trace.steps() == trace).collect::<Vec<_>>();
-        self.materialize_authored_output(&same)
+            && other.trace.same_structure(&first.trace));
+        if counts.is_empty() {
+            return self.materialize_authored_output(&same.collect::<Vec<_>>());
+        }
+        let rows = same.filter_map(|other| {
+            let mut path = other.path.clone();
+            let extents = generator_extents(&other.trace);
+            if counts.len() != extents.len() { return None; }
+            for (extent, count) in extents.into_iter().zip(&counts) {
+                path = path.constrain_integer(&extent, count.clone(), count.clone())?;
+            }
+            Some(ContractFailure { root: other.root.clone(), occurrence: other.occurrence, kind: other.kind,
+                path, trace: other.trace.clone(), output: other.output.clone() })
+        }).collect::<Vec<_>>();
+        self.materialize_authored_output(&rows.iter().collect::<Vec<_>>())
     }
 
     /// The orchestration layer calls this after a complete work partition.

@@ -1,12 +1,17 @@
 //! Structural provenance for refinement. Concrete/symbolic values and
 //! activation IDs do not enter this key, and it is not a replay file.
 
+use super::Term;
 use super::super::{SemanticExecutionAddress, SemanticFlowEdge, SemanticInstanceId, SemanticModuleId, SemanticSymbolId, SemanticType};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TraceStep {
     ProvenNonReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
+    /// Compact receipt for the same deterministic call/return corridor
+    /// repeated at each index. Extent is not a concrete structural choice
+    /// until the report selects and constrains one exact call count.
+    ExactGenerator { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId, extent: Term },
     ExactInduction { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     ConditionalReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     Contract { root: SemanticExecutionAddress, occurrence: usize, kind: super::Contract },
@@ -17,6 +22,17 @@ pub enum TraceStep {
     LexicalCall { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticExecutionAddress,
         type_arguments: Arc<[SemanticType]> },
     Return { caller: SemanticExecutionAddress, occurrence: usize },
+}
+
+impl TraceStep {
+    fn same_structure(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::ExactGenerator { caller: left, occurrence: a, target: first, .. },
+             Self::ExactGenerator { caller: right, occurrence: b, target: second, .. }) =>
+                left == right && a == b && first == second,
+            _ => self == other,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -35,7 +51,13 @@ impl PathTrace {
     pub(super) fn could_extend_to(&self, later: &Self) -> bool {
         let before = self.steps();
         let after = later.steps();
-        after.starts_with(&before)
+        before.len() <= after.len() && before.iter().zip(&after).all(|(a, b)| a.same_structure(b))
+    }
+
+    pub(super) fn same_structure(&self, other: &Self) -> bool {
+        let a = self.steps();
+        let b = other.steps();
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.same_structure(b))
     }
 
     pub fn steps(&self) -> Vec<&TraceStep> {

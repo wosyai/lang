@@ -2,12 +2,12 @@
 use std::sync::Arc;
 use wosy_compiler::{
     BinaryOperator, derive_scalar_declarations_from_cst, parse_source, prepare_scalar_project, ScalarPreparationInputs,
-    ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress as Root, SemanticLookup, SemanticPrimitive, SemanticType,
+    ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress as Root, SemanticInstanceId, SemanticInvocationTarget, SemanticLookup, SemanticPrimitive, SemanticType,
 };
 use wosy_compiler::symbolic::{
     AuthoredFileContent, ClosedContracts, CompileParameterInput, CompileParameterSelection, CompileParameterSite,
     CompileParameterValue, Condition, ConditionFact, EvaluationIds, IntegerType, PathCondition, PureOp, Relation, Variable, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
-    RegionInput, RegionInputs, RootCoverage, StaticSourceMetadata, Term, Value,
+    RegionInput, RegionInputs, RootCoverage, StaticSourceMetadata, Term, TraceStep, Value,
 };
 use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
@@ -152,4 +152,68 @@ fn complement_of_symbolic_wide_integer_stays_related_and_concrete_shift_keeps_wi
     assert!(matches!(shifted, Value::Integer(term) if term == Term::constant(-1)));
     assert!(PureOp::Bitwise(BinaryOperator::ShiftRight, i8_type).transfer(&path,
         &[value, Value::Integer(Term::constant(8))]).is_none());
+}
+
+#[test]
+fn authored_state_exports_a_typed_null_without_a_runtime_address() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        *?u8 pointer = null;
+        core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
+            .files = [{.path = "selected.json"; .state = {.selected = pointer;};}];});
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(
+        &(&source).into(), RootCoverage::MainFlowOnly, &mut Host,
+    ) else { panic!("typed target"); };
+    let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+        else { panic!("reachable failing requirement"); };
+    let AuthoredFileContent::State(state) = &output.files[0].content else { panic!("typed state"); };
+    assert_eq!(state["value"]["selected"]["type"]["kind"], "raw_pointer");
+    assert_eq!(state["value"]["selected"]["type"]["target"]["kind"], "u8");
+    assert!(state["value"]["selected"].get("value").unwrap().is_null());
+}
+
+#[test]
+fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
+    struct FactoryGate;
+    impl RegionInputs for FactoryGate {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) factory = fn(index) { index };
+        u64(u64) select = fn(count) {
+            u64[] generated = [factory; count];
+            if (count > 1) { generated[1] } else { 3 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let body = SemanticBodyId { module: (&source).into(), name: "select".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed callable"); };
+    let root: Root = body.template_id().unwrap().clone().into();
+    let mut execution = PreparedExecution::new(&prepared);
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, extent) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+    let SemanticLookup::Found(run) = execution.partition_callable_with_inputs(&root, path,
+        Arc::from([RegionInput::Ready(Value::Integer(extent))]), &mut FactoryGate) else { panic!("prepared execution"); };
+    assert!(run.pending.is_empty(), "open points: {:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.calls.is_empty(), "no hosts allocate or enumerate the uint64 domain");
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|event| matches!(event, TraceStep::ExactGenerator { .. }))
+        && matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(1))));
+    assert!(run.returns.iter().any(|row|
+        matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(3))));
 }

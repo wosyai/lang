@@ -10,6 +10,25 @@ pub struct ArrayCells {
     pub instance: ArrayInstance,
     pub element: SemanticType,
     history: WriteHistory,
+    initial: ArrayInitial,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) enum ArrayInitial {
+    #[default]
+    Arbitrary,
+    Constant(Arc<Value>),
+    Index,
+}
+
+impl ArrayInitial {
+    fn same_origin(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Arbitrary, Self::Arbitrary) | (Self::Index, Self::Index) => true,
+            (Self::Constant(left), Self::Constant(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -44,12 +63,16 @@ pub enum CellContent {
 
 impl ArrayCells {
     pub fn unwritten(instance: ArrayInstance, element: SemanticType) -> Self {
-        Self { instance, element, history: WriteHistory::default() }
+        Self::with_initial(instance, element, ArrayInitial::Arbitrary)
+    }
+
+    pub(super) fn with_initial(instance: ArrayInstance, element: SemanticType, initial: ArrayInitial) -> Self {
+        Self { instance, element, history: WriteHistory::default(), initial }
     }
 
     pub(super) fn same_snapshot(&self, other: &Self) -> bool {
         self.instance == other.instance && self.element == other.element
-            && self.history.same_snapshot(&other.history)
+            && self.initial.same_origin(&other.initial) && self.history.same_snapshot(&other.history)
     }
 
     /// The caller establishes the range on the same prepared extent before
@@ -59,6 +82,7 @@ impl ArrayCells {
             instance: self.instance.clone(),
             element: self.element.clone(),
             history: self.history.written(index, value),
+            initial: self.initial.clone(),
         }
     }
 
@@ -68,8 +92,12 @@ impl ArrayCells {
     pub fn read(&self, path: &PathCondition, index: &Term) -> Vec<(PathCondition, CellContent)> {
         let (results, remaining) = self.history.read(path, index);
         let mut contents: Vec<_> = results.into_iter().map(|(path, value)| (path, CellContent::Known(value))).collect();
-        contents.extend(remaining.into_iter().map(|path| (path, CellContent::Unwritten {
-            instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
+        contents.extend(remaining.into_iter().map(|path| (path, match &self.initial {
+            ArrayInitial::Arbitrary => CellContent::Unwritten {
+                instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
+            },
+            ArrayInitial::Constant(value) => CellContent::Known(value.as_ref().clone()),
+            ArrayInitial::Index => CellContent::Known(Value::Integer(index.clone())),
         })));
         contents
     }
