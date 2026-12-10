@@ -6,7 +6,7 @@ use super::ownership_origins::Point;
 use super::ownership_specialization::Context;
 use super::ownership_prepare::{self, PlaceRoot, PlaceStep, PreparedAccesses, PreparedPlace, ValueSource};
 use super::{SemanticConstant, SemanticExecutionAddress, SemanticFact, SemanticFlowPoint, SemanticLookup,
-    SemanticNode, SemanticNominalId, SemanticOperandRole, SemanticOperation, SemanticProjection,
+    SemanticLocalSlot, SemanticNode, SemanticNominalId, SemanticOperandRole, SemanticOperation, SemanticProjection,
     SemanticQuery, SemanticQuerySession, SemanticStorageFact, SemanticType};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -113,11 +113,21 @@ pub(super) struct ProjectedOutput {
     pub(super) origin: OriginKey,
 }
 
+/// Entry definition for a parameter leaf. A later assignment to that
+/// parameter remains a separate definition, dominated by its own point.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ProjectedInput {
+    pub(super) position: usize,
+    pub(super) suffix: Vec<Segment>,
+    pub(super) origin: OriginKey,
+}
+
 pub(super) struct SubplacePlan {
     pub(super) reads: BTreeMap<usize, OriginKey>,
     pub(super) transfers: Vec<(Timing, OriginKey, OriginKey)>,
     pub(super) missing: Vec<OriginKey>,
     pub(super) call_outputs: Vec<ProjectedOutput>,
+    pub(super) formal_inputs: Vec<ProjectedInput>,
 }
 
 pub(super) fn plan(
@@ -129,7 +139,7 @@ pub(super) fn plan(
     points: &[SemanticFlowPoint],
     coordinates: &HashMap<SemanticFlowPoint, Point>,
 ) -> Result<SubplacePlan, LoweringError> {
-    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new() };
+    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new() };
     let mut demand = VecDeque::new();
     let mut rules = Rules::new();
     for value in &accesses.value_sources {
@@ -246,6 +256,14 @@ pub(super) fn plan(
             continue;
         }
         let mut defined = false;
+        if let PathRoot::Storage(SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position })) = &target.root {
+            plan.formal_inputs.push(ProjectedInput {
+                position: *position,
+                suffix: target.segments.clone(),
+                origin: target.origin(),
+            });
+            defined = true;
+        }
         for rule in rules.get(&target.root).into_iter().flatten() {
             let Some(suffix) = target.segments.strip_prefix(rule.target.segments.as_slice()) else { continue; };
             let mut source = rule.source.clone();

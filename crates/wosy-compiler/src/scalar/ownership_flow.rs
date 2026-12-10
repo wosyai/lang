@@ -74,6 +74,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) call_loans: Vec<CallLoan>,
     pub(super) calls: Vec<DeferredInvocation>,
     pub(super) projected_call_outputs: Vec<super::ownership_subplaces::ProjectedOutput>,
+    pub(super) projected_formal_inputs: Vec<super::ownership_subplaces::ProjectedInput>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
     pub(super) resource_observations: Vec<ResourceObservation>,
     pub(super) region_releases: Vec<ownership_prepare::AllocatorSelection>,
@@ -433,6 +434,8 @@ pub(super) fn lower_origins_in_context(
     // can substitute them for the exact target. They are not local loans.
     lower.unresolved.extend(subplaces.call_outputs.iter().map(|port| port.origin.clone()));
     let projected_call_outputs = subplaces.call_outputs;
+    lower.unresolved.extend(subplaces.formal_inputs.iter().map(|port| port.origin.clone()));
+    let projected_formal_inputs = subplaces.formal_inputs;
     let mut incoming_loans = BTreeMap::new();
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
@@ -635,7 +638,7 @@ pub(super) fn lower_origins_in_context(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        projected_call_outputs, checked_returns, resource_observations,
+        projected_call_outputs, projected_formal_inputs, checked_returns, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
     })
@@ -1231,6 +1234,26 @@ u8() inspect = fn {
         assert_eq!(port.output, 0);
         assert!(matches!(&facts.calls[port.invocation].invocation.call.target,
             super::super::SemanticInvocationTarget::Instance(id) if id.template.function.name == "carry"));
+    }
+
+    #[test]
+    fn aggregate_parameter_demand_identifies_its_selected_field() {
+        let (facts, _, _) = borrow_probe(r#"
+struct Pair {
+    *u8 left;
+    *u8 right;
+}
+u8(Pair) inspect = fn(input) {
+    *u8 selected = input.right;
+    *selected
+};
+"#);
+        let [port] = facts.projected_formal_inputs.as_slice() else {
+            panic!("expected one formal leaf demand");
+        };
+        assert_eq!(port.position, 0);
+        assert!(matches!(port.suffix.as_slice(),
+            [super::super::ownership_subplaces::Segment::Field { name, .. }] if name == "right"));
     }
 
     #[test]
