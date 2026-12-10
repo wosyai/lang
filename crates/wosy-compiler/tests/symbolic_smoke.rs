@@ -5057,8 +5057,12 @@ fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width
             if (input >= -100.0 && input <= 100.0) {
                 f32 tripled = input * 3.0;
                 f32 third = input / 3.0;
+                f32 negative_third = input / -3.0;
+                f32 negative_tripled = -3.0 * input;
                 ((tripled >= 6.0) == (input >= 2.0)) &&
                     ((third <= 4.0) == (input <= 12.0)) &&
+                    ((negative_third <= -4.0) == (input >= 12.0)) &&
+                    ((negative_tripled <= -6.0) == (input >= 2.0)) &&
                     (tripled == (3.0 * input))
             } else { true }
         };
@@ -5111,5 +5115,54 @@ fn rounded_float_translation_keeps_tie_cuts_and_negative_zero_on_reflection() {
         else { panic!("prepared floating translation"); };
     assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn a_sparse_rounded_float_image_does_not_author_an_unattained_rank() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-scale-hole.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f32(f32) observe = fn(input) {
+            u32 upper_bits = 1065353218;
+            if (input >= 1.0 && input <= core.bitcast<f32>(upper_bits)) {
+                input * 3.0
+            } else { 3.0 }
+        };
+        bool(f32) inspect_bits = fn(input) {
+            u32 upper_bits = 1065353218;
+            if (input >= 1.0 && input <= core.bitcast<f32>(upper_bits)) {
+                f32 projected = input * 3.0;
+                u32 bits = core.bitcast<u32>(projected);
+                bits != 1077936129 && core.bitcast<f32>(bits) == projected
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed sparse rounded result"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared rounded result"); };
+    assert!(run.pending.is_empty() && !run.returns.is_empty());
+    let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+    let unattained = Value::Float32(0x4040_0001);
+    assert!(rows.iter().all(|(path, observed)|
+        PureOp::CompareScalars(Relation::Ne).transfer(path, &[observed.clone(), unattained.clone()])
+            .is_some_and(|rows| matches!(&rows.values[..], [(_, Value::Bool(test))]
+                if path.fact(test) == ConditionFact::AlwaysTrue))));
+    assert!(evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32), &rows).is_none(),
+        "a rounded image with holes must not be printed as a complete interval");
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "inspect_bits".into(),
+    }).result else { panic!("typed bit projection"); };
+    let SemanticLookup::Found(inspections) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("real bit observation"); };
+    assert!(inspections.pending.is_empty() && !inspections.returns.is_empty());
+    assert!(inspections.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }

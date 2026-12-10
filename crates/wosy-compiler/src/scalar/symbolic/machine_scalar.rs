@@ -160,6 +160,16 @@ pub(super) fn bitcast_partition(
         let result = super::PureOp::IntTrunc(target_type).transfer(path, std::slice::from_ref(value))?;
         return result.arithmetic_violation.is_empty().then_some(result.values);
     }
+    if let (Some(order), Some(_), Value::FloatIntegerProjection(observation)) =
+        (float_order(*target), IntegerType::from_primitive(*source), value)
+    {
+        let width = bits(*source)?;
+        if bits(*target)? == width {
+            if let Some(original) = observation.recover_float_bits(order, width) {
+                return Some(vec![(path.clone(), original)]);
+            }
+        }
+    }
     if let (Some(order), Some(integer)) = (float_order(*source), IntegerType::from_primitive(*target)) {
         let width = bits(*source)?;
         if bits(*target)? != width { return None; }
@@ -544,6 +554,26 @@ pub(super) fn finite_float_binary(path: &PathCondition, operation: BinaryOperato
     finite_float_binary_at(path, operation, left, right, order, exact_scalar(path, left), exact_scalar(path, right))
 }
 
+fn constant_float_scale(
+    path: &PathCondition, input: &Value, factor: &Value, operation: BinaryOperator,
+) -> Option<super::FloatProjection> {
+    let scale = |input, factor| super::FloatProjection::scale_down(path, input, factor, operation)
+        .or_else(|| super::FloatProjection::scale_up(path, input, factor, operation))
+        .or_else(|| super::FloatProjection::positive_rounded_scale(path, input, factor, operation));
+    let negative = match factor {
+        Value::Float32(bits) => f32::from_bits(*bits) < 0.0,
+        Value::Float64(bits) => f64::from_bits(*bits) < 0.0,
+        _ => return None,
+    };
+    if negative {
+        // Reflect both actual operands; this is valid also at signed
+        // zero. Never replace division by a rounded reciprocal.
+        scale(&FiniteOrder::reflect(path, input)?, &FiniteOrder::reflect(path, factor)?)
+    } else {
+        scale(input, factor)
+    }
+}
+
 fn finite_float_binary_at(path: &PathCondition, operation: BinaryOperator,
                           left: &Value, right: &Value, order: FiniteOrder,
                           exact_l: Option<Value>, exact_r: Option<Value>) -> Option<Value>
@@ -600,17 +630,13 @@ fn finite_float_binary_at(path: &PathCondition, operation: BinaryOperator,
     }
     if matches!(operation, Multiply | Divide) {
         if let Some(factor) = exact_r.as_ref() {
-            if let Some(image) = super::FloatProjection::scale_down(path, left, factor, operation)
-                .or_else(|| super::FloatProjection::scale_up(path, left, factor, operation))
-                .or_else(|| super::FloatProjection::positive_rounded_scale(path, left, factor, operation)) {
+            if let Some(image) = constant_float_scale(path, left, factor, operation) {
                 return Some(Value::FloatProjection(image));
             }
         }
         if operation == Multiply {
             if let Some(factor) = exact_l.as_ref() {
-                if let Some(image) = super::FloatProjection::scale_down(path, right, factor, operation)
-                    .or_else(|| super::FloatProjection::scale_up(path, right, factor, operation))
-                    .or_else(|| super::FloatProjection::positive_rounded_scale(path, right, factor, operation)) {
+                if let Some(image) = constant_float_scale(path, right, factor, operation) {
                     return Some(Value::FloatProjection(image));
                 }
             }

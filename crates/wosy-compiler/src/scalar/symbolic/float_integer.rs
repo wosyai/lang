@@ -39,9 +39,10 @@ impl FloatIntegerProjection {
         (&bounds.low? >= target.low() && &bounds.high? <= target.high()).then_some(image)
     }
 
-    /// A contiguous projected rank range maps to contiguous raw bits
-    /// separately on each side of zero. Negative IEEE encodings run in
-    /// the opposite direction, so reflect the original coordinate there.
+    /// Project actual bits from the retained rank function. Negative
+    /// encodings run in the opposite direction, so reflect the original
+    /// coordinate only on its negative-sign lane. Sparse recipes remain
+    /// sparse and authorize comparison without claiming dense bit ranges.
     pub(super) fn bitcast_projected(
         path: &PathCondition, image: &super::FloatProjection, target: &IntegerType, width: u32,
     ) -> Option<Vec<(PathCondition, Value)>> {
@@ -75,7 +76,6 @@ impl FloatIntegerProjection {
             }
             return Some(rows);
         }
-        if !image.has_contiguous_result_ranks() && !image.is_widening() { return None; }
         let negative = image.below_output_rank(path, image.order().negative_zero_rank()? + 1)?;
         let mut rows = Vec::new();
         for sign in [false, true] {
@@ -90,6 +90,12 @@ impl FloatIntegerProjection {
             }
         }
         Some(rows)
+    }
+
+    pub(super) fn recover_float_bits(&self, order: FiniteOrder, width: u32) -> Option<Value> {
+        let Source::Bits { image, width: original_width, .. } = &self.source else { return None; };
+        (*original_width == width && image.order() == order)
+            .then(|| Value::FloatProjection(image.clone()))
     }
 
     pub(super) fn bit_interval(&self, path: &PathCondition) -> Option<IntegerBounds> {
@@ -149,6 +155,7 @@ impl FloatIntegerProjection {
                     return Some((FiniteOrder::F32, bounds));
                 }
                 let (low, high) = image.rank_bounds(path)?;
+                if low != high && !image.has_contiguous_result_ranks() && !image.is_integral_round() { return None; }
                 // Narrowing attains all ranks. Integral rounding only
                 // omits fractions between exact central integers; those
                 // fractions cannot add any new result after truncation.

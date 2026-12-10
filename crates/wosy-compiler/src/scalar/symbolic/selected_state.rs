@@ -498,8 +498,12 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
                 let (ranked, exact) = integral_rank_image(order, low, high)?;
                 intervals.extend(ranked);
                 strides.extend(exact);
-            } else {
+            } else if low == high || image.has_contiguous_result_ranks() {
                 intervals.push(IntegerInterval { low: low.into(), high: high.into() });
+            } else {
+                // Endpoints are exact but do not make a rounded image
+                // dense. Do not author ranks not attained by any input.
+                return None;
             }
         } else {
             let (actual, rank) = FiniteOrder::rank_expression(value)?;
