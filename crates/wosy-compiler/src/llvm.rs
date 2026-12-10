@@ -2097,7 +2097,7 @@ fn emit_project_llvm_inner<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, (startup_providers[position].get(&std::ptr::from_ref(child.occurrence.body())).copied(),
+                prepared_render, None, None, (startup_providers[position].remove(&std::ptr::from_ref(child.occurrence.body())),
                     startup_child_cases[position].remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default()),
                 child.runtime_branches,
                 &context, &builder, &functions, &call_targets,
@@ -2112,6 +2112,9 @@ fn emit_project_llvm_inner<'a>(
     }
     if startup_child_cases.iter().any(|cases| !cases.is_empty()) {
         return Err("projected startup lexical caller has no emitted body".into());
+    }
+    if startup_providers.iter().any(|providers| !providers.is_empty()) {
+        return Err("projected startup lexical producer has no emitted body".into());
     }
     let startup_entries = startup.iter().map(|entry| entry.as_ref().map(|prepared| &prepared.entries)).collect::<Vec<_>>();
     emit_project_main(
