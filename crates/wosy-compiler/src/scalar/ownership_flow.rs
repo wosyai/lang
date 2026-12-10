@@ -2187,6 +2187,31 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn a_proven_inactive_closure_does_not_require_a_captured_scalar_slot() {
+        use super::super::ownership_resources::ScalarPlacement;
+        let (prepared, root) = prepare(r#"
+u8(bool) inspect = fn(choose) {
+    u8 number = 42;
+    if (choose) {
+        u8() read = fn { number };
+        read()
+    } else { 7 }
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let mut facts = lower_local_origins(&mut query, &root).expect("prepared closure body");
+        let reachable = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert_eq!(reachable.scalar_placements[0], ScalarPlacement::NeedsStorageProof);
+        let excluded = facts.edge_guards.iter().enumerate().filter_map(|(index, guard)|
+            matches!(guard, SemanticFlowGuard::Boolean { value: true, .. }).then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(excluded.len(), 1);
+        std::sync::Arc::make_mut(&mut facts.graph.impossible).extend(excluded);
+        let inactive = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert_eq!(inactive.scalar_placements[0], ScalarPlacement::ValueOnly);
+    }
+
+    #[test]
     fn fallible_materialization_keeps_distinct_success_and_failure_edges() {
         let (prepared, root) = prepare(r#"
 u8(u8) emit = fn(value) { value };
