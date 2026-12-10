@@ -268,6 +268,13 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         }
     }
 
+    pub(super) fn append_arguments(&self, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>) {
+        arguments.push(self.ownership_record().into());
+        if let Self::Projected { backing, .. } = self {
+            arguments.push(backing.pointer().into());
+        }
+    }
+
     pub(super) fn append_parameter_types(
         context: &'ctx Context, shape: crate::scalar::OwnerResultSlot,
         parameters: &mut Vec<BasicMetadataTypeEnum<'ctx>>,
@@ -299,14 +306,13 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         } else {
             OwnerReceipt::allocate_slot(context, state, whole_name)?
         };
-        arguments.push(owner.into());
-        if shape == Shape::Projected {
-            let backing = ProjectedBackingSlot::allocate(context, state)?;
-            arguments.push(backing.pointer().into());
-            Ok(Some(Self::Projected { owner, backing }))
+        let slot = if shape == Shape::Projected {
+            Self::Projected { owner, backing: ProjectedBackingSlot::allocate(context, state)? }
         } else {
-            Ok(Some(Self::Whole(owner)))
-        }
+            Self::Whole(owner)
+        };
+        slot.append_arguments(arguments);
+        Ok(Some(slot))
     }
 
     /// Move a projected output into an empty prepared owner slot. Do not

@@ -231,6 +231,48 @@ pub(super) fn owner_adapter<'ctx>(
     Ok(entry)
 }
 
+/// The descriptor uses the same exact, prepared result layout as the
+/// selected producer. A lexical entry already takes its environment;
+/// a module entry needs only an adapter that drops that extra argument.
+#[cfg(test)]
+pub(super) fn projected_descriptor_entry<'ctx>(
+    context: &'ctx Context, module: &Module<'ctx>, adapter_name: &str,
+    concrete: FunctionValue<'ctx>, bare: FunctionType<'ctx>, authored_arguments: usize,
+    lanes: &[(usize, crate::scalar::OwnerResultSlot)], carries_environment: bool,
+) -> Result<FunctionValue<'ctx>, String> {
+    let descriptor_type = with_environment(context, bare);
+    if carries_environment {
+        if concrete.get_type() != descriptor_type {
+            return Err("projected lexical entry has a mismatched prepared result ABI".into());
+        }
+        return Ok(concrete);
+    }
+    if concrete.get_type() != bare {
+        return Err("projected named entry has a mismatched prepared result ABI".into());
+    }
+    if let Some(existing) = module.get_function(adapter_name) {
+        if existing.get_type() == descriptor_type { return Ok(existing); }
+        return Err("projected descriptor entry changed its prepared result ABI".into());
+    }
+    let adapter = module.add_function(adapter_name, descriptor_type, Some(Linkage::Private));
+    let mut slots = BTreeMap::new();
+    owner_receipt::bind_owner_outputs(adapter, authored_arguments, lanes.iter().copied(), &mut slots)?;
+    let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = adapter.get_param_iter()
+        .take(authored_arguments).map(Into::into).collect();
+    for receipt in slots.values() {
+        receipt.append_arguments(&mut arguments);
+    }
+    if arguments.len() != concrete.count_params() as usize {
+        return Err("projected descriptor lost a prepared ownership transport argument".into());
+    }
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(adapter, "entry"));
+    let result = builder.build_call(concrete, &arguments, "").map_err(builder_error)?
+        .try_as_basic_value().basic();
+    builder.build_return(result.as_ref().map(|value| value as &dyn BasicValue<'ctx>)).map_err(builder_error)?;
+    Ok(adapter)
+}
+
 pub(super) fn invoke<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
