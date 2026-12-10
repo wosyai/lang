@@ -1,0 +1,204 @@
+//! Refine a candidate loan conflict only through the prepared place,
+//! exact predecessor witnesses and actual captured index values. Unknown
+//! ancestry is not a claim of disjointness or admission.
+
+use super::ownership_flow::{reaching_loans, IncomingSource, LocalOriginFacts, OriginKey};
+use super::ownership_origins::{Candidate, Loan, Origin, OriginVerdict, Origins, Point};
+use super::ownership_prepare::{self, IndexComparison, IndexRelation, PlaceRelation, PlaceRoot, PreparedPlace};
+use super::{ScalarReferenceMutability, SemanticNode, SemanticType};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Possible checked operand origins accompanying an existing loan on
+/// the same control-flow path. Absence of a witness in this list does
+/// not establish null, validity or completeness of caller provenance.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CheckedCooccurrence {
+    pub(super) operand: Origin,
+    pub(super) accompanying: Vec<Loan>,
+    /// A concrete through-reference witness, not a verdict about other
+    /// overlapping loans (including children of this loan).
+    pub(super) direct_authority: Option<Loan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PotentialBorrowConflict {
+    pub(super) issuer: Loan,
+    pub(super) existing: Loan,
+    pub(super) carrier: Origin,
+    pub(super) location: Point,
+    pub(super) overlap: PlaceRelation,
+    pub(super) checked: Option<CheckedCooccurrence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PotentialAccessConflict {
+    pub(super) observation: usize,
+    pub(super) active: Loan,
+    pub(super) carrier: Origin,
+    pub(super) overlap: PlaceRelation,
+    pub(super) checked: Option<CheckedCooccurrence>,
+}
+
+pub(super) struct ObservedConflict {
+    pub(super) loan: Loan,
+    pub(super) carrier: Origin,
+    pub(super) overlap: PlaceRelation,
+    pub(super) checked: Option<CheckedCooccurrence>,
+}
+
+pub(super) struct Probe<'a> {
+    pub(super) point: Point,
+    pub(super) place: &'a PreparedPlace,
+    pub(super) excludes: Option<Loan>,
+    pub(super) needs_exclusive: bool,
+}
+
+/// Resolve an acyclic chain of locally issued checked references into
+/// the exact typed place it designates. A different activation, opaque
+/// call result or non-singleton parent remains unresolved here.
+pub(super) fn resolved_loan_place(
+    facts: &LocalOriginFacts,
+    solver: &mut Origins<'_>,
+    mut loan: Loan,
+) -> Option<PreparedPlace> {
+    let mut visited = BTreeSet::new();
+    let mut suffixes = Vec::new();
+    while visited.insert(loan) {
+        let site = facts.sites.get(loan.0)?;
+        match &site.place.root {
+            PlaceRoot::Storage(_) => {
+                let mut place = site.place.clone();
+                for (steps, ty) in suffixes.into_iter().rev() {
+                    place.steps.extend(steps);
+                    place.ty = ty;
+                }
+                return Some(place);
+            }
+            PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. }
+                if !solver.can_reissue(site.creation) => {
+                let origin = *facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
+                let parents = reaching_loans(solver, site.creation, origin);
+                let [parent] = parents.as_slice() else { return None; };
+                suffixes.push((site.place.steps.clone(), site.place.ty.clone()));
+                loan = *parent;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Mutability is already part of Prepare's type. Inbound loans with no
+/// exact source still conservatively overlap, but a typed shared port
+/// cannot independently impose exclusivity on another shared access.
+fn loan_mutability(facts: &LocalOriginFacts, loan: Loan) -> Option<ScalarReferenceMutability> {
+    if let Some(site) = facts.sites.get(loan.0) {
+        return Some(site.mode);
+    }
+    let offset = loan.0 - facts.sites.len();
+    let ty = if let Some(result) = facts.call_loans.get(offset) {
+        if result.projection.is_some() {
+            return None;
+        }
+        facts.calls[result.invocation].invocation.call.signature.outputs.get(result.output)?
+    } else {
+        let input = facts.incoming_loans.get(offset - facts.call_loans.len())?;
+        match &input.source {
+            IncomingSource::Parameter { ty, .. } | IncomingSource::Module { ty, .. } => ty,
+            IncomingSource::Capture(capture) => &capture.ty,
+            IncomingSource::ProjectedParameter(_) => return None,
+        }
+    };
+    match ty {
+        SemanticType::CheckedReference { mutability, .. } => Some(*mutability),
+        _ => None,
+    }
+}
+
+pub(super) fn refine_conflicts(
+    facts: &LocalOriginFacts,
+    solver: &mut Origins<'_>,
+    probe: Probe<'_>,
+    compare_indexes: &mut impl FnMut(IndexComparison<Point>) -> IndexRelation,
+) -> Vec<ObservedConflict> {
+    let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
+    for (loan, origin) in solver.candidates_at(probe.point) {
+        if Some(loan) != probe.excludes
+            && (probe.needs_exclusive || loan_mutability(facts, loan) != Some(ScalarReferenceMutability::Shared))
+        {
+            candidates.entry(loan).or_default().push(origin);
+        }
+    }
+    let checked = match &probe.place.root {
+        PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } =>
+            facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 }).copied(),
+        _ => None,
+    };
+    let operand_candidates = checked.map(|operand| solver.candidate_loans(probe.point, operand).collect::<Vec<_>>());
+    let mut resolved = BTreeMap::new();
+    candidates.into_iter().filter_map(|(loan, mut origins)| {
+        let mut overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |site| {
+            // A producer occurrence in a loop may denote a previous
+            // iteration's frozen index. A fact at the current access
+            // cannot substitute for that older value.
+            let reissued = solver.can_reissue(site.creation) || solver.can_reissue(probe.point);
+            ownership_prepare::relate_direct_places(probe.place, &site.place, |left, right|
+                if reissued { IndexRelation::Unknown } else { compare_indexes(IndexComparison {
+                    at: probe.point, left: (probe.point, left), right: (site.creation, right),
+                }) })
+        });
+        if overlap == PlaceRelation::Disjoint {
+            return None;
+        }
+        if let Some(operand) = checked {
+            // One candidate can be carried by several aliases. Keep each
+            // witness through joint refinement, avoiding independent
+            // branch-union inference when checking authority later.
+            origins.retain(|&source|
+                solver.resolve(Candidate { point: probe.point, origin: source, loan }) == OriginVerdict::ReachesPoint
+            );
+            if origins.is_empty() {
+                return None;
+            }
+            let accompanying = operand_candidates.as_deref().unwrap_or_default().iter().copied().filter(|&candidate|
+                origins.iter().any(|&source| solver.reaches_together(probe.point, (source, loan), (operand, candidate)))
+            ).collect::<Vec<_>>();
+            if overlap == PlaceRelation::Unknown && !accompanying.is_empty() {
+                let mut resolve = |candidate| resolved.entry(candidate)
+                    .or_insert_with(|| resolved_loan_place(facts, solver, candidate)).clone();
+                if let Some(active) = resolve(loan) {
+                    let relations = accompanying.iter().map(|&candidate| {
+                        let Some(mut place) = resolve(candidate) else { return PlaceRelation::Unknown; };
+                        place.steps.extend(probe.place.steps.iter().cloned());
+                        place.ty = probe.place.ty.clone();
+                        // The original indices were frozen at distinct
+                        // events. Structural constants are still usable;
+                        // no point-local symbolic value is substituted.
+                        ownership_prepare::relate_direct_places(&place, &active, |_, _| IndexRelation::Unknown)
+                    }).collect::<Vec<_>>();
+                    if relations.iter().all(|&row| row == relations[0]) {
+                        overlap = relations[0];
+                    }
+                    if overlap == PlaceRelation::Disjoint {
+                        return None;
+                    }
+                }
+            }
+            let grants_requested_access = matches!(&probe.place.root,
+                PlaceRoot::CheckedReference { ty: SemanticType::CheckedReference { mutability, .. }, .. }
+                    if !probe.needs_exclusive || *mutability == ScalarReferenceMutability::Mutable
+            );
+            let direct_authority = (accompanying == [loan] && grants_requested_access
+                && facts.sites.get(loan.0).is_some_and(|site|
+                    (!probe.needs_exclusive || site.mode == ScalarReferenceMutability::Mutable)
+                        && !solver.can_reissue(site.creation)
+                )).then_some(loan);
+            return Some(ObservedConflict { loan, carrier: origins[0], overlap,
+                checked: Some(CheckedCooccurrence { operand, accompanying, direct_authority }) });
+        }
+        origins.into_iter().find(|&origin|
+            solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint
+        ).map(|carrier| ObservedConflict { loan, carrier, overlap, checked: None })
+    }).collect()
+
+}
