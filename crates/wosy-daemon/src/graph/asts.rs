@@ -8,6 +8,7 @@ use wosy_protocol::Identity;
 use wosy_syntax::SourceIdentity;
 
 const AST: u8 = 13;
+const AST_ITEM: u8 = 22;
 
 #[derive(Deserialize)]
 struct Header {
@@ -26,7 +27,20 @@ fn key(file: NodeId, source: &SourceIdentity, producer: [u8; 32]) -> Result<Vec<
     Ok(key)
 }
 
+fn item_index(stamp: &[u8; 32]) -> Vec<u8> {
+    let mut key = vec![AST_ITEM];
+    key.extend_from_slice(stamp);
+    key
+}
+
 fn entry(node: &Node) -> Result<Option<Vec<u8>>, Error> {
+    if node.kind() == NodeKind::AstFragment {
+        #[derive(Deserialize)]
+        struct FragmentHeader { item: Option<[u8; 32]> }
+        let header: FragmentHeader = serde_json::from_slice(node.data())?;
+        if !node.edges().is_empty() { return Err(Error::Invalid("AST fragment owns unexpected edges")); }
+        return Ok(header.item.as_ref().map(item_index));
+    }
     if node.kind() != NodeKind::Ast { return Ok(None); }
     let metadata: Header = serde_json::from_slice(node.data())?;
     let source_edges: Vec<_> = node.edges().iter().filter(|edge| edge.kind == EdgeKind::DerivedFrom).collect();
@@ -61,7 +75,7 @@ pub(super) fn remove(tx: &mut Transaction, id: NodeId, ast: &Node) -> Result<(),
 }
 
 fn fragments(tx: &Transaction, ast: &Node) -> Result<Vec<Node>, Error> {
-    if entry(ast)?.is_none() { return Err(Error::Invalid("expected file AST")); }
+    if ast.kind() != NodeKind::Ast || entry(ast)?.is_none() { return Err(Error::Invalid("expected file AST")); }
     ast.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| {
         let node = load(tx, edge.to)?;
         if node.kind() != NodeKind::AstFragment || !node.edges().is_empty() {
@@ -74,6 +88,20 @@ fn fragments(tx: &Transaction, ast: &Node) -> Result<Vec<Node>, Error> {
 impl GraphRead<'_> {
     #[cfg(feature = "compiler-kernel")]
     pub(crate) fn ast_fragments(&self, ast: &Node) -> Result<Vec<Node>, Error> { fragments(&self.tx, ast) }
+
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn ast_item(&self, stamp: &[u8; 32]) -> Result<Option<(NodeId, Node)>, Error> {
+        // The caller computes the stamp from an already-selected CST
+        // item plus its actual file, syntax shape and compiler producer.
+        let index = item_index(stamp);
+        let Some(bytes) = self.tx.get(&index)? else { return Ok(None); };
+        let id = NodeId(bytes.try_into().map_err(|_| Error::Invalid("invalid AST item index"))?);
+        let node = load(&self.tx, id)?;
+        if node.kind() != NodeKind::AstFragment || entry(&node)?.as_ref() != Some(&index) {
+            return Err(Error::Invalid("AST item index identifies another typed fragment"));
+        }
+        Ok(Some((id, node)))
+    }
 
     pub(crate) fn selected_file_ast(
         &self,

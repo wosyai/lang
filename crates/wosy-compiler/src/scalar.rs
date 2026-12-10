@@ -2691,6 +2691,16 @@ pub fn derive_scalar_program_from_cst(canonical: &CanonicalCstRoot) -> ScalarVal
 pub fn derive_scalar_declarations_from_cst(
     canonical: &CanonicalCstRoot,
 ) -> ScalarSourceDeclarations {
+    derive_scalar_declarations_reusing_items(canonical, |syntax, derive| derive(syntax))
+}
+
+/// The resolver selects the same canonical item derivation, but may supply
+/// its previously-derived untyped AST for an exact syntax/position match.
+/// Typed facts and occurrence identities aren't established by this callback.
+pub fn derive_scalar_declarations_reusing_items(
+    canonical: &CanonicalCstRoot,
+    mut reuse_item: impl FnMut(&CstNode, fn(&CstNode) -> ScalarItem) -> ScalarItem,
+) -> ScalarSourceDeclarations {
     let mut items = Vec::new();
     let source_root = canonical.root.children().find(|node| node.kind() == SyntaxKind::Root);
     let mut struct_prefix = Vec::new();
@@ -2738,15 +2748,15 @@ pub fn derive_scalar_declarations_from_cst(
     let mut generic_function = false;
     for node in source_root.children() {
         match node.kind() {
-            SyntaxKind::NamespaceDecl => items.push(ScalarItem::Namespace(derive_namespace(&node))),
-            SyntaxKind::ExternDecl => items.push(ScalarItem::Extern(derive_extern(&node))),
-            SyntaxKind::BindingDecl => items.push(ScalarItem::Binding(derive_binding(&node))),
+            SyntaxKind::NamespaceDecl => items.push(reuse_item(&node, |syntax| ScalarItem::Namespace(derive_namespace(syntax)))),
+            SyntaxKind::ExternDecl => items.push(reuse_item(&node, |syntax| ScalarItem::Extern(derive_extern(syntax)))),
+            SyntaxKind::BindingDecl => items.push(reuse_item(&node, |syntax| ScalarItem::Binding(derive_binding(syntax)))),
             SyntaxKind::FunctionDecl if !generic_function => {
-                items.push(ScalarItem::Function(derive_function(&node)))
+                items.push(reuse_item(&node, |syntax| ScalarItem::Function(derive_function(syntax))))
             }
-            SyntaxKind::OverloadDecl => items.push(ScalarItem::Function(derive_overload(&node))),
+            SyntaxKind::OverloadDecl => items.push(reuse_item(&node, |syntax| ScalarItem::Function(derive_overload(syntax)))),
             SyntaxKind::GenericFunctionDecl => {
-                items.push(ScalarItem::Function(derive_generic_function(&node)));
+                items.push(reuse_item(&node, |syntax| ScalarItem::Function(derive_generic_function(syntax))));
                 generic_function = true;
             }
             SyntaxKind::Item => {
@@ -2757,25 +2767,25 @@ pub fn derive_scalar_declarations_from_cst(
                 for item in item_children {
                     match item.kind() {
                         SyntaxKind::NamespaceDecl => {
-                            items.push(ScalarItem::Namespace(derive_namespace(&item)))
+                            items.push(reuse_item(&item, |syntax| ScalarItem::Namespace(derive_namespace(syntax))))
                         }
                         SyntaxKind::ExternDecl => {
-                            items.push(ScalarItem::Extern(derive_extern(&item)))
+                            items.push(reuse_item(&item, |syntax| ScalarItem::Extern(derive_extern(syntax))))
                         }
                         SyntaxKind::BindingDecl => {
-                            items.push(ScalarItem::Binding(derive_binding(&item)))
+                            items.push(reuse_item(&item, |syntax| ScalarItem::Binding(derive_binding(syntax))))
                         }
                         SyntaxKind::FunctionDecl if !has_generic_function => {
-                            items.push(ScalarItem::Function(derive_function(&item)))
+                            items.push(reuse_item(&item, |syntax| ScalarItem::Function(derive_function(syntax))))
                         }
                         SyntaxKind::OverloadDecl => {
-                            items.push(ScalarItem::Function(derive_overload(&item)))
+                            items.push(reuse_item(&item, |syntax| ScalarItem::Function(derive_overload(syntax))))
                         }
                         SyntaxKind::GenericFunctionDecl => {
-                            items.push(ScalarItem::Function(derive_generic_function(&item)))
+                            items.push(reuse_item(&item, |syntax| ScalarItem::Function(derive_generic_function(syntax))))
                         }
                         SyntaxKind::TopLevelItem => {
-                            items.push(ScalarItem::Executable(derive_executable_item(&item)))
+                            items.push(reuse_item(&item, |syntax| ScalarItem::Executable(derive_executable_item(syntax))))
                         }
                         _ => {}
                     }

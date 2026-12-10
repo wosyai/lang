@@ -26,7 +26,7 @@ pub use retention::{BlobId, CasStore, UploadedBlob, LeaseId, LeaseGrant, Retaine
 
 const FORMAT: u32 = 1;
 const STORE_HEADER: &[u8] = &[0];
-const STORE_SCHEMA: u32 = 15;
+const STORE_SCHEMA: u32 = 16;
 const NODE: u8 = 1;
 const INTERN: u8 = 2;
 const OUT: u8 = 3;

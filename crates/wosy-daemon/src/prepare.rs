@@ -4,7 +4,7 @@ use crate::graph::{Edge, EdgeKind, Error, KnownFile, Node, NodeKind};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use wosy_compiler::{
-    derive_scalar_declarations_from_cst, prepare_scalar_project, PreparedScalarProject,
+    derive_scalar_declarations_reusing_items, prepare_scalar_project, PreparedScalarProject,
     ScalarNamespaceBinding, ScalarPreparationInputs, ScalarProjectPreparationRejection,
     ScalarSourceDeclarations,
 };
@@ -22,6 +22,8 @@ pub struct LoweredFile {
     value: Node,
     ast: ScalarSourceDeclarations,
     additions: Vec<Node>,
+    changed_items_derived: usize,
+    changed_items_reused: usize,
     reused: bool,
 }
 
@@ -30,12 +32,18 @@ impl LoweredFile {
     pub fn reused(&self) -> bool { self.reused }
 }
 
-fn reassemble(header: FileAst, fragments: Vec<Node>) -> Result<ScalarSourceDeclarations, Error> {
+#[derive(Serialize, Deserialize)]
+struct StoredFragment<'a> {
+    item: Option<[u8; 32]>,
+    value: wosy_compiler::ScalarSourceFragment<'a>,
+}
+
+fn reassemble(header: FileAst, fragments: &[Node]) -> Result<ScalarSourceDeclarations, Error> {
     if fragments.len() != header.fragments as usize {
         return Err(Error::Invalid("retained AST has an incomplete fragment set"));
     }
     let fragments = fragments.iter().map(|node| {
-        serde_json::from_slice::<wosy_compiler::ScalarSourceFragment<'static>>(node.data())
+        serde_json::from_slice::<StoredFragment<'static>>(node.data()).map(|stored| stored.value)
     }).collect::<Result<Vec<_>, _>>()?;
     Ok(ScalarSourceDeclarations::from_fragments(header.source, fragments))
 }
@@ -49,27 +57,86 @@ fn retained_file(
         else { return Ok(None); };
     let header: FileAst = serde_json::from_slice(cached.data())?;
     if header.producer != producer || &header.source != source { return Ok(None); }
-    let ast = reassemble(header, graph.ast_fragments(cached)?)?;
-    Ok(Some(LoweredFile { value: cached.clone(), ast, additions: Vec::new(), reused: true }))
+    let additions = graph.ast_fragments(cached)?;
+    let ast = reassemble(header, &additions)?;
+    // Republish the immutable set if its prior root retired between read
+    // and publication. Existing nodes still intern to their exact IDs.
+    Ok(Some(LoweredFile { value: cached.clone(), ast, additions,
+        changed_items_derived: 0, changed_items_reused: 0, reused: true }))
+}
+
+fn item_stamp(source: &SourceIdentity, producer: [u8; 32], syntax: &wosy_syntax::CstNode) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy untyped AST item syntax and positions v1");
+    hash.update(&producer);
+    let sized = |hash: &mut blake3::Hasher, text: &str| {
+        hash.update(&(text.len() as u64).to_be_bytes());
+        hash.update(text.as_bytes());
+    };
+    for part in [&source.project, &source.package, &source.path] { sized(&mut hash, part); }
+    let span = wosy_syntax::byte_span(syntax);
+    hash.update(&span.start.to_be_bytes());
+    hash.update(&span.end.to_be_bytes());
+    wosy_syntax::visit_structure(syntax, |event| match event {
+        wosy_syntax::Structure::Enter(kind) => {
+            hash.update(&[0]);
+            hash.update(&(kind as u16).to_be_bytes());
+        }
+        wosy_syntax::Structure::Token(kind, text) => {
+            hash.update(&[1]);
+            hash.update(&(kind as u16).to_be_bytes());
+            sized(&mut hash, text);
+        }
+        wosy_syntax::Structure::Leave => { hash.update(&[2]); }
+    });
+    *hash.finalize().as_bytes()
 }
 
 pub fn derive_file(
-    file: &KnownFile, source: SourceIdentity, producer: [u8; 32],
+    file: &KnownFile, source: SourceIdentity, producer: [u8; 32], selected: &crate::graph::GraphRead<'_>,
 ) -> Result<LoweredFile, Error> {
     let executable = file.canonical_cst(source.clone(), false)?;
-    let ast = derive_scalar_declarations_from_cst(&executable);
+    let mut items = Vec::new();
+    let mut index_failure = None;
+    let ast = derive_scalar_declarations_reusing_items(&executable, |syntax, derive| {
+        let stamp = item_stamp(&source, producer, syntax);
+        let reusable = (|| -> Result<_, Error> {
+            let Some((id, node)) = selected.ast_item(&stamp)? else { return Ok(None); };
+            let stored: StoredFragment<'static> = serde_json::from_slice(node.data())?;
+            let wosy_compiler::ScalarSourceFragment::Item(value) = stored.value else {
+                return Err(Error::Invalid("AST item index points to a different fragment kind"));
+            };
+            if node.id()? != id { return Err(Error::Invalid("AST index returned mismatched node identity")); }
+            Ok(Some((node, value.into_owned())))
+        })();
+        match reusable {
+            Ok(Some((node, value))) => { items.push((stamp, Some(node))); value }
+            Ok(None) => { items.push((stamp, None)); derive(syntax) }
+            Err(error) => { index_failure.get_or_insert(error); items.push((stamp, None)); derive(syntax) }
+        }
+    });
+    if let Some(error) = index_failure { return Err(error); }
+    let changed_items_reused = items.iter().filter(|(_, candidate)| candidate.is_some()).count();
+    let changed_items_derived = items.len() - changed_items_reused;
+    let mut items = items.into_iter();
     let mut additions = Vec::new();
     let mut edges = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file.executable_file() }];
-    for fragment in ast.fragments() {
-        let value = Node::new(NodeKind::AstFragment, serde_json::to_vec(&fragment)?, Vec::new())?;
+    for (slot, value) in ast.fragments().enumerate() {
+        let (stamp, previous) = if matches!(value, wosy_compiler::ScalarSourceFragment::Item(_)) {
+            let (stamp, previous) = items.next().ok_or(Error::Invalid("missing syntax anchor for AST item"))?;
+            (Some(stamp), previous)
+        } else { (None, None) };
+        let node = if let Some(node) = previous { node } else {
+            Node::new(NodeKind::AstFragment, serde_json::to_vec(&StoredFragment { item: stamp, value })?, Vec::new())?
+        };
+        let id = node.id()?;
+        additions.push(node);
         edges.push(Edge { kind: EdgeKind::Contains,
-            slot: u32::try_from(additions.len()).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?,
-            to: value.id()? });
-        additions.push(value);
+            slot: u32::try_from(slot).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?, to: id });
     }
-    let fragments = u32::try_from(additions.len()).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?;
+    if items.next().is_some() { return Err(Error::Invalid("unused syntax anchor for AST item")); }
+    let fragments = u32::try_from(edges.len() - 1).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?;
     let graph = Node::new(NodeKind::Ast, serde_json::to_vec(&FileAst { producer, source, fragments })?, edges)?;
-    Ok(LoweredFile { value: graph, ast, additions, reused: false })
+    Ok(LoweredFile { value: graph, ast, additions, changed_items_derived, changed_items_reused, reused: false })
 }
 
 /// Calls the same compiler Prepare as Build and Check consume. No independent
@@ -111,6 +178,8 @@ pub struct PreparedRevision {
     prepared: OnceLock<Result<PreparedScalarProject, KernelError>>,
     pub files_rederived: usize,
     pub files_reused: usize,
+    pub changed_items_derived: usize,
+    pub changed_items_reused: usize,
 }
 
 impl PreparedRevision {
@@ -134,7 +203,7 @@ impl PreparedRevision {
                 if header.producer != record.producer || &header.source != source {
                     return Err(Error::Invalid("retained AST has different provenance than its Prepare"));
                 }
-                declarations.push((reassemble(header, fragments)?, aliases.clone()));
+                declarations.push((reassemble(header, &fragments)?, aliases.clone()));
             }
             Ok(record)
         })?;
@@ -197,7 +266,7 @@ impl SourceCatalog<'_, '_> {
                 } else {
                     let file = self.current.selected_file(selected.package, &selected.path)?
                         .ok_or(Error::Invalid("accepted source header has no complete file"))?;
-                    derive_file(&file, source, self.producer)?
+                    derive_file(&file, source, self.producer, self.current)?
                 };
                 open.insert(ast)
             }
@@ -270,6 +339,8 @@ impl PrepareBatch {
         let mut routing = Vec::new();
         let mut files_rederived = 0;
         let mut files_reused = 0;
+        let mut changed_items_derived = 0;
+        let mut changed_items_reused = 0;
         for (slot, (entry, aliases)) in self.inputs.into_iter().enumerate() {
             edges.push(Edge {
                 to: entry.value.id()?,
@@ -278,6 +349,8 @@ impl PrepareBatch {
             });
             if entry.reused { files_reused += 1; } else { files_rederived += 1; }
             routing.push((entry.ast.source().clone(), aliases.clone()));
+            changed_items_derived += entry.changed_items_derived;
+            changed_items_reused += entry.changed_items_reused;
             ast_nodes.extend(entry.additions);
             ast_nodes.push(entry.value);
             declarations.push((entry.ast, aliases));
@@ -299,7 +372,8 @@ impl PrepareBatch {
         source.roots.insert(RootKind::Preparation, root_id);
         ast_nodes.push(root);
         let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
-        Ok(PreparedRevision { snapshot, occurrence_context, prepared, files_rederived, files_reused })
+        Ok(PreparedRevision { snapshot, occurrence_context, prepared, files_rederived, files_reused,
+            changed_items_derived, changed_items_reused })
     }
 }
 
@@ -415,7 +489,7 @@ pub async fn prepare_revision(
                 // rejected revision or new observation in between.
                 return Ok(PreparationResponse::Prepared(PreparedRevision {
                     snapshot, occurrence_context, prepared: OnceLock::new(),
-                    files_rederived: 0,
+                    files_rederived: 0, changed_items_derived: 0, changed_items_reused: 0,
                     files_reused: root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).count(),
                 }));
             }
@@ -560,6 +634,7 @@ mod tests {
             deltas: vec![edited.delta(package, "b.w".into(), Some(&b)).unwrap()],
         }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("edited Prepare was rejected"); };
         assert_eq!((warm.files_rederived, warm.files_reused), (1, 1));
+        assert_eq!((warm.changed_items_derived, warm.changed_items_reused), (1, 1));
         assert!(warm.typed_is_resident());
         {
             use crate::graph::RootKind;

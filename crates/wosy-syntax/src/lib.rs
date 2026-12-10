@@ -481,6 +481,21 @@ fn build_snapshot_node(builder: &mut GreenNodeBuilder<'_>, node: &CanonicalCstSn
     builder.finish_node();
 }
 
+/// Visit exact canonical CST shape, including token kinds, in source order.
+pub enum Structure<'a> { Enter(SyntaxKind), Token(SyntaxKind, &'a str), Leave }
+
+pub fn visit_structure(node: &CstNode, mut visit: impl FnMut(Structure<'_>)) {
+    use rowan::{NodeOrToken, WalkEvent};
+    for event in node.preorder_with_tokens() {
+        match event {
+            WalkEvent::Enter(NodeOrToken::Node(node)) => visit(Structure::Enter(node.kind())),
+            WalkEvent::Enter(NodeOrToken::Token(token)) => visit(Structure::Token(token.kind(), token.text())),
+            WalkEvent::Leave(NodeOrToken::Node(_)) => visit(Structure::Leave),
+            WalkEvent::Leave(NodeOrToken::Token(_)) => {}
+        }
+    }
+}
+
 pub fn byte_span(node: &CstNode) -> ByteSpan {
     let range = node.text_range();
     ByteSpan::new(u32::from(range.start()), u32::from(range.end()))
