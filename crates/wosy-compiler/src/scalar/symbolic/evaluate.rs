@@ -248,6 +248,7 @@ pub struct SymbolicRecord {
     pub owner: SemanticNominalId,
     fields: Arc<BTreeMap<String, Value>>,
     packed: Option<Arc<BTreeMap<String, PackedFieldDomain>>>,
+    observed_padding: Option<u128>,
 }
 
 #[derive(Clone, Debug)]
@@ -375,7 +376,9 @@ impl PathCondition {
                     if !Arc::ptr_eq(&left.fields, &right.fields) {
                         // Visible values alone cannot establish equality
                         // of unknown backing/padding bits.
-                        if left.packed.is_some() || right.packed.is_some() { return false; }
+                        if (left.packed.is_some() || right.packed.is_some())
+                            && (left.observed_padding.is_none() || left.observed_padding != right.observed_padding)
+                        { return false; }
                         for ((l_key, l), (r_key, r)) in left.fields.iter().zip(right.fields.iter()) {
                             if l_key != r_key { return false; }
                             operands.push((l, r));
@@ -400,7 +403,7 @@ impl PathCondition {
 
 impl SymbolicRecord {
     pub(super) fn ordinary(owner: SemanticNominalId, fields: BTreeMap<String, Value>) -> Self {
-        Self { owner, fields: Arc::new(fields), packed: None }
+        Self { owner, fields: Arc::new(fields), packed: None, observed_padding: None }
     }
 
     pub fn field(&self, owner: &SemanticNominalId, name: &str) -> Option<&Value> {
@@ -753,7 +756,7 @@ struct IndexRequest {
 
 enum RuntimeProbe<'p> {
     Index(IndexRequest, &'p mut Option<RuntimeIndexRelation>),
-    CallContinuation { at: Point, reached: &'p mut bool },
+    CallContinuations { desired: &'p HashSet<Point>, reached: &'p mut HashSet<Point> },
     Corridor { start: Point, edges: &'p [SemanticFlowEdge], reached: &'p mut bool },
 }
 
@@ -1195,7 +1198,7 @@ impl PreparedExecution<'_> {
                         }
                     }
                     alternatives.push((path, Value::Record(SymbolicRecord {
-                        owner: owner.clone(), fields: Arc::new(selected), packed: packed.clone(),
+                        owner: owner.clone(), fields: Arc::new(selected), packed: packed.clone(), observed_padding: None,
                     })));
                 }
                 Some(alternatives)
@@ -1367,37 +1370,82 @@ impl PreparedExecution<'_> {
     pub fn prove_runtime_edge_dead_at(
         &mut self, root: &Root, instance: Option<&SemanticInstanceId>, edge: SemanticFlowEdge,
     ) -> bool {
-        let Some(parameters) = concrete_root_parameters(root, instance) else { return false; };
-        let SemanticLookup::Found(flow) = self.flow(root) else { return false; };
-        if !flow.edges.contains(&edge) { return false; }
-        let observe_continuation = match (edge.guard, edge.from, edge.to) {
-            (Guard::Boolean { .. } | Guard::Match { .. }, _, _) => false,
-            (Guard::Next, Point::Execute(Node::Expression(occurrence)), Point::Leave(Node::Expression(same)))
-                if occurrence == same
-                    && flow.edges.iter().filter(|incoming| incoming.to == edge.to).count() == 1
-                    && matches!(self.operation(root, occurrence), SemanticLookup::Found(
-                        ObservedOperation { operation: Op::InvokeName | Op::InvokePlace, .. }))
-                    && matches!(self.invocation(root, occurrence), SemanticLookup::Found(_)) => true,
-            _ => return false,
-        };
-        let mut reached = false;
-        let probe = observe_continuation.then_some(RuntimeProbe::CallContinuation { at: edge.to, reached: &mut reached });
+        self.prove_runtime_edges_dead_at(root, instance, &[edge]).into_iter().next().unwrap_or(false)
+    }
+
+    /// One runtime observation (and receipt set) for all requested edges of
+    /// this exact context. `false` includes reached or not yet proved.
+    pub fn prove_runtime_edges_dead_at(
+        &mut self, root: &Root, instance: Option<&SemanticInstanceId>, edges: &[SemanticFlowEdge],
+    ) -> Vec<bool> {
+        enum EdgeObservation { Guard, Continuation(Point), Unavailable }
+        let unresolved = || vec![false; edges.len()];
+        if edges.is_empty() { return Vec::new(); }
+        let Some(parameters) = concrete_root_parameters(root, instance) else { return unresolved(); };
+        let SemanticLookup::Found(flow) = self.flow(root) else { return unresolved(); };
+        let requested: HashSet<_> = edges.iter().copied().collect();
+        let mut admitted = HashSet::new();
+        let mut incoming: HashMap<_, usize> = edges.iter().filter_map(|edge|
+            (edge.guard == Guard::Next
+                && matches!(edge.from, Point::Execute(Node::Expression(_)))
+                && matches!(edge.to, Point::Leave(Node::Expression(_)))).then_some((edge.to, 0))
+        ).collect();
+        for edge in &flow.edges {
+            if requested.contains(edge) { admitted.insert(*edge); }
+            if let Some(count) = incoming.get_mut(&edge.to) { *count += 1; }
+        }
+        let mut continuations = HashSet::new();
+        let mut guarded = HashSet::new();
+        let observations: Vec<_> = edges.iter().map(|edge| {
+            if !admitted.contains(edge) { return EdgeObservation::Unavailable; }
+            match (edge.guard, edge.from, edge.to) {
+                (Guard::Boolean { .. } | Guard::Match { .. }, _, _) => {
+                    guarded.insert(*edge);
+                    EdgeObservation::Guard
+                }
+                (Guard::Next, Point::Execute(Node::Expression(occurrence)), Point::Leave(Node::Expression(same)))
+                    if occurrence == same && incoming.get(&edge.to) == Some(&1)
+                        && matches!(self.operation(root, occurrence), SemanticLookup::Found(
+                            ObservedOperation { operation: Op::InvokeName | Op::InvokePlace, .. }))
+                        && matches!(self.invocation(root, occurrence), SemanticLookup::Found(_)) =>
+                {
+                    continuations.insert(edge.to);
+                    EdgeObservation::Continuation(edge.to)
+                }
+                _ => EdgeObservation::Unavailable,
+            }
+        }).collect();
+        if guarded.is_empty() && continuations.is_empty() { return unresolved(); }
+        let mut reached = HashSet::new();
+        let probe = (!continuations.is_empty()).then_some(RuntimeProbe::CallContinuations {
+            desired: &continuations, reached: &mut reached,
+        });
         let mut ids = EvaluationIds::default();
         let Some((path, values)) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)
-            else { return false; };
+            else { return unresolved(); };
         let SemanticLookup::Found(execution) = self.evaluate_core(
             EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
             Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, None, Arc::from([]), probe,
-        ) else { return false; };
+        ) else { return unresolved(); };
         if !execution.pending.is_empty() || (execution.returns.is_empty() && execution.terminal_paths.is_empty()) {
-            return false;
+            return unresolved();
         }
-        if observe_continuation { return !reached; }
-        let visited = |trace: &PathTrace| trace.steps().into_iter().any(|step| matches!(
-            step, TraceStep::Branch { root: body, edge: taken } if body == root && *taken == edge
-        ));
-        !execution.returns.iter().any(|ret| visited(&ret.trace))
-            && !execution.terminal_paths.iter().any(|(_, trace)| visited(trace))
+        for trace in execution.returns.iter().map(|row| &row.trace)
+            .chain(execution.terminal_paths.iter().map(|(_, trace)| trace))
+        {
+            if guarded.is_empty() { break; }
+            for step in trace.newest_first() {
+                if let TraceStep::Branch { root: body, edge } = step {
+                    if body == root { guarded.remove(edge); }
+                    if guarded.is_empty() { break; }
+                }
+            }
+        }
+        edges.iter().zip(observations).map(|(edge, observation)| match observation {
+            EdgeObservation::Guard => guarded.contains(edge),
+            EdgeObservation::Continuation(point) => !reached.contains(&point),
+            EdgeObservation::Unavailable => false,
+        }).collect()
     }
 
     /// Observe consecutive execution edges in one actual root frame.
@@ -1605,7 +1653,9 @@ impl PreparedExecution<'_> {
                     match runtime_probe.as_mut() {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
-                        Some(RuntimeProbe::CallContinuation { at, reached }) if *at == point => **reached = true,
+                        Some(RuntimeProbe::CallContinuations { desired, reached }) if desired.contains(&point) => {
+                            reached.insert(point);
+                        },
                         Some(RuntimeProbe::Corridor { start, edges, reached }) if !**reached => {
                             let cursor = frame.corridor.get_or_insert_with(|| Box::new(CorridorFrame::default()));
                             **reached = cursor.visit(*start, edges, point);
@@ -2407,7 +2457,18 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
-                                let Some(outcomes) = mechanical_core(operation, &ty, &inputs, &state.path, &args, &state.memory) else {
+                                let outcomes = if operation == CoreOperationId::Bitcast
+                                    && (matches!(ty, SemanticType::Struct { .. }) || matches!(inputs.as_slice(), [SemanticType::Struct { .. }]))
+                                {
+                                    match (inputs.as_slice(), args.as_slice()) {
+                                        ([source], [value]) => self.bitcast_packed_value(source, &ty, value, &state.path)
+                                            .map(|value| vec![(state.path.clone(), value)]),
+                                        _ => None,
+                                    }
+                                } else {
+                                    mechanical_core(operation, &ty, &inputs, &state.path, &args, &state.memory)
+                                };
+                                let Some(outcomes) = outcomes else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
@@ -3027,7 +3088,7 @@ impl PreparedExecution<'_> {
                 Some(index) => offset.index(path, &Value::Integer(index.clone()), layout.size)?,
                 None => offset.clone(),
             };
-            let (observed, outside) = allocation.read_in_context(self, root, path, &offset, &ty, &layout)?;
+            let (observed, outside) = allocation.read_in_context(self, path, &offset, &ty, &layout)?;
             return Some(PlaceRead {
                 values: observed.into_iter().map(|(path, value)| (path, value, initial_arrays.clone())).collect(),
                 outside,
@@ -3040,7 +3101,7 @@ impl PreparedExecution<'_> {
         &mut self, place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>,
         initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
     ) -> Option<PlaceRead> {
-        read_place(place, path, memory, initial_arrays, ids, &mut |ty, path, ids| self.complete_value(ty, path, ids))
+        read_place(place, path, memory, initial_arrays, ids, &mut Some(self))
     }
 
     fn generation_inputs(&mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition) -> Option<GenerationInputs> {
@@ -3459,6 +3520,52 @@ impl PreparedExecution<'_> {
         })
     }
 
+    fn bitcast_packed_value(
+        &mut self, source: &SemanticType, target: &SemanticType, value: &Value, path: &PathCondition,
+    ) -> Option<Value> {
+        use super::machine_scalar as scalar;
+        let (record_type, backing_type, decode) = if matches!(target, SemanticType::Struct { .. }) {
+            (target, source, true)
+        } else { (source, target, false) };
+        let SemanticType::Struct { module, name } = record_type else { return None; };
+        let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
+        let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing: Some(backing), .. }) =
+            self.nominal_definition(&owner) else { return None; };
+        if &backing != backing_type { return None; }
+        let width = u32::try_from(scalar::byte_width(&backing)?.checked_mul(8)?).ok()?;
+        let mut field_mask = 0_u128;
+        let mut representation = if decode { scalar::observed_bits(path, &backing, value)? } else { 0 };
+        let mut projected = BTreeMap::new();
+        for field in &fields {
+            let bits = field.bits?;
+            if bits.width == 0 || bits.offset.checked_add(bits.width)? > width { return None; }
+            let mask = scalar::width_mask(bits.width)?;
+            let shifted = mask << bits.offset;
+            if field_mask & shifted != 0 { return None; }
+            field_mask |= shifted;
+            if decode {
+                let value = scalar::packed_field_value(&field.ty, bits.width, (representation >> bits.offset) & mask)?;
+                if projected.insert(field.name.clone(), value).is_some() { return None; }
+            } else {
+                let Value::Record(record) = value else { return None; };
+                let field_value = record.field(&owner, &field.name)?;
+                representation |= scalar::packed_field_bits(path, &field.ty, field_value, bits.width)? << bits.offset;
+            }
+        }
+        let padding_mask = scalar::width_mask(width)? & !field_mask;
+        if decode {
+            let packed = packed_domains(&fields, true)?;
+            Some(Value::Record(SymbolicRecord {
+                owner, fields: Arc::new(projected), packed, observed_padding: Some(representation & padding_mask),
+            }))
+        } else {
+            let Value::Record(record) = value else { return None; };
+            if record.owner != owner { return None; }
+            if padding_mask != 0 { representation |= record.observed_padding? & padding_mask; }
+            scalar::value_from_bits(&backing, representation)
+        }
+    }
+
     fn eval_observed(&mut self, root: &Root, node: Node, op: &ObservedOperation,
         state: &Frame, path: &PathCondition,
         memory: &Memory<Value>, modules: &ModuleCells,
@@ -3709,7 +3816,7 @@ impl PreparedExecution<'_> {
                         if path.fact(&domain.guard(fields.get(name)?)?) != ConditionFact::AlwaysTrue { return None; }
                     }
                 }
-                Some(vec![Value::Record(SymbolicRecord { owner, fields: Arc::new(fields), packed })])
+                Some(vec![Value::Record(SymbolicRecord { owner, fields: Arc::new(fields), packed, observed_padding: None })])
             }
             Op::ProjectField | Op::FieldPlace => {
                 let (Node::Expression(ordinal) | Node::Place(ordinal)) = node else { return None; };
@@ -4265,8 +4372,7 @@ impl PlaceObservations {
     pub fn read(
         &self, place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>, ids: &mut EvaluationIds,
     ) -> Option<PlaceObservation> {
-        let read = read_place(place, path, memory, &self.initial_arrays, ids, &mut |ty, path, ids|
-            Some(vec![fresh_typed(ty, path, ids)?]))?;
+        let read = read_place(place, path, memory, &self.initial_arrays, ids, &mut None)?;
         Some(self.public_read(read))
     }
 
@@ -4324,10 +4430,10 @@ struct PlaceRead {
 fn read_place(
     place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>,
     initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
-    complete: &mut impl FnMut(&SemanticType, &PathCondition, &mut EvaluationIds) -> Option<Vec<(PathCondition, Value)>>,
+    evaluator: &mut Option<&mut PreparedExecution<'_>>,
 ) -> Option<PlaceRead> {
     if let SymbolicPlace::Field { source, owner, name } = place {
-        let previous = read_place(source, path, memory, initial_arrays, ids, complete)?;
+        let previous = read_place(source, path, memory, initial_arrays, ids, evaluator)?;
         let values = previous.values.into_iter().map(|(path, value, initial)| {
             let Value::Record(record) = value else { return None; };
             Some((path, record.field(owner, name)?.clone(), initial))
@@ -4335,7 +4441,7 @@ fn read_place(
         return Some(PlaceRead { values, outside: previous.outside });
     }
     if let SymbolicPlace::Payload { source, owner, tag, position } = place {
-        let previous = read_place(source, path, memory, initial_arrays, ids, complete)?;
+        let previous = read_place(source, path, memory, initial_arrays, ids, evaluator)?;
         let values = previous.values.into_iter().map(|(path, value, initial)| {
             let Value::Enumeration(value) = value else { return None; };
             if &value.owner != owner || value.tag != *tag { return None; }
@@ -4344,7 +4450,7 @@ fn read_place(
         return Some(PlaceRead { values, outside: previous.outside });
     }
     if let SymbolicPlace::Index { source, index } = place {
-        let base = read_place(source, path, memory, initial_arrays, ids, complete)?;
+        let base = read_place(source, path, memory, initial_arrays, ids, evaluator)?;
         let mut projected = PlaceRead { values: Vec::new(), outside: base.outside };
         for (path, value, initial) in base.values {
             match value {
@@ -4361,7 +4467,10 @@ fn read_place(
                         let read = match initialized_cell(&array.allocation, memory) {
                             Some(Value::RawAllocation(data)) => array.address.index(
                                 &path, &Value::Integer(index.clone()), array.layout.size,
-                            ).and_then(|offset| data.read(&path, &offset, &array.element, &array.layout)),
+                            ).and_then(|offset| match evaluator.as_deref_mut() {
+                                Some(prepared) => data.read_in_context(prepared, &path, &offset, &array.element, &array.layout),
+                                None => data.read(&path, &offset, &array.element, &array.layout),
+                            }),
                             _ => None,
                         };
                         if let Some((values, open)) = read {
@@ -4380,7 +4489,12 @@ fn read_place(
                                 CellContent::Unwritten { instance, element, index } => {
                                     let load = initial.get(&instance).cloned().unwrap_or_else(
                                         || InitialCells::empty(instance.clone(), element));
-                                    for chosen in load.observe_with(ids, &path, &index, &mut *complete)? {
+                                    let observe = |ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds|
+                                        match evaluator.as_deref_mut() {
+                                            Some(prepared) => prepared.complete_value(ty, path, ids),
+                                            None => Some(vec![fresh_typed(ty, path, ids)?]),
+                                        };
+                                    for chosen in load.observe_with(ids, &path, &index, observe)? {
                                         let mut updated = Arc::clone(&initial);
                                         if !initial.get(&instance).is_some_and(|prior| prior.same_snapshot(&chosen.state)) {
                                             Arc::make_mut(&mut updated).insert(instance.clone(), chosen.state);

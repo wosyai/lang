@@ -76,6 +76,35 @@ pub(super) fn value_from_bits(ty: &SemanticType, representation: u128) -> Option
     }
 }
 
+pub(super) fn width_mask(width: u32) -> Option<u128> {
+    match width { 1..=127 => Some((1_u128 << width) - 1), 128 => Some(u128::MAX), _ => None }
+}
+
+pub(super) fn packed_field_bits(
+    path: &PathCondition, ty: &SemanticType, value: &Value, width: u32,
+) -> Option<u128> {
+    let bits = if *ty == SemanticType::Primitive(P::Bool) {
+        (width == 1).then_some(())?;
+        match path.fact(value.as_bool()?) {
+            ConditionFact::AlwaysFalse => 0, ConditionFact::AlwaysTrue => 1,
+            ConditionFact::BothPossible => return None,
+        }
+    } else { observed_bits(path, ty, value)? };
+    Some(bits & width_mask(width)?)
+}
+
+pub(super) fn packed_field_value(ty: &SemanticType, width: u32, bits: u128) -> Option<Value> {
+    let SemanticType::Primitive(ty) = ty else { return None; };
+    if bits > width_mask(width)? { return None; }
+    if *ty == P::Bool { return (width == 1).then_some(Value::Bool(Condition::Constant(bits != 0))); }
+    let domain = IntegerType::from_primitive(*ty)?;
+    let as_int = BigInt::from(bits);
+    let value = if domain.low() < &BigInt::ZERO && bits & (1_u128 << (width - 1)) != 0 {
+        as_int - (BigInt::from(1) << width)
+    } else { as_int };
+    (&value >= domain.low() && &value <= domain.high()).then_some(Value::Integer(Term::constant(value)))
+}
+
 pub(super) fn bitcast_numeric(
     path: &PathCondition, input: &SemanticType, output: &SemanticType, value: &Value,
 ) -> Option<Value> {

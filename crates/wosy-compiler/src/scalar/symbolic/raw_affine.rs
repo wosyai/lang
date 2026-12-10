@@ -10,7 +10,7 @@ pub struct RawByteAddress {
     input: Term,
     stride: u64,
     bias: BigInt,
-    extra: Option<Arc<Vec<(Term, u64)>>>,
+    extra: Option<Arc<Vec<(Term, BigInt)>>>,
 }
 
 impl RawByteAddress {
@@ -31,7 +31,19 @@ impl RawByteAddress {
         if let Some(count) = super::pure::exact_integer_value(path, index) {
             return Some(self.translated(count * stride));
         }
-        let Value::Integer(index) = index else { return None; };
+        let index = match index {
+            Value::Integer(index) => index,
+            Value::IntegerDifference(value) => {
+                let mut shifted = self.clone();
+                let extra = shifted.extra.get_or_insert_with(|| Arc::new(Vec::new()));
+                let extra = Arc::make_mut(extra);
+                let scale = BigInt::from(stride);
+                extra.push((value.left.clone(), scale.clone()));
+                extra.push((value.right.clone(), -scale));
+                return Some(shifted);
+            }
+            _ => return None,
+        };
         if let Some(offset) = self.exact(path) {
             return Some(Self { input: index.clone(), stride, bias: offset, extra: None });
         }
@@ -49,15 +61,24 @@ impl RawByteAddress {
         // genuinely multi-variable bounds.
         let mut combined = self.clone();
         let offsets = combined.extra.get_or_insert_with(|| Arc::new(Vec::new()));
-        Arc::make_mut(offsets).push((index.clone(), stride));
+        Arc::make_mut(offsets).push((index.clone(), BigInt::from(stride)));
         Some(combined)
     }
 
     pub(super) fn aligned(&self, path: &PathCondition, alignment: u64) -> bool {
         if alignment == 0 { return false; }
-        (self.stride % alignment == 0 && &self.bias % alignment == BigInt::ZERO
-            && self.extra.as_ref().is_none_or(|offsets| offsets.iter().all(|(_, scale)| scale % alignment == 0)))
-            || self.exact(path).is_some_and(|offset| offset % alignment == BigInt::ZERO)
+        let mut fixed = self.bias.clone();
+        let mut account = |term: &Term, scale: &BigInt| {
+            let (variable, offset) = term.separated();
+            if variable.is_some() && scale % alignment != BigInt::ZERO { return false; }
+            fixed += offset * scale;
+            true
+        };
+        let naturally_aligned = account(&self.input, &BigInt::from(self.stride))
+            && self.extra.as_ref().is_none_or(|offsets| offsets.iter().all(|(term, scale)| account(term, scale)));
+        (naturally_aligned && fixed % alignment == BigInt::ZERO)
+            || singleton(self.difference_bounds(&Self::zero(), path))
+                .is_some_and(|offset| offset % alignment == BigInt::ZERO)
     }
 
     fn exact(&self, path: &PathCondition) -> Option<BigInt> {
@@ -102,15 +123,15 @@ impl RawByteAddress {
     fn expanded_difference(&self, other: &Self, path: &PathCondition) -> LinearDifference {
         let mut result = LinearDifference { terms: BTreeMap::new(), bias: &self.bias - &other.bias };
         for (side, positive) in [(self, true), (other, false)] {
-            let mut insert = |index: &Term, stride: u64| {
-                let factor = if positive { BigInt::from(stride) } else { -BigInt::from(stride) };
+            let mut insert = |index: &Term, stride: BigInt| {
+                let factor = if positive { stride } else { -stride };
                 let (variable, offset) = index.separated();
                 result.bias += offset * &factor;
                 if let Some(variable) = variable { *result.terms.entry(variable).or_default() += factor; }
             };
-            insert(&side.input, side.stride);
+            insert(&side.input, BigInt::from(side.stride));
             if let Some(offsets) = &side.extra {
-                for (index, stride) in offsets.iter() { insert(index, *stride); }
+                for (index, stride) in offsets.iter() { insert(index, stride.clone()); }
             }
         }
         let bias = &mut result.bias;

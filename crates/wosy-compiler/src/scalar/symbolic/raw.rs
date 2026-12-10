@@ -4,7 +4,7 @@
 use super::{CellState, Condition, Difference, EvaluationIds, IntegerType, Memory,
     PathCondition, PreparedExecution, RawByteAddress, Relation, SymbolicPlace, SymbolicRecord, Term, Value};
 use super::super::{CoreOperationId as Core, ScalarByteOrder, ScalarLayout, SemanticExecutionAddress as Root,
-    SemanticDefinition, SemanticLayout, SemanticLookup, SemanticNominalId, SemanticNominalKind,
+    ScalarTargetLayout, SemanticDefinition, SemanticLayout, SemanticLookup, SemanticNominalId, SemanticNominalKind,
     SemanticPrimitive, SemanticType};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub struct RawAllocation {
     pub(super) extent: Term,
     alignment: u64,
-    byte_order: ScalarByteOrder,
+    target: ScalarTargetLayout,
     history: RawHistory,
 }
 
@@ -38,8 +38,8 @@ impl Drop for RawHistory {
 }
 
 impl RawAllocation {
-    pub(super) fn allocate(extent: Term, alignment: u64, byte_order: ScalarByteOrder) -> Self {
-        Self { extent, alignment, byte_order, history: RawHistory::default() }
+    pub(super) fn allocate(extent: Term, alignment: u64, target: ScalarTargetLayout) -> Self {
+        Self { extent, alignment, target, history: RawHistory::default() }
     }
 
     fn span(&self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout) -> Option<Condition> {
@@ -67,7 +67,7 @@ impl RawAllocation {
     ) -> Option<(Vec<(PathCondition, Self)>, Vec<PathCondition>)> {
         let inside = self.span(path, offset, layout)?;
         let store = Self {
-            extent: self.extent.clone(), alignment: self.alignment, byte_order: self.byte_order,
+            extent: self.extent.clone(), alignment: self.alignment, target: self.target,
             history: RawHistory(Some(Arc::new(RawWrite {
                 offset: offset.clone(), ty: ty.clone(), width: layout.size,
                 value: value.clone(), prior: self.history.0.clone(),
@@ -84,15 +84,15 @@ impl RawAllocation {
     }
 
     pub(super) fn read_in_context(
-        &self, evaluator: &mut PreparedExecution<'_>, root: &Root,
+        &self, evaluator: &mut PreparedExecution<'_>,
         path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
         let (mut values, open) = self.read_projected(path, offset, ty, layout, |written, value, delta|
-            project_stored_record(evaluator, root, written, value, delta, ty, layout.size))?;
+            project_stored_record(evaluator, self.target, written, value, delta, ty, layout.size))?;
         if open.is_empty() { return Some((values, open)); }
         let SemanticType::Struct { module, name } = ty else { return Some((values, open)); };
         let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
-        let Some(fields) = prepared_record_geometry(evaluator, root, &owner) else { return Some((values, open)); };
+        let Some(fields) = prepared_record_geometry(evaluator, self.target, &owner) else { return Some((values, open)); };
         let inside = self.span(path, offset, layout)?;
         let mut unresolved = Vec::new();
         for path in open {
@@ -109,7 +109,7 @@ impl RawAllocation {
                         Some((vec![(path.clone(), Value::Unit)], Vec::new()))
                     } else {
                         self.read_projected(&path, &address, &field.ty, layout, |written, value, delta|
-                            project_stored_record(evaluator, root, written, value, delta, &field.ty, layout.size))
+                            project_stored_record(evaluator, self.target, written, value, delta, &field.ty, layout.size))
                     };
                     let Some((mut read, open)) = field_values else { unresolved.push(path); continue; };
                     unresolved.extend(open);
@@ -230,7 +230,7 @@ impl RawAllocation {
             for target in left..right {
                 if seen[target] { continue; }
                 let writer = usize::try_from(target as i128 - start).ok()?;
-                let shift = match self.byte_order {
+                let shift = match self.target.byte_order {
                     ScalarByteOrder::Little => writer,
                     ScalarByteOrder::Big => writer_width - writer - 1,
                 };
@@ -240,7 +240,7 @@ impl RawAllocation {
             }
             if remaining == 0 {
                 let bits = bytes[..width].iter().enumerate().fold(0_u128, |bits, (position, byte)| {
-                    let shift = match self.byte_order {
+                    let shift = match self.target.byte_order {
                         ScalarByteOrder::Little => position,
                         ScalarByteOrder::Big => width - position - 1,
                     };
@@ -282,7 +282,7 @@ pub(super) fn transfer(
             for (path, alignment) in requests {
                 let mut next = memory.clone();
                 let allocation = next.reserve(ids);
-                let data = Value::RawAllocation(RawAllocation::allocate(extent.clone(), alignment, target.byte_order));
+                let data = Value::RawAllocation(RawAllocation::allocate(extent.clone(), alignment, target));
                 if next.write(ids, &allocation, data) {
                     result.values.push((path, Value::Place(SymbolicPlace::Raw {
                         allocation, offset: RawByteAddress::zero(),
@@ -297,7 +297,7 @@ pub(super) fn transfer(
         (Core::Load, [Value::Place(SymbolicPlace::Raw { allocation, offset })]) => {
             let Some(data) = current(allocation) else { return Some(open()); };
             let SemanticLookup::Found(layout) = evaluator.type_layout(root, output) else { return Some(open()); };
-            let Some((rows, open)) = data.read_in_context(evaluator, root, path, offset, output, &layout)
+            let Some((rows, open)) = data.read_in_context(evaluator, path, offset, output, &layout)
                 else { return Some(open()); };
             RawTransfer { values: rows.into_iter().map(|(path, value)| (path, value, memory.clone())).collect(), open }
         }
@@ -350,9 +350,8 @@ pub(super) fn transfer(
 }
 
 fn prepared_record_geometry(
-    evaluator: &mut PreparedExecution<'_>, root: &Root, owner: &SemanticNominalId,
+    evaluator: &mut PreparedExecution<'_>, selected_target: ScalarTargetLayout, owner: &SemanticNominalId,
 ) -> Option<Vec<(super::super::SemanticField, u64, ScalarLayout)>> {
-    let SemanticLookup::Found(selected_target) = evaluator.target_layout(root) else { return None; };
     let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing: None, .. }) =
         evaluator.nominal_definition(owner) else { return None; };
     let SemanticLookup::Found(SemanticLayout::Struct { target, fields: geometry, .. }) =
@@ -367,7 +366,7 @@ fn prepared_record_geometry(
 /// Observe a complete stored field through its canonical physical layout.
 /// No padding or unknown overlapping bytes are turned into a typed value.
 fn project_stored_record(
-    evaluator: &mut PreparedExecution<'_>, root: &Root,
+    evaluator: &mut PreparedExecution<'_>, target: ScalarTargetLayout,
     stored: &SemanticType, value: &Value, mut start: u64, wanted: &SemanticType, width: u64,
 ) -> Option<Value> {
     // Real nested fields decrease layout depth; iterate without recursing
@@ -377,7 +376,7 @@ fn project_stored_record(
         if start == 0 && &ty == wanted { return Some(current.clone()); }
         let (SemanticType::Struct { module, name }, Value::Record(record)) = (ty, current) else { return None; };
         let owner = SemanticNominalId { module, name, kind: SemanticNominalKind::Struct };
-        let fields = prepared_record_geometry(evaluator, root, &owner)?;
+        let fields = prepared_record_geometry(evaluator, target, &owner)?;
         let finish = start.checked_add(width)?;
         let mut candidates = fields.into_iter().filter_map(|(field, offset, layout)| {
             (layout.size != 0 && start >= offset && finish <= offset.checked_add(layout.size)?)
@@ -444,7 +443,7 @@ mod tests {
     #[test]
     fn raw_byte_store_keeps_exact_typed_reads_separate_from_unknown_data() {
         let path = PathCondition::default();
-        let root = RawAllocation::allocate(Term::constant(16), 4, ScalarByteOrder::Little);
+        let root = RawAllocation::allocate(Term::constant(16), 4, ScalarTargetLayout::NATIVE64);
         let word = ScalarLayout { size: 4, alignment: 4 };
         let byte = ScalarLayout { size: 1, alignment: 1 };
         let u32_ty = SemanticType::Primitive(SemanticPrimitive::U32);

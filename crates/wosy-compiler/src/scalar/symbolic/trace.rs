@@ -60,6 +60,10 @@ impl PathTrace {
         a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.same_structure(b))
     }
 
+    pub(super) fn newest_first(&self) -> impl Iterator<Item = &TraceStep> {
+        std::iter::successors(self.0.as_deref(), |node| node.prior.as_deref()).map(|node| &node.step)
+    }
+
     pub fn steps(&self) -> Vec<&TraceStep> {
         let mut reversed = Vec::new();
         let mut next = self.0.as_deref();

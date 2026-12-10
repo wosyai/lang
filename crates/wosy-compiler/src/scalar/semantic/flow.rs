@@ -29,7 +29,7 @@ pub enum SemanticAssignmentSite {
     Block { block: usize, item: usize },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum SemanticFlowGuard {
     Next,
     Boolean { condition: usize, value: bool },
@@ -39,7 +39,7 @@ pub enum SemanticFlowGuard {
     Analysis { reporting: bool },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct SemanticFlowEdge {
     pub from: SemanticFlowPoint,
     pub to: SemanticFlowPoint,

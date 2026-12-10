@@ -642,6 +642,9 @@ fn build_edge_query_distinguishes_call_nonreturn_from_a_reachable_continuation()
         let edge = edges.next().expect("call continuation");
         assert!(edges.next().is_none(), "fixture contains one ordinary call");
         assert_eq!(engine.prove_runtime_edge_dead_at(&root, None, edge), impossible, "{name}");
+        let absent = wosy_compiler::SemanticFlowEdge { from: SemanticFlowPoint::Terminal, ..edge };
+        assert_eq!(engine.prove_runtime_edges_dead_at(&root, None, &[absent, edge, edge]),
+            [false, impossible, impossible], "same activation and duplicate requests: {name}");
     }
 }
 
@@ -1284,4 +1287,108 @@ fn runtime_corridor_preserves_correlation_between_two_reachable_branches() {
     *sequence.last_mut().unwrap() = second_no;
     assert_eq!(engine.observe_runtime_corridor(&root, None, first.from, &sequence), Evidence::Impossible);
     assert_eq!(engine.observe_runtime_corridor(&root, None, second_no.from, &[second_no]), Evidence::Observed);
+}
+
+#[test]
+fn a_rebound_array_of_records_observes_a_raw_field_update_without_a_second_store() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Header { u8 code; u32 count; }
+        bool(u64) rebound_records = fn(original_count) {
+            Header[original_count] headers;
+            unsafe {
+                *?u8 raw = core.alloc(8, 4, core.global_region());
+                if (raw == null) { true } else {
+                    core.rebind(&headers, raw, 1);
+                    headers[0] = {.code = 19; .count = 305419896;};
+                    *?Header view = core.pointer_cast<*?Header>(raw);
+                    core.store<u8>(&?(*view).code, 25);
+                    Header updated = headers[0];
+                    u64 extent = core.array_len(&headers);
+                    core.free(raw, core.global_region());
+                    core.invalidate(&headers);
+                    updated.code == 25 && updated.count == 305419896 && extent == 1
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "rebound_records".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn packed_cast_roundtrip_preserves_observed_padding_and_sign_through_a_write() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bit_field u8 Flags { bool active: 1; i8 margin: 3; padding: 4; }
+        bool() packed_roundtrip = fn {
+            u8 word = 191;
+            Flags decoded = core.bitcast<Flags>(word);
+            decoded.active = false;
+            u8 backing = core.bitcast<u8>(decoded);
+            backing == 190 && decoded.margin == -1
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "packed_roundtrip".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    let [returned] = run.returns.as_slice() else { panic!("one concrete active state"); };
+    assert!(matches!(&returned.outputs[..], [Value::Bool(condition)]
+        if returned.path.fact(condition) == ConditionFact::AlwaysTrue));
+}
+
+#[test]
+fn signed_symbolic_displacement_keeps_word_alignment_and_the_same_value() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64, i64) shifted_word = fn(i, j) {
+            if (i < 0 || i >= 4 || j < 0 || j > i) { true } else {
+                unsafe {
+                    *?u8 raw = core.alloc(16, 4, core.global_region());
+                    if (raw == null) { true } else {
+                        *?u32 base = core.pointer_cast<*?u32>(raw);
+                        i64 index = core.sub_wrapping<i64>(i, j);
+                        *?u32 cursor = core.offset<u32>(base, index);
+                        core.store<u32>(cursor, 42);
+                        u32 result = core.load<u32>(cursor);
+                        core.free(raw, core.global_region());
+                        result == 42
+                    }
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "shifted_word".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
 }
