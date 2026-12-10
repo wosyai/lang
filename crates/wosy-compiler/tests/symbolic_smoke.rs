@@ -5700,3 +5700,31 @@ fn repeated_or_complementary_boolean_facts_do_not_partition_the_same_observation
         .transfer(&path, &[Value::Bool(present), Value::Bool(absent)]).unwrap();
     assert!(matches!(&unequal.values[..], [(_, Value::Bool(Condition::Constant(true)))]));
 }
+
+#[test]
+fn a_later_guard_reduces_a_wrapped_value_to_its_actual_monotone_band() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "narrowed-wrap.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u8) check_band = fn(input) {
+            u8 before_guard = core.mul_wrapping<u8>(input, 5);
+            if (input >= 104 && input <= 110) {
+                u8 after_guard = core.mul_wrapping<u8>(input, 5);
+                before_guard == after_guard && before_guard < 40
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "check_band".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("symbolic body"); };
+    assert!(run.pending.is_empty());
+    assert!(!run.returns.is_empty());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

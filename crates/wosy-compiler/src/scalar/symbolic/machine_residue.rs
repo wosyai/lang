@@ -178,6 +178,32 @@ impl MachineResidue {
         Some(self.basis.equals(first))
     }
 
+    /// A later guard may restrict a previously wrapped value to one band.
+    /// Substitute the exact affine coordinate on that row; leave rows
+    /// crossing a wrap in their original periodic representation.
+    fn single_band(&self, path: &PathCondition) -> Option<Value> {
+        let source = self.basis.bounds(path);
+        let (low, high) = (source.low?, source.high?);
+        let origin = |base: &BigInt| {
+            let entry = base * &self.step + &self.phase - &self.low;
+            &entry - residue(&entry, &self.modulus)
+        };
+        let band = origin(&low);
+        if band != origin(&high) { return None; }
+        let bias = &self.phase - band;
+        if self.step == BigInt::ZERO {
+            return Some(Value::Integer(super::Term::constant(bias)));
+        }
+        Some(match self.basis.as_ref() {
+            ResidueBasis::Difference(term) => Value::ScaledInteger(ScaledInteger {
+                term: term.clone(), scale: self.step.clone(), bias,
+            }),
+            ResidueBasis::Quotient(value) => Value::IntegerQuotient(
+                value.scaled(&self.step)?.translated(bias),
+            ),
+        })
+    }
+
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
         -> Option<Condition>
     {
@@ -199,6 +225,18 @@ impl MachineResidue {
                 if (&a.phase - &b.phase) % common != BigInt::ZERO {
                     return Some(Condition::Constant(relation == Ne));
                 }
+            }
+        }
+        let left_band = match left { Value::MachineResidue(value) => value.single_band(path), _ => None };
+        let right_band = match right { Value::MachineResidue(value) => value.single_band(path), _ => None };
+        if (left_band.is_some() || right_band.is_some())
+            && !(matches!(left, Value::MachineResidue(_)) && left_band.is_none())
+            && !(matches!(right, Value::MachineResidue(_)) && right_band.is_none())
+        {
+            if let Some(condition) = super::pure::integer_comparison(
+                path, left_band.as_ref().unwrap_or(left), right_band.as_ref().unwrap_or(right), relation,
+            ) {
+                return Some(condition);
             }
         }
         if matches!(relation, Eq | Ne) {
