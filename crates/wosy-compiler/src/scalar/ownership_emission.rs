@@ -57,6 +57,14 @@ pub(super) struct LocalStoragePlan {
     pub(super) placement: LocalPlacement,
 }
 
+/// Known choices for a receiver that does not need an allocator-owned
+/// identity. The second case needs an independent placement decision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum NonAllocatingPlacement {
+    Prepared(LocalStoragePlan),
+    NeedsOwnerDecision(ResourcePort),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CallResultPlacement {
     pub(super) selected: SemanticFlowPoint,
@@ -534,6 +542,36 @@ impl<'p> OwnershipDerivation<'p> {
         let proof = ownership_analysis::local_region_proof(local, observed, version, regions, &acquisitions,
             &members, &fields, &observed.scalar_placements, None)?;
         Ok(LocalRegionEmission { prepared: self.prepared, context: context.clone(), proof })
+    }
+
+    pub(super) fn prefer_nonallocating_storage(
+        &self, context: &Context,
+    ) -> Result<Vec<NonAllocatingPlacement>, OpenReleaseSchedule> {
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let ports = local.resource_ports();
+        let mut frame = None;
+        ports.bindings.iter().enumerate().map(|(index, receiver)| {
+            if ports.binding_index(receiver)? != index {
+                return Err(OpenReleaseSchedule::MissingAnchor);
+            }
+            let exact = if observed.scalar_placements.get(index) == Some(&ScalarPlacement::ValueOnly) {
+                Some(LocalPlacement::Value)
+            } else if matches!(local.bindings[index].ty, SemanticType::Primitive(_)) {
+                let frame = frame.get_or_insert_with(|| {
+                    super::ownership_resources::frame::FrameStorageInputs::new(local, observed)
+                });
+                frame.permits(index).then_some(LocalPlacement::FrameSlot)
+            } else {
+                None
+            };
+            Ok(match exact {
+                Some(placement) => NonAllocatingPlacement::Prepared(LocalStoragePlan {
+                    receiver: receiver.clone(), placement,
+                }),
+                None => NonAllocatingPlacement::NeedsOwnerDecision(receiver.clone()),
+            })
+        }).collect()
     }
 
     /// Plan the local individually releasable route, including a custom

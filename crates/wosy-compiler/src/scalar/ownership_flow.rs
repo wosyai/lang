@@ -1726,6 +1726,10 @@ u8() inspect = fn {
             receiver: receiver.clone(), placement: LocalPlacement::FrameSlot,
         }]).expect("address is confined to this activation");
         assert_eq!(plan.bind(&prepared, &context).unwrap().named_retirement(receiver), Ok(NamedDisposition::FrameSlot));
+        let selected = analysis.prefer_nonallocating_storage(&context).unwrap();
+        assert!(selected.contains(&super::super::ownership_emission::NonAllocatingPlacement::Prepared(
+            LocalStoragePlan { receiver: receiver.clone(), placement: LocalPlacement::FrameSlot },
+        )));
     }
 
     #[test]

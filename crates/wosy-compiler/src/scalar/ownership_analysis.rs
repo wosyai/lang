@@ -631,6 +631,11 @@ fn bind_borrowed_region_calls(
 ) -> BTreeMap<Context, Vec<BoundBorrowedRegionReturn>> {
     use ownership_resources::{ActualRegionAllocator, ActualRegionArguments};
     let mut result = BTreeMap::new();
+    if !bodies.values().any(|body| matches!(body,
+        BodyDerivation::Observed { borrowed_region_returns, .. } if !borrowed_region_returns.is_empty()))
+    {
+        return result;
+    }
     for (caller, body) in bodies {
         let BodyDerivation::Observed { local, observed, .. } = body else { continue; };
         let mut arguments = None;
