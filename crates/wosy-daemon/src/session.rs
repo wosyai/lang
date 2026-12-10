@@ -3,7 +3,7 @@
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
     comptime::{accept_results, ComptimeValue, ExpectedInvocation},
-    graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
+    graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Node, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
 };
@@ -15,6 +15,9 @@ use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection,
 pub struct SelectedComptime {
     pub expected: Vec<ExpectedInvocation>,
     pub missing: Vec<ComptimeFragment>,
+    /// Current compiler-produced IR, schema, closed input and watch nodes.
+    /// These are not persisted until the selected values are accepted.
+    pub evidence: Vec<Node>,
 }
 
 pub struct ProjectionResult {
@@ -61,6 +64,7 @@ pub trait CompilerProducers {
 struct Pending {
     prepared: PreparedRevision,
     invocations: Vec<ExpectedInvocation>,
+    evidence: Vec<Node>,
     projection: Projection,
 }
 
@@ -190,7 +194,7 @@ impl<P: CompilerProducers> Session<P> {
                         Err(Error::Invalid("typed comptime preparation has not been connected to evaluator scheduling"))
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
-                        let SelectedComptime { mut expected, mut missing } = self.producers.select_comptime(&self.store, &prepared)?;
+                        let SelectedComptime { mut expected, mut missing, evidence } = self.producers.select_comptime(&self.store, &prepared)?;
                         validate_selection(&expected, &missing)?;
                         if let Some(previous) = base.filter(|_| !missing.is_empty()) {
                             if let Some((_, selected)) = self.store.read_authorized(
@@ -201,7 +205,7 @@ impl<P: CompilerProducers> Session<P> {
                             }
                         }
                         let preparation = prepared.snapshot.wire();
-                        self.pending = Some(Pending { prepared, invocations: expected, projection });
+                        self.pending = Some(Pending { prepared, invocations: expected, evidence, projection });
                         Ok(Response::Prepared { preparation, lease: prepared_lease, fragments: missing })
                     }
                     Err(crate::prepare::PrepareError::Graph(Error::ObservationChanged)) => Ok(Response::ObservationChanged),
@@ -230,6 +234,7 @@ impl<P: CompilerProducers> Session<P> {
                     |requested, value| self.producers.validate_comptime(&self.store, &pending.prepared, requested, value))?;
                 let root_id = root.id()?;
                 nodes.push(root);
+                nodes.extend(pending.evidence);
                 let metadata = match projection {
                     Projection::Check(coverage) => self.producers.observes_authored_source(&self.store, &pending.prepared, coverage)?,
                     _ => false,
