@@ -33,9 +33,20 @@ pub struct ProofStep<G, U, R, V> {
 /// An induction hypothesis is a different authority and never becomes a
 /// reusable summary or an inter-proof dependency.
 pub enum ProofUse<G, K> {
-    Verified { conclusion: G, dependency: K },
-    VerifiedPartition { conclusion: G, dependencies: BTreeSet<K> },
-    Induction { conclusion: G },
+    Verified(VerifiedApplication<G, K>),
+    Induction(InductiveApplication<G>),
+}
+
+/// Only the proof authority may create reusable evidence. An adapter
+/// cannot manufacture a verified step by constructing an enum variant with
+/// a desired proposition.
+pub struct VerifiedApplication<G, K> {
+    conclusion: G,
+    dependencies: BTreeSet<K>,
+}
+
+pub struct InductiveApplication<G> {
+    conclusion: G,
 }
 
 pub trait ProofEngine {
@@ -172,15 +183,11 @@ fn run<E: ProofEngine>(
                 }
                 ProofRule::Use(application) => {
                     let conclusion = match engine.apply(&state, application).map_err(failure)? {
-                        ProofUse::Verified { conclusion, dependency } => {
-                            dependencies.insert(dependency);
-                            conclusion
-                        }
-                        ProofUse::VerifiedPartition { conclusion, dependencies: selected } => {
+                        ProofUse::Verified(VerifiedApplication { conclusion, dependencies: selected }) => {
                             dependencies.extend(selected);
                             conclusion
                         }
-                        ProofUse::Induction { conclusion } => conclusion,
+                        ProofUse::Induction(InductiveApplication { conclusion }) => conclusion,
                     };
                     let specialized = engine.with_established_states(state, &conclusion);
                     if specialized.is_empty() { return Err(missing_partition(step.span)); }
@@ -302,7 +309,9 @@ mod tests {
         fn apply(&mut self, _: &Self::State, &(conclusion, verified): &Self::Use)
             -> Result<ProofUse<Self::Goal, Self::SummaryDependency>, Self::Failure>
         {
-            if verified { Ok(ProofUse::Verified { conclusion, dependency: conclusion }) } else { Err("unverified") }
+            if verified {
+                Ok(ProofUse::Verified(VerifiedApplication { conclusion, dependencies: BTreeSet::from([conclusion]) }))
+            } else { Err("unverified") }
         }
 
         fn rewrite(
@@ -547,7 +556,7 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         let conclusion = instantiate(&context.observation)
             .map_err(ProofAuthorityError::Derivation)?
             .ok_or(ProofAuthorityError::OutsideApplicability)?;
-        Ok(ProofUse::Verified { conclusion, dependency: context.clone() })
+        Ok(ProofUse::Verified(VerifiedApplication { conclusion, dependencies: BTreeSet::from([context.clone()]) }))
     }
 
     /// Authorize a conclusion assembled from several exact verified
@@ -570,7 +579,7 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         }
         let conclusion = assemble().map_err(ProofAuthorityError::Derivation)?
             .ok_or(ProofAuthorityError::OutsideApplicability)?;
-        Ok(ProofUse::VerifiedPartition { conclusion, dependencies: contexts })
+        Ok(ProofUse::Verified(VerifiedApplication { conclusion, dependencies: contexts }))
     }
 
     /// Checks the identity of the current induction, asks the shared symbolic
@@ -596,7 +605,7 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         if !establish_strict_descent(current).map_err(ProofAuthorityError::Derivation)? {
             return Err(ProofAuthorityError::UnestablishedDecrease);
         }
-        Ok(ProofUse::Induction { conclusion })
+        Ok(ProofUse::Induction(InductiveApplication { conclusion }))
     }
 }
 
@@ -639,7 +648,7 @@ mod authority_tests {
         let pending = authority.apply_verified(&established, |_| Err::<Option<u8>, _>("pending symbolic refinement"));
         assert!(matches!(pending, Err(ProofAuthorityError::Derivation("pending symbolic refinement"))));
         let applicable = authority.apply_verified(&established, |activation| Ok::<_, ()>(Some(*activation)));
-        assert!(matches!(applicable, Ok(ProofUse::Verified { conclusion: 1, dependency }) if dependency == established));
+        assert!(matches!(applicable, Ok(ProofUse::Verified(VerifiedApplication { conclusion: 1, dependencies })) if dependencies == BTreeSet::from([established])));
     }
 
     fn certificate() -> VerifiedDerivation<ProofContext<&'static str, u8>> {
@@ -658,7 +667,7 @@ mod authority_tests {
             assert!(matches!(active.induct(&"left", "goal", |_| false),
                 Err(ProofAuthorityError::UnestablishedDecrease)));
             assert!(matches!(active.induct(&"left", "goal", |current| current.observation == 2),
-                Ok(ProofUse::Induction { conclusion: "goal" })));
+                Ok(ProofUse::Induction(InductiveApplication { conclusion: "goal" }))));
             Ok::<_, ()>(None)
         }).unwrap();
         assert!(authority.verified(&key("left", 2)).unwrap().is_none());
