@@ -577,6 +577,35 @@ proof same_type for choose(first, second) -> (out) ensures (true) {}
     }
 
     #[test]
+    fn typed_core_operands_use_the_same_scope_as_concrete_proof_formals() {
+        let source = r#"%%start
+generic T;
+u64(T) width = fn(value) { value; core.size_of<T>() };
+u64 output = width<u8>(7);
+proof matches_layout for width(input) -> (out)
+ensures (out == core.size_of<T>()) {}
+%%end"#;
+        let prepared = prepare_text(source).unwrap();
+        let [proof] = prepared.proof_plans(0) else { panic!("expected the actually selected U8 arm"); };
+        let conclusion = proof.plan.as_ref().unwrap().conclusion;
+        assert_eq!(proof.terms[conclusion].ty, ScalarType::Bool);
+        let root = crate::SemanticExecutionAddress::ProofTerm {
+            module: (&prepared.proof_declarations()[0].source).into(),
+            proof: "matches_layout".into(), ordinal: proof.region_ordinal(conclusion),
+        };
+        let mut facts = prepared.semantic_queries();
+        let crate::SemanticLookup::Found(crate::SemanticFact::Flow(flow)) =
+            facts.read(crate::SemanticQuery::Flow(root.clone())) else { panic!("expected the real typed proof region"); };
+        assert!(flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).any(|point| {
+            let crate::SemanticFlowPoint::Enter(crate::SemanticNode::Expression(ordinal)) = point else { return false; };
+            matches!(facts.read(crate::SemanticQuery::Invocation { root: root.clone(), ordinal }),
+                crate::SemanticLookup::Found(crate::SemanticFact::Invocation(invocation))
+                if matches!(invocation.target, crate::SemanticInvocationTarget::Core(crate::scalar::CoreOperationId::SizeOf))
+                    && invocation.type_arguments == [crate::SemanticType::Primitive(crate::SemanticPrimitive::U8)])
+        }));
+    }
+
+    #[test]
     fn proof_quantifier_types_follow_the_exact_eager_generic_specialization() {
         let source = r#"%%start
 generic T;

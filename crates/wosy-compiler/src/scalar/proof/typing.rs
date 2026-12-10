@@ -803,7 +803,8 @@ impl Checker<'_> {
         self.project_for_typing(cursor, base, &mut scope, entry, &mut green, &mut special, &mut deferred_exists, false);
         let projected = CstNode::new_root(green.finish());
         let mut expression = derive_expression(&projected);
-        resolve_expression_types_project(&mut expression, self.declarations, self.module, self.generic_parameters);
+        resolve_expression_types_project(&mut expression, self.declarations, self.module,
+            self.generic_parameters, self.type_arguments);
         let raw_span = byte_span(&projected);
         let module = &self.modules[self.module];
         // Preserve the same semantic tag, payload-place and field facts

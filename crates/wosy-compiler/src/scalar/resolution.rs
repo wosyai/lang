@@ -1009,7 +1009,7 @@ pub(super) fn resolve_module_types_in_project(
     for item in &mut module.items {
         match item {
             ScalarItem::Binding(binding) => {
-                resolve_binding_types_project(binding, declarations, current_module, &[]);
+                resolve_binding_types_project(binding, ProjectTypeScope::new(declarations, current_module, &[]));
             }
             ScalarItem::Function(function) => {
                 resolve_callable_types_project(function, declarations, current_module);
@@ -1024,7 +1024,7 @@ pub(super) fn resolve_module_types_in_project(
                 }
             }
             ScalarItem::Executable(item) => {
-                resolve_item_types_project(item, declarations, current_module, &[])
+                resolve_item_types_project(item, ProjectTypeScope::new(declarations, current_module, &[]))
             }
             ScalarItem::Namespace(_) => {}
         }
@@ -1067,100 +1067,96 @@ fn resolve_callable_types_project(
             value.ty = output.ty.clone();
         }
     }
-    resolve_block_types_project(
-        &mut function.body,
-        declarations,
-        current_module,
-        &function.generic_parameters,
-    );
+    resolve_block_types_project(&mut function.body,
+        ProjectTypeScope::new(declarations, current_module, &function.generic_parameters));
 }
 
-fn resolve_binding_types_project(
-    binding: &mut ScalarBinding,
-    declarations: &ScalarDeclarationEnvironment,
-    current_module: usize,
-    generics: &[ScalarGenericParameter],
-) {
-    binding.declared_type = resolve_scoped_type_in_project(
-        &binding.declared_type,
-        declarations,
-        current_module,
-        generics,
-    );
-    for receiver in &mut binding.receivers {
-        receiver.ty =
-            resolve_scoped_type_in_project(&receiver.ty, declarations, current_module, generics);
+#[derive(Clone, Copy)]
+struct ProjectTypeScope<'a> {
+    declarations: &'a ScalarDeclarationEnvironment,
+    module: usize,
+    generics: &'a [ScalarGenericParameter],
+    arguments: Option<&'a BTreeMap<String, ScalarType>>,
+}
+
+impl<'a> ProjectTypeScope<'a> {
+    fn new(declarations: &'a ScalarDeclarationEnvironment, module: usize,
+           generics: &'a [ScalarGenericParameter]) -> Self {
+        Self { declarations, module, generics, arguments: None }
     }
-    for output in &mut binding.output_sequence.outputs {
-        output.ty = resolve_scoped_type_in_project(&output.ty, declarations, current_module, generics);
-    }
-    for output in &mut binding.output_values {
-        output.ty = resolve_scoped_type_in_project(&output.ty, declarations, current_module, generics);
-    }
-    resolve_expression_types_project(&mut binding.value, declarations, current_module, generics);
-    if binding.output_origin == ScalarBindingOutputOrigin::IndependentExpressions {
-        for output in &mut binding.output_values {
-            resolve_expression_types_project(
-                &mut output.value,
-                declarations,
-                current_module,
-                generics,
-            );
+
+    fn resolve(self, ty: &ScalarType) -> ScalarType {
+        if let Some(arguments) = self.arguments {
+            let rebased = substitute_type(ty, arguments);
+            resolve_scoped_type_in_project(&rebased, self.declarations, self.module, self.generics)
+        } else {
+            resolve_scoped_type_in_project(ty, self.declarations, self.module, self.generics)
         }
     }
 }
 
-fn resolve_item_types_project(
-    item: &mut ScalarBlockItem,
-    declarations: &ScalarDeclarationEnvironment,
-    current_module: usize,
-    generics: &[ScalarGenericParameter],
-) {
+fn resolve_binding_types_project(binding: &mut ScalarBinding, scope: ProjectTypeScope<'_>) {
+    binding.declared_type = scope.resolve(&binding.declared_type);
+    for receiver in &mut binding.receivers {
+        receiver.ty = scope.resolve(&receiver.ty);
+    }
+    for output in &mut binding.output_sequence.outputs {
+        output.ty = scope.resolve(&output.ty);
+    }
+    for output in &mut binding.output_values {
+        output.ty = scope.resolve(&output.ty);
+    }
+    resolve_expression_types_in_scope(&mut binding.value, scope);
+    if binding.output_origin == ScalarBindingOutputOrigin::IndependentExpressions {
+        for output in &mut binding.output_values {
+            resolve_expression_types_in_scope(&mut output.value, scope);
+        }
+    }
+}
+
+fn resolve_item_types_project(item: &mut ScalarBlockItem, scope: ProjectTypeScope<'_>) {
     match item {
         ScalarBlockItem::LocalFunction(function) => {
-            let mut lexical_parameters = generics.to_vec();
+            // Ordinary module typing keeps its existing lexical binders.
+            // In a specialized proof, an inner generic binder masks only
+            // its names from the concrete incoming type substitution.
+            let mut lexical_parameters = scope.generics.to_vec();
             lexical_parameters.extend(function.generic_parameters.iter().cloned());
-            function.signature = resolve_scoped_type_in_project(
-                &function.signature, declarations, current_module, &lexical_parameters,
-            );
+            let shadowed = scope.arguments.filter(|arguments|
+                function.generic_parameters.iter().any(|binder| arguments.contains_key(&binder.name)))
+                .map(|arguments| arguments.iter().filter(|(name, _)|
+                    !function.generic_parameters.iter().any(|binder| binder.name.as_str() == name.as_str()))
+                    .map(|(name, ty)| (name.clone(), ty.clone())).collect());
+            let nested = ProjectTypeScope {
+                generics: &lexical_parameters,
+                arguments: shadowed.as_ref().or(scope.arguments),
+                ..scope
+            };
+            function.signature = nested.resolve(&function.signature);
             if let ScalarType::Callable { outputs, .. } = &function.signature {
                 for (value, output) in function.body.final_output_values.iter_mut().zip(&outputs.outputs) {
                     value.ty = output.ty.clone();
                 }
             }
-            resolve_block_types_project(&mut function.body, declarations, current_module, &lexical_parameters);
+            resolve_block_types_project(&mut function.body, nested);
         }
-        ScalarBlockItem::LocalBinding(binding) => {
-            resolve_binding_types_project(binding, declarations, current_module, generics);
-        }
-        ScalarBlockItem::Expression(expression) => {
-            resolve_expression_types_project(expression, declarations, current_module, generics);
-        }
+        ScalarBlockItem::LocalBinding(binding) => resolve_binding_types_project(binding, scope),
+        ScalarBlockItem::Expression(expression) => resolve_expression_types_in_scope(expression, scope),
         ScalarBlockItem::Assignment(assignment) => {
             for value in &mut assignment.values {
-                resolve_expression_types_project(value, declarations, current_module, generics);
+                resolve_expression_types_in_scope(value, scope);
             }
-            resolve_expression_types_project(
-                &mut assignment.value,
-                declarations,
-                current_module,
-                generics,
-            );
+            resolve_expression_types_in_scope(&mut assignment.value, scope);
         }
     }
 }
 
-fn resolve_block_types_project(
-    block: &mut ScalarBlock,
-    declarations: &ScalarDeclarationEnvironment,
-    current_module: usize,
-    generics: &[ScalarGenericParameter],
-) {
+fn resolve_block_types_project(block: &mut ScalarBlock, scope: ProjectTypeScope<'_>) {
     for item in &mut block.items {
-        resolve_item_types_project(item, declarations, current_module, generics);
+        resolve_item_types_project(item, scope);
     }
     for output in &mut block.final_output_values {
-        resolve_expression_types_project(&mut output.value, declarations, current_module, generics);
+        resolve_expression_types_in_scope(&mut output.value, scope);
     }
 }
 
@@ -1169,55 +1165,45 @@ pub(super) fn resolve_expression_types_project(
     declarations: &ScalarDeclarationEnvironment,
     current_module: usize,
     generics: &[ScalarGenericParameter],
+    arguments: Option<&BTreeMap<String, ScalarType>>,
 ) {
+    resolve_expression_types_in_scope(expression, ProjectTypeScope {
+        declarations, module: current_module, generics, arguments,
+    });
+}
+
+fn resolve_expression_types_in_scope(expression: &mut ScalarExpression, scope: ProjectTypeScope<'_>) {
     match expression {
         ScalarExpression::CallableLiteral(literal) => {
-            resolve_block_types_project(&mut literal.body, declarations, current_module, generics);
+            resolve_block_types_project(&mut literal.body, scope);
         }
         ScalarExpression::Match { scrutinee, arms, .. } => {
-            resolve_expression_types_project(scrutinee, declarations, current_module, generics);
-            for arm in arms { resolve_block_types_project(&mut arm.body, declarations, current_module, generics); }
+            resolve_expression_types_in_scope(scrutinee, scope);
+            for arm in arms { resolve_block_types_project(&mut arm.body, scope); }
         }
         ScalarExpression::EnumConstructor { arguments, .. } => {
-            for argument in arguments { resolve_expression_types_project(argument, declarations, current_module, generics); }
+            for argument in arguments { resolve_expression_types_in_scope(argument, scope); }
         }
-        ScalarExpression::Call {
-            type_arguments,
-            arguments,
-            ..
-        } => {
+        ScalarExpression::Call { type_arguments, arguments, .. } => {
             for argument in type_arguments {
-                argument.ty = resolve_scoped_type_in_project(
-                    &argument.ty, declarations, current_module, generics,
-                );
+                argument.ty = scope.resolve(&argument.ty);
             }
             for argument in arguments {
-                resolve_expression_types_project(argument, declarations, current_module, generics);
+                resolve_expression_types_in_scope(argument, scope);
             }
         }
-        ScalarExpression::If {
-            condition,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            resolve_expression_types_project(condition, declarations, current_module, generics);
-            resolve_block_types_project(then_branch, declarations, current_module, generics);
-            resolve_block_types_project(else_branch, declarations, current_module, generics);
+        ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+            resolve_expression_types_in_scope(condition, scope);
+            resolve_block_types_project(then_branch, scope);
+            resolve_block_types_project(else_branch, scope);
         }
-        ScalarExpression::UnitIf {
-            condition,
-            then_branch,
-            ..
-        } => {
-            resolve_expression_types_project(condition, declarations, current_module, generics);
-            resolve_block_types_project(then_branch, declarations, current_module, generics);
+        ScalarExpression::UnitIf { condition, then_branch, .. } => {
+            resolve_expression_types_in_scope(condition, scope);
+            resolve_block_types_project(then_branch, scope);
         }
-        ScalarExpression::Block(block) => {
-            resolve_block_types_project(block, declarations, current_module, generics);
-        }
+        ScalarExpression::Block(block) => resolve_block_types_project(block, scope),
         _ => resolve_expression_type_operands(expression, &mut |operand| {
-            resolve_expression_types_project(operand, declarations, current_module, generics);
+            resolve_expression_types_in_scope(operand, scope);
         }),
     }
 }
