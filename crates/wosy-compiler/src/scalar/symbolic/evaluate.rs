@@ -276,6 +276,24 @@ enum Resume {
     Initialization { resume: Point },
 }
 
+/// An exact index result obtained from independent Build observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeIndexRelation { Same, Distinct, Unknown }
+
+#[derive(Clone, Copy)]
+struct IndexRequest {
+    at: Point,
+    captures: [(Point, Node); 2],
+}
+
+#[derive(Clone, Default)]
+enum FrozenIndex {
+    #[default]
+    NotReached,
+    Captured(Term),
+    Ambiguous,
+}
+
 #[derive(Clone)]
 struct Frame {
     graph: Arc<ExecutionGraph>,
@@ -288,12 +306,13 @@ struct Frame {
     locals: HashMap<SemanticLocalSlot, CellId>,
     contracts: HashMap<usize, (Contract, SavedContractEntry)>,
     returns_to: Option<Resume>,
+    frozen_indices: [FrozenIndex; 2],
 }
 
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, arguments, demand_count, values: HashMap::new(), match_views: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to }
+        Self { graph, instance: None, arguments, demand_count, values: HashMap::new(), match_views: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
     }
 }
 
@@ -627,6 +646,42 @@ impl PreparedExecution<'_> {
             && !execution.terminal_paths.iter().any(|(_, trace)| visited(trace))
     }
 
+    /// Compare the values captured at two specific flow points, at the
+    /// requested observation point. This is a fresh Build-only observation,
+    /// using no proof hypotheses, Check effects, or retained verdicts.
+    pub fn compare_runtime_indices(
+        &mut self, root: &Root, instance: Option<&SemanticInstanceId>, at: Point,
+        left: (Point, Node), right: (Point, Node),
+    ) -> RuntimeIndexRelation {
+        use RuntimeIndexRelation::Unknown;
+        let parameters = match (root, instance) {
+            (Root::Callable(template), concrete) => {
+                let arguments = match concrete {
+                    Some(concrete) if &concrete.template == template
+                        && template.instance(concrete.type_arguments.clone()).as_ref() == Some(concrete) =>
+                        concrete.type_arguments.as_slice(),
+                    None if template.generic_arity == 0 => &[],
+                    _ => return Unknown,
+                };
+                let Some(SemanticType::Callable { parameters, .. }) = template.signature.substitute_arguments(arguments)
+                    else { return Unknown; };
+                parameters
+            }
+            (Root::ModuleInitialization(_), None) => vec![],
+            _ => return Unknown,
+        };
+        let mut ids = EvaluationIds::default();
+        let Some((path, values)) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)
+            else { return Unknown; };
+        let request = IndexRequest { at, captures: [left, right] };
+        let mut observed = None;
+        let SemanticLookup::Found(execution) = self.evaluate_core(
+            EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, Some((request, &mut observed)),
+        ) else { return Unknown; };
+        if execution.pending.is_empty() { observed.unwrap_or(Unknown) } else { Unknown }
+    }
+
     fn evaluate(
         &mut self, root: &Root, path: PathCondition, arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds,
         memory: Memory<Value>, observations: PlaceObservations, resolver: &mut dyn RegionInputs,
@@ -639,6 +694,16 @@ impl PreparedExecution<'_> {
         arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds, memory: Memory<Value>,
         observations: PlaceObservations, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.evaluate_core(purpose, root, path, arguments, ids, memory, observations, resolver, None, None)
+    }
+
+    fn evaluate_core(
+        &mut self, purpose: EvalPurpose, root: &Root, path: PathCondition,
+        arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds, memory: Memory<Value>,
+        observations: PlaceObservations, resolver: &mut dyn RegionInputs,
+        explicit_instance: Option<&SemanticInstanceId>,
+        mut index_probe: Option<(IndexRequest, &mut Option<RuntimeIndexRelation>)>,
+    ) -> SemanticLookup<ExecutionPartition> {
         let graph = match self.graph(root) {
             SemanticLookup::Found(graph) => graph,
             SemanticLookup::Absent => return SemanticLookup::Absent,
@@ -647,7 +712,7 @@ impl PreparedExecution<'_> {
         };
         let graph = Arc::new(graph);
         let root_call = if let Root::Callable(template) = root {
-            template.instance(vec![])
+            explicit_instance.cloned().or_else(|| template.instance(vec![]))
                 .zip(arguments.iter().map(RegionInput::ready).map(|value| value.cloned()).collect::<Option<Vec<_>>>())
                 .map(|(instance, values)| RootCall {
                     activation: CallActivation::new(ids, instance, values, (), path.clone(), &memory),
@@ -696,6 +761,11 @@ impl PreparedExecution<'_> {
             let before = (result.pending.len(), result.terminal_paths.len());
             'step: {
                 let frame = state.frames.last_mut().expect("live execution frame");
+                if let Some((request, result)) = index_probe.as_mut() {
+                    if frame.returns_to.is_none() {
+                        observe_runtime_indices(frame, &state.path, point, *request, result);
+                    }
+                }
                 let graph = Arc::clone(&frame.graph);
                 let root = graph.root();
                 if let Some((position, input)) = self.demanded_parameter(root, point, frame) {
@@ -841,10 +911,25 @@ impl PreparedExecution<'_> {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     };
+                    let substitutions = frame.instance.as_ref().map_or(&[][..], |instance| instance.type_arguments.as_slice());
+                    let instantiate_types = |types: &[SemanticType]| types.iter()
+                        .map(|ty| ty.substitute_arguments(substitutions)).collect::<Option<Vec<_>>>();
+                    let Some(outputs) = instantiate_types(&invocation.signature.outputs) else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
                     let selected = match invocation.target.clone() {
                         ref selector @ SemanticInvocationTarget::Instance(ref instance) => Selected::Concrete {
-                            instance: instance.clone(), selector: selector.clone(), outputs: invocation.signature.outputs,
+                            instance: instance.clone(), selector: selector.clone(), outputs,
                         },
+                        selector @ SemanticInvocationTarget::Template { .. } => {
+                            let SemanticInvocationTarget::Template { target, arguments } = &selector else { unreachable!() };
+                            let Some(instance) = instantiate_types(arguments).and_then(|resolved| target.instance(resolved)) else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            };
+                            Selected::Concrete { instance, selector, outputs }
+                        }
                         SemanticInvocationTarget::Core(op @ (CoreOperationId::Require | CoreOperationId::Narrow)) => {
                             if purpose == EvalPurpose::RuntimeObservation {
                                 let node = Node::Expression(occurrence);
@@ -864,7 +949,7 @@ impl PreparedExecution<'_> {
                             break 'step;
                         }
                         SemanticInvocationTarget::Core(operation) => {
-                            let ty = match invocation.signature.outputs.as_slice() {
+                            let ty = match outputs.as_slice() {
                                 [] => SemanticType::Primitive(SemanticPrimitive::Unit),
                                 [ty] => ty.clone(),
                                 _ => {
@@ -879,7 +964,7 @@ impl PreparedExecution<'_> {
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                 break 'step;
                             };
-                            Selected::Concrete { instance, selector, outputs: invocation.signature.outputs }
+                            Selected::Concrete { instance, selector, outputs }
                         }
                     };
                     frame.selected.insert(occurrence, selected);
@@ -1419,7 +1504,7 @@ impl PreparedExecution<'_> {
         let signature = SemanticType::Callable {
             parameters: invocation.signature.inputs.clone(),
             outputs: invocation.signature.outputs.clone(),
-        };
+        }.substitute_arguments(frame.instance.as_ref().map_or(&[], |instance| &instance.type_arguments))?;
         let selector = match &invocation.target {
             SemanticInvocationTarget::Symbol(symbol) => SemanticStorageFact::Module(symbol.clone()),
             SemanticInvocationTarget::Local(slot) => SemanticStorageFact::Local(slot.clone()),
@@ -1433,7 +1518,8 @@ impl PreparedExecution<'_> {
         let Value::Callable(instance) = value else { return None; };
         // Keep the original nominal selector on the call, independently of
         // which exact body was selected from the observed storage.
-        (instance.template.signature == signature).then(|| instance.clone())
+        (instance.template.signature.substitute_arguments(&instance.type_arguments)? == signature)
+            .then(|| instance.clone())
     }
 
     fn call_arguments(&mut self, root: &Root, ordinal: usize, frame: &Frame) -> Option<Vec<Value>> {
@@ -1562,6 +1648,9 @@ impl PreparedExecution<'_> {
                     state.values.insert(node, vec![Value::Place(place)]);
                     return true;
                 }
+                let Some(ty) = op.ty.substitute_arguments(state.instance.as_ref().map_or(&[], |instance| &instance.type_arguments))
+                    else { return false; };
+                let op = ObservedOperation { ty, ..op };
                 let Some(values) = self.eval_observed(root, node, &op, state, path, memory, modules)
                 else { return false; };
                 state.values.insert(node, values);
@@ -1728,6 +1817,8 @@ impl PreparedExecution<'_> {
                 let op = match (left, right) {
                     (Value::Integer(_), Value::Integer(_)) => PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
+                    (Value::Char(_), Value::Char(_)) | (Value::Float32(_), Value::Float32(_))
+                    | (Value::Float64(_), Value::Float64(_)) => PureOp::CompareScalars(relation),
                     (Value::Null | Value::Place(_), Value::Null | Value::Place(_)) =>
                         PureOp::ComparePointers(relation),
                     _ => return None,
@@ -1894,6 +1985,11 @@ fn mechanical_core(
     let operator = match operation {
         CoreOperationId::AddWrapping => PureOp::AddWrapping(ty),
         CoreOperationId::SubWrapping => PureOp::SubWrapping(ty),
+        CoreOperationId::MulWrapping => PureOp::MulWrapping(ty),
+        CoreOperationId::DivTrunc => PureOp::DivTrunc(ty),
+        CoreOperationId::Rem => PureOp::Remainder(ty),
+        CoreOperationId::IntTrunc => PureOp::IntTrunc(ty),
+        CoreOperationId::IntExtend => PureOp::IntExtend(ty),
         _ => return None,
     };
     let partition = operator.transfer(path, arguments)?;
@@ -1946,6 +2042,35 @@ fn update_place(
         | SymbolicPlace::Payload { .. } => return false,
     };
     memory.write(ids, &cell, value)
+}
+
+fn observe_runtime_indices(
+    frame: &mut Frame, path: &PathCondition, point: Point, request: IndexRequest,
+    observations: &mut Option<RuntimeIndexRelation>,
+) {
+    for ((capture, value), frozen) in request.captures.into_iter().zip(&mut frame.frozen_indices) {
+        if capture != point { continue; }
+        *frozen = match (&*frozen, one(&frame.values, value)) {
+            (FrozenIndex::NotReached, Some(Value::Integer(term))) => FrozenIndex::Captured(term.clone()),
+            _ => FrozenIndex::Ambiguous,
+        };
+    }
+    if request.at != point { return; }
+    use RuntimeIndexRelation::*;
+    let observed = match &frame.frozen_indices {
+        [FrozenIndex::Captured(left), FrozenIndex::Captured(right)] =>
+            match path.fact(&Condition::Compare(super::Difference::new(left.clone(), right.clone()), Relation::Eq)) {
+                ConditionFact::AlwaysTrue => Same,
+                ConditionFact::AlwaysFalse => Distinct,
+                ConditionFact::BothPossible => Unknown,
+            },
+        _ => Unknown,
+    };
+    *observations = Some(match *observations {
+        None => observed,
+        Some(before) if before == observed => observed,
+        Some(_) => Unknown,
+    });
 }
 
 fn stored_value<'a>(
@@ -2176,6 +2301,40 @@ mod tests {
         let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(), arguments)
             else { panic!("missing flow"); };
         result
+    }
+
+    #[test]
+    fn build_index_probe_compares_values_at_their_frozen_points() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), "%%start\nu8() indexes = fn { u8 a = 1; u8 b = 2; b };\n%%end".into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "indexes".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+        let root: Root = body.template_id().unwrap().clone().into();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = evaluator.flow(&root) else { panic!("typed flow"); };
+        let mut constants = BTreeMap::new();
+        for edge in &flow.edges {
+            if let Point::Leave(node @ Node::Expression(ordinal)) = edge.from {
+                if let SemanticLookup::Found(ObservedOperation { constant: Some(SemanticConstant::Integer(value)), .. })
+                    = evaluator.operation(&root, ordinal)
+                {
+                    constants.insert(value, (edge.from, node));
+                }
+            }
+        }
+        let left = constants[&1.into()];
+        let right = constants[&2.into()];
+        assert_eq!(evaluator.compare_runtime_indices(&root, None, right.0, left, right),
+            RuntimeIndexRelation::Distinct);
+        assert_eq!(evaluator.compare_runtime_indices(&root, None, left.0, left, left),
+            RuntimeIndexRelation::Same);
+        assert_eq!(evaluator.compare_runtime_indices(&root, None, left.0, left, right),
+            RuntimeIndexRelation::Unknown);
     }
 
     #[test]

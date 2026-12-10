@@ -72,6 +72,28 @@ pub enum SemanticType {
     TypeParameter(usize),
 }
 
+impl SemanticType {
+    /// Substitute the scoped binders recorded by Prepare; no inference or
+    /// name lookup takes place when a prepared template is instantiated.
+    pub fn substitute_arguments(&self, arguments: &[Self]) -> Option<Self> {
+        let recurse = |ty: &Self| ty.substitute_arguments(arguments);
+        Some(match self {
+            Self::TypeParameter(slot) => arguments.get(*slot)?.clone(),
+            Self::RawPointer(inner) => Self::RawPointer(Box::new(recurse(inner)?)),
+            Self::CheckedReference { mutability, inner } =>
+                Self::CheckedReference { mutability: *mutability, inner: Box::new(recurse(inner)?) },
+            Self::Array { element, length } =>
+                Self::Array { element: Box::new(recurse(element)?), length: *length },
+            Self::RuntimeArray { element } => Self::RuntimeArray { element: Box::new(recurse(element)?) },
+            Self::Callable { outputs, parameters } => Self::Callable {
+                outputs: outputs.iter().map(recurse).collect::<Option<Vec<_>>>()?,
+                parameters: parameters.iter().map(recurse).collect::<Option<Vec<_>>>()?,
+            },
+            ty => ty.clone(),
+        })
+    }
+}
+
 /// A resolved nominal declaration, without its spelling location or revision.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SemanticSymbolId {
