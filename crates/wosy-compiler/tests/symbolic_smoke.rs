@@ -3345,7 +3345,9 @@ fn a_local_startup_narrow_can_report_without_distributed_or_namespace_assumption
         if (use_gate) {
             core.narrow(false, {.stdout = ""; .stderr = "local startup gate empty"; .code = 1; .files = [];});
         } else {
-            if (core.uint_to_float<f32>(passed) == endpoint) {};
+            if (core.uint_to_float<f32>(passed) == endpoint) {
+                if (core.float_ceil(endpoint) + 1.0 == 0.0) {};
+            };
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);

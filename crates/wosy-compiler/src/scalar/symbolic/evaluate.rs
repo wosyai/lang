@@ -4394,7 +4394,10 @@ impl PreparedExecution<'_> {
         let local_core = |this: &mut Self, occurrence| matches!(this.invocation(root, occurrence),
             SemanticLookup::Found(invocation) if matches!(invocation.target,
                 SemanticInvocationTarget::Core(CoreOperationId::SizeOf | CoreOperationId::AlignOf
-                    | CoreOperationId::UintToFloat | CoreOperationId::SintToFloat)));
+                    | CoreOperationId::UintToFloat | CoreOperationId::SintToFloat
+                    | CoreOperationId::FloatToSintTrunc | CoreOperationId::FloatToUintTrunc
+                    | CoreOperationId::FloatTrunc | CoreOperationId::FloatExtend
+                    | CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)));
         match point {
             Point::Enter(_) | Point::Leave(_) | Point::Item { .. } | Point::Terminal
             | Point::AnalysisGate { .. } | Point::AnalysisReport { .. } => true,
@@ -4402,6 +4405,10 @@ impl PreparedExecution<'_> {
             Point::Execute(Node::Expression(ordinal)) => {
                 let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return false; };
                 match operation.operation {
+                    // A typed ordinary IEEE binary operation cannot
+                    // dispatch to the separately prepared integer std policy.
+                    Op::Binary(Bin::Add | Bin::Subtract | Bin::Multiply | Bin::Divide | Bin::Remainder)
+                        if matches!(operation.ty, SemanticType::Primitive(SemanticPrimitive::F32 | SemanticPrimitive::F64)) => true,
                     Op::Binary(operator) if crate::scalar::integer_mode_policy::binary_policy(operator).is_some() => false,
                     Op::InvokeName | Op::InvokePlace => local_core(self, ordinal),
                     Op::Assign(_) | Op::ConstructCallable | Op::GenerateArray => false,
