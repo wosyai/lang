@@ -6,7 +6,7 @@ use crate::{
     source_revision::ProducerSchema,
 };
 use std::{
-    fs, io, num::NonZeroUsize,
+    collections::BTreeMap, fs, io, num::NonZeroUsize,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicU64, Ordering}},
@@ -32,6 +32,53 @@ pub struct LocalPeer {
 pub struct RegisteredWorkspace<P> {
     pub grants: WorkspaceGrants,
     pub producers: P,
+}
+
+/// Only the host supervisor can register workspaces. A peer cannot add a
+/// path by sending OpenWorkspace, even with the same local Unix uid.
+pub struct ProjectRegistry {
+    roots: BTreeMap<(u32, wosy_protocol::Identity), PathBuf>,
+}
+
+impl ProjectRegistry {
+    pub fn new() -> Self { Self { roots: BTreeMap::new() } }
+
+    pub fn register(&mut self, owner: u32, project: &Path) -> io::Result<wosy_protocol::Identity> {
+        let (root, key) = wosy_project::compilation_selection::local_workspace_identity(project)?;
+        if fs::symlink_metadata(&root)?.uid() != owner {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "registered workspace has a different owner"));
+        }
+        let address = wosy_protocol::Identity(key);
+        self.roots.insert((owner, address), root);
+        Ok(address)
+    }
+
+    /// Check both the original registration and the still-addressed
+    /// directory before constructing the ordinary compiler producer.
+    pub fn open<E: crate::project_session::Engines>(
+        &self, local_peer: u32, workspace: wosy_protocol::Identity, cache: &crate::local::LocalCache,
+        settings: &ProjectRegistration, engines: impl FnOnce(&Path) -> io::Result<E>,
+    ) -> io::Result<Option<RegisteredWorkspace<crate::project_session::ProjectSession<E>>>> {
+        let Some(saved) = self.roots.get(&(local_peer, workspace)) else { return Ok(None); };
+        let (root, key) = wosy_project::compilation_selection::local_workspace_identity(saved)?;
+        if key != workspace.0 || root != *saved || fs::symlink_metadata(&root)?.uid() != local_peer {
+            return Ok(None);
+        }
+        let producers = crate::project_session::ProjectSession::new(
+            &root, Arc::clone(&cache.cas), engines(&root)?, settings.max_ir_bytes, settings.max_witness_bytes,
+        ).map_err(io::Error::other)?;
+        let grants = WorkspaceGrants::new(Retainer::from_authenticated(key),
+            settings.lease_ttl, settings.schema, settings.prepare_producer)?;
+        Ok(Some(RegisteredWorkspace { grants, producers }))
+    }
+}
+
+pub struct ProjectRegistration {
+    pub lease_ttl: Duration,
+    pub schema: ProducerSchema,
+    pub prepare_producer: [u8; 32],
+    pub max_ir_bytes: u64,
+    pub max_witness_bytes: u64,
 }
 
 impl LocalPeer {

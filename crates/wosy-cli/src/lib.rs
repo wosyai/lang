@@ -28,3 +28,5 @@ pub mod artifact_materialization;
 
 #[cfg(unix)]
 pub mod project_sources;
+
+pub mod git_observation;

@@ -23,6 +23,29 @@ pub struct SelectedProject {
     pub package_sources: BTreeMap<(String, String), Identity>,
 }
 
+pub struct LocalTarget {
+    pub selected: SelectedProject,
+    pub branch: Option<String>,
+    pub dirty: bool,
+}
+
+impl LocalTarget {
+    pub fn load(
+        root: &Path, target: Option<&str>, profile: Option<&str>, parameters: &BTreeMap<String, String>,
+    ) -> Result<Self, ObservationError> {
+        let compiled = wosy_project::compilation_selection::Selection::load(root, target, profile, parameters)
+            .map_err(io::Error::other)?;
+        let git = crate::git_observation::observe(&compiled.project.root)?;
+        let (grammar, lowering) = crate::cst_store::base_schema();
+        let (source, branch, dirty) = git.map_or((None, None, true), |git|
+            (Some(git.source), git.branch, git.dirty));
+        Ok(Self {
+            selected: SelectedProject::from_compilation(compiled, source, grammar, lowering),
+            branch, dirty,
+        })
+    }
+}
+
 impl SelectedProject {
     /// Adapt the same target resolution that an authenticated daemon host
     /// compares; options irrelevant to executable inputs stay outside.

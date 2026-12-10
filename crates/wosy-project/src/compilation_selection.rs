@@ -83,3 +83,21 @@ fn fingerprint(domain: &'static str, value: &impl serde::Serialize) -> Result<[u
     digest.update(&bytes);
     Ok(*digest.finalize().as_bytes())
 }
+
+
+/// Stable across local daemon restarts but invalid after replacing the
+/// workspace directory. The Unix host separately verifies its peer UID.
+#[cfg(unix)]
+pub fn local_workspace_identity(root: &Path) -> std::io::Result<(std::path::PathBuf, [u8; 32])> {
+    use std::os::unix::fs::MetadataExt;
+    let root = root.canonicalize()?;
+    let dir = std::fs::symlink_metadata(&root)?;
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "registered workspace must be a directory"));
+    }
+    let mut id = blake3::Hasher::new_derive_key("Wosy native workspace scope v1");
+    id.update(root.as_os_str().as_encoded_bytes());
+    id.update(&dir.dev().to_be_bytes());
+    id.update(&dir.ino().to_be_bytes());
+    Ok((root, *id.finalize().as_bytes()))
+}

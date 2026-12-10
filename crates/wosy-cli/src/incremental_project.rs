@@ -12,6 +12,13 @@ use std::{future::Future, io, num::NonZeroUsize, path::Path, time::Duration};
 use wosy_project::incremental_state::ClientState;
 use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity, Projection};
 
+/// Negotiate the same local scope the host registered. No raw path is put
+/// in Local OpenWorkspace, and observing a path does not add it to the host.
+pub fn workspace_address(project: &Path) -> io::Result<(std::path::PathBuf, Identity)> {
+    let (root, identity) = wosy_project::compilation_selection::local_workspace_identity(project)?;
+    Ok((root, Identity(identity)))
+}
+
 pub struct DirtyRetention {
     pub dirty: bool,
     /// The pin selected before observing this worktree.
