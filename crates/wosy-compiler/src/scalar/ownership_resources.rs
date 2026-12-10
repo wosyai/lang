@@ -2,8 +2,11 @@
 //! one resource identity and every possible state reaching a point. Transfer
 //! and release are actions on that identity, not descriptions in backend IR.
 
-use super::ownership_origins::{Graph, Point};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use super::ownership_flow::{BodyObservations, LocalOriginFacts, TransferTarget};
+use super::ownership_origins::{Graph, Origins, Point};
+use super::ownership_prepare::{AccessIntent, PlaceRoot, ResourceIntent};
+use super::SemanticStorageFact;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct Holder(pub(super) usize);
@@ -29,6 +32,9 @@ pub(super) enum Effect {
     /// Only an edge on which storage actually materializes issues this effect.
     Materialize(Holder),
     Move { from: Holder, to: Holder },
+    /// Projection of a validated move onto one allocation. Other
+    /// allocations may occupy that slot along other control-flow paths.
+    ProjectMove { from: Holder, to: Holder },
     /// No language lifetime is changed by merely observing a reference.
     Observe,
     ExplicitRelease(Holder),
@@ -144,6 +150,7 @@ fn step(
         },
         E::Move { from, to } if state == S::Owned(from) => S::Owned(to),
         E::Move { .. } => return Err(V::MoveNotOwned),
+        E::ProjectMove { from, to } => if state == S::Owned(from) { S::Owned(to) } else { state },
         E::Observe => state,
         E::ExplicitRelease(holder) | E::ReleaseRegion(holder) => {
             if state != S::Owned(holder) {
@@ -240,6 +247,140 @@ fn validate_with<'a>(
         facts.release.clear();
     }
     facts
+}
+
+/// A separate placement consumer supplies the actual physical operation;
+/// this route does not make every destination allocate. Fallible storage
+/// must be acquired only on its prepared success edge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Placement {
+    pub(super) receiver: usize,
+    pub(super) materialization: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PendingRoute {
+    UnknownPlacement,
+    UnknownHolder,
+    UnresolvedTransport,
+    UnresolvedRelease,
+    Escape,
+    DependentLoan,
+}
+
+/// A candidate backend projection for a fully local route, still separate
+/// from global ownership validation and from the necessity of allocation.
+pub(super) struct LocalReleaseRoute {
+    pub(super) holders: BTreeSet<usize>,
+    pub(super) obligations: Obligations,
+}
+
+pub(super) fn local_release_route(
+    facts: &LocalOriginFacts,
+    observed: &BodyObservations,
+    placement: Placement,
+) -> Result<LocalReleaseRoute, PendingRoute> {
+    let birth = facts.bindings.get(placement.receiver).ok_or(PendingRoute::UnknownPlacement)?;
+    let birth_edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
+    if birth.success_edge.map_or(birth_edge.from != birth.install, |edge| edge != placement.materialization) {
+        return Err(PendingRoute::UnknownPlacement);
+    }
+    let policy = match birth.allocator.as_ref().map(|allocator| &allocator.protocol) {
+        None => ReleasePolicy::Individual,
+        Some(row) if row.free.is_some() && row.free_all.is_some() => ReleasePolicy::IndividualAndRegion,
+        Some(row) if row.free.is_some() => ReleasePolicy::Individual,
+        Some(_) => return Err(PendingRoute::UnresolvedRelease),
+    };
+
+    let bindings = facts.bindings.iter().enumerate().map(|(index, site)| (&site.storage, index))
+        .collect::<HashMap<_, _>>();
+    let mut by_source = HashMap::<_, Vec<_>>::new();
+    for (index, event) in observed.moved_storage.iter().enumerate() {
+        if let PlaceRoot::Storage(storage) = &event.place.root {
+            by_source.entry(storage).or_default().push(index);
+        }
+    }
+    let mut reached_holders = BTreeSet::new();
+    let mut forwarded = Vec::new();
+    let mut work = vec![placement.receiver];
+    while let Some(index) = work.pop() {
+        if !reached_holders.insert(index) {
+            continue;
+        }
+        for &moved in by_source.get(&facts.bindings[index].storage).into_iter().flatten() {
+            let entry = &observed.moved_storage[moved];
+            let mut consumers = entry.destinations.iter();
+            let output = consumers.next().copied().ok_or(PendingRoute::UnresolvedTransport)?;
+            if consumers.next().is_some() || !entry.place.steps.is_empty() || observed.moved_uses.iter().any(|row| row.moved == moved) {
+                return Err(PendingRoute::UnresolvedTransport);
+            }
+            let transfer = &facts.transfers[output];
+            let TransferTarget::Binding(target) = &transfer.target else { return Err(PendingRoute::UnresolvedTransport); };
+            let &destination = bindings.get(target).ok_or(PendingRoute::UnknownHolder)?;
+            forwarded.push((entry.at, transfer.commit, index, destination));
+            work.push(destination);
+        }
+    }
+
+    let refers_to_route = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0).is_some_and(|site| {
+        matches!(&site.place.root, PlaceRoot::Storage(storage) if
+            bindings.get(storage).is_some_and(|index| reached_holders.contains(index)))
+    });
+    if observed.returns.values().flatten().copied().any(refers_to_route)
+        || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
+        || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))
+        || observed.environment_cells.iter().any(|cell|
+            cell.cell.owner == facts.root && bindings.get(&cell.cell.storage).is_some_and(|index| reached_holders.contains(index))
+                && (!cell.publications.is_empty() || !cell.pending_uses.is_empty()))
+    {
+        return Err(PendingRoute::Escape);
+    }
+    if observed.resources.iter().any(|(event, _)| matches!(event.intent,
+        ResourceIntent::ReleaseChecked { .. } | ResourceIntent::ReleaseAll { .. } | ResourceIntent::ReleaseRaw { .. }))
+    {
+        // Explicit release needs a separate proof of the selected owner
+        // instance and all relevant dependent loans.
+        return Err(PendingRoute::UnresolvedRelease);
+    }
+
+    let mut start_actions = BTreeMap::<_, Vec<_>>::new();
+    for (transfer, (take, put, from, to)) in forwarded.into_iter().enumerate() {
+        let staged = Holder(facts.bindings.len() + transfer);
+        start_actions.entry(take).or_default().push(Effect::ProjectMove { from: Holder(from), to: staged });
+        start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
+    }
+    let mut endpoints = BTreeMap::<Point, Vec<Holder>>::new();
+    for &index in &reached_holders {
+        let site = &facts.bindings[index];
+        if !matches!(site.storage, SemanticStorageFact::Local(_)) {
+            return Err(PendingRoute::UnknownHolder);
+        }
+        endpoints.entry(site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?)
+            .or_default().push(Holder(index));
+    }
+
+    let mut actions = BTreeMap::<_, Vec<_>>::new();
+    let mut solver = Origins::new(&facts.graph);
+    solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+    for (index, edge) in facts.graph.edges.iter().enumerate() {
+        if index == placement.materialization {
+            actions.entry(index).or_default().push(Effect::Materialize(Holder(placement.receiver)));
+        }
+        if let Some(row) = start_actions.get(&edge.from) {
+            actions.entry(index).or_default().extend(row.iter().copied());
+        }
+        if let Some(holders) = endpoints.get(&edge.to) {
+            let loans = solver.candidates_at(edge.to).filter(|(loan, _)| refers_to_route(*loan))
+                .collect::<Vec<_>>();
+            if loans.into_iter().any(|(loan, origin)| solver.reaches_via(index, origin, loan)) {
+                return Err(PendingRoute::DependentLoan);
+            }
+            actions.entry(index).or_default().extend(holders.iter().copied().map(Effect::EndScope));
+        }
+    }
+    let topology = Topology::prepared(&facts.graph);
+    let obligations = validate_anchored(&topology, State::Unmaterialized, policy, &[facts.completion], &actions);
+    Ok(LocalReleaseRoute { holders: reached_holders, obligations })
 }
 
 #[cfg(test)]
