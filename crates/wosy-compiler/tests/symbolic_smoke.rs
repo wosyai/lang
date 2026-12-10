@@ -370,6 +370,12 @@ fn checked_dereference_runs_the_selected_non_null_requirement_before_loading() {
 #[test]
 fn patched_foreign_access_policy_is_not_hidden_behind_a_readonly_cycle_receipt() {
     use wosy_compiler::StdlibPolicySource;
+    struct MechanicalOnly;
+    impl RegionInputs for MechanicalOnly {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_proven_nonreturn(&self, _: &[wosy_compiler::SemanticTemplateId]) -> bool { true }
+    }
     for external in [false, true] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "access-cycle.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
@@ -401,13 +407,14 @@ env.tick();", 1)
             module: (&source).into(), name: "repeat".into(),
         }).result else { panic!("typed recursive caller"); };
         let mut engine = PreparedExecution::new(&prepared);
-        let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().unwrap())
+        let SemanticLookup::Found(run) = engine.partition_symbolic_callable_with_inputs(body.template_id().unwrap(), &mut MechanicalOnly)
             else { panic!("real access and recursive edges"); };
         assert!(run.returns.iter().any(|row| matches!(&row.outputs[..], [Value::Integer(value)]
             if value == &Term::constant(0))));
         let compressed = run.terminal_paths.iter().any(|(_, trace)| trace.steps().iter().any(|step|
             matches!(step, TraceStep::ProvenNonReturn { .. })));
-        assert_eq!(compressed, !external);
+        assert_eq!(compressed, !external, "external={external}, pending={:?}",
+            run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
         assert_eq!(!run.pending.is_empty(), external);
     }
 }
