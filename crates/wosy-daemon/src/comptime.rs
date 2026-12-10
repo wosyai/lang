@@ -174,6 +174,7 @@ pub struct ComptimeInputs {
     /// Stable package identity; changing an unrelated file should not
     /// replace it with a new package identity or hide the original owner.
     pub package: [u8; 32],
+    pub dependency_binding: Option<String>,
     pub identifier: String,
     pub fragment_ir: NodeId,
     pub result_schema: NodeId,
@@ -198,11 +199,21 @@ impl ComptimeKey {
 }
 
 impl ComptimeInputs {
+    pub fn declaration(&self) -> wosy_protocol::ComptimeDeclaration {
+        wosy_protocol::ComptimeDeclaration {
+            package: wosy_protocol::Identity(self.package),
+            dependency_binding: self.dependency_binding.clone(),
+            identifier: self.identifier.clone(),
+        }
+    }
+
     pub fn key(&self) -> Result<ComptimeKey, Error> {
-        if self.identifier.is_empty() {
+        if self.identifier.is_empty() || self.identifier.contains(':')
+            || self.dependency_binding.as_ref().is_some_and(|binding| binding.is_empty() || binding.contains(':'))
+        {
             return Err(Error::Invalid("comptime evaluator lacks its package-local identifier"));
         }
-        let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v3");
+        let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v4");
         hash.update(&serde_json::to_vec(self)?);
         Ok(ComptimeKey(*hash.finalize().as_bytes()))
     }
@@ -336,6 +347,7 @@ mod tests {
         let id = Node::new(NodeKind::Lowered, vec![1], Vec::new()).unwrap().id().unwrap();
         ComptimeInputs {
             package: [14; 32],
+            dependency_binding: None,
             identifier: "schema_bundle".into(),
             fragment_ir: id,
             result_schema: id,

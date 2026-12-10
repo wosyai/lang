@@ -74,6 +74,12 @@ impl Selection {
             parameter_overrides: overrides.clone(), compile_parameters, project_configuration, dependency_inputs,
             manifest_digest: metadata.manifest, profile_inputs, local_package, package_sources })
     }
+    pub fn comptime_package_matches(&self, package: [u8; 32], dependency_binding: Option<&str>) -> bool {
+        let Some(binding) = dependency_binding else { return package == self.local_package; };
+        let Some(resolved) = self.configuration.resolved_packages.get(binding) else { return false; };
+        self.package_sources.get(&(resolved.identity.project.clone(), binding.to_owned())) == Some(&package)
+    }
+
     /// Resolve only the watch rules of the actual owning package plus the
     /// consumer's qualified additions. All file content is still observed
     /// by the client before running the evaluator, not by the daemon.

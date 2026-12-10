@@ -41,6 +41,22 @@ struct Stored {
     value: Identity,
 }
 
+/// Bind a daemon-selected declaration to the same consuming profile that
+/// authorized the command. The message carries no builder, runner or path.
+pub fn admitted_command<'a>(
+    selection: &'a wosy_project::compilation_selection::Selection,
+    fragment: &ComptimeFragment,
+) -> io::Result<(wosy_project::comptime_config::ComptimeCommands<'a>, wosy_project::comptime_watch::SelectedWatches)> {
+    let authored = &fragment.declaration;
+    let binding = authored.dependency_binding.as_deref();
+    if !selection.comptime_package_matches(authored.package.0, binding) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime declaration is not in the admitted package resolution"));
+    }
+    let commands = selection.comptime_commands().map_err(io::Error::other)?;
+    let watches = selection.comptime_watches(binding, &authored.identifier).map_err(io::Error::other)?;
+    Ok((commands, watches))
+}
+
 /// The canonical evaluator emission and value validator supplied here belong
 /// to the real compiler producer. The transport only offers its typed IR.
 pub fn evaluate(

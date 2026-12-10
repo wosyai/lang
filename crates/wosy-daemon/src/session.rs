@@ -339,11 +339,11 @@ fn validate_selection(expected: &[ExpectedInvocation], missing: &[ComptimeFragme
             return Err(Error::Invalid("Prepare selected one comptime invocation more than once"));
         }
         if invocation.retained.is_none() {
-            needed.insert((position, invocation.inputs.key()?.wire()));
+            needed.insert((position, invocation.inputs.declaration(), invocation.inputs.key()?.wire()));
         }
     }
     for fragment in missing {
-        if !needed.remove(&((fragment.fragment, fragment.specialization), fragment.expected_inputs)) {
+        if !needed.remove(&((fragment.fragment, fragment.specialization), fragment.declaration.clone(), fragment.expected_inputs)) {
             return Err(Error::Invalid("runner fragment is not the one requested by Prepare"));
         }
     }

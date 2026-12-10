@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// Base input can project the original source exactly from the executable
 /// CST and its annotation plane. Other lowerings need their own source map.
@@ -186,9 +186,18 @@ pub enum Request {
     ReadWitness { root: Identity, witness: Identity, offset: u64, maximum_bytes: u32 },
 }
 
+/// A named declaration in the consuming project's installed resolution.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct ComptimeDeclaration {
+    pub package: Identity,
+    pub dependency_binding: Option<String>,
+    pub identifier: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComptimeFragment {
     pub fragment: Identity,
+    pub declaration: ComptimeDeclaration,
     pub specialization: Identity,
     pub evaluator_ir: Vec<u8>,
     pub expected_inputs: Identity,
