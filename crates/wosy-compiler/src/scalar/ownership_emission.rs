@@ -216,6 +216,26 @@ impl<'p> ProjectedRetainedFixture<'p> {
     }
 }
 
+pub(crate) struct ProjectedRelayFixture<'p> {
+    pub(crate) body: ProjectedBodyFixture<'p>,
+    relay: InvocationEmission<'p, ProjectedRelay>,
+}
+
+impl<'p> ProjectedRelayFixture<'p> {
+    pub(crate) fn derive(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
+    ) -> Result<Self, String> {
+        let (body, analysis, caller_context, selected) = projected_call_fixture(prepared, producer, caller, output)?;
+        let relay = analysis.projected_direct_relay(&caller_context, selected, output, &body.abi)
+            .map_err(|why| format!("{why:?}"))?;
+        Ok(Self { body, relay })
+    }
+
+    pub(crate) fn authorization(&self) -> ProjectedRelaySite<'_> {
+        self.relay.relay_site()
+    }
+}
+
 fn projected_call_fixture<'p>(
     prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
 ) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
