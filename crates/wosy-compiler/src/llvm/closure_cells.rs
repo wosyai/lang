@@ -451,6 +451,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
         structs: &[&ScalarStruct],
         layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
         target: ScalarTargetLayout,
+        #[cfg(test)] projected: Option<&[(usize, crate::scalar::OwnerResultSlot)]>,
     ) -> Result<LexicalFrameInput<'ctx, 'body>, String> {
         let span = occurrence.span();
         let key = (span.start, span.end);
@@ -466,10 +467,20 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
         if inline.is_some() && !authorities.dynamic.is_empty() {
             return Err("fixed copy callable result cannot have an ownership sidecar".into());
         }
-        let bare = authored_function_type(context, signature, target, layouts, inline, authorities.dynamic.len())?;
+        let ordinary = || authored_function_type(context, signature, target, layouts, inline, authorities.dynamic.len());
+        #[cfg(not(test))]
+        let bare = ordinary()?;
+        #[cfg(test)]
+        let bare = match projected {
+            Some(lanes) if inline.is_none() => authored_function_type_with_owner_slots(
+                context, signature, target, layouts, None, lanes.iter().map(|lane| lane.1),
+            )?,
+            Some(_) => return Err("projected lexical provider cannot use a fixed inline result".into()),
+            None => ordinary()?,
+        };
         let entry = declare_lexical_entry(context, llvm, &self.owner, &declaration, bare)?;
         let checked = super::callable_value::checked_lanes(outputs);
-        let descriptor_code = if checked.is_empty() {
+        let ordinary_descriptor = || -> Result<FunctionValue<'ctx>, String> { Ok(if checked.is_empty() {
             entry
         } else {
             let normalized = authored_function_type(context, signature, target, layouts, inline, checked.len())?;
@@ -478,6 +489,18 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
             super::callable_value::owner_adapter(
                 context, llvm, &descriptor_name, signature, normalized, bare, entry, Some(&authorities), true,
             )?
+        }) };
+        #[cfg(not(test))]
+        let descriptor_code = ordinary_descriptor()?;
+        #[cfg(test)]
+        let descriptor_code = match projected {
+            Some(lanes) => {
+                let ScalarType::Callable { parameters, .. } = signature else { unreachable!() };
+                super::callable_value::projected_descriptor_entry(
+                    context, llvm, "", entry, bare, parameters.len(), lanes, true,
+                )?
+            }
+            None => ordinary_descriptor()?,
         };
         let frame = LexicalFrameInput { entry, cells, view_confined };
         self.entries.insert(key, LexicalEntry { occurrence, frame: frame.clone(), descriptor_code });
@@ -600,6 +623,8 @@ pub(super) struct LexicalReservation<'ctx, 'body, 'outer> {
     pub(super) layouts: &'outer crate::scalar::layout::ScalarLayoutIndex<'outer>,
     pub(super) target: ScalarTargetLayout,
     pub(super) substitutions: Option<&'outer BTreeMap<String, ScalarType>>,
+    #[cfg(test)]
+    pub(super) projected_child: Option<(wosy_syntax::ByteSpan, &'outer [(usize, crate::scalar::OwnerResultSlot)])>,
 }
 
 #[derive(Clone, Copy)]
@@ -661,6 +686,8 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
             let input = entries.declare(
                 self.context, self.llvm, self.source, occurrence, cfg, cells, &signature, view_confined,
                 self.structs, self.layouts, self.target,
+                #[cfg(test)]
+                self.projected_child.filter(|(span, _)| path.as_slice() == [*span]).map(|row| row.1),
             )?;
             let child_name = input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             let children = self.reserve_inner(child_name, bound.nodes.lexical_constructions(), path, bodies, promotions)?;

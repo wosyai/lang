@@ -689,9 +689,14 @@ impl<'p> ProjectedProducerDefinition<'p> {
     pub(super) fn validate(&self, project: &ScalarProject) -> Result<(), String> {
         use crate::scalar::OwnerResultSlot as Shape;
         let (module, item) = self.definition;
-        let template = self.prepared.bind_emission_template(module, item, None)
-            .map(crate::SemanticExecutionAddress::Callable);
-        if !std::ptr::eq(self.prepared.project(), project) || template.as_ref() != Some(self.scope) {
+        let template = self.prepared.bind_emission_template(module, item, None);
+        let matches = template.as_ref().is_some_and(|template| match self.scope {
+            crate::SemanticExecutionAddress::Callable(candidate) => template == candidate,
+            crate::SemanticExecutionAddress::Closure { root: crate::SemanticLexicalRoot::Callable(candidate), path } =>
+                template == candidate && path.len() == 1,
+            _ => false,
+        });
+        if !std::ptr::eq(self.prepared.project(), project) || !matches {
             return Err("projected producer does not belong to this exact Prepare definition".into());
         }
         let lanes: BTreeSet<_> = self.lanes.iter().filter_map(|&(lane, shape)|
@@ -718,7 +723,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
                     return Err("retained startup backing requires module shutdown ownership".into()),
             };
             if scope.as_ref() != Some(authorization.caller())
-                || caller == ProjectedCallerDefinition::Callable(self.definition.0, self.definition.1)
+                || (caller == ProjectedCallerDefinition::Callable(module, item)) == self.is_named()
                 || authorization.ordinary_event(self.prepared, self.scope).is_none()
                 || self.lanes.iter().filter(|(_, shape)| matches!(shape, Shape::Whole | Shape::Projected)).count() != 1
             {
@@ -726,6 +731,22 @@ impl<'p> ProjectedProducerDefinition<'p> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn is_named(&self) -> bool {
+        matches!(self.scope, crate::SemanticExecutionAddress::Callable(_))
+    }
+
+    pub(super) fn lexical_child(
+        &self, nodes: &CallableBodyCallNodes<'_>,
+    ) -> Result<Option<wosy_syntax::ByteSpan>, String> {
+        let crate::SemanticExecutionAddress::Closure { path, .. } = self.scope else { return Ok(None); };
+        let [site] = path.as_slice() else { return Err("expected one prepared lexical construction".into()); };
+        let mut matches = nodes.lexical_constructions().iter().filter(|&&occurrence|
+            nodes.semantic_closure_site(occurrence) == Some(*site));
+        let child = matches.next().ok_or("missing exact projected lexical provider")?;
+        if matches.next().is_some() { return Err("duplicate prepared projected lexical provider".into()); }
+        Ok(Some(child.span()))
     }
 
     pub(super) fn callable_case(&'p self, module: usize, item: usize) -> Option<ProjectedCallerCase<'p>> {
@@ -830,7 +851,7 @@ impl<'p> ProjectedCallerCase<'p> {
         let definition = self.definition;
         let authorization = self.use_site;
         let crate::SemanticExecutionAddress::Callable(template) = definition.scope else {
-            return Err("projected call needs a resolved ordinary producer".into());
+            return ProjectedCaller::bind_descriptor_call(definition.prepared, definition.scope, &definition.lanes, authorization);
         };
         let (executed, install) = authorization.ordinary_event(definition.prepared, definition.scope)
             .ok_or("projected caller lacks its exact receiver installation")?;

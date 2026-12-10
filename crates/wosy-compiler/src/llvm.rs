@@ -1145,6 +1145,7 @@ fn emit_single_module_llvm<'a>(
                 context: &context, llvm: &module, source, generic_input: &generic_input,
                 module: 0, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
+                #[cfg(test)] projected_child: None,
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_function(
@@ -1213,6 +1214,7 @@ fn emit_single_module_llvm<'a>(
             module: 0, owner: closure_cells::LexicalReservationOwner::Initializer,
             structs: &structs, layouts: &layouts, target: target_layout,
             substitutions: None,
+            #[cfg(test)] projected_child: None,
         }.reserve("main", nodes.lexical_constructions()))
         .transpose()?;
     if let Some(prepared) = &startup {
@@ -1638,7 +1640,7 @@ fn emit_project_llvm_inner<'a>(
                 #[cfg(not(test))]
                 let ty = ordinary()?;
                 #[cfg(test)]
-                let ty = if let Some(selected) = projected_definition.filter(|selected| selected.definition == (module_ordinal, item_ordinal)) {
+                let ty = if let Some(selected) = projected_definition.filter(|selected| selected.is_named() && selected.definition == (module_ordinal, item_ordinal)) {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
                 } else if let Some(lanes) = projected_definition
@@ -1849,11 +1851,18 @@ fn emit_project_llvm_inner<'a>(
             }
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
+        #[cfg(test)]
+        let projected_child = match (nodes.as_ref(), projected_definition) {
+            (Some(nodes), Some(plan)) if original && arm.is_none() && plan.definition == (ordinal, item) =>
+                plan.lexical_child(nodes)?.map(|span| (span, plan.lanes.as_slice())),
+            _ => None,
+        };
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
+                #[cfg(test)] projected_child,
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_project_function(
@@ -1862,7 +1871,7 @@ fn emit_project_llvm_inner<'a>(
             None,
             #[cfg(test)]
             (
-                projected_definition.filter(|selected| original && arm.is_none() && selected.definition == (ordinal, item)),
+                projected_definition.filter(|selected| original && arm.is_none() && selected.is_named() && selected.definition == (ordinal, item)),
                 projected_definition.filter(|_| original && arm.is_none())
                     .and_then(|definition| definition.callable_case(ordinal, item)),
             ),
@@ -1915,7 +1924,10 @@ fn emit_project_llvm_inner<'a>(
                     prepared_render,
                     None,
                     None,
-                    #[cfg(test)] (None, None),
+                    #[cfg(test)] (
+                        projected_definition.filter(|_| projected_child.is_some_and(|(span, _)| span == child.occurrence.span())),
+                        None,
+                    ),
                     &context,
                     &builder,
                     &functions,
@@ -1957,6 +1969,7 @@ fn emit_project_llvm_inner<'a>(
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
                 structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: None,
+                #[cfg(test)] projected_child: None,
             }.reserve(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions())?;
             startup_promotions.merge(&prepared.promotions)?;
             startup[position] = Some(prepared);
@@ -4166,7 +4179,7 @@ fn emit_project_function<'ctx, 'module>(
         whole()?;
         #[cfg(test)]
         if let Some(lanes) = projected_definition.map(|row| row.lanes.as_slice()).or(relay_lanes.as_deref()) {
-            if value_entry.is_some() || lexical_frame.is_some() {
+            if value_entry.is_some() {
                 return Err("this projected producer needs the corresponding private entry ABI".into());
             }
             owner_receipt::bind_owner_outputs(value, parameters.len(), lanes.iter().copied(),

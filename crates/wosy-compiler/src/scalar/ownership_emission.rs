@@ -160,18 +160,8 @@ impl<'p> ProjectedBodyFixture<'p> {
     pub(crate) fn derive_selected(
         prepared: &'p PreparedScalarProject, caller: &super::SemanticExecutionAddress, output: usize,
     ) -> Result<Self, String> {
-        let caller = Context::validated(caller, None).map_err(|failure| format!("{failure:?}"))?;
-        let roots = ownership_analysis::derive_from_roots(prepared, [caller.clone()], |_, _|
-            super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|failure| format!("{failure:?}"))?;
-        let Some(BodyDerivation::Observed { observed, .. }) = roots.analysis.bodies.get(&caller)
-            else { return Err("missing selected caller".into()); };
-        let mut calls = observed.reachable_calls.iter();
-        let first = *calls.next().ok_or("missing prepared call")?;
-        if calls.next().is_some() { return Err("fixture expected exactly one selected call".into()); }
-        let context = roots.analysis.unique_observed_callee(&caller, first).map_err(|failure| format!("{failure:?}"))?;
-        let abi = roots.analysis.owner_result_abi_for_direct_local_return(&context, output)
-            .map_err(|failure| format!("{failure:?}"))?;
-        Ok(Self { scope: context.scope.clone(), context, abi })
+        let (body, _, _, _) = projected_call_fixture_in(prepared, None, caller.clone(), output)?;
+        Ok(body)
     }
 
     pub(crate) fn resolved(&self, prepared: &PreparedScalarProject) -> Result<OwnerResultTransport<'_>, String> {
@@ -203,7 +193,7 @@ impl<'p> ProjectedDiscardFixture<'p> {
     ) -> Result<Self, String> {
         let source = &prepared.project().modules.get(module).ok_or("missing prepared startup module")?.source;
         let scope = super::SemanticExecutionAddress::ModuleInitialization(source.into());
-        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, producer, scope, output)?;
+        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, Some(producer), scope, output)?;
         let ProjectedInvocationUse::Discard(discard) = analysis.projected_invocation_use(
             &caller, selected, output, &body.abi,
         ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a discarded startup group".into()); };
@@ -228,6 +218,16 @@ impl<'p> ProjectedRetainedFixture<'p> {
         let ProjectedInvocationUse::Retain(retained) = analysis.projected_invocation_use(
             &caller_context, selected, output, &body.abi,
         ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a retained owning group".into()); };
+        Ok(Self { body, retained })
+    }
+
+    pub(crate) fn lexical(
+        prepared: &'p PreparedScalarProject, caller: super::SemanticExecutionAddress, output: usize,
+    ) -> Result<Self, String> {
+        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, None, caller, output)?;
+        let ProjectedInvocationUse::Retain(retained) = analysis.projected_invocation_use(
+            &caller, selected, output, &body.abi,
+        ).map_err(|why| format!("{why:?}"))? else { return Err("expected the lexical owner to be retained".into()); };
         Ok(Self { body, retained })
     }
 
@@ -318,16 +318,16 @@ fn projected_call_fixture<'p>(
     use super::SemanticExecutionAddress::Callable;
     let caller_template = prepared.bind_emission_template(caller.0, caller.1, None)
         .ok_or("missing prepared caller template")?;
-    projected_call_fixture_in(prepared, producer, Callable(caller_template), output)
+    projected_call_fixture_in(prepared, Some(producer), Callable(caller_template), output)
 }
 
 fn projected_call_fixture_in<'p>(
-    prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: super::SemanticExecutionAddress,
+    prepared: &'p PreparedScalarProject, producer: Option<(usize, usize)>, caller: super::SemanticExecutionAddress,
     output: usize,
 ) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
-    use super::SemanticExecutionAddress::Callable;
-    let producer_template = prepared.bind_emission_template(producer.0, producer.1, None)
-        .ok_or("missing prepared producer template")?;
+    use super::SemanticExecutionAddress::{Callable, Closure};
+    let named = producer.map(|(module, item)| prepared.bind_emission_template(module, item, None)
+        .map(Callable).ok_or("missing prepared producer template")).transpose()?;
     let caller_context = Context::validated(&caller, None).map_err(|why| format!("{why:?}"))?;
     let closed = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()], |_, _|
         super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
@@ -336,8 +336,9 @@ fn projected_call_fixture_in<'p>(
         else { return Err("missing observed caller".into()); };
     let [call] = local.calls.as_slice() else { return Err("expected one authored invocation".into()); };
     let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
-    let scope = Callable(producer_template);
-    if context.scope != scope {
+    let scope = context.scope.clone();
+    if named.as_ref().is_some_and(|expected| expected != &scope)
+        || (named.is_none() && !matches!(scope, Closure { .. })) {
         return Err("the prepared call chose a different producer".into());
     }
     let abi = analysis.owner_result_abi_for_direct_local_return(&context, output).map_err(|why| format!("{why:?}"))?;

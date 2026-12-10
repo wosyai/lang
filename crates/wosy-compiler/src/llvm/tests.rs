@@ -336,15 +336,24 @@ u8() inspect = fn {
     ).unwrap();
     let template = prepared.bind_emission_template(0, item, None).unwrap();
     let parent = crate::SemanticExecutionAddress::Callable(template);
-    let fixture = crate::scalar::ProjectedBodyFixture::derive_selected(&prepared, &parent, 0).unwrap();
-    let layout = fixture.resolved(&prepared).unwrap();
+    let fixture = crate::scalar::ProjectedRetainedFixture::lexical(&prepared, parent.clone(), 0).unwrap();
+    let layout = fixture.body.resolved(&prepared).unwrap();
     let build = analyze_scalar_build(&prepared);
     let parent_nodes = build.bind_original_project_body(0, item, function).unwrap();
     let [selected] = parent_nodes.lexical_constructions() else { panic!("one authored callable"); };
     let (bound, _, _) = build.bind_lexical_build_body(0, item, None, &[selected.span()], selected.body()).unwrap();
     super::owner_receipt::bind_projected_lexical_body(
-        &prepared, &parent, &parent_nodes, *selected, &bound.nodes, &fixture.scope, None, &layout.projected_sites,
+        &prepared, &parent, &parent_nodes, *selected, &bound.nodes, &fixture.body.scope, None, &layout.projected_sites,
     ).unwrap();
+    let plan = super::owner_receipt::ProjectedProducerDefinition {
+        prepared: &prepared, definition: (0, item), scope: &fixture.body.scope,
+        lanes: layout.lanes, sites: layout.projected_sites,
+        ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(0, item),
+            super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))],
+    };
+    let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
+    assert!(ir.contains("call ptr %callable_code("), "{ir}");
+    assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{ir}");
 }
 
 #[test]
