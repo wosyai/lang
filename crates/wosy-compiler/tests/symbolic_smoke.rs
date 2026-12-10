@@ -1880,6 +1880,64 @@ fn an_observed_typed_backing_and_its_final_overlay_form_the_selected_array() {
 }
 
 #[test]
+fn an_interior_rebound_view_keeps_its_constant_factory_and_rebased_override() {
+    struct ExactFactory;
+    impl RegionInputs for ExactFactory {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "constant-interior-report.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        u8(u64) factory = fn(_index) { 7 };
+        unit(u64) report = fn(count) {
+            *?u8 backing = null;
+            Allocator heap = {
+                .alloc = fn(size, align) { unsafe {
+                    backing = core.alloc(size, align, core.global_region());
+                    backing
+                } },
+                .free_all = fn { unsafe { core.free(backing, core.global_region()); }; },
+            };
+            u8[count] view;
+            $heap u8[] generated =? [factory; 100000000];
+            if (&generated != null) { unsafe {
+                core.rebind(&view, core.offset<u8>(backing, 2000), 3);
+                view[1] = 19;
+                core.require(false, {.stdout = ""; .stderr = "selected interior generator"; .code = 1;
+                    .files = [{.path = "selected.json"; .state = {.selected = view;};}];});
+                core.invalidate(&view);
+                core.invalidate(&generated);
+            }; };
+            core.free_all(heap);
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut ExactFactory)
+        else { panic!("actual report root"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the selected view of the factory reaches its authorized report"); };
+    let [file] = output.files.as_slice() else { panic!("one authored file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed selected rebound array"); };
+    let selected = &state["value"]["selected"]["value"];
+    assert_eq!(selected["kind"], "generated_array");
+    assert_eq!(selected["length"].as_u64(), Some(3));
+    assert_eq!(selected["elements"]["kind"], "constant");
+    assert_eq!(selected["elements"]["element"]["value"].as_u64(), Some(7));
+    let [lane] = selected["overrides"].as_array().unwrap().as_slice() else { panic!("one final overlay"); };
+    assert_eq!(lane["index"].as_u64(), Some(1));
+    assert_eq!(lane["value"]["value"].as_u64(), Some(19));
+}
+
+#[test]
 fn an_authored_rebound_view_reports_only_its_own_frozen_final_bytes() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "rebound-report.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

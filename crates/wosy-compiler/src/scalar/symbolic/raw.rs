@@ -156,9 +156,8 @@ impl RawAllocation {
                     continue;
                 }
             }
-            if !entails(write.offset.compare(base, path, Relation::Eq))
-                || !entails(end.compare(&write_end, path, Relation::Le))
-            { return None; }
+            if !entails(end.compare(&write_end, path, Relation::Le)) { return None; }
+            let same_start = entails(write.offset.compare(base, path, Relation::Eq));
             let apply = |mut array: super::SparseArray| {
                 array.extent = extent.clone();
                 for (index, value) in overlays.iter().rev() {
@@ -171,10 +170,21 @@ impl RawAllocation {
                     if &array.cells.element == element && written.size == layout.size
                         && written.alignment == layout.alignment =>
                 {
+                    // An interior view of a constant generator has the
+                    // same baseline on its rebased coordinates. A source
+                    // array with coordinate-dependent values, sparse
+                    // writes, or arbitrary initial cells needs the
+                    // original coordinate and cannot take this shortcut.
+                    if !same_start && (!matches!(array.cells.generated_baseline(),
+                        Some(super::cells::ArrayInitial::Constant(_)))
+                        || array.cells.writes().next().is_some()
+                        || !entails(write.offset.compare(base, path, Relation::Le))
+                        || base.relative_element(&write.offset, path, layout.size).is_none())
+                    { return None; }
                     Some(apply(array.clone()))
                 }
                 RawWriteValue::Typed { ty: SemanticType::Array { element: item, length }, width, value }
-                    if item.as_ref() == element && *width == layout.size.checked_mul(*length)?
+                    if same_start && item.as_ref() == element && *width == layout.size.checked_mul(*length)?
                         && extent.singleton(path)? == (*length).into() =>
                 {
                     match value {
