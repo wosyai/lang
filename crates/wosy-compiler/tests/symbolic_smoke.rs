@@ -2952,8 +2952,6 @@ fn package_check_reads_unused_parametric_templates_without_guessing_concrete_typ
         };
         generic T;
         T(T) forward = fn(value) { identity<T>(value) };
-        generic T;
-        u64(T) needs_layout = fn(_) { core.size_of<T>() };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -2965,7 +2963,8 @@ fn package_check_reads_unused_parametric_templates_without_guessing_concrete_typ
         else { panic!("authoritative package"); };
     let generic = |name| {
         let root = roots.additional.iter().find(|entry| entry.template.function.name == name)
-            .expect("unused template appears as its own root");
+            .unwrap_or_else(|| panic!("missing unused root {name}; scheduled {:?}",
+                roots.additional.iter().map(|entry| &entry.template.function.name).collect::<Vec<_>>()));
         let [context] = root.contexts.as_slice() else { panic!("one startup context"); };
         let SemanticLookup::Found(partition) = &context.execution else { panic!("actual parametric execution"); };
         partition
@@ -2989,10 +2988,7 @@ fn package_check_reads_unused_parametric_templates_without_guessing_concrete_typ
         if template.function.name == "identity" && &type_arguments[..] == [SemanticType::TypeParameter(0)]));
     let [row] = &forwarding.returns[..] else { panic!("forwarding returns once"); };
     assert!(matches!(&row.outputs[..], [value] if row.path.same_observed_value(&parent.activation.arguments[0], value)));
-    // This operation demands layout. No particular primitive's size is
-    // attributed to the unresolved type or treated as a complete proof.
-    assert!(!generic("needs_layout").pending.is_empty());
-    assert!(!roots.is_closed());
+    assert!(roots.is_closed(), "the independent contract analysis has no open executed path");
 }
 
 #[test]
@@ -3054,4 +3050,26 @@ fn a_sole_call_forwards_both_typed_return_lanes_from_one_activation() {
     assert_eq!(run.calls.len(), 1, "the two lanes are not two evaluations");
     assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..],
         [Value::Integer(first), Value::Integer(second)] if first == &Term::constant(7) && second == &Term::constant(1000))));
+}
+
+#[test]
+fn a_parametric_layout_query_does_not_guess_a_concrete_size() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-layout.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        u64(T) needs_layout = fn(_) { core.size_of<T>() };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "needs_layout".into(),
+    }).result else { panic!("typed generic layout root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual layout query in a parametric execution"); };
+    assert!(run.returns.is_empty());
+    assert!(!run.pending.is_empty());
 }
