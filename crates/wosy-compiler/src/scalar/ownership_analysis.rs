@@ -6,13 +6,13 @@ use super::ownership_descriptor_summary::{self, DescriptorPort, Provider};
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand};
-use super::ownership_origins::{Loan, Point};
+use super::ownership_origins::Loan;
 use super::ownership_prepare::{IndexComparison, IndexRelation, ResourceIntent};
 use super::ownership_resources::{self, MatchingRegionOwner, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) enum BodyDerivation {
     Observed {
@@ -66,24 +66,22 @@ pub(super) struct ResourcePorts {
 
 impl LocalOriginFacts {
     pub(super) fn resource_ports(&self) -> ResourcePorts {
-        let points = self.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<Point, _>>();
         ResourcePorts {
             bindings: self.bindings.iter().map(|site| ResourcePort::Binding {
-                installed: points[&site.install], receiver: site.position, storage: site.storage.clone(),
+                installed: self.point_anchors[site.install.0], receiver: site.position, storage: site.storage.clone(),
             }).collect(),
             fields: self.qualified_fields.iter().map(|site| ResourcePort::Field {
-                constructed: points[&site.at], field: site.field.clone(),
+                constructed: self.point_anchors[site.at.0], field: site.field.clone(),
             }).collect(),
             explicit: self.resource_observations.iter().map(|row| ResourcePort::Explicit {
-                executed: points[&row.point], intent: row.intent,
+                executed: self.point_anchors[row.point.0], intent: row.intent,
             }).collect(),
         }
     }
 
     pub(super) fn origin_ports(&self) -> BTreeMap<Loan, OriginPort> {
-        let points = self.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<Point, _>>();
         let local = self.sites.iter().map(|site|
-            (site.loan, OriginPort::Borrow { issued: points[&site.creation] }));
+            (site.loan, OriginPort::Borrow { issued: self.point_anchors[site.creation.0] }));
         let input = self.incoming_loans.iter().map(|input| {
             let origin = match &input.source {
                 IncomingSource::Parameter { position, .. } =>
@@ -185,7 +183,6 @@ pub(super) fn derive(
         let reads = sessions.remove(&context).expect("lowered context has its own Prepare receipt set").finish();
         let result = match local {
             Ok(local) => {
-                let points = local.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<_, _>>();
                 let observed = ownership_flow::observe_body_anchored(&local, |row| {
                     let capture = |operand| {
                         let SemanticNode::Expression(_) = operand else { return None; };
@@ -193,7 +190,7 @@ pub(super) fn derive(
                         local.points.contains_key(&completed).then_some((completed, operand))
                     };
                     let (Some(&at), Some(left), Some(right)) =
-                        (points.get(&row.at), capture(row.left.1), capture(row.right.1)) else {
+                        (local.point_anchors.get(row.at.0), capture(row.left.1), capture(row.right.1)) else {
                         return IndexRelation::Unknown;
                     };
                     // Runtime Symbolic must compare the value observed

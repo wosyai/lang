@@ -72,6 +72,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) graph: Graph,
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
+    pub(super) point_anchors: Vec<SemanticFlowPoint>,
     pub(super) sites: Vec<BorrowSite>,
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) incoming_loans: Vec<IncomingLoan>,
@@ -492,7 +493,7 @@ pub(super) fn lower_origins_with_demand(
         incoming_loans.insert(origin, IncomingLoan { loan, origin,
             source: IncomingSource::ProjectedParameter(port.clone()) });
     }
-    for point in ordered_points {
+    for &point in &ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
         let (tag, mut ty, _) = ownership_prepare::operation(session, root, ordinal)?;
         context.instantiate(&mut ty)?;
@@ -703,7 +704,7 @@ pub(super) fn lower_origins_with_demand(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     let points_at_terminal = points.get(&SemanticFlowPoint::Terminal).copied();
     Ok(LocalOriginFacts {
-        root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
+        root: root.clone(), context, graph, keys: lower.keys, points, point_anchors: ordered_points, sites, places: access.places, incoming_loans, call_loans, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, descriptor_subplaces, transfers: transports, closures,
