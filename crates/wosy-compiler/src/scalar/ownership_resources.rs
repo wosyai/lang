@@ -2,7 +2,7 @@
 //! one resource identity and every possible state reaching a point. Transfer
 //! and release are actions on that identity, not descriptions in backend IR.
 
-use super::ownership_flow::{BodyObservations, LocalOriginFacts, TransferTarget};
+use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, TransferTarget};
 use super::ownership_origins::{Graph, Origins, Point};
 use super::ownership_prepare::{AccessIntent, PlaceRoot, ResourceIntent};
 use super::SemanticStorageFact;
@@ -326,7 +326,14 @@ pub(super) fn local_release_route(
         matches!(&site.place.root, PlaceRoot::Storage(storage) if
             bindings.get(storage).is_some_and(|index| reached_holders.contains(index)))
     });
-    if observed.returns.values().flatten().copied().any(refers_to_route)
+    let mut solver = Origins::new(&facts.graph);
+    let passes_through_aggregate = facts.projected_returns.iter()
+        .map(|(_, point, origin)| (*point, *origin))
+        .chain(facts.projected_arguments.iter().map(|(_, point, origin)| (*point, *origin)))
+        .any(|(point, origin)| reaching_loans(&mut solver, point, origin)
+            .into_iter().any(refers_to_route));
+    if passes_through_aggregate
+        || observed.returns.values().flatten().copied().any(refers_to_route)
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
         || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))
         || observed.environment_cells.iter().any(|cell|
@@ -360,7 +367,6 @@ pub(super) fn local_release_route(
     }
 
     let mut actions = BTreeMap::<_, Vec<_>>::new();
-    let mut solver = Origins::new(&facts.graph);
     solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
     for (index, edge) in facts.graph.edges.iter().enumerate() {
         if index == placement.materialization {
