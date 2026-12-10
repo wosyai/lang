@@ -18,7 +18,7 @@ impl FiniteOrder {
             Value::OrderedScalar { order, .. } | Value::ReflectedFloat { order, .. } => Some(*order),
             Value::IntegerFloat(image) => Some(image.order()),
             Value::RoundedIntegerFloat(image) => Some(image.order()),
-            Value::FloatNarrowing(_) => Some(Self::F32),
+            Value::FloatProjection(image) => Some(image.order()),
             _ => None,
         }
     }
@@ -123,8 +123,8 @@ impl FiniteOrder {
     }
 
     pub(super) fn same_representation(path: &PathCondition, left: &Value, right: &Value) -> Option<Condition> {
-        if matches!(left, Value::FloatNarrowing(_)) || matches!(right, Value::FloatNarrowing(_)) {
-            return super::FloatNarrowing::compare(path, left, right, Relation::Eq, true);
+        if matches!(left, Value::FloatProjection(_)) || matches!(right, Value::FloatProjection(_)) {
+            return super::FloatProjection::compare(path, left, right, Relation::Eq, true);
         }
         if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
             return compare_rounded_integer(path, left, right, Relation::Eq, true);
@@ -156,8 +156,8 @@ impl FiniteOrder {
     }
 
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation) -> Option<Condition> {
-        if matches!(left, Value::FloatNarrowing(_)) || matches!(right, Value::FloatNarrowing(_)) {
-            return super::FloatNarrowing::compare(path, left, right, relation, false);
+        if matches!(left, Value::FloatProjection(_)) || matches!(right, Value::FloatProjection(_)) {
+            return super::FloatProjection::compare(path, left, right, relation, false);
         }
         if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
             return compare_rounded_integer(path, left, right, relation, false);

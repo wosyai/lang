@@ -3542,3 +3542,53 @@ fn finite_float_narrowing_refines_original_ranks_and_keeps_both_zero_bits() {
     } if matches!(&intervals[..], [interval] if interval.low == num_bigint::BigInt::from(0x3fff_ffff_u32)
         && interval.high == num_bigint::BigInt::from(0xc000_0000_u32))));
 }
+
+#[test]
+fn float_rounding_projects_integral_values_without_losing_negative_zero() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "ieee-integral-rounding.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f64(f64) nearest = fn(input) {
+            if (input >= -2.0 && input <= 2.0) { core.float_round_nearest(input) } else { 0.0 }
+        };
+        bool(f64) verify_gates = fn(input) {
+            bool floor_ok = (core.float_floor(input) <= 0.0) == (input < 1.0);
+            bool nearest_ok = (core.float_round_nearest(input) > 1.0) == (input >= 1.5);
+            bool zero_ok = if (input > -1.0 && input < 0.0) {
+                core.bitcast<u64>(core.float_ceil(input)) == 9223372036854775808
+            } else { true };
+            floor_ok && nearest_ok && zero_ok
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed float root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root("verify_gates"))
+        else { panic!("track the authored rounding conditions"); };
+    assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!verified.returns.is_empty());
+    assert!(verified.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+
+    let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("nearest"))
+        else { panic!("project actual values"); };
+    assert!(projected.pending.is_empty());
+    let values = projected.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &values).unwrap();
+    let two = num_bigint::BigInt::from(2);
+    let one = num_bigint::BigInt::from(1);
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions {
+        order: wosy_compiler::symbolic::FiniteOrder::F64, intervals, strides,
+    } if matches!(&intervals[..], [zeros] if zeros.low == num_bigint::BigInt::from(0x7fff_ffff_ffff_ffff_u64)
+        && zeros.high == num_bigint::BigInt::from(0x8000_0000_0000_0000_u64))
+        && matches!(&strides[..], [negative, positive] if negative.low == -&two && negative.high == -&one
+            && positive.low == one && positive.high == two && negative.step == one && positive.step == one)));
+}

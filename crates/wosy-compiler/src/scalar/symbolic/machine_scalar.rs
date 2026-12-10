@@ -19,7 +19,7 @@ fn bits(primitive: P) -> Option<u32> {
 pub(super) fn exact_scalar(path: &PathCondition, value: &Value) -> Option<Value> {
     if let Value::IntegerFloat(image) = value { return image.exact(path); }
     if let Value::RoundedIntegerFloat(image) = value { return image.exact(path); }
-    if let Value::FloatNarrowing(image) = value { return image.exact(path); }
+    if let Value::FloatProjection(image) = value { return image.exact(path); }
     let (order, term) = FiniteOrder::rank_expression(value)?;
     let bounds = super::pure::integer_bounds(path, &term)?;
     let low = bounds.low?;
@@ -290,9 +290,9 @@ pub(super) fn transfer(
             _ => None,
         };
     }
-    if operation == FloatTrunc && *primitive == P::F32 {
-        if let Some(image) = super::FloatNarrowing::new(path, value) {
-            return Some(Value::FloatNarrowing(image));
+    if matches!(operation, FloatTrunc | FloatFloor | FloatCeil | FloatRoundNearest) {
+        if let Some(image) = super::FloatProjection::new(path, value, operation, float_order(*primitive)?) {
+            return Some(Value::FloatProjection(image));
         }
     }
     // For monotonically ordered IEEE and integer conversions, identical
@@ -345,24 +345,11 @@ fn transfer_singleton(
             if &result < ty.low() || &result > ty.high() { return None; }
             Some(Value::Integer(Term::constant(result)))
         }
-        FloatTrunc | FloatExtend => {
-            let (number, _) = exact_float(path, value)?;
-            match output_primitive {
-                P::F32 => {
-                    let narrowed = number as f32;
-                    narrowed.is_finite().then_some(Value::Float32(narrowed.to_bits()))
-                }
-                P::F64 => Some(Value::Float64(number.to_bits())),
-                _ => None,
-            }
-        }
+        FloatTrunc | FloatExtend => finite_float_operation(operation, float_order(*output_primitive)?,
+            &exact_scalar(path, value)?),
         FloatFloor | FloatCeil | FloatRoundNearest => {
-            if let Some((number, single)) = exact_float(path, value) {
-                let rounded = match operation {
-                    FloatFloor => number.floor(), FloatCeil => number.ceil(), _ => number.round_ties_even(),
-                };
-                return Some(if single { Value::Float32((rounded as f32).to_bits()) }
-                    else { Value::Float64(rounded.to_bits()) });
+            if let Some(value) = exact_scalar(path, value) {
+                return finite_float_operation(operation, float_order(*output_primitive)?, &value);
             }
             // All IEEE values beyond the exact fractional range are
             // already integers. This preserves the true symbolic operand.
@@ -379,5 +366,32 @@ fn transfer_singleton(
             (path.fact(&integral) == ConditionFact::AlwaysTrue).then(|| value.clone())
         }
         _ => None,
+    }
+}
+
+/// The mechanical point operation shared by concrete and transformed ranks.
+pub(super) fn finite_float_operation(operation: CoreOperationId, result: FiniteOrder,
+                                     input: &Value) -> Option<Value>
+{
+    use CoreOperationId::*;
+    let input = match *input {
+        Value::Float32(bits) => f64::from(f32::from_bits(bits)),
+        Value::Float64(bits) => f64::from_bits(bits),
+        _ => return None,
+    };
+    let number = match operation {
+        FloatTrunc | FloatExtend => input,
+        FloatFloor => input.floor(),
+        FloatCeil => input.ceil(),
+        FloatRoundNearest => input.round_ties_even(),
+        _ => return None,
+    };
+    match result {
+        FiniteOrder::F32 => {
+            let result = number as f32;
+            result.is_finite().then(|| Value::Float32(result.to_bits()))
+        }
+        FiniteOrder::F64 => number.is_finite().then(|| Value::Float64(number.to_bits())),
+        FiniteOrder::Char => None,
     }
 }

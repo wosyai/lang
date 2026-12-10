@@ -336,10 +336,16 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
                 // Preserve the original exponent-band strides instead.
                 for interval in ranked { strides.extend(widened_integer_bands(&interval)?); }
             }
-        } else if let Value::FloatNarrowing(image) = value {
-            if order != FiniteOrder::F32 { return None; }
+        } else if let Value::FloatProjection(image) = value {
+            if image.order() != order { return None; }
             let (low, high) = image.rank_bounds(path)?;
-            intervals.push(IntegerInterval { low: low.into(), high: high.into() });
+            if image.is_integral_round() {
+                let (ranked, exact) = integral_rank_image(order, low, high)?;
+                intervals.extend(ranked);
+                strides.extend(exact);
+            } else {
+                intervals.push(IntegerInterval { low: low.into(), high: high.into() });
+            }
         } else {
             let (actual, rank) = FiniteOrder::rank_expression(value)?;
             if actual != order { return None; }
@@ -350,6 +356,41 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
     let intervals = disjoint(intervals);
     Some(if strides.is_empty() { SelectedValue::FiniteScalar { order, intervals } }
         else { SelectedValue::FloatProgressions { order, intervals, strides: strides.into_iter().collect() } })
+}
+
+/// Integral rounding fixes every already-integral IEEE value and
+/// fills every integer between its attained central endpoints. Keep
+/// signed zeros as actual ranks, not an integer progression endpoint.
+fn integral_rank_image(order: FiniteOrder, low: u64, high: u64)
+    -> Option<(Vec<IntegerInterval>, Vec<IntegerProgression>)>
+{
+    let precision = match order { FiniteOrder::F32 => 24_u8, FiniteOrder::F64 => 53_u8,
+        FiniteOrder::Char => return None };
+    let limit = BigInt::from(1_u8) << precision;
+    let rank = |n: BigInt| {
+        let value = super::integer_float::float_from_integer(order, &n)?;
+        let (_, rank) = FiniteOrder::observe(&value)?;
+        u64::try_from(rank.exact_constant()?).ok()
+    };
+    let middle_low = rank(-&limit)?;
+    let middle_high = rank(limit)?;
+    let zero = order.negative_zero_rank()?;
+    let mut ranked = Vec::new();
+    for (from, to) in [(low, high.min(middle_low - 1)), (low.max(zero), high.min(zero + 1)),
+                       (low.max(middle_high + 1), high)] {
+        if from <= to { ranked.push(IntegerInterval { low: from.into(), high: to.into() }); }
+    }
+    let integer_at = |rank| match order.value_at(rank)? {
+        Value::Float32(bits) => Some(super::machine_scalar::trunc_integer(f64::from(f32::from_bits(bits)))),
+        Value::Float64(bits) => Some(super::machine_scalar::trunc_integer(f64::from_bits(bits))),
+        _ => None,
+    };
+    let mut exact = Vec::new();
+    for (from, to) in [(low.max(middle_low), high.min(zero - 1)),
+                       (low.max(zero + 2), high.min(middle_high))] {
+        if from <= to { exact.push(IntegerProgression { low: integer_at(from)?, high: integer_at(to)?, step: 1.into() }); }
+    }
+    Some((ranked, exact))
 }
 
 /// On a dense integer interval the exactly representable central
