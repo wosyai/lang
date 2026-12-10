@@ -351,6 +351,45 @@ impl InvocationEmission<'_, ProjectedInvocationResult<DiscardedReferenceBoundary
     }
 }
 
+/// This ties one projected owning receipt to the authored receiver
+/// group, without treating any of the checked references as the owner.
+pub(crate) struct ProjectedRetainedReceivers<'p> {
+    prepared: &'p PreparedScalarProject,
+    caller: &'p Context,
+    use_site: &'p ProjectedInvocationResult<ReturnedReferenceBoundary>,
+}
+
+impl ProjectedRetainedReceivers<'_> {
+    pub(crate) fn bind_receiver(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint,
+        installed: SemanticFlowPoint, receiver: usize,
+    ) -> Option<(usize, usize, OwnerResultPresence)> {
+        if !std::ptr::eq(self.prepared, prepared)
+            || &self.caller.scope != scope || self.caller.instance.as_ref() != instance
+            || self.use_site.effects.executed != executed
+        {
+            return None;
+        }
+        let mut matched = self.use_site.effects.retained_aliases.iter().filter_map(|(lane, target)| {
+            let ResourcePort::Binding { installed: expected, receiver: position, .. } = target else { return None; };
+            (*expected == installed && *position == receiver).then_some(*lane)
+        });
+        let exported_lane = matched.next()?;
+        matched.next().is_none().then_some((exported_lane, self.use_site.owner_lane, self.use_site.presence))
+    }
+
+    pub(crate) fn installed_receiver_count(&self) -> usize {
+        self.use_site.effects.retained_aliases.len()
+    }
+}
+
+impl InvocationEmission<'_, ProjectedInvocationResult<ReturnedReferenceBoundary>> {
+    pub(super) fn retained_receivers(&self) -> ProjectedRetainedReceivers<'_> {
+        ProjectedRetainedReceivers { prepared: self.prepared, caller: &self.caller, use_site: &self.effects }
+    }
+}
+
 pub(super) struct OwnedArgumentPlacement {
     pub(super) selected: SemanticFlowPoint,
     pub(super) formal: usize,

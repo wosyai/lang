@@ -1770,6 +1770,14 @@ u8() inspect = fn {
         let exact = retained.bind(&prepared, &caller).unwrap();
         assert_eq!(exact.owner_lane, 0);
         assert_eq!(exact.presence, super::super::ownership_emission::OwnerResultPresence::OnEveryNormalReturn);
+        let retained_receivers = retained.retained_receivers();
+        assert_eq!(retained_receivers.installed_receiver_count(), 1);
+        let super::super::ownership_analysis::ResourcePort::Binding { installed, receiver, .. } =
+            exact.effects.receiving_binding else { panic!("prepared receiver"); };
+        assert_eq!(retained_receivers.bind_receiver(&prepared, &root, None,
+            exact.effects.executed, installed, receiver), Some((0, 0, exact.presence)));
+        assert!(retained_receivers.bind_receiver(&prepared, &root, None,
+            exact.effects.executed, installed, receiver + 1).is_none());
         assert_eq!(exact.effects.receiving_releases.len(), 1);
         assert_eq!(exact.effects.owner_handoff.returned_alias_outputs, [0, 1]);
         assert!(plan.projected_discard_emission_plan(&caller, selected, 1, &abi).is_err());
