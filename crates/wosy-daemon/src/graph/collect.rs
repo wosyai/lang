@@ -5,7 +5,7 @@ use super::{
     adjacency, key, load, prefix_end, Error, GraphStore, NodeId, SnapshotId,
     IN, INTERN, NODE, OUT, ROOT,
 };
-use super::jobs::{priority_key, remove_consumer_batch, visit_consumers, Job, JobStatus, JOB};
+use super::jobs::{priority_key, remove_consumer_batch, remove_node_ref, visit_consumers, Job, JobStatus, JOB};
 use super::retention::{remove_lease, CasStore, Lease, LEASE, PIN};
 use std::collections::BTreeSet;
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
@@ -83,8 +83,14 @@ impl GraphStore {
             if job.status == JobStatus::Queued {
                 tx.delete(priority_key(job.priority, job.request.id()?))?;
             }
-            for id in job.request.inputs { tx.set(key(ORPHAN, id), Vec::new())?; }
-            if let JobStatus::Complete(node) = job.status { tx.set(key(ORPHAN, node), Vec::new())?; }
+            for node in job.request.inputs {
+                remove_node_ref(&mut tx, id, node)?;
+                tx.set(key(ORPHAN, node), Vec::new())?;
+            }
+            if let JobStatus::Complete(node) = job.status {
+                remove_node_ref(&mut tx, id, node)?;
+                tx.set(key(ORPHAN, node), Vec::new())?;
+            }
             tx.delete(index)?;
             tx.commit().await?;
         }

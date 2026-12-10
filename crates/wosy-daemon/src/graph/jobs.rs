@@ -6,6 +6,8 @@ use surrealkv::{Durability, LSMIterator, Mode};
 pub(super) const JOB: u8 = 7;
 const READY: u8 = 10;
 const JOB_CONSUMER: u8 = 16;
+const CONSUMER_JOB: u8 = 19;
+const NODE_JOB: u8 = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JobId([u8; 32]);
@@ -90,6 +92,53 @@ fn consumer_key(id: JobId, root: SnapshotId) -> Vec<u8> {
     index
 }
 
+fn reverse_job_key(tag: u8, resource: NodeId, id: JobId) -> Vec<u8> {
+    let mut index = key(tag, resource);
+    index.extend_from_slice(&id.0);
+    index
+}
+fn node_ref(tx: &mut surrealkv::Transaction, id: JobId, node: NodeId) -> Result<(), Error> {
+    tx.set(reverse_job_key(NODE_JOB, node, id), Vec::new())?;
+    Ok(())
+}
+pub(super) fn remove_node_ref(tx: &mut surrealkv::Transaction, id: JobId, node: NodeId) -> Result<(), Error> {
+    tx.delete(reverse_job_key(NODE_JOB, node, id))?;
+    Ok(())
+}
+fn remove_consumer(
+    tx: &mut surrealkv::Transaction, id: JobId, root: SnapshotId,
+) -> Result<(), Error> {
+    tx.delete(consumer_key(id, root))?;
+    tx.delete(reverse_job_key(CONSUMER_JOB, root.0, id))?;
+    Ok(())
+}
+pub(super) fn node_needed(tx: &surrealkv::Transaction, node: NodeId) -> Result<bool, Error> {
+    let begin = key(NODE_JOB, node);
+    let end = super::prefix_end(&begin);
+    let mut scan = tx.range(begin, end)?;
+    scan.seek_first()?;
+    Ok(scan.valid())
+}
+pub(super) fn root_in_use(
+    tx: &surrealkv::Transaction, root: SnapshotId, now: u64,
+) -> Result<bool, Error> {
+    let begin = key(CONSUMER_JOB, root.0);
+    let end = super::prefix_end(&begin);
+    let mut scan = tx.range(begin, end)?;
+    scan.seek_first()?;
+    while scan.valid() {
+        let id = JobId(scan.key().user_key().get(33..).and_then(|bytes| bytes.try_into().ok())
+            .ok_or(Error::Invalid("invalid reverse consumer index"))?);
+        let bytes = tx.get(job_key(id))?.ok_or(Error::Invalid("retained root cites missing job"))?;
+        let job: Job = serde_json::from_slice(&bytes)?;
+        if matches!(job.status, JobStatus::Running(claim) if claim.expires_unix_millis > now) {
+            return Ok(true);
+        }
+        scan.next()?;
+    }
+    Ok(false)
+}
+
 fn consumer_batch(
     tx: &surrealkv::Transaction, id: JobId, after: Option<SnapshotId>, maximum: usize,
 ) -> Result<Vec<SnapshotId>, Error> {
@@ -114,7 +163,7 @@ pub(super) fn remove_consumer_batch(
 ) -> Result<usize, Error> {
     let batch = consumer_batch(tx, id, None, maximum)?;
     let removed = batch.len();
-    for root in batch { tx.delete(consumer_key(id, root))?; }
+    for root in batch { remove_consumer(tx, id, root)?; }
     Ok(removed)
 }
 
@@ -212,6 +261,7 @@ pub(crate) fn finish_projection(
         return Err(Error::Invalid("completed projection result belongs to different producer or inputs"));
     }
     job.status = JobStatus::Complete(result);
+    node_ref(tx, completion.id, result)?;
     write_job(tx, address, completion.id, None, &job)
 }
 
@@ -250,9 +300,11 @@ impl GraphStore {
             };
             if job.request != request { return Err(Error::Invalid("job identity collision")); }
             let previous = (job.status == JobStatus::Queued).then_some(job.priority);
+            for &node in &request.inputs { node_ref(&mut tx, id, node)?; }
             let association = consumer_key(id, snapshot);
             if tx.get_for_update(&association)?.is_none() {
                 tx.set(association, Vec::new())?;
+                tx.set(reverse_job_key(CONSUMER_JOB, snapshot.0, id), Vec::new())?;
                 job.consumers = job.consumers.checked_add(1)
                     .ok_or(Error::Invalid("job consumer count overflow"))?;
             }
@@ -315,6 +367,7 @@ impl GraphStore {
             }
             if tx.get_for_update(key(NODE, result))?.is_none() { return Err(Error::Missing(result)); }
             job.status = JobStatus::Complete(result);
+            node_ref(tx, id, result)?;
             Ok(true)
         }).await
     }
@@ -323,7 +376,7 @@ impl GraphStore {
         self.change_job(id, |job, tx| {
             let key = consumer_key(id, snapshot);
             if tx.get_for_update(&key)?.is_none() { return Ok(false); }
-            tx.delete(key)?;
+            remove_consumer(tx, id, snapshot)?;
             job.consumers = job.consumers.checked_sub(1)
                 .ok_or(Error::Invalid("job consumer count underflow"))?;
             if job.consumers == 0 && !matches!(job.status, JobStatus::Complete(_)) {
@@ -382,6 +435,11 @@ impl GraphStore {
                         _ if job.consumers == 0 => JobStatus::Cancelled,
                         _ => JobStatus::Queued,
                     };
+                    if let JobStatus::Complete(node) = old_status {
+                        if job.status != old_status && !job.request.inputs.contains(&node) {
+                            remove_node_ref(tx, id, node)?;
+                        }
+                    }
                     Ok(old_status != job.status)
                 }).await?;
                 if touched { changed += 1; }

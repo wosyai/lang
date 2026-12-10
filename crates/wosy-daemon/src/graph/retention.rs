@@ -243,6 +243,7 @@ pub(super) fn recorded_authority(root: SnapshotId, record_key: &[u8]) -> Result<
 
 fn root_retainer(root: SnapshotId, deadline: u64, record: &[u8]) -> Vec<u8> {
     let mut index = super::key(ROOT_RETAINER, root.0);
+    index.push(if record.first() == Some(&PIN) { 0 } else { 1 });
     index.extend_from_slice(&(!deadline).to_be_bytes());
     index.extend_from_slice(record);
     index
@@ -261,10 +262,10 @@ pub(super) fn root_retained(tx: &Transaction, root: SnapshotId, now: u64) -> Res
     scan.seek_first()?;
     if !scan.valid() { return Ok(false); }
     let first = scan.key().user_key();
-    match first.get(41) {
+    match first.get(42) {
         Some(&PIN) => Ok(true),
         Some(&LEASE) => {
-            let descending = u64::from_be_bytes(first[33..41].try_into()
+            let descending = u64::from_be_bytes(first[34..42].try_into()
                 .map_err(|_| Error::Invalid("root lease has no indexed expiration"))?);
             Ok(!descending > now)
         }
