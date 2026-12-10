@@ -296,6 +296,7 @@ pub struct InvalidatedArray {
 /// binding cell keeps this descriptor, not a second copy of the object.
 #[derive(Clone, Debug)]
 pub struct BackedStorage {
+    generation: ArrayInstance,
     allocation: CellId,
     address: super::RawByteAddress,
     ty: SemanticType,
@@ -354,6 +355,13 @@ fn array_generation(value: &Value) -> Option<&super::ArrayInstance> {
         Value::SparseArray(array) => Some(&array.cells.instance),
         Value::ReboundArray(array) => Some(&array.generation),
         _ => None,
+    }
+}
+
+fn projected_storage_generation(value: &Value) -> Option<&ArrayInstance> {
+    match value {
+        Value::BackedStorage(object) => Some(&object.generation),
+        _ => array_generation(value),
     }
 }
 
@@ -3691,7 +3699,7 @@ impl PreparedExecution<'_> {
                                     break 'step;
                                 }
                                 frame.raw_object_initializers.insert((block, item), BackedStorage {
-                                    allocation, address: offset, ty: payload, layout, release,
+                                    generation: ids.array_instance(), allocation, address: offset, ty: payload, layout, release,
                                 });
                                 frame.materialized.insert((block, item), true);
                                 state.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
@@ -4536,7 +4544,19 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
-                                let outcomes = if operation == CoreOperationId::ArrayLen {
+                                let backed_raw_cast = if operation == CoreOperationId::PointerCast
+                                    && matches!(ty, SemanticType::RawPointer(_)) {
+                                    match args.as_slice() {
+                                        [Value::Place(place)] => backed_place_geometry(self, root, place, &state.path, &state.memory)
+                                            .map(|(object, _, _, offset)| Value::Place(SymbolicPlace::Raw {
+                                                allocation: object.allocation.clone(), offset,
+                                            })),
+                                        _ => None,
+                                    }
+                                } else { None };
+                                let outcomes = if let Some(value) = backed_raw_cast {
+                                    Some(vec![(state.path.clone(), value)])
+                                } else if operation == CoreOperationId::ArrayLen {
                                     self.observed_array_extent(root, &state.path, &args, &state.memory, &state.initial_arrays)
                                         .map(|extent| vec![(state.path.clone(), extent)])
                                 } else if operation == CoreOperationId::Bitcast
@@ -5821,7 +5841,8 @@ impl PreparedExecution<'_> {
             SymbolicPlace::Index { .. } => indexed_address_is_in_range(self, root, &place, path, memory, initial),
             _ => place.has_address(),
         };
-        (established && observed_pointer_operand(&Value::Place(place.clone()), memory)).then_some(place)
+        (established && observed_pointer_operand(&Value::Place(place.clone()), memory))
+            .then(|| freeze_array_place(&place, memory, matches!(place, SymbolicPlace::Index { .. } | SymbolicPlace::Field { .. })))
     }
 
     fn selected_allocator_value<'a>(
@@ -6724,11 +6745,11 @@ impl PreparedExecution<'_> {
                     }
                 }
                 let place = if matches!(op.operation, Op::CheckedAddress(_)) {
-                    freeze_array_place(place, memory)
-                } else if contains_array_view(place) || rebound_storage(place, memory).is_some() {
-                    rebound_raw_address(place, memory, path)?
+                    freeze_array_place(place, memory, matches!(place, SymbolicPlace::Index { .. }))
                 } else if let Some((object, _, _, offset)) = backed_place_geometry(self, root, place, path, memory) {
                     SymbolicPlace::Raw { allocation: object.allocation.clone(), offset }
+                } else if contains_array_view(place) || rebound_storage(place, memory).is_some() {
+                    rebound_raw_address(place, memory, path)?
                 } else { place.clone() };
                 Some(vec![Value::Place(place)])
             }
@@ -7094,8 +7115,7 @@ fn backed_place_geometry(
         projections.push(current);
         current = source;
     }
-    let SymbolicPlace::Cell(cell) = current else { return None; };
-    let Some(Value::BackedStorage(object)) = initialized_cell(cell, memory) else { return None; };
+    let Some(Value::BackedStorage(object)) = observe_place(current, memory) else { return None; };
     let (mut ty, mut layout, mut address) =
         (object.ty.clone(), object.layout.clone(), object.address.clone());
     let Some(Value::RawAllocation(raw)) = initialized_cell(&object.allocation, memory) else { return None; };
@@ -7170,7 +7190,7 @@ fn observed_aggregate_ancestor(place: &SymbolicPlace, path: &PathCondition, memo
         }
         SymbolicPlace::ArrayView { source, generation } => {
             let view = observed_aggregate_ancestor(source, path, memory, initial)?;
-            (array_generation(&view) == Some(generation)).then_some(view)
+            (projected_storage_generation(&view) == Some(generation)).then_some(view)
         }
         _ => None,
     }
@@ -7343,21 +7363,24 @@ fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m 
     }
 }
 
-fn freeze_array_place(place: &SymbolicPlace, memory: &Memory<Value>) -> SymbolicPlace {
+fn freeze_array_place(place: &SymbolicPlace, memory: &Memory<Value>, retain_record_backing: bool) -> SymbolicPlace {
     let selected = match place {
         SymbolicPlace::ArrayView { .. } => return place.clone(),
         SymbolicPlace::Index { source, index } => SymbolicPlace::Index {
-            source: Box::new(freeze_array_place(source, memory)), index: index.clone(),
+            source: Box::new(freeze_array_place(source, memory, retain_record_backing)), index: index.clone(),
         },
         SymbolicPlace::Field { source, owner, name } => SymbolicPlace::Field {
-            source: Box::new(freeze_array_place(source, memory)), owner: owner.clone(), name: name.clone(),
+            source: Box::new(freeze_array_place(source, memory, retain_record_backing)), owner: owner.clone(), name: name.clone(),
         },
         SymbolicPlace::Payload { source, owner, tag, position } => SymbolicPlace::Payload {
-            source: Box::new(freeze_array_place(source, memory)), owner: owner.clone(), tag: *tag, position: *position,
+            source: Box::new(freeze_array_place(source, memory, retain_record_backing)), owner: owner.clone(), tag: *tag, position: *position,
         },
         other => other.clone(),
     };
-    match observe_place(&selected, memory).and_then(array_generation) {
+    let generation = observe_place(&selected, memory).and_then(|value| {
+        if retain_record_backing { projected_storage_generation(value) } else { array_generation(value) }
+    });
+    match generation {
         Some(generation) => SymbolicPlace::ArrayView { source: Box::new(selected), generation: generation.clone() },
         None => selected,
     }
@@ -7482,7 +7505,7 @@ fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option
         SymbolicPlace::Cell(cell) => initialized_cell(cell, memory),
         SymbolicPlace::ArrayView { source, generation } => {
             let value = observe_place(source, memory)?;
-            (array_generation(value) == Some(generation)).then_some(value)
+            (projected_storage_generation(value) == Some(generation)).then_some(value)
         }
         SymbolicPlace::Field { source, owner, name } => {
             let Value::Record(record) = observe_place(source, memory)? else { return None; };
@@ -7963,6 +7986,38 @@ mod tests {
         assert!(path.same_observed_value(&Value::Array(original.clone()), &Value::Array(original.clone())));
         assert!(!path.same_observed_value(&Value::Array(original.clone()),
             &Value::Array(original.written(Term::constant(0), Value::Integer(Term::constant(10))))));
+    }
+
+    #[test]
+    fn a_checked_projected_address_keeps_its_original_backing_generation() {
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::default();
+        let storage = memory.reserve(&mut ids);
+        let initial = memory.reserve(&mut ids);
+        let replacement = memory.reserve(&mut ids);
+        let ty = SemanticType::Array {
+            element: Box::new(SemanticType::Primitive(SemanticPrimitive::U8)), length: 2,
+        };
+        let layout = super::super::super::ScalarLayout { size: 2, alignment: 1 };
+        let mut attach = |memory: &mut Memory<Value>, allocation| {
+            let object = BackedStorage {
+                generation: ids.array_instance(), allocation, address: super::super::RawByteAddress::zero(),
+                ty: ty.clone(), layout: layout.clone(), release: None,
+            };
+            assert!(memory.write(&mut ids, &storage, Value::BackedStorage(Arc::new(object))));
+        };
+        attach(&mut memory, initial.clone());
+        let indexed = SymbolicPlace::Index {
+            source: Box::new(SymbolicPlace::Cell(storage.clone())), index: Term::constant(1).into(),
+        };
+        let SymbolicPlace::Index { source, .. } = freeze_array_place(&indexed, &memory, true)
+            else { panic!("preserve the original indexed projection"); };
+        assert!(matches!(observe_place(&source, &memory), Some(Value::BackedStorage(object)) if object.allocation == initial));
+        attach(&mut memory, replacement.clone());
+        assert!(observe_place(&source, &memory).is_none());
+        let SymbolicPlace::Index { source: fresh, .. } = freeze_array_place(&indexed, &memory, true)
+            else { panic!("new projection"); };
+        assert!(matches!(observe_place(&fresh, &memory), Some(Value::BackedStorage(object)) if object.allocation == replacement));
     }
 
     #[test]
