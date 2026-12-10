@@ -7792,6 +7792,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) semantic_operands: super::semantic::SemanticOperandCache,
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
+    pub(super) comptime_sites: Option<Box<HashMap<OccurrenceOrdinal, String>>>,
     pub(super) call_type_arguments: HashMap<OccurrenceOrdinal, Vec<ScalarType>>,
     pub(super) match_arms: HashMap<OccurrenceOrdinal, Vec<Option<u32>>>,
     pub(super) binding_slots: HashMap<(ByteSpan, ByteSpan), Option<SemanticLocalSlot>>,
@@ -7836,6 +7837,7 @@ impl OccurrenceStructure {
             semantic_operands: super::semantic::SemanticOperandCache::default(),
             checked_types: CheckedOccurrenceTypes::default(),
             constants: HashMap::new(),
+            comptime_sites: None,
             call_type_arguments: HashMap::new(),
             match_arms: HashMap::new(),
             binding_slots: HashMap::new(),
@@ -8755,6 +8757,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         );
         if let Some(value) = SemanticConstant::from_expression(expression) {
             self.structure.constants.insert(ordinal, value);
+        }
+        if let ScalarExpression::Block(block) = expression {
+            if let Some(site) = &block.compile_time {
+                self.structure.comptime_sites.get_or_insert_with(Default::default)
+                    .insert(ordinal, site.identifier.clone());
+            }
         }
         if matches!(expression, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
             if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(expression) {

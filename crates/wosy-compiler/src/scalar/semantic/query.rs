@@ -22,6 +22,7 @@ pub enum SemanticQuery {
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
     Capture { root: SemanticExecutionAddress, slot: usize },
+    ComptimeBoundary { root: SemanticExecutionAddress, ordinal: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -78,6 +79,7 @@ pub enum SemanticFact {
     Operands(Vec<SemanticOperand>),
     Flow(SemanticFlow),
     Capture(SemanticCaptureFact),
+    ComptimeBoundary { identifier: String, result_type: SemanticType },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -107,7 +109,7 @@ pub struct SemanticCaptureFact {
 }
 
 /// Version of the portable query/result contract, not a cache version.
-pub const SEMANTIC_QUERY_CONTRACT: u32 = 1;
+pub const SEMANTIC_QUERY_CONTRACT: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticReceipt {
@@ -432,6 +434,14 @@ fn compare_query(
                 };
                 let constant = structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
                 SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
+            }),
+        SemanticQuery::ComptimeBoundary { root, ordinal } => execution(prepared, root)
+            .bind(|body| {
+                let Some(identifier) = body.structure().0.comptime_sites.as_ref()
+                    .and_then(|sites| sites.get(&reference::OccurrenceOrdinal(*ordinal)))
+                else { return SemanticLookup::Absent; };
+                let Some(result_type) = body.ty(*ordinal) else { return SemanticLookup::Unavailable; };
+                SemanticLookup::Found(SemanticFact::ComptimeBoundary { identifier: identifier.clone(), result_type })
             }),
         SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),

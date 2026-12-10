@@ -11548,6 +11548,14 @@ fn unresolved_compile_time_fragment_is_never_a_runtime_scalar_expression() {
         observed.site.identifier == "fixture" && observed.result == ScalarType::I32));
     let candidate = pending.into_comptime_preparation().expect("comptime alone has typed static inputs");
     let module = SemanticModuleId::from(&cst.source);
-    let member = candidate.semantic_queries().read(SemanticQuery::ModuleMember { module, name: "value".into() });
+    let member = candidate.semantic_queries().read(SemanticQuery::ModuleMember { module: module.clone(), name: "value".into() });
     assert!(matches!(member, SemanticLookup::Found(SemanticFact::MemberType(_))));
+    let root = SemanticExecutionAddress::ModuleInitialization(module);
+    let mut queries = candidate.semantic_queries();
+    let boundary = (0..3).filter_map(|ordinal| match queries.read(SemanticQuery::ComptimeBoundary { root: root.clone(), ordinal }) {
+        SemanticLookup::Found(SemanticFact::ComptimeBoundary { identifier, .. }) => Some(identifier),
+        SemanticLookup::Absent => None,
+        other => panic!("unexpected comptime query result: {other:?}"),
+    }).collect::<Vec<_>>();
+    assert_eq!(boundary, ["fixture"]);
 }
