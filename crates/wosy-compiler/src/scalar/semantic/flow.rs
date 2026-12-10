@@ -101,12 +101,16 @@ pub(super) fn graph(
     let mut edges = Vec::new();
     let mut push = |from, to, guard| edges.push(SemanticFlowEdge { from, to, guard });
     for (ordinal, row) in occurrences.iter().enumerate() {
+        // The magnitude in a signed literal is a source occurrence only.
+        // Prepare deliberately gives it no independently executable type.
+        if structure.folded_expressions.contains_key(&reference::OccurrenceOrdinal(ordinal)) { continue; }
         let node = match row.role {
             reference::OccurrenceRole::Expression => Node::Expression(ordinal),
             reference::OccurrenceRole::Place => Node::Place(ordinal),
         };
-        let children = operand_row(structure, node);
-        let find = |wanted| children.iter().find(|row| row.role == wanted).map(|row| row.child);
+        let children = || operand_row(structure, node).iter().filter(|operand| !matches!(operand.child,
+            Node::Expression(child) if structure.folded_expressions.contains_key(&reference::OccurrenceOrdinal(child))));
+        let find = |wanted| children().find(|row| row.role == wanted).map(|row| row.child);
         let begin = Point::Enter(node);
         let eval = Point::Execute(node);
         let finish = Point::Leave(node);
@@ -143,7 +147,7 @@ pub(super) fn graph(
             SemanticOperation::Match => {
                 let scrutinee = find(Role::MatchScrutinee).expect("prepared match scrutinee");
                 push(begin, Point::Enter(scrutinee), Guard::Next);
-                for row in children {
+                for row in children() {
                     let Role::MatchArm(index) = row.role else { continue; };
                     let arm = row.child;
                     let tag = structure.match_arms.get(&reference::OccurrenceOrdinal(ordinal))
@@ -177,7 +181,7 @@ pub(super) fn graph(
                     }
                 }
                 let mut previous = selected;
-                for argument in children.iter().filter(|row| matches!(row.role, Role::CallArgument(_))) {
+                for argument in children().filter(|row| matches!(row.role, Role::CallArgument(_))) {
                     push(previous, Point::Enter(argument.child), Guard::Next);
                     previous = Point::Leave(argument.child);
                 }
@@ -203,7 +207,7 @@ pub(super) fn graph(
                 continue;
             }
             _ => {
-                let mut ordered = children.iter().map(|row| row.child).collect::<Vec<_>>();
+                let mut ordered = children().map(|row| row.child).collect::<Vec<_>>();
                 ordered.sort_unstable_by_key(|node| traversal(*node));
                 let mut previous = begin;
                 for child in ordered {

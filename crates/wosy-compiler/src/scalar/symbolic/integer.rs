@@ -35,6 +35,11 @@ impl Term {
         Self { variable: Some(Symbol::Generated(id)), offset: 0.into() }
     }
 
+    pub(super) fn separated(&self) -> (Option<Self>, &BigInt) {
+        (self.variable.as_ref().map(|symbol| Self { variable: Some(symbol.clone()), offset: BigInt::ZERO }),
+            &self.offset)
+    }
+
     pub fn exact_constant(&self) -> Option<&BigInt> {
         self.variable.is_none().then_some(&self.offset)
     }

@@ -247,6 +247,50 @@ pub struct SymbolicEnum {
 pub struct SymbolicRecord {
     pub owner: SemanticNominalId,
     fields: Arc<BTreeMap<String, Value>>,
+    packed: Option<Arc<BTreeMap<String, PackedFieldDomain>>>,
+}
+
+#[derive(Clone, Debug)]
+enum PackedFieldDomain {
+    Boolean,
+    Integer { low: num_bigint::BigInt, high: num_bigint::BigInt },
+}
+
+impl PackedFieldDomain {
+    fn from_prepared(ty: &SemanticType, width: u32) -> Option<Self> {
+        let SemanticType::Primitive(ty) = ty else { return None; };
+        if *ty == SemanticPrimitive::Bool { return (width == 1).then_some(Self::Boolean); }
+        let backing = IntegerType::from_primitive(*ty)?;
+        if width == 0 || width > 128 { return None; }
+        let signed = backing.low() < &num_bigint::BigInt::ZERO;
+        let magnitude = num_bigint::BigInt::from(1) << (width - u32::from(signed));
+        let low = if signed { -&magnitude } else { num_bigint::BigInt::ZERO };
+        let high = magnitude - 1_u8;
+        (&low >= backing.low() && &high <= backing.high()).then_some(Self::Integer { low, high })
+    }
+
+    fn guard(&self, value: &Value) -> Option<Condition> {
+        match self {
+            Self::Boolean => value.as_bool().map(|_| Condition::Constant(true)),
+            Self::Integer { low, high } => {
+                let value = super::pure::as_difference(value)?;
+                Some(Condition::And(
+                    Box::new(Condition::Compare(value.translate(-low), Relation::Ge)),
+                    Box::new(Condition::Compare(value.translate(-high), Relation::Le)),
+                ))
+            }
+        }
+    }
+}
+
+fn packed_domains(fields: &[super::super::SemanticField], packed: bool)
+    -> Option<Option<Arc<BTreeMap<String, PackedFieldDomain>>>>
+{
+    if !packed { return fields.iter().all(|field| field.bits.is_none()).then_some(None); }
+    fields.iter().map(|field| Some((field.name.clone(),
+        PackedFieldDomain::from_prepared(&field.ty, field.bits?.width)?)))
+        .collect::<Option<BTreeMap<_, _>>>()
+        .map(|domains| Some(Arc::new(domains)))
 }
 
 impl PathCondition {
@@ -329,6 +373,9 @@ impl PathCondition {
                 }
                 (Record(left), Record(right)) if left.owner == right.owner && left.fields.len() == right.fields.len() => {
                     if !Arc::ptr_eq(&left.fields, &right.fields) {
+                        // Visible values alone cannot establish equality
+                        // of unknown backing/padding bits.
+                        if left.packed.is_some() || right.packed.is_some() { return false; }
                         for ((l_key, l), (r_key, r)) in left.fields.iter().zip(right.fields.iter()) {
                             if l_key != r_key { return false; }
                             operands.push((l, r));
@@ -352,13 +399,20 @@ impl PathCondition {
 }
 
 impl SymbolicRecord {
+    pub(super) fn ordinary(owner: SemanticNominalId, fields: BTreeMap<String, Value>) -> Self {
+        Self { owner, fields: Arc::new(fields), packed: None }
+    }
+
     pub fn field(&self, owner: &SemanticNominalId, name: &str) -> Option<&Value> {
         if &self.owner != owner { return None; }
         self.fields.get(name)
     }
 
-    fn replace(&self, owner: &SemanticNominalId, name: &str, value: Value) -> Option<Self> {
+    fn replace(&self, owner: &SemanticNominalId, name: &str, value: Value, path: &PathCondition) -> Option<Self> {
         self.field(owner, name)?;
+        if let Some(domains) = &self.packed {
+            if path.fact(&domains.get(name)?.guard(&value)?) != ConditionFact::AlwaysTrue { return None; }
+        }
         let mut next = self.clone();
         *Arc::make_mut(&mut next.fields).get_mut(name)? = value;
         Some(next)
@@ -666,6 +720,32 @@ enum Resume {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeIndexRelation { Same, Distinct, Unknown }
 
+/// Evidence for one exact sequence of edges in one real activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeCorridorEvidence { Observed, Impossible, Unknown }
+
+#[derive(Clone, Default)]
+struct CorridorFrame {
+    previous: Option<Point>,
+    prefixes: Vec<usize>,
+}
+
+impl CorridorFrame {
+    fn visit(&mut self, start: Point, expected: &[SemanticFlowEdge], point: Point) -> bool {
+        let previous = self.previous.replace(point);
+        let mut completed = false;
+        self.prefixes.retain_mut(|accepted| {
+            let edge = expected[*accepted];
+            if previous != Some(edge.from) || point != edge.to { return false; }
+            *accepted += 1;
+            if *accepted == expected.len() { completed = true; return false; }
+            true
+        });
+        if point == start { self.prefixes.push(0); }
+        completed
+    }
+}
+
 struct IndexRequest {
     at: Point,
     operands: [IndexOperand; 2],
@@ -674,6 +754,7 @@ struct IndexRequest {
 enum RuntimeProbe<'p> {
     Index(IndexRequest, &'p mut Option<RuntimeIndexRelation>),
     CallContinuation { at: Point, reached: &'p mut bool },
+    Corridor { start: Point, edges: &'p [SemanticFlowEdge], reached: &'p mut bool },
 }
 
 enum IndexOperand {
@@ -734,12 +815,13 @@ struct Frame {
     contracts: HashMap<usize, (Contract, SavedContractEntry)>,
     returns_to: Option<Resume>,
     frozen_indices: [FrozenIndex; 2],
+    corridor: Option<Box<CorridorFrame>>,
 }
 
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -1099,14 +1181,22 @@ impl PreparedExecution<'_> {
                 let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
                 let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing, .. }) =
                     self.nominal_definition(&owner) else { return None; };
-                if bit_backing.is_some() || fields.iter().any(|field| field.bits.is_some()) {
-                    return None; // A packed domain is not the product of its displayed field types.
-                }
+                let packed = packed_domains(&fields, bit_backing.is_some())?;
                 let types = fields.iter().map(|field| field.ty.clone()).collect::<Vec<_>>();
                 let mut alternatives = Vec::new();
-                for (path, values) in self.complete_inputs(&types, path.clone(), ids)? {
+                for (mut path, values) in self.complete_inputs(&types, path.clone(), ids)? {
                     let selected = fields.iter().map(|field| field.name.clone()).zip(values).collect::<BTreeMap<_, _>>();
-                    alternatives.push((path, Value::Record(SymbolicRecord { owner: owner.clone(), fields: Arc::new(selected) })));
+                    if let Some(domains) = &packed {
+                        for (field, domain) in domains.iter() {
+                            // A single conjunction over a primitive field's
+                            // closed range: padding contributes no field.
+                            let [bounded] = path.refine(&domain.guard(selected.get(field)?)?, true).try_into().ok()?;
+                            path = bounded;
+                        }
+                    }
+                    alternatives.push((path, Value::Record(SymbolicRecord {
+                        owner: owner.clone(), fields: Arc::new(selected), packed: packed.clone(),
+                    })));
                 }
                 Some(alternatives)
             }
@@ -1310,6 +1400,48 @@ impl PreparedExecution<'_> {
             && !execution.terminal_paths.iter().any(|(_, trace)| visited(trace))
     }
 
+    /// Observe consecutive execution edges in one actual root frame.
+    /// Build asks independently; no Check-restricted state may participate.
+    pub fn observe_runtime_corridor(
+        &mut self, root: &Root, instance: Option<&SemanticInstanceId>, start: Point,
+        edges: &[SemanticFlowEdge],
+    ) -> RuntimeCorridorEvidence {
+        use RuntimeCorridorEvidence as Evidence;
+        let Some(parameters) = concrete_root_parameters(root, instance) else { return Evidence::Unknown; };
+        let SemanticLookup::Found(flow) = self.flow(root) else { return Evidence::Unknown; };
+        if edges.first().is_none_or(|edge| edge.from != start)
+            || edges.windows(2).any(|pair| pair[0].to != pair[1].from)
+        {
+            return Evidence::Unknown;
+        }
+        for edge in edges {
+            let mut candidates = flow.edges.iter().filter(|candidate| candidate.from == edge.from && candidate.to == edge.to);
+            if candidates.next() != Some(edge) || candidates.next().is_some()
+                || !matches!(edge.guard, Guard::Next | Guard::Boolean { .. } | Guard::Match { .. }
+                    | Guard::Iteration { .. } | Guard::Materialized { .. })
+                || matches!(edge.from, Point::AnalysisGate { .. } | Point::AnalysisReport { .. })
+                || matches!(edge.to, Point::AnalysisGate { .. } | Point::AnalysisReport { .. })
+            {
+                return Evidence::Unknown;
+            }
+        }
+        let mut reached = false;
+        let mut ids = EvaluationIds::default();
+        let Some((path, values)) = arbitrary_scalars(&parameters, &PathCondition::default(), &mut ids)
+            else { return Evidence::Unknown; };
+        let SemanticLookup::Found(execution) = self.evaluate_core(
+            EvalPurpose::RuntimeObservation, root, path, ready_inputs(&values), &mut ids,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, None, Arc::from([]),
+            Some(RuntimeProbe::Corridor { start, edges, reached: &mut reached }),
+        ) else { return Evidence::Unknown; };
+        // A generated family may compress actual intermediate edges.
+        if !execution.represented_generators.is_empty() { return Evidence::Unknown; }
+        if reached { return Evidence::Observed; }
+        if execution.pending.is_empty() && (!execution.returns.is_empty() || !execution.terminal_paths.is_empty()) {
+            Evidence::Impossible
+        } else { Evidence::Unknown }
+    }
+
     /// Compare the values captured at two specific flow points, at the
     /// requested observation point. This is a fresh Build-only observation,
     /// using no proof hypotheses, Check effects, or retained verdicts.
@@ -1454,8 +1586,7 @@ impl PreparedExecution<'_> {
                     // and updated. Existing entry cells may be observed but
                     // never changed by this proof observation, even if a
                     // later instruction would write the same value back.
-                    let changed = state.memory.changes_since(verified).map(|mut delta|
-                        delta.any(|change| entry.observe(&change.cell).is_some()));
+                    let changed = state.memory.changed_existing_since(verified, entry);
                     if changed == Some(true) {
                         result.observation_effects.push(ObservationEffect {
                             root: frame.graph.root().clone(), point, trace: state.trace.clone(), path: state.path.clone(),
@@ -1475,6 +1606,10 @@ impl PreparedExecution<'_> {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
                         Some(RuntimeProbe::CallContinuation { at, reached }) if *at == point => **reached = true,
+                        Some(RuntimeProbe::Corridor { start, edges, reached }) if !**reached => {
+                            let cursor = frame.corridor.get_or_insert_with(|| Box::new(CorridorFrame::default()));
+                            **reached = cursor.visit(*start, edges, point);
+                        }
                         _ => (),
                     }
                 }
@@ -2354,11 +2489,11 @@ impl PreparedExecution<'_> {
                             {
                                 let proved = exact_cycles.entry(callee.template.clone()).or_insert_with(||
                                     prove_exact_cycle(self, &callee.template, ids));
-                                if let Some(model) = proved.as_ref().filter(|model|
-                                    resolver.permits_exact_cycle_summary(model.covered_templates())
-                                    || resolver.permits_proved_cycle(self, &result, &cycle, model, ids))
-                                {
-                                    let values = model.outputs.clone();
+                                if let Some(values) = proved.as_ref().and_then(|model| {
+                                    let values = model.outputs_for(&cycle.activation.arguments)?;
+                                    (resolver.permits_exact_cycle_summary(model.covered_templates())
+                                        || resolver.permits_proved_cycle(self, &result, &cycle, model, ids)).then_some(values)
+                                }) {
                                     let activation = cycle.activation;
                                     let id = activation.id().clone();
                                     let observation = result.calls.len();
@@ -2892,7 +3027,7 @@ impl PreparedExecution<'_> {
                 Some(index) => offset.index(path, &Value::Integer(index.clone()), layout.size)?,
                 None => offset.clone(),
             };
-            let (observed, outside) = allocation.read(path, &offset, &ty, &layout)?;
+            let (observed, outside) = allocation.read_in_context(self, root, path, &offset, &ty, &layout)?;
             return Some(PlaceRead {
                 values: observed.into_iter().map(|(path, value)| (path, value, initial_arrays.clone())).collect(),
                 outside,
@@ -3404,7 +3539,7 @@ impl PreparedExecution<'_> {
             };
             if op.operation == Op::ReadName { return Some(vec![value.clone()]); }
             return match self.value_projection(root, ordinal) {
-                SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) => {
+                SemanticLookup::Found(SemanticProjection::Field { owner, name, raw_receiver: false, .. }) => {
                     let record = match value {
                         Value::Record(record) => record,
                         Value::Place(place) => match observe_place(place, memory)? {
@@ -3554,24 +3689,36 @@ impl PreparedExecution<'_> {
                     return None; // Allocation-aware aggregate installation follows its own typed effect.
                 }
                 let mut fields = BTreeMap::new();
+                let mut projected_bits = false;
                 for operand in operands.iter().filter(|operand| matches!(operand.role, Role::AggregateField(_))) {
                     let Node::Expression(field_ordinal) = operand.child else { return None; };
-                    let SemanticLookup::Found(SemanticProjection::Field { owner: destination, name, bits: None, .. }) =
+                    let SemanticLookup::Found(SemanticProjection::Field { owner: destination, name, bits, .. }) =
                         self.literal_field(root, field_ordinal) else { return None; };
+                    projected_bits |= bits.is_some();
                     if destination != owner || fields.insert(name, one(&state.values, operand.child)?.clone()).is_some() {
                         return None;
                     }
                 }
-                Some(vec![Value::Record(SymbolicRecord { owner, fields: Arc::new(fields) })])
+                let packed = if projected_bits || fields.is_empty() {
+                    let SemanticLookup::Found(SemanticDefinition::Struct { fields: declared, bit_backing, .. }) =
+                        self.nominal_definition(&owner) else { return None; };
+                    packed_domains(&declared, bit_backing.is_some())?
+                } else { None };
+                if let Some(domains) = &packed {
+                    for (name, domain) in domains.iter() {
+                        if path.fact(&domain.guard(fields.get(name)?)?) != ConditionFact::AlwaysTrue { return None; }
+                    }
+                }
+                Some(vec![Value::Record(SymbolicRecord { owner, fields: Arc::new(fields), packed })])
             }
             Op::ProjectField | Op::FieldPlace => {
                 let (Node::Expression(ordinal) | Node::Place(ordinal)) = node else { return None; };
-                let SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver }) =
+                let SemanticLookup::Found(SemanticProjection::Field { owner, name, bits, raw_receiver }) =
                     self.value_projection(root, ordinal) else { return None; };
                 if op.operation == Op::FieldPlace {
                     let Value::Place(place) = one(&state.values, child(Role::PlaceBase)?)? else { return None; };
                     let selected = match place {
-                        SymbolicPlace::Raw { allocation, offset } => SymbolicPlace::Raw {
+                        SymbolicPlace::Raw { allocation, offset } if bits.is_none() => SymbolicPlace::Raw {
                             allocation: allocation.clone(), offset: offset.translated(self.raw_field_offset(root, &owner, &name)?),
                         },
                         _ if !raw_receiver =>
@@ -3738,7 +3885,7 @@ fn update_place(
     }
     if let SymbolicPlace::Field { source, owner, name } = &place {
         let Some(Value::Record(before)) = observe_place(source, memory) else { return false; };
-        let Some(updated) = before.replace(owner, name, value) else { return false; };
+        let Some(updated) = before.replace(owner, name, value, path) else { return false; };
         return update_place(source.as_ref().clone(), Value::Record(updated), frame, modules, memory, path, ids);
     }
     if let SymbolicPlace::Index { source, index } = &place {

@@ -8763,7 +8763,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             parent,
             edge,
         );
-        if let Some(value) = SemanticConstant::from_expression(expression) {
+        let constant = SemanticConstant::from_expression(expression).or_else(|| {
+            // Prepare already typechecks the signed literal as one value,
+            // even when its unsigned magnitude represents the signed minimum.
+            // Do not fold an arithmetic negation of a nonliteral.
+            let ScalarExpression::Unary { operator: super::UnaryOperator::Negate, operand, .. } = expression else { return None; };
+            let ScalarExpression::Integer { value, .. } = operand.as_ref() else { return None; };
+            Some(SemanticConstant::Integer(-value))
+        });
+        if let Some(value) = constant {
             self.structure.constants.insert(ordinal, value);
         }
         if matches!(expression, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {

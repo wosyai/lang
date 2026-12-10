@@ -203,6 +203,22 @@ impl MemoryJournal {
         self.0 = Some(Arc::new(MemoryEntry { before: self.0.take(), observed }));
     }
 
+    fn any_newer_than(&self, older: &Self, mut predicate: impl FnMut(&MemoryChange) -> bool) -> Option<bool> {
+        let mut cursor = self.0.as_deref();
+        let mut matches = false;
+        loop {
+            match (cursor, older.0.as_deref()) {
+                (None, None) => return Some(matches),
+                (Some(entry), Some(prior)) if std::ptr::eq(entry, prior) => return Some(matches),
+                (Some(entry), _) => {
+                    if !matches { matches = predicate(&entry.observed); }
+                    cursor = entry.before.as_deref();
+                }
+                (None, Some(_)) => return None,
+            }
+        }
+    }
+
     fn newer_than<'a>(&'a self, older: &Self) -> Option<impl Iterator<Item = &'a MemoryChange>> {
         let mut newest = self.0.as_deref();
         let mut changes = Vec::new();
@@ -263,8 +279,13 @@ impl<V> Memory<V> {
     /// derivation. Newly created private cells must separately be checked
     /// for escape, and non-memory effects require their own observation.
     pub fn preserves_entry_cells(&self, entry: &Self) -> bool {
-        self.changes_since(entry).is_some_and(|mut changes|
-            changes.all(|event| entry.observe(&event.cell).is_none()))
+        self.changed_existing_since(entry, entry) == Some(false)
+    }
+
+    /// Test effects relative to an immutable visibility snapshot, without
+    /// copying the changes or relying on chronological transfer order.
+    pub(super) fn changed_existing_since(&self, older: &Self, visible: &Self) -> Option<bool> {
+        self.journal.any_newer_than(&older.journal, |event| visible.observe(&event.cell).is_some())
     }
 
     pub fn reserve(&mut self, ids: &mut EvaluationIds) -> CellId {

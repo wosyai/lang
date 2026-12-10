@@ -3,17 +3,19 @@
 
 use super::{Condition, Difference, IntegerBounds, PathCondition, Relation, Term, Value};
 use num_bigint::BigInt;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawByteAddress {
     input: Term,
     stride: u64,
     bias: BigInt,
+    extra: Option<Arc<Vec<(Term, u64)>>>,
 }
 
 impl RawByteAddress {
     pub(super) fn at(input: Term) -> Self {
-        Self { input, stride: 1, bias: BigInt::ZERO }
+        Self { input, stride: 1, bias: BigInt::ZERO, extra: None }
     }
 
     pub(super) fn zero() -> Self {
@@ -21,7 +23,7 @@ impl RawByteAddress {
     }
 
     pub(super) fn translated(&self, displacement: impl Into<BigInt>) -> Self {
-        Self { input: self.input.clone(), stride: self.stride, bias: &self.bias + displacement.into() }
+        Self { input: self.input.clone(), stride: self.stride, bias: &self.bias + displacement.into(), extra: self.extra.clone() }
     }
 
     pub(super) fn index(&self, path: &PathCondition, index: &Value, stride: u64) -> Option<Self> {
@@ -31,26 +33,42 @@ impl RawByteAddress {
         }
         let Value::Integer(index) = index else { return None; };
         if let Some(offset) = self.exact(path) {
-            return Some(Self { input: index.clone(), stride, bias: offset });
+            return Some(Self { input: index.clone(), stride, bias: offset, extra: None });
         }
         // If the two coordinates differ by a proved constant, keep their
         // combined exact scale instead of inventing an unrelated byte offset.
-        let delta = singleton(path.integers().difference_bounds(&Difference::new(index.clone(), self.input.clone())))?;
-        Some(Self {
-            input: self.input.clone(), stride: self.stride.checked_add(stride)?,
-            bias: &self.bias + delta * stride,
-        })
+        let delta = singleton(path.integers().difference_bounds(&Difference::new(index.clone(), self.input.clone())));
+        if let Some((delta, factor)) = delta.zip(self.stride.checked_add(stride)) {
+            return Some(Self {
+                input: self.input.clone(), stride: factor, bias: &self.bias + delta * stride, extra: self.extra.clone(),
+            });
+        }
+        // Do not create an independent untyped address just because another
+        // index contributes. Keep its true term. Alignment and cancellation
+        // still work even if the active difference solver cannot split some
+        // genuinely multi-variable bounds.
+        let mut combined = self.clone();
+        let offsets = combined.extra.get_or_insert_with(|| Arc::new(Vec::new()));
+        Arc::make_mut(offsets).push((index.clone(), stride));
+        Some(combined)
     }
 
     pub(super) fn aligned(&self, path: &PathCondition, alignment: u64) -> bool {
         if alignment == 0 { return false; }
-        (self.stride % alignment == 0 && &self.bias % alignment == BigInt::ZERO)
+        (self.stride % alignment == 0 && &self.bias % alignment == BigInt::ZERO
+            && self.extra.as_ref().is_none_or(|offsets| offsets.iter().all(|(_, scale)| scale % alignment == 0)))
             || self.exact(path).is_some_and(|offset| offset % alignment == BigInt::ZERO)
     }
 
     fn exact(&self, path: &PathCondition) -> Option<BigInt> {
         let amount = singleton(path.integers().bounds(&self.input))?;
-        Some(amount * self.stride + &self.bias)
+        let mut total = amount * self.stride + &self.bias;
+        if let Some(offsets) = &self.extra {
+            for (index, stride) in offsets.iter() {
+                total += singleton(path.integers().bounds(index))? * stride;
+            }
+        }
+        Some(total)
     }
 
     fn bounds(&self, path: &PathCondition) -> IntegerBounds {
@@ -63,7 +81,7 @@ impl RawByteAddress {
 
     /// Exact difference whenever the two coordinates have the same scale,
     /// a constant side, or a proved fixed displacement between their indices.
-    fn difference(&self, other: &Self, path: &PathCondition) -> Option<(Difference, BigInt, BigInt)> {
+    fn single_difference(&self, other: &Self, path: &PathCondition) -> Option<(Difference, BigInt, BigInt)> {
         let bias = &self.bias - &other.bias;
         if self.stride == other.stride {
             return Some((Difference::new(self.input.clone(), other.input.clone()), self.stride.into(), bias));
@@ -81,42 +99,84 @@ impl RawByteAddress {
             bias + displacement * self.stride))
     }
 
-    pub(super) fn difference_bounds(&self, other: &Self, path: &PathCondition) -> IntegerBounds {
-        if let Some((term, stride, bias)) = self.difference(other, path) {
-            let mut bounds = path.integers().difference_bounds(&term);
-            if stride < BigInt::ZERO { std::mem::swap(&mut bounds.low, &mut bounds.high); }
-            return IntegerBounds {
-                low: bounds.low.map(|n| n * &stride + &bias),
-                high: bounds.high.map(|n| n * stride + bias),
+    fn expanded_difference(&self, other: &Self, path: &PathCondition) -> LinearDifference {
+        let mut result = LinearDifference { terms: BTreeMap::new(), bias: &self.bias - &other.bias };
+        for (side, positive) in [(self, true), (other, false)] {
+            let mut insert = |index: &Term, stride: u64| {
+                let factor = if positive { BigInt::from(stride) } else { -BigInt::from(stride) };
+                let (variable, offset) = index.separated();
+                result.bias += offset * &factor;
+                if let Some(variable) = variable { *result.terms.entry(variable).or_default() += factor; }
             };
+            insert(&side.input, side.stride);
+            if let Some(offsets) = &side.extra {
+                for (index, stride) in offsets.iter() { insert(index, *stride); }
+            }
         }
-        let left = self.bounds(path);
-        let right = other.bounds(path);
-        IntegerBounds {
-            low: left.low.zip(right.high).map(|(a, b)| a - b),
-            high: left.high.zip(right.low).map(|(a, b)| a - b),
+        let bias = &mut result.bias;
+        result.terms.retain(|term, factor| {
+            if factor == &BigInt::ZERO { return false; }
+            if let Some(exact) = singleton(path.integers().bounds(term)) {
+                *bias += exact * &*factor;
+                return false;
+            }
+            true
+        });
+        result
+    }
+
+    fn difference_or_bounds(&self, other: &Self, path: &PathCondition)
+        -> Result<(Difference, BigInt, BigInt), IntegerBounds>
+    {
+        if self.extra.is_some() || other.extra.is_some() {
+            let form = self.expanded_difference(other, path);
+            return form.exact_difference().ok_or_else(|| form.outer_bounds(path));
+        }
+        self.single_difference(other, path).ok_or_else(|| {
+            let left = self.bounds(path);
+            let right = other.bounds(path);
+            IntegerBounds {
+                low: left.low.zip(right.high).map(|(a, b)| a - b),
+                high: left.high.zip(right.low).map(|(a, b)| a - b),
+            }
+        })
+    }
+
+    pub(super) fn difference_bounds(&self, other: &Self, path: &PathCondition) -> IntegerBounds {
+        match self.difference_or_bounds(other, path) {
+            Ok((term, stride, bias)) => {
+                let mut bounds = path.integers().difference_bounds(&term);
+                if stride < BigInt::ZERO { std::mem::swap(&mut bounds.low, &mut bounds.high); }
+                IntegerBounds {
+                    low: bounds.low.map(|n| n * &stride + &bias),
+                    high: bounds.high.map(|n| n * stride + bias),
+                }
+            }
+            Err(bounds) => bounds,
         }
     }
 
     pub(super) fn compare(&self, other: &Self, path: &PathCondition, relation: Relation) -> Option<Condition> {
-        let Some((term, step, bias)) = self.difference(other, path) else {
-            let limits = self.difference_bounds(other, path);
-            let (least, greatest) = (limits.low?, limits.high?);
-            let zero = BigInt::ZERO;
-            let truth = match relation {
-                Relation::Eq if least > zero || greatest < zero => false,
-                Relation::Ne if least > zero || greatest < zero => true,
-                Relation::Lt if greatest < zero => true,
-                Relation::Lt if least >= zero => false,
-                Relation::Le if greatest <= zero => true,
-                Relation::Le if least > zero => false,
-                Relation::Ge if least >= zero => true,
-                Relation::Ge if greatest < zero => false,
-                Relation::Gt if least > zero => true,
-                Relation::Gt if greatest <= zero => false,
-                _ => return None,
-            };
-            return Some(Condition::Constant(truth));
+        let (term, step, bias) = match self.difference_or_bounds(other, path) {
+            Ok(exact) => exact,
+            Err(limits) => {
+                let (least, greatest) = (limits.low?, limits.high?);
+                let zero = BigInt::ZERO;
+                let truth = match relation {
+                    Relation::Eq if least > zero || greatest < zero => false,
+                    Relation::Ne if least > zero || greatest < zero => true,
+                    Relation::Lt if greatest < zero => true,
+                    Relation::Lt if least >= zero => false,
+                    Relation::Le if greatest <= zero => true,
+                    Relation::Le if least > zero => false,
+                    Relation::Ge if least >= zero => true,
+                    Relation::Ge if greatest < zero => false,
+                    Relation::Gt if least > zero => true,
+                    Relation::Gt if greatest <= zero => false,
+                    _ => return None,
+                };
+                return Some(Condition::Constant(truth));
+            }
         };
         let (term, step) = if step < BigInt::ZERO { (term.negate(), -step) } else { (term, step) };
         let ceiling = -bias;
@@ -129,6 +189,38 @@ impl RawByteAddress {
             Relation::Eq | Relation::Ne if &ceiling % &step != BigInt::ZERO => Condition::Constant(relation == Relation::Ne),
             Relation::Eq | Relation::Ne => Condition::Compare(term.translate(-(ceiling / step)), relation),
         })
+    }
+}
+
+struct LinearDifference {
+    terms: BTreeMap<Term, BigInt>,
+    bias: BigInt,
+}
+
+impl LinearDifference {
+    fn exact_difference(&self) -> Option<(Difference, BigInt, BigInt)> {
+        let mut terms = self.terms.iter();
+        let zero = || Term::constant(0);
+        let (difference, step) = match (terms.next(), terms.next(), terms.next()) {
+            (None, None, None) => (Difference::new(zero(), zero()), BigInt::from(1)),
+            (Some((left, step)), None, None) => (Difference::new(left.clone(), zero()), step.clone()),
+            (Some((left, step)), Some((right, inverse)), None) if inverse == &-step =>
+                (Difference::new(left.clone(), right.clone()), step.clone()),
+            _ => return None,
+        };
+        Some((difference, step, self.bias.clone()))
+    }
+
+    fn outer_bounds(self, path: &PathCondition) -> IntegerBounds {
+        let mut low = Some(self.bias.clone());
+        let mut high = Some(self.bias);
+        for (term, scale) in self.terms {
+            let IntegerBounds { low: a, high: b } = path.integers().bounds(&term);
+            let (a, b) = if scale < BigInt::ZERO { (b, a) } else { (a, b) };
+            low = low.zip(a).map(|(running, bound)| running + bound * &scale);
+            high = high.zip(b).map(|(running, bound)| running + bound * &scale);
+        }
+        IntegerBounds { low, high }
     }
 }
 

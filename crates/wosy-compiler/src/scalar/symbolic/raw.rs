@@ -2,10 +2,11 @@
 //! occur in the uninterrupted interpreter, not in proof observations.
 
 use super::{CellState, Condition, Difference, EvaluationIds, IntegerType, Memory,
-    PathCondition, PreparedExecution, RawByteAddress, Relation, SymbolicPlace, Term, Value};
+    PathCondition, PreparedExecution, RawByteAddress, Relation, SymbolicPlace, SymbolicRecord, Term, Value};
 use super::super::{CoreOperationId as Core, ScalarByteOrder, ScalarLayout, SemanticExecutionAddress as Root,
-    SemanticLookup, SemanticPrimitive, SemanticType};
-use std::sync::Arc;
+    SemanticDefinition, SemanticLayout, SemanticLookup, SemanticNominalId, SemanticNominalKind,
+    SemanticPrimitive, SemanticType};
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct RawAllocation {
@@ -79,6 +80,62 @@ impl RawAllocation {
     pub(super) fn read(
         &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
+        self.read_projected(path, offset, ty, layout, |_, _, _| None)
+    }
+
+    pub(super) fn read_in_context(
+        &self, evaluator: &mut PreparedExecution<'_>, root: &Root,
+        path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
+    ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
+        let (mut values, open) = self.read_projected(path, offset, ty, layout, |written, value, delta|
+            project_stored_record(evaluator, root, written, value, delta, ty, layout.size))?;
+        if open.is_empty() { return Some((values, open)); }
+        let SemanticType::Struct { module, name } = ty else { return Some((values, open)); };
+        let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
+        let Some(fields) = prepared_record_geometry(evaluator, root, &owner) else { return Some((values, open)); };
+        let inside = self.span(path, offset, layout)?;
+        let mut unresolved = Vec::new();
+        for path in open {
+            if path.fact(&inside) != super::ConditionFact::AlwaysTrue {
+                unresolved.push(path);
+                continue;
+            }
+            let mut rows = vec![(path, BTreeMap::new())];
+            for (field, start, layout) in &fields {
+                let mut next = Vec::new();
+                let address = offset.translated(*start);
+                for (path, mut observed) in rows {
+                    let field_values = if field.ty == SemanticType::Primitive(SemanticPrimitive::Unit) && layout.size == 0 {
+                        Some((vec![(path.clone(), Value::Unit)], Vec::new()))
+                    } else {
+                        self.read_projected(&path, &address, &field.ty, layout, |written, value, delta|
+                            project_stored_record(evaluator, root, written, value, delta, &field.ty, layout.size))
+                    };
+                    let Some((mut read, open)) = field_values else { unresolved.push(path); continue; };
+                    unresolved.extend(open);
+                    if let Some((last, value)) = read.pop() {
+                        for (path, value) in read {
+                            let mut other = observed.clone();
+                            other.insert(field.name.clone(), value);
+                            next.push((path, other));
+                        }
+                        observed.insert(field.name.clone(), value);
+                        next.push((last, observed));
+                    }
+                }
+                rows = next;
+                if rows.is_empty() { break; }
+            }
+            values.extend(rows.into_iter().map(|(path, fields)|
+                (path, Value::Record(SymbolicRecord::ordinary(owner.clone(), fields)))));
+        }
+        Some((values, unresolved))
+    }
+
+    fn read_projected(
+        &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
+        mut project: impl FnMut(&SemanticType, &Value, u64) -> Option<Value>,
+    ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
         let inside = self.span(path, offset, layout)?;
         let mut remaining = path.refine(&inside, true);
         let mut open = path.refine(&inside, false);
@@ -89,6 +146,20 @@ impl RawAllocation {
             if remaining.is_empty() { break; }
             let mut older = Vec::new();
             for state in remaining {
+                if matches!(write.value, Value::Record(_)) && write.width >= layout.size && &write.ty != ty {
+                    // Consult the exact displacement only; the observation
+                    // cannot choose one field while its location is ambiguous.
+                    let bounds = offset.difference_bounds(&write.offset, &state);
+                    let displacement = bounds.low.filter(|first| Some(first) == bounds.high.as_ref())
+                        .and_then(|first| u64::try_from(first).ok());
+                    if let Some(value) = displacement.filter(|delta|
+                        delta.checked_add(layout.size).is_some_and(|end| end <= write.width))
+                        .and_then(|delta| project(&write.ty, &write.value, delta))
+                    {
+                        exact.push((state, value));
+                        continue;
+                    }
+                }
                 let same = offset.compare(&write.offset, &state, Relation::Eq);
                 let unknown = if let Some(same) = same.filter(|_| write.width == layout.size) {
                     for path in state.refine(&same, true) {
@@ -226,7 +297,8 @@ pub(super) fn transfer(
         (Core::Load, [Value::Place(SymbolicPlace::Raw { allocation, offset })]) => {
             let Some(data) = current(allocation) else { return Some(open()); };
             let SemanticLookup::Found(layout) = evaluator.type_layout(root, output) else { return Some(open()); };
-            let Some((rows, open)) = data.read(path, offset, output, &layout) else { return Some(open()); };
+            let Some((rows, open)) = data.read_in_context(evaluator, root, path, offset, output, &layout)
+                else { return Some(open()); };
             RawTransfer { values: rows.into_iter().map(|(path, value)| (path, value, memory.clone())).collect(), open }
         }
         (Core::Store, [Value::Place(SymbolicPlace::Raw { allocation, offset }), value]) => {
@@ -275,6 +347,48 @@ pub(super) fn transfer(
         (Core::Offset, _) => open(),
         _ => return None,
     })
+}
+
+fn prepared_record_geometry(
+    evaluator: &mut PreparedExecution<'_>, root: &Root, owner: &SemanticNominalId,
+) -> Option<Vec<(super::super::SemanticField, u64, ScalarLayout)>> {
+    let SemanticLookup::Found(selected_target) = evaluator.target_layout(root) else { return None; };
+    let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing: None, .. }) =
+        evaluator.nominal_definition(owner) else { return None; };
+    let SemanticLookup::Found(SemanticLayout::Struct { target, fields: geometry, .. }) =
+        evaluator.nominal_layout(owner) else { return None; };
+    if target != selected_target || geometry.len() != fields.len() { return None; }
+    fields.into_iter().zip(geometry).map(|(field, (offset, layout))| {
+        if field.bits.is_some() { return None; }
+        Some((field, offset?, layout?))
+    }).collect()
+}
+
+/// Observe a complete stored field through its canonical physical layout.
+/// No padding or unknown overlapping bytes are turned into a typed value.
+fn project_stored_record(
+    evaluator: &mut PreparedExecution<'_>, root: &Root,
+    stored: &SemanticType, value: &Value, mut start: u64, wanted: &SemanticType, width: u64,
+) -> Option<Value> {
+    // Real nested fields decrease layout depth; iterate without recursing
+    // in the host or walking unrelated aggregate values.
+    let (mut ty, mut current) = (stored.clone(), value);
+    loop {
+        if start == 0 && &ty == wanted { return Some(current.clone()); }
+        let (SemanticType::Struct { module, name }, Value::Record(record)) = (ty, current) else { return None; };
+        let owner = SemanticNominalId { module, name, kind: SemanticNominalKind::Struct };
+        let fields = prepared_record_geometry(evaluator, root, &owner)?;
+        let finish = start.checked_add(width)?;
+        let mut candidates = fields.into_iter().filter_map(|(field, offset, layout)| {
+            (layout.size != 0 && start >= offset && finish <= offset.checked_add(layout.size)?)
+                .then_some((field, offset))
+        });
+        let (member, begin) = candidates.next()?;
+        if candidates.next().is_some() { return None; }
+        current = record.field(&owner, &member.name)?;
+        ty = member.ty;
+        start -= begin;
+    }
 }
 
 // Exact limits of the standard allocator protocol, not analysis quotas.

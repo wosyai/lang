@@ -238,12 +238,16 @@ impl<'p> PreparedExecution<'p> {
         let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing: None, .. }) =
             self.nominal_definition(owner) else { return None; };
         let index = fields.iter().position(|field| field.name == name && field.bits.is_none())?;
-        let SemanticLookup::Found(crate::SemanticLayout::Struct { fields, target, .. }) = only(
-            self.reads.read(SemanticQuery::NominalLayout(owner.clone())),
-            |fact| match fact { SemanticFact::Layout(layout) => Some(layout), _ => None },
-        ) else { return None; };
+        let SemanticLookup::Found(crate::SemanticLayout::Struct { fields, target, .. }) =
+            self.nominal_layout(owner) else { return None; };
         if target != selected_target { return None; }
         fields.get(index)?.0
+    }
+
+    pub(super) fn nominal_layout(&mut self, id: &SemanticNominalId) -> SemanticLookup<crate::SemanticLayout> {
+        only(self.reads.read(SemanticQuery::NominalLayout(id.clone())), |fact| match fact {
+            SemanticFact::Layout(layout) => Some(layout), _ => None,
+        })
     }
 
     pub(super) fn nominal_definition(&mut self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
