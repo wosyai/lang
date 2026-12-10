@@ -343,30 +343,10 @@ fn invoke_with_arguments<'ctx, 'module>(
             return Err(format!("indirect checked result {output} has no finalized origin proof"));
         }
     }
-    let descriptor = state.builder.build_load(memory::callable_descriptor_type(context), location, "callable")
-        .map_err(builder_error)?.into_struct_value();
-    let code = state.builder.build_extract_value(descriptor, 0, "callable_code")
-        .map_err(builder_error)?.into_pointer_value();
-    let env = state.builder.build_extract_value(descriptor, 1, "callable_context")
-        .map_err(builder_error)?.into_pointer_value();
-    let held = state.capture_lifetimes.as_ref().map(|capture|
-        capture.runtime.retain_selected_view(state.builder, env)).transpose()?;
-    // Load the selected value before argument evaluation can write the same slot.
-    let expression::ArgumentsWithFrameRoots { values, roots } =
-        emit_arguments(state, parameters)?;
-    let mut values = values.into_iter().map(take_basic).map(|value| value.map(Into::into))
-        .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
-    let slots = expression::stage_checked_return_sidecars(context, state, &sidecars, &mut values)?;
-    values.push(env.into());
-    let result = state.builder.build_indirect_call(with_environment(context, bare), code, &values, "")
-        .map_err(builder_error)?.try_as_basic_value();
-    expression::publish_checked_return_sidecars(context, state, slots)?;
-    expression::release_argument_frame_roots(state, roots)?;
-    if let Some(held) = held {
-        let lifetimes = state.capture_lifetimes.as_ref()
-            .ok_or("indirect call lost the ownership context of its selected frame")?;
-        lifetimes.runtime.release_selected_view(state.builder, held)?;
-    }
+    let result = call_selected_descriptor(context, state, location, bare, parameters, emit_arguments,
+        |state, values| expression::stage_checked_return_sidecars(context, state, &sidecars, values),
+        |state, slots| expression::publish_checked_return_sidecars(context, state, slots),
+    )?;
     if let Some(BasicTypeEnum::ArrayType(expected)) = inline {
         let (ValueKind::Basic(BasicValueEnum::ArrayValue(bytes)), [output]) =
             (result, outputs.outputs.as_slice()) else {
@@ -380,4 +360,49 @@ fn invoke_with_arguments<'ctx, 'module>(
         return Ok(EmitValue::Basic(place.into()));
     }
     expression::ordinary_call_result(result, outputs)
+}
+
+
+// Capture the descriptor before evaluating arguments. Both authored values
+// and hidden transport belong to that selected occurrence, not to a later
+// read from the slot. The caller validates the provider's ABI before entry.
+fn call_selected_descriptor<'ctx, 'module, Sidecars>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    location: PointerValue<'ctx>,
+    bare: FunctionType<'ctx>,
+    parameters: &[ScalarType],
+    emit_arguments: impl FnOnce(
+        &mut EmitState<'ctx, 'module>, &[ScalarType],
+    ) -> Result<expression::ArgumentsWithFrameRoots<'ctx>, String>,
+    stage: impl FnOnce(
+        &mut EmitState<'ctx, 'module>, &mut Vec<BasicMetadataValueEnum<'ctx>>,
+    ) -> Result<Sidecars, String>,
+    publish: impl FnOnce(&mut EmitState<'ctx, 'module>, Sidecars) -> Result<(), String>,
+) -> Result<ValueKind<'ctx>, String> {
+    let descriptor = state.builder.build_load(memory::callable_descriptor_type(context), location, "callable")
+        .map_err(builder_error)?.into_struct_value();
+    let code = state.builder.build_extract_value(descriptor, 0, "callable_code")
+        .map_err(builder_error)?.into_pointer_value();
+    let env = state.builder.build_extract_value(descriptor, 1, "callable_context")
+        .map_err(builder_error)?.into_pointer_value();
+    let held = state.capture_lifetimes.as_ref().map(|capture|
+        capture.runtime.retain_selected_view(state.builder, env)).transpose()?;
+    // Load the selected value before argument evaluation can write the same slot.
+    let expression::ArgumentsWithFrameRoots { values, roots } =
+        emit_arguments(state, parameters)?;
+    let mut values = values.into_iter().map(take_basic).map(|value| value.map(Into::into))
+        .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
+    let slots = stage(state, &mut values)?;
+    values.push(env.into());
+    let result = state.builder.build_indirect_call(with_environment(context, bare), code, &values, "")
+        .map_err(builder_error)?.try_as_basic_value();
+    publish(state, slots)?;
+    expression::release_argument_frame_roots(state, roots)?;
+    if let Some(held) = held {
+        let lifetimes = state.capture_lifetimes.as_ref()
+            .ok_or("indirect call lost the ownership context of its selected frame")?;
+        lifetimes.runtime.release_selected_view(state.builder, held)?;
+    }
+    Ok(result)
 }
