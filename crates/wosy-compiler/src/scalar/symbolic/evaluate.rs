@@ -2028,9 +2028,10 @@ impl PreparedExecution<'_> {
                                 && args.iter().zip(prior.arguments.iter()).all(|(entered, prior)|
                                     prior.ready().is_some_and(|earlier| state.path.same_observed_value(entered, earlier)));
                             let unchanged_entry = same_arguments && !in_analysis_argument && previous.as_ref().and_then(|previous| {
-                                result.root_call.iter().chain(&result.calls)
-                                    .find(|call| call.activation.id() == previous)
-                            }).is_some_and(|earlier| state.memory.preserves_entry_cells(earlier.activation.entry_memory()));
+                                result.root_call.iter().map(|call| &call.activation)
+                                    .chain(result.calls.iter().map(|call| &call.activation))
+                                    .find(|activation| activation.id() == previous)
+                            }).is_some_and(|earlier| state.memory.preserves_entry_cells(earlier.entry_memory()));
                             let cycle = DeferredCycle {
                                 caller: root.clone(), occurrence: ordinal,
                                 caller_activation: current_activation.clone().or_else(||
