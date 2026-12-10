@@ -1439,6 +1439,26 @@ u8() inspect = fn { 7 };
         assert_eq!(expanded.contexts.len(), base.contexts.len() + 1);
     }
 
+    #[test]
+    fn a_binding_retains_the_selected_lane_and_records_the_rest_as_discards() {
+        let (prepared, root) = prepare(r#"
+(u8, u8)() pair = fn { 3, 4 };
+u8() inspect = fn {
+    u8 value = pair();
+    value
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let local = lower_local_origins(&mut query, &root).expect("closed binding initializer");
+        let [call] = local.calls.as_slice() else { panic!("one call"); };
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.invocation.execution
+            else { panic!("expected exact call occurrence"); };
+        let channels = local.transfers.iter().filter(|row| row.producer == producer).collect::<Vec<_>>();
+        let [retained, discarded] = channels.as_slice() else { panic!("one result per channel"); };
+        assert!(matches!(retained.target, TransferTarget::Binding(_)) && retained.projection == 0);
+        assert!(matches!(discarded.target, TransferTarget::DiscardedOutput { .. }) && discarded.projection == 1);
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();

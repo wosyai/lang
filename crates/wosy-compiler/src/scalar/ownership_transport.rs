@@ -55,12 +55,37 @@ pub(super) fn transfer_uses(
     points: &HashMap<SemanticFlowPoint, Point>,
 ) -> Result<Vec<TransferUse>, LoweringError> {
     let point = |key| points.get(&key).copied().ok_or(LoweringError::InvalidPoint);
+    let mut output_sources = HashMap::with_capacity(access.calls.len());
+    for call in &access.calls {
+        if let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution {
+            if output_sources.insert(producer, call).is_some() { return Err(LoweringError::InvalidPoint); }
+        }
+    }
     let mut records = Vec::new();
     for (install, binding) in &access.bindings {
+        let SemanticBindingStep::Values { primary, secondary } = &binding.initialization else { continue; };
+        let mut used = HashSet::new();
+        let commit = point(*install)?;
         for receiver in &binding.receivers {
             if let Some((producer, projection)) = binding_value(&binding.initialization, receiver.position)? {
-                records.push(TransferUse { producer, projection, commit: point(*install)?,
+                if !used.insert((producer, projection)) { return Err(LoweringError::InvalidPoint); }
+                records.push(TransferUse { producer, projection, commit,
                     target: TransferTarget::Binding(receiver.storage.clone()) });
+            }
+        }
+        // Each source is evaluated once. Additional outputs of that
+        // selected call are not another initializer or another owner
+        // of the same binding, even when some lanes are retained.
+        for producer in std::iter::once(*primary).chain(secondary.iter().filter_map(|row| match row {
+            SemanticBindingValue::Evaluate { occurrence, .. } => Some(*occurrence),
+            SemanticBindingValue::Project { .. } => None,
+        })) {
+            let Some(call) = output_sources.get(&producer) else { continue; };
+            for projection in 0..call.call.signature.outputs.len() {
+                if !used.contains(&(producer, projection)) {
+                    records.push(TransferUse { producer, projection, commit,
+                        target: TransferTarget::DiscardedOutput { occurrence: producer } });
+                }
             }
         }
     }
@@ -101,11 +126,7 @@ pub(super) fn transfer_uses(
             target: TransferTarget::Aggregate { occurrence: row.consumer, member: row.member },
         });
     }
-    let mut output_sources = HashMap::with_capacity(access.calls.len());
     for call in &access.calls {
-        if let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.execution {
-            if output_sources.insert(producer, call).is_some() { return Err(LoweringError::InvalidPoint); }
-        }
         let selection = point(call.selection)?;
         let commit = point(call.execution)?;
         for (position, value) in &call.arguments {
