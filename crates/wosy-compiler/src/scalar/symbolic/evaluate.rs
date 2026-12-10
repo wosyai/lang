@@ -2999,9 +2999,17 @@ impl PreparedExecution<'_> {
                                         let [SemanticType::CheckedReference { inner, .. }, _, _] = inputs.as_slice()
                                             else { return None; };
                                         let SemanticType::RuntimeArray { element } = inner.as_ref() else { return None; };
+                                        let mut release = None;
                                         let actual_element = match place {
-                                            SymbolicPlace::ArrayView { .. } =>
-                                                live_array_element(observe_place(place, &state.memory)?)?,
+                                            SymbolicPlace::ArrayView { .. } => {
+                                                let backing = observe_place(place, &state.memory)?;
+                                                if let Value::ReboundArray(backing) = backing {
+                                                    // Rebinding changes the address and generation, not the
+                                                    // allocator owner already captured at materialization.
+                                                    release = backing.release.clone();
+                                                }
+                                                live_array_element(backing)?
+                                            },
                                             // Reacquiring &binding is different from using a
                                             // stale view, even after manual invalidation.
                                             SymbolicPlace::Cell(cell) => match state.memory.observe(cell)?.state {
@@ -3015,9 +3023,10 @@ impl PreparedExecution<'_> {
                                             else { return None; };
                                         let SemanticLookup::Found(layout) = self.type_layout(root, element) else { return None; };
                                         let range = data.backing_range(&state.path, offset, length, &layout)?;
-                                        Some((range, place.clone(), allocation.clone(), offset.clone(), length.clone(), element.as_ref().clone(), layout))
+                                        Some((range, place.clone(), allocation.clone(), offset.clone(), length.clone(),
+                                            element.as_ref().clone(), layout, release))
                                     })();
-                                    let Some((range, place, allocation, address, extent, element, layout)) = prepared else {
+                                    let Some((range, place, allocation, address, extent, element, layout, release)) = prepared else {
                                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                         break 'step;
                                     };
@@ -3029,7 +3038,7 @@ impl PreparedExecution<'_> {
                                         next.path = path;
                                         let value = Value::ReboundArray(Arc::new(ReboundArray {
                                             generation: ids.array_instance(), extent: extent.clone(), element: element.clone(), layout: layout.clone(),
-                                            allocation: allocation.clone(), address: address.clone(), release: None,
+                                            allocation: allocation.clone(), address: address.clone(), release: release.clone(),
                                         }));
                                         let frame = next.frames.last_mut().expect("rebind frame");
                                         let installed = match &place {
