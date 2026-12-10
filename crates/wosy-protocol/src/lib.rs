@@ -47,7 +47,8 @@ pub struct CstAddition {
 pub enum SourcePlane { Executable, Annotation }
 
 /// Reuse is proved by a tree position relative to the exact old file, not
-/// by a content digest alone.
+/// by a content digest alone. This proves storage membership, not semantic
+/// continuity of a source occurrence.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CstReference {
     pub id: Identity,

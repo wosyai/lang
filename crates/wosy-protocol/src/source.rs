@@ -321,6 +321,9 @@ mod tests {
         assert_ne!(before.annotations, after.annotations);
         let delta = after.delta(Identity([0; 32]), "src/main.wosy".into(), Some(&before)).unwrap();
         assert_eq!(delta.additions.len(), 2);
+        assert_eq!(delta.reused, vec![CstReference {
+            id: before.executable, plane: SourcePlane::Executable, path: vec![],
+        }]);
         assert_eq!(validated_additions(&delta, Some(before.executable),
             |id| Ok(before.elements.get(&id).cloned())).unwrap().len(), 2);
         let restored = restore_lowered(after.executable, Some(after.annotations),
