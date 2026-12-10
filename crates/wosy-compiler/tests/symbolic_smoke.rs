@@ -5199,3 +5199,31 @@ fn rounding_a_previously_rounded_float_uses_the_same_base_coordinate() {
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn one_integer_from_a_sparse_rounded_float_image_is_authorable_without_float_density() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-sparse-singleton-integer.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u32(f32) observe = fn(input) {
+            if (input >= 0.0 && input <= 0.1) {
+                core.float_to_uint_trunc<u32>(input * 3.0)
+            } else { 0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed integer projection"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared integer projection"); };
+    assert!(run.pending.is_empty() && !run.returns.is_empty());
+    let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U32), &rows).unwrap();
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::Integer(intervals)
+        if matches!(&intervals[..], [zero] if zero.low == 0.into() && zero.high == 0.into())));
+}
