@@ -2027,6 +2027,27 @@ mod tests {
     }
 
     #[test]
+    fn discarded_previous_value_releases_its_saved_holder_once() {
+        let topology = Topology::from_edges(5, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(2)), (Point(2), Point(3)),
+            (Point(3), Point(4)),
+        ].into_iter());
+        let original = Holder(0);
+        let saved = Holder(1);
+        let actions = BTreeMap::from([
+            (0, vec![Effect::Materialize(original)]),
+            (1, vec![Effect::ProjectMove { from: original, to: saved }]),
+            (2, vec![Effect::EndScope(saved)]),
+            (3, vec![Effect::EndScope(original)]),
+        ]);
+        let observed = validate_anchored(&topology, State::Unmaterialized, ReleasePolicy::Individual,
+            &[Point(4)], &actions);
+        assert!(observed.edge_issues.is_empty() && observed.exit_issues.is_empty());
+        assert_eq!(observed.release, BTreeSet::from([ScopedRelease { edge: 2, action: 0, holder: saved }]));
+        assert!(observed.conditional_release.is_empty());
+    }
+
+    #[test]
     fn a_joined_discard_retires_only_a_result_actually_received() {
         let topology = Topology::from_edges(5, Point(0), [
             (Point(0), Point(1)), (Point(0), Point(2)), (Point(1), Point(3)),
