@@ -4030,8 +4030,17 @@ fn emit_project_function<'ctx, 'module>(
     }};
     let entry = context.append_basic_block(value, "entry");
     builder.position_at_end(entry);
-    let (fresh_return_outputs, branch_return_outputs) =
-        fresh_return_outputs(function.signature, function.body, function.span, reference_cfg)?;
+    let ordinary_returns = || fresh_return_outputs(function.signature, function.body, function.span, reference_cfg);
+    #[cfg(not(test))]
+    let (fresh_return_outputs, branch_return_outputs) = ordinary_returns()?;
+    #[cfg(test)]
+    let (fresh_return_outputs, branch_return_outputs) = if let Some(definition) = projected_definition {
+        let physical = definition.lanes.iter().filter_map(|&(lane, shape)|
+            (shape == crate::scalar::OwnerResultSlot::Projected).then_some(lane)).collect();
+        (physical, ownership::ReturnBranches::new())
+    } else {
+        ordinary_returns()?
+    };
     let joined_bindings = joined_return_binding_types(function.signature, &branch_return_outputs)?;
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
@@ -4132,10 +4141,18 @@ fn emit_project_function<'ctx, 'module>(
         .map(|(_, owner, _, _)| owner.declaration_span));
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
     if let ScalarType::Callable { parameters, .. } = function.signature {
-        let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
-        if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
-            owner_outputs.insert(0);
-        }
+        let mut whole = || {
+            let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
+            if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
+                owner_outputs.insert(0);
+            }
+            owner_receipt::bind_whole_owner_outputs(
+                value, parameters.len(), owner_outputs.into_iter().filter(|_| value_entry.is_none()),
+                &mut state.return_owner_slots,
+            )
+        };
+        #[cfg(not(test))]
+        whole()?;
         #[cfg(test)]
         if let Some(definition) = projected_definition {
             if value_entry.is_some() || lexical_frame.is_some() {
@@ -4143,14 +4160,9 @@ fn emit_project_function<'ctx, 'module>(
             }
             owner_receipt::bind_owner_outputs(value, parameters.len(), definition.lanes.iter().copied(),
                 &mut state.return_owner_slots)?;
-            state.fresh_return_outputs = definition.lanes.iter().filter_map(|&(lane, shape)|
-                (shape == crate::scalar::OwnerResultSlot::Projected).then_some(lane)).collect();
-            owner_outputs.clear();
+        } else {
+            whole()?;
         }
-        owner_receipt::bind_whole_owner_outputs(
-            value, parameters.len(), owner_outputs.into_iter().filter(|_| value_entry.is_none()),
-            &mut state.return_owner_slots,
-        )?;
         for (index, parameter) in parameters.iter().enumerate() {
             let argument = value
                 .get_nth_param(index as u32)
