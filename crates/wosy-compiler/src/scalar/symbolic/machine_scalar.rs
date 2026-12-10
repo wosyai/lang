@@ -18,6 +18,7 @@ fn bits(primitive: P) -> Option<u32> {
 
 pub(super) fn exact_scalar(path: &PathCondition, value: &Value) -> Option<Value> {
     if let Value::IntegerFloat(image) = value { return image.exact(path); }
+    if let Value::RoundedIntegerFloat(image) = value { return image.exact(path); }
     let (order, term) = FiniteOrder::rank_expression(value)?;
     let bounds = super::pure::integer_bounds(path, &term)?;
     let low = bounds.low?;
@@ -301,7 +302,11 @@ pub(super) fn transfer(
     };
     let first = transfer_singleton(operation, path, output, &endpoints.0)?;
     let last = transfer_singleton(operation, path, output, &endpoints.1)?;
-    path.same_observed_value(&first, &last).then_some(first)
+    if path.same_observed_value(&first, &last) { return Some(first); }
+    if matches!(operation, UintToFloat | SintToFloat) {
+        return Some(Value::RoundedIntegerFloat(super::RoundedIntegerFloat::new(float_order(*primitive)?, path, value)?));
+    }
+    None
 }
 
 fn transfer_singleton(
@@ -312,17 +317,12 @@ fn transfer_singleton(
     match operation {
         UintToFloat | SintToFloat => {
             let integer = super::pure::exact_integer_value(path, value)?;
-            Some(match (operation, output_primitive) {
-                (UintToFloat, P::F32) => {
-                    let number = u128::try_from(integer).ok()? as f32;
-                    if !number.is_finite() { return None; }
-                    Value::Float32(number.to_bits())
-                }
-                (SintToFloat, P::F32) => Value::Float32((i128::try_from(integer).ok()? as f32).to_bits()),
-                (UintToFloat, P::F64) => Value::Float64((u128::try_from(integer).ok()? as f64).to_bits()),
-                (SintToFloat, P::F64) => Value::Float64((i128::try_from(integer).ok()? as f64).to_bits()),
-                _ => return None,
-            })
+            match operation {
+                UintToFloat => { u128::try_from(&integer).ok()?; }
+                SintToFloat => { i128::try_from(&integer).ok()?; }
+                _ => unreachable!("integer-to-float operation"),
+            }
+            super::scalar_order::float_from_integer(float_order(*output_primitive)?, &integer)
         }
         FloatToSintTrunc | FloatToUintTrunc => {
             let (number, _) = exact_float(path, value)?;

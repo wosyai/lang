@@ -52,14 +52,87 @@ impl IntegerFloat {
     }
 
     pub(super) fn exact(&self, path: &PathCondition) -> Option<Value> {
-        let number = i64::try_from(super::pure::exact_integer_value(path, &self.integer)?).ok()?;
-        Some(match self.order {
-            FiniteOrder::F32 if number == 0 && self.negative_zero => Value::Float32((-0.0f32).to_bits()),
-            FiniteOrder::F64 if number == 0 && self.negative_zero => Value::Float64((-0.0f64).to_bits()),
-            FiniteOrder::F32 => Value::Float32((number as f32).to_bits()),
-            FiniteOrder::F64 => Value::Float64((number as f64).to_bits()),
-            FiniteOrder::Char => return None,
-        })
+        let integer = super::pure::exact_integer_value(path, &self.integer)?;
+        if integer == BigInt::ZERO && self.negative_zero {
+            return match self.order {
+                FiniteOrder::F32 => Some(Value::Float32((-0.0f32).to_bits())),
+                FiniteOrder::F64 => Some(Value::Float64((-0.0f64).to_bits())),
+                FiniteOrder::Char => None,
+            };
+        }
+        float_from_integer(self.order, &integer)
+    }
+}
+
+/// A finite integer conversion that can round. Its input relation stays
+/// live; comparison to a concrete IEEE value uses an exact monotone cut.
+#[derive(Clone, Debug)]
+pub struct RoundedIntegerFloat {
+    order: FiniteOrder,
+    integer: Arc<Value>,
+}
+
+impl RoundedIntegerFloat {
+    pub(super) fn new(order: FiniteOrder, path: &PathCondition, integer: &Value) -> Option<Self> {
+        let bounds = super::pure::integer_bounds(path, integer)?;
+        float_from_integer(order, &bounds.low?)?;
+        float_from_integer(order, &bounds.high?)?;
+        Some(Self { order, integer: Arc::new(integer.clone()) })
+    }
+
+    pub(super) fn exact(&self, path: &PathCondition) -> Option<Value> {
+        let bounds = super::pure::integer_bounds(path, &self.integer)?;
+        let first = float_from_integer(self.order, &bounds.low?)?;
+        let last = float_from_integer(self.order, &bounds.high?)?;
+        match (&first, &last) {
+            (Value::Float32(a), Value::Float32(b)) if a == b => Some(first),
+            (Value::Float64(a), Value::Float64(b)) if a == b => Some(first),
+            _ => None,
+        }
+    }
+
+    fn first_at(&self, path: &PathCondition, target: f64, strict: bool) -> Option<BigInt> {
+        let bounds = super::pure::integer_bounds(path, &self.integer)?;
+        let mut lo = bounds.low?;
+        let mut hi = bounds.high? + 1_u8;
+        // The upper endpoint is exclusive, even when the cast never
+        // reaches target. Each iteration halves an exact integer interval.
+        while lo < hi {
+            let mid = &lo + ((&hi - &lo) >> 1_u8);
+            let number = match float_from_integer(self.order, &mid)? {
+                Value::Float32(bits) => f64::from(f32::from_bits(bits)),
+                Value::Float64(bits) => f64::from_bits(bits),
+                _ => return None,
+            };
+            if if strict { number > target } else { number >= target } { hi = mid; }
+            else { lo = mid + 1_u8; }
+        }
+        Some(lo)
+    }
+}
+
+pub(super) fn float_from_integer(order: FiniteOrder, integer: &BigInt) -> Option<Value> {
+    // A positive signed input and the same unsigned magnitude have the
+    // same IEEE nearest-even conversion; negative input stays signed.
+    if integer < &BigInt::ZERO {
+        let n = i128::try_from(integer).ok()?;
+        return match order {
+            FiniteOrder::F32 => {
+                let converted = n as f32;
+                converted.is_finite().then(|| Value::Float32(converted.to_bits()))
+            },
+            FiniteOrder::F64 => Some(Value::Float64((n as f64).to_bits())),
+            FiniteOrder::Char => None,
+        };
+    }
+    let n = u128::try_from(integer).ok()?;
+    match order {
+        FiniteOrder::F32 => {
+                let converted = n as f32;
+                converted.is_finite().then(|| Value::Float32(converted.to_bits()))
+            },
+        FiniteOrder::F64 => Some(Value::Float64((n as f64).to_bits())),
+        FiniteOrder::Char => None,
     }
 }
 
@@ -71,6 +144,7 @@ impl FiniteOrder {
             Value::Float64(bits) if f64::from_bits(*bits).is_finite() => Some(Self::F64),
             Value::OrderedScalar { order, .. } | Value::ReflectedFloat { order, .. } => Some(*order),
             Value::IntegerFloat(image) => Some(image.order()),
+            Value::RoundedIntegerFloat(image) => Some(image.order),
             _ => None,
         }
     }
@@ -175,6 +249,9 @@ impl FiniteOrder {
     }
 
     pub(super) fn same_representation(path: &PathCondition, left: &Value, right: &Value) -> Option<Condition> {
+        if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
+            return compare_rounded_integer(path, left, right, Relation::Eq, true);
+        }
         if matches!(left, Value::IntegerFloat(_)) || matches!(right, Value::IntegerFloat(_)) {
             return compare_integer_float(path, left, right, Relation::Eq, true);
         }
@@ -202,6 +279,9 @@ impl FiniteOrder {
     }
 
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation) -> Option<Condition> {
+        if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
+            return compare_rounded_integer(path, left, right, relation, false);
+        }
         if matches!(left, Value::IntegerFloat(_)) || matches!(right, Value::IntegerFloat(_)) {
             return compare_integer_float(path, left, right, relation, false);
         }
@@ -247,11 +327,7 @@ fn compare_integer_float(
             return Some(Condition::And(Box::new(numeric), Box::new(nonzero)));
         }
         (Value::IntegerFloat(a), other) => (a, other, relation),
-        (other, Value::IntegerFloat(b)) => (b, other, match relation {
-            Relation::Lt => Relation::Gt, Relation::Le => Relation::Ge,
-            Relation::Gt => Relation::Lt, Relation::Ge => Relation::Le,
-            same => same,
-        }),
+        (other, Value::IntegerFloat(b)) => (b, other, reverse_relation(relation)),
         _ => return None,
     };
     // Once the integer coordinate is fixed, this is an ordinary exact
@@ -278,6 +354,64 @@ fn compare_integer_float(
     };
     let cut = Value::Integer(Term::constant(super::machine_scalar::trunc_integer(cut)));
     super::pure::integer_comparison(path, image.integer(), &cut, relation)
+}
+
+fn reverse_relation(relation: Relation) -> Relation {
+    match relation {
+        Relation::Lt => Relation::Gt, Relation::Le => Relation::Ge,
+        Relation::Gt => Relation::Lt, Relation::Ge => Relation::Le,
+        same => same,
+    }
+}
+
+fn compare_rounded_integer(
+    path: &PathCondition, left: &Value, right: &Value, relation: Relation, representation: bool,
+) -> Option<Condition> {
+    let (image, other, relation) = match (left, right) {
+        (Value::RoundedIntegerFloat(a), Value::RoundedIntegerFloat(b)) if a.order == b.order => {
+            if super::pure::integer_comparison(path, &a.integer, &b.integer, Relation::Eq)
+                .is_some_and(|equal| path.fact(&equal) == super::ConditionFact::AlwaysTrue)
+            {
+                return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+            }
+            // A collapsed image may serve as the concrete endpoint.
+            if let Some(endpoint) = b.exact(path) {
+                return compare_rounded_integer(path, left, &endpoint, relation, representation);
+            }
+            let endpoint = a.exact(path)?;
+            return compare_rounded_integer(path, &endpoint, right, relation, representation);
+        }
+        (Value::RoundedIntegerFloat(image), other) => (image, other, relation),
+        (other, Value::RoundedIntegerFloat(image)) => (image, other, reverse_relation(relation)),
+        _ => return None,
+    };
+    if let Some(exact) = image.exact(path) {
+        return if representation { FiniteOrder::same_representation(path, &exact, other) }
+            else { FiniteOrder::compare(path, &exact, other, relation) };
+    }
+    let number = match (image.order, super::machine_scalar::exact_scalar(path, other)?) {
+        (FiniteOrder::F32, Value::Float32(bits)) => f64::from(f32::from_bits(bits)),
+        (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(bits),
+        _ => return None,
+    };
+    if representation && number == 0.0 && number.is_sign_negative() {
+        return Some(Condition::Constant(false));
+    }
+    let cmp = |strict, relation| {
+        let cut = Value::Integer(Term::constant(image.first_at(path, number, strict)?));
+        super::pure::integer_comparison(path, &image.integer, &cut, relation)
+    };
+    match relation {
+        Relation::Eq | Relation::Ne => {
+            let condition = Condition::And(Box::new(cmp(false, Relation::Ge)?),
+                Box::new(cmp(true, Relation::Lt)?));
+            Some(if relation == Relation::Ne { Condition::Not(Box::new(condition)) } else { condition })
+        }
+        Relation::Lt => cmp(false, Relation::Lt),
+        Relation::Le => cmp(true, Relation::Lt),
+        Relation::Gt => cmp(true, Relation::Ge),
+        Relation::Ge => cmp(false, Relation::Ge),
+    }
 }
 
 #[cfg(test)]

@@ -3330,13 +3330,14 @@ fn only_pending_corridors_that_can_reach_the_same_narrow_gate_delay_its_failure(
 fn a_local_startup_narrow_can_report_without_distributed_or_namespace_assumptions() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "local-narrow.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
-        env = extern wasm "env" { bool() choose; u64() number; };
+        env = extern wasm "env" { bool() choose; u64() number; f32() sample; };
         bool use_gate = env.choose();
         u64 passed = env.number();
+        f32 endpoint = env.sample();
         if (use_gate) {
             core.narrow(false, {.stdout = ""; .stderr = "local startup gate empty"; .code = 1; .files = [];});
         } else {
-            core.uint_to_float<f32>(passed);
+            if (core.uint_to_float<f32>(passed) == endpoint) {};
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -3349,8 +3350,60 @@ fn a_local_startup_narrow_can_report_without_distributed_or_namespace_assumption
         else { panic!("actual prepared startup"); };
     assert!(partition.root_call.is_none());
     assert!(!partition.pending.is_empty());
-    assert_eq!(partition.calls.len(), 2);
+    assert_eq!(partition.calls.len(), 3);
     assert!(partition.call_completions.iter().all(|row| !row.open));
     assert!(matches!(&partition.contract_failures[..], [failure]
         if matches!(failure.root, Root::ModuleInitialization(_)) && failure.kind == wosy_compiler::symbolic::Contract::Narrow));
+}
+
+#[test]
+fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "ieee-rounding-cuts.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f32(u32) widened = fn(input) { core.uint_to_float<f32>(input) };
+        bool(u32) unsigned_cut = fn(input) {
+            f32 observed = widened(input);
+            (observed == 16777216.0) == (input >= 16777216 && input <= 16777217)
+                && (observed < 16777216.0) == (input < 16777216)
+                && (16777216.0 < observed) == (input > 16777217)
+        };
+        bool(i32) signed_cut = fn(input) {
+            f32 observed = core.sint_to_float<f32>(input);
+            (observed == -16777216.0) == (input >= -16777217 && input <= -16777216)
+                && (observed < -16777216.0) == (input < -16777217)
+                && (-16777216.0 < observed) == (input > -16777216)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let extract = |name| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name,
+        }).result else { panic!("typed conversion"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    for name in ["unsigned_cut", "signed_cut"] {
+        let SemanticLookup::Found(checked) = evaluator.partition_symbolic_callable(&extract(name.into()))
+            else { panic!("actual prepared root {name}"); };
+        assert!(checked.pending.is_empty(), "{name}: {:?}", checked.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!checked.returns.is_empty());
+        assert!(checked.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)), "{name}");
+    }
+
+    let SemanticLookup::Found(projected) = evaluator.partition_symbolic_callable(&extract("widened".into()))
+        else { panic!("finite cast domain"); };
+    let root = projected.root_call.as_ref().unwrap();
+    let [Value::Integer(input)] = &root.activation.arguments[..] else { panic!("actual integer coordinate"); };
+    let [row] = &projected.returns[..] else { panic!("one finite monotone image"); };
+    let [image @ Value::RoundedIntegerFloat(_)] = &row.outputs[..] else { panic!("retain wide integer conversion"); };
+    let collapsed = row.path.constrain_integer(input, 16777216, 16777217).unwrap();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32),
+        &[(collapsed, image.clone())]).unwrap();
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::Float32(bits)
+        if bits == vec![16_777_216.0f32.to_bits()]));
 }
