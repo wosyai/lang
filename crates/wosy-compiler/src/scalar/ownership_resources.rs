@@ -595,6 +595,7 @@ pub(super) struct AllocatorVersion {
 struct AllocatorSelections<'a> {
     installs: HashMap<&'a SemanticStorageFact, Option<usize>>,
     unstable: std::collections::HashSet<&'a SemanticStorageFact>,
+    exact_checked: HashMap<Point, Option<&'a SemanticStorageFact>>,
 }
 
 impl<'a> AllocatorSelections<'a> {
@@ -615,7 +616,14 @@ impl<'a> AllocatorSelections<'a> {
             _ => None,
         })).chain(facts.closures.iter().flat_map(|row| &row.construction.cells)
             .filter(|cell| cell.owner == facts.root).map(|cell| &cell.storage)).collect();
-        Self { installs, unstable }
+        let mut exact_checked = HashMap::new();
+        for site in &facts.sites {
+            let PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_)) = &site.place.root else { continue; };
+            if !site.place.steps.is_empty() { continue; }
+            exact_checked.entry(site.creation)
+                .and_modify(|old| *old = None).or_insert(Some(storage));
+        }
+        Self { installs, unstable, exact_checked }
     }
 }
 
@@ -625,18 +633,26 @@ fn lexical_allocator_version(
     topology: &Topology,
     selection: &AllocatorSelection,
 ) -> Option<AllocatorVersion> {
-    if selection.via_checked_reference || selection.projection.is_some() {
+    if selection.projection.is_some() {
         return None;
     }
-    let Some(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_))) = &selection.storage
-        else { return None; };
+    let at = *facts.points.get(&SemanticFlowPoint::Execute(selection.operand))?;
+    let storage = if selection.via_checked_reference {
+        // Only a direct checked place at this actual operand evaluation
+        // is identified here. An alias, projected reference, returned loan
+        // or possibly null allocator handle needs another version proof.
+        selections.exact_checked.get(&at).copied().flatten()?
+    } else {
+        let Some(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_))) = &selection.storage
+            else { return None; };
+        storage
+    };
     let binding = selections.installs.get(storage).copied().flatten()?;
     let site = &facts.bindings[binding];
     if site.success_edge.is_some() || !site.initializes_value {
         return None;
     }
     let exit = site.lexical_exit?;
-    let at = *facts.points.get(&SemanticFlowPoint::Execute(selection.operand))?;
     // A write, move, escaped pointer, or shared lexical cell can replace
     // the value supplying callable fields. Compare actual stable versions,
     // never an allocator's type or its variable spelling.

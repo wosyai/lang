@@ -117,7 +117,7 @@ pub(super) struct PreparedConflictWitness {
 pub(super) struct OwnershipWitnesses<'a> {
     local: &'a LocalOriginFacts,
     observed: &'a BodyObservations,
-    ports: BTreeMap<Loan, OriginPort>,
+    ports: &'a BTreeMap<Loan, OriginPort>,
     solver: Origins<'a>,
 }
 
@@ -186,12 +186,11 @@ fn proof_requests(
 ) -> (Vec<ProofRequest>, Vec<SatisfiedAccessAuthority>) {
     let mut rows = Vec::new();
     let mut satisfied = Vec::new();
-    let mut ports = None;
     let mut record = |request, checked: Option<&super::ownership_conflicts::CheckedCooccurrence>| {
         let proof = checked.and_then(|checked| checked.direct_authority.map(|loan| (loan, false))
             .or_else(|| checked.reborrow_authority.map(|loan| (loan, true))));
         if let Some((loan, retained_parent)) = proof {
-            if let Some(grant) = ports.get_or_insert_with(|| local.origin_ports()).get(&loan) {
+            if let Some(grant) = local.origin_ports().get(&loan) {
                 satisfied.push(SatisfiedAccessAuthority { request, grant: grant.clone(), retained_parent });
                 return;
             }
@@ -333,7 +332,7 @@ pub(super) fn qualified_field_boundaries(
     observed: &BodyObservations,
 ) -> Result<Vec<AnchoredQualifiedField>, OpenReleaseSchedule> {
     use super::ownership_subplaces::FieldDestination;
-    let fields = local.resource_ports().fields;
+    let fields = &local.resource_ports().fields;
     let calls = local.calls.iter().map(|row| (&row.invocation.selection, row))
         .collect::<HashMap<_, _>>();
     local.qualified_field_routes.iter().filter(|row|
@@ -505,7 +504,7 @@ impl OwnershipDerivation {
             Ok(AnchoredArgumentHandoff { edge: edge_anchor(local, row.edge)?, order: row.action,
                 predecessor_partition, allocation: allocation.clone(), formal: boundary.formal.clone() })
         }).collect::<Result<Vec<_>, _>>().map_err(OpenArgumentHandoff::Caller)?;
-        let caller_releases = anchor_release_schedule(local, &ports, allocation, route)
+        let caller_releases = anchor_release_schedule(local, ports, allocation, route)
             .map_err(OpenArgumentHandoff::Caller)?;
         let callee = formal_owner_schedule(receiving, receives, position, returned)
             .map_err(OpenArgumentHandoff::Callee)?;
@@ -575,7 +574,7 @@ impl OwnershipDerivation {
         let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving)
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
         let receiving_backing = ResourcePort::ReturnedBacking { executed, output: position };
-        let receiving_releases = anchor_release_schedule(local, &local.resource_ports(), &receiving_backing, route)
+        let receiving_releases = anchor_release_schedule(local, local.resource_ports(), &receiving_backing, route)
             .map_err(Open::Caller)?;
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
             reference, receiving_binding, receiving_backing, owner_handoff, receiving_releases })
@@ -634,7 +633,7 @@ pub(super) fn local_release_schedules(
             .map_err(OpenReleaseSchedule::Route)
             .and_then(|route| {
                 let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-                anchor_release_schedule(local, &ports, allocation, route)
+                anchor_release_schedule(local, ports, allocation, route)
             });
         (placement, plan)
     }).collect()
@@ -665,7 +664,7 @@ pub(super) fn local_owner_handoff(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    anchor_owner_handoff(local, &ports, allocation, route)
+    anchor_owner_handoff(local, ports, allocation, route)
 }
 
 pub(super) fn local_reference_owner_handoff(
@@ -679,7 +678,7 @@ pub(super) fn local_reference_owner_handoff(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    anchor_owner_handoff(local, &ports, allocation, route)
+    anchor_owner_handoff(local, ports, allocation, route)
 }
 
 pub(super) fn formal_owner_schedule(
@@ -693,7 +692,7 @@ pub(super) fn formal_owner_schedule(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.formals.get(position).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    anchor_owner_handoff(local, &ports, allocation, route)
+    anchor_owner_handoff(local, ports, allocation, route)
 }
 
 fn anchor_owner_handoff(
@@ -737,7 +736,7 @@ pub(super) fn local_qualified_field_schedule(
     placements: &[ownership_resources::FieldPlacement],
 ) -> Vec<Result<Vec<AnchoredFieldRelease>, OpenReleaseSchedule>> {
     if placements.is_empty() { return Vec::new(); }
-    let fields = local.resource_ports().fields;
+    let fields = &local.resource_ports().fields;
     let mut inputs = ReleaseInputs::new(local, observed);
     placements.iter().map(|&placement| {
         let proof = ownership_resources::local_qualified_field_release(&mut inputs, placement)
@@ -836,8 +835,8 @@ fn anchor_release_schedule(
 }
 
 impl LocalOriginFacts {
-    pub(super) fn resource_ports(&self) -> ResourcePorts {
-        ResourcePorts {
+    pub(super) fn resource_ports(&self) -> &ResourcePorts {
+        self.resource_anchors.get_or_init(|| ResourcePorts {
             bindings: self.bindings.iter().map(|site| ResourcePort::Binding {
                 installed: self.point_anchors[site.install.0], receiver: site.position, storage: site.storage.clone(),
             }).collect(),
@@ -855,33 +854,35 @@ impl LocalOriginFacts {
             explicit: self.resource_observations.iter().map(|row| ResourcePort::Explicit {
                 executed: self.point_anchors[row.point.0], intent: row.intent,
             }).collect(),
-        }
+        })
     }
 
-    pub(super) fn origin_ports(&self) -> BTreeMap<Loan, OriginPort> {
-        let local = self.sites.iter().map(|site|
-            (site.loan, OriginPort::Borrow { issued: self.point_anchors[site.creation.0] }));
-        let input = self.incoming_loans.iter().map(|input| {
-            let origin = match &input.source {
-                IncomingSource::Parameter { position, .. } =>
-                    OriginPort::Formal { position: *position, path: Vec::new() },
-                IncomingSource::ProjectedParameter(port) =>
-                    OriginPort::Formal { position: port.position, path: port.suffix.clone() },
-                IncomingSource::Capture(cell) => OriginPort::Capture(cell.clone()),
-                IncomingSource::Module { storage, .. } => OriginPort::Module(storage.clone()),
-            };
-            (input.loan, origin)
-        });
-        let invoked = self.call_loans.iter().map(|port| {
-            let call = &self.calls[port.invocation].invocation;
-            (port.loan, OriginPort::InvocationOutput {
-                selected: call.selection, executed: call.execution,
-                position: port.output, path: port.projection.clone().unwrap_or_default(),
-            })
-        });
-        let dynamic = self.dynamic_references.iter().zip(&self.index_ports).map(|(demand, &(_, loan))|
-            (loan, OriginPort::DynamicSubplace { read_at: demand.at, indices: demand.indices.clone() }));
-        local.chain(input).chain(invoked).chain(dynamic).collect()
+    pub(super) fn origin_ports(&self) -> &BTreeMap<Loan, OriginPort> {
+        self.origin_anchors.get_or_init(|| {
+            let local = self.sites.iter().map(|site|
+                (site.loan, OriginPort::Borrow { issued: self.point_anchors[site.creation.0] }));
+            let input = self.incoming_loans.iter().map(|input| {
+                let origin = match &input.source {
+                    IncomingSource::Parameter { position, .. } =>
+                        OriginPort::Formal { position: *position, path: Vec::new() },
+                    IncomingSource::ProjectedParameter(port) =>
+                        OriginPort::Formal { position: port.position, path: port.suffix.clone() },
+                    IncomingSource::Capture(cell) => OriginPort::Capture(cell.clone()),
+                    IncomingSource::Module { storage, .. } => OriginPort::Module(storage.clone()),
+                };
+                (input.loan, origin)
+            });
+            let invoked = self.call_loans.iter().map(|port| {
+                let call = &self.calls[port.invocation].invocation;
+                (port.loan, OriginPort::InvocationOutput {
+                    selected: call.selection, executed: call.execution,
+                    position: port.output, path: port.projection.clone().unwrap_or_default(),
+                })
+            });
+            let dynamic = self.dynamic_references.iter().zip(&self.index_ports).map(|(demand, &(_, loan))|
+                (loan, OriginPort::DynamicSubplace { read_at: demand.at, indices: demand.indices.clone() }));
+            local.chain(input).chain(invoked).chain(dynamic).collect()
+        })
     }
 }
 

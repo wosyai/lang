@@ -70,6 +70,8 @@ pub(super) struct DeferredInvocation {
 pub(super) struct LocalOriginFacts {
     pub(super) root: SemanticExecutionAddress,
     pub(super) context: Context,
+    pub(super) resource_anchors: std::sync::OnceLock<super::ownership_analysis::ResourcePorts>,
+    pub(super) origin_anchors: std::sync::OnceLock<BTreeMap<Loan, super::ownership_analysis::OriginPort>>,
     pub(super) graph: Graph,
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
@@ -759,7 +761,7 @@ pub(super) fn lower_origins_with_demand(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     let points_at_terminal = points.get(&SemanticFlowPoint::Terminal).copied();
     Ok(LocalOriginFacts {
-        root: root.clone(), context, graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
+        root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, closures,
