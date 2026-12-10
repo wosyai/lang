@@ -293,15 +293,19 @@ impl<'ctx> StorageBindings<'ctx> {
 
 /// Runtime evidence belongs to the same checked activation as lowering.
 #[derive(Default)]
-struct PreparedBranchView {
+struct PreparedBodyView {
     booleans: BTreeMap<usize, u8>,
     match_arms: BTreeMap<usize, BTreeSet<(usize, u32)>>,
+    local_values: BTreeSet<crate::SemanticFlowPoint>,
 }
-type PreparedControlExclusions = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), PreparedBranchView>;
+type PreparedBodyViews = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), PreparedBodyView>;
 
-fn runtime_control_exclusions(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> PreparedControlExclusions {
+fn prepared_body_views(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> PreparedBodyViews {
     use crate::{SemanticFlowGuard as Guard, SemanticFlowPoint as Point, SemanticNode as Node};
-    let mut result = PreparedControlExclusions::new();
+    let mut result = PreparedBodyViews::new();
+    for (scope, instance, point) in transport.local_value_bindings() {
+        result.entry((scope.clone(), instance.cloned())).or_default().local_values.insert(point);
+    }
     for (scope, instance, edge, _) in transport.runtime_unreachable_edges() {
         match edge.guard {
             Guard::Boolean { condition, value } if edge.from == Point::Leave(Node::Expression(condition)) => {
@@ -325,7 +329,7 @@ struct EmitState<'ctx, 'module> {
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
-    runtime_branches: Option<&'module PreparedBranchView>,
+    runtime_branches: Option<&'module PreparedBodyView>,
     scalar_value_entry: bool,
     scalar_value_forward: Option<(usize, FunctionValue<'ctx>)>,
     scalar_value_startup: Option<&'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>>,
@@ -1420,7 +1424,7 @@ pub(crate) fn emit_prepared_owner_transport(
     let definitions = transport.rows().map_err(|issue| issue.to_string())?.into_iter().map(|row|
         owner_receipt::ProjectedProducerDefinition::from_prepared_row(prepared, row)).collect::<Vec<_>>();
     let definitions = definitions.iter().collect::<Vec<_>>();
-    let exclusions = runtime_control_exclusions(transport);
+    let exclusions = prepared_body_views(transport);
     emit_project_llvm_inner(
         prepared.project(), &|module| prepared.initialization_region(module),
         GenericInitializerInput::PreparedRows(prepared, validation),
@@ -1465,7 +1469,7 @@ fn emit_project_llvm_inner<'a>(
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
     projected_definitions: &[&'a owner_receipt::ProjectedProducerDefinition<'a>],
-    runtime_exclusions: Option<&'a PreparedControlExclusions>,
+    runtime_exclusions: Option<&'a PreparedBodyViews>,
 ) -> Result<LlvmPartition, String> {
     let mut projected = owner_receipt::ProjectedPartition::new(project, projected_definitions)?;
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
@@ -4133,7 +4137,7 @@ fn emit_project_function<'ctx, 'module>(
         Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
         Vec<owner_receipt::ProjectedCallerCase<'module>>,
     ),
-    runtime_branches: Option<&'module PreparedBranchView>,
+    runtime_branches: Option<&'module PreparedBodyView>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -4442,7 +4446,7 @@ fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
     projected_startup: HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
-    runtime_exclusions: Option<&'module PreparedControlExclusions>,
+    runtime_exclusions: Option<&'module PreparedBodyViews>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
@@ -4651,7 +4655,7 @@ fn initialize_project_module<'ctx, 'module>(
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     initialized: &mut [bool],
     projected_startup: &HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
-    runtime_exclusions: Option<&'module PreparedControlExclusions>,
+    runtime_exclusions: Option<&'module PreparedBodyViews>,
 ) -> Result<(), String> {
     let module = modules[position];
     let region = regions[position];
@@ -7535,6 +7539,16 @@ fn projected_installation(
     Some((install, state.projected_callers.installed_at(install)?))
 }
 
+fn local_value_binding(state: &EmitState<'_, '_>, binding: &crate::ScalarBinding) -> bool {
+    let Some(proof) = state.runtime_branches else { return false; };
+    let install = if let Some(nodes) = state.body_call_nodes {
+        nodes.semantic_binding_install(binding)
+    } else {
+        state.initializer_nodes.and_then(|nodes| nodes.semantic_binding_install(binding))
+    };
+    install.is_some_and(|install| proof.local_values.contains(&install))
+}
+
 fn emit_project_block_item<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -7553,6 +7567,18 @@ fn emit_project_block_item<'ctx, 'module>(
                 let explicit_projection = state.projected_producer.as_ref().zip(state.body_call_nodes)
                     .and_then(|(producer, nodes)| producer.request(nodes, binding, 0));
                 let force_typed_materialization = explicit_projection.is_some();
+                if !force_typed_materialization && receiver.allocator.is_some()
+                    && binding.fallible_allocation_span.is_none() && !binding.is_allocation
+                    && matches!(receiver.ty, ScalarType::Array { .. })
+                    && local_value_binding(state, binding)
+                {
+                    // Evaluate exactly once via the unchanged typed
+                    // initializer, without calling a physical allocator
+                    // for storage whose backing this activation cannot observe.
+                    let value = emit_project_typed_expression(context, state, &binding.value, &receiver.ty, module, modules)?;
+                    store_binding_outputs(context, state, binding, value)?;
+                    return Ok(EmitValue::Unit);
+                }
                 if force_typed_materialization ||
                     (matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
                     && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some()))

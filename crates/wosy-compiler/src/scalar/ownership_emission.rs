@@ -1049,6 +1049,7 @@ pub(crate) struct PreparedProjectedTransport<'p> {
     inventory_reads: super::SemanticReads,
     selection_reads: super::SemanticReads,
     body_reads: BTreeMap<Context, super::SemanticReads>,
+    value_bindings: BTreeMap<Context, BTreeSet<SemanticFlowPoint>>,
     observations: BTreeMap<Context, Vec<ownership_analysis::RuntimeObservation>>,
 }
 
@@ -1132,13 +1133,35 @@ impl<'p> PreparedProjectedTransport<'p> {
         let inventory = if open_bodies.is_empty() {
             plan.from_roots.analysis.projected_transport_inventory()
         } else { ProjectedTransportInventory::default() };
-        let body_reads = plan.from_roots.analysis.bodies.into_iter().map(|(context, row)|
-            (context, match row {
-                BodyDerivation::Observed { reads, .. } | BodyDerivation::Open { reads, .. } => reads,
-            })).collect();
+        let mut value_bindings = BTreeMap::new();
+        let body_reads = plan.from_roots.analysis.bodies.into_iter().map(|(context, row)| {
+            let reads = match row {
+                BodyDerivation::Observed { local, observed, reads, .. } => {
+                    let mut bindings = BTreeSet::new();
+                    for (site, placement) in local.bindings.iter().zip(&observed.scalar_placements) {
+                        // The prepared emitter can use its ordinary
+                        // fixed-value ABI at these one-receiver bindings.
+                        // It must not replace fallible or aggregate-owner
+                        // routes on the strength of this narrower proof.
+                        if site.position == 0 && site.allocator.is_some() && site.success_edge.is_none()
+                            && *placement == ScalarPlacement::ValueOnly
+                            && super::ownership_prepare::fixed_scalar_array(&site.ty)
+                        {
+                            bindings.insert(local.point_anchors[site.install.0]);
+                        }
+                    }
+                    if !bindings.is_empty() {
+                        value_bindings.insert(context.clone(), bindings);
+                    }
+                    reads
+                }
+                BodyDerivation::Open { reads, .. } => reads,
+            };
+            (context, reads)
+        }).collect();
         Ok(Self {
             prepared, inventory, open_bodies, inventory_reads: plan.inventory_reads,
-            selection_reads: plan.from_roots.selection_reads, body_reads,
+            selection_reads: plan.from_roots.selection_reads, body_reads, value_bindings,
             observations: plan.from_roots.analysis.runtime_evidence,
         })
     }
@@ -1165,6 +1188,13 @@ impl<'p> PreparedProjectedTransport<'p> {
             .chain(runtime_reads)
             .chain(self.inventory.producers.values().filter_map(|producer| producer.as_ref().ok())
                 .flat_map(|producer| producer.fields.values().map(|(plan, _)| &plan.reads)))
+    }
+
+    pub(crate) fn local_value_bindings(&self) -> impl Iterator<
+        Item = (&super::SemanticExecutionAddress, Option<&super::SemanticInstanceId>, SemanticFlowPoint),
+    > {
+        self.value_bindings.iter().flat_map(|(context, points)| points.iter().copied()
+            .map(move |point| (&context.scope, context.instance.as_ref(), point)))
     }
 
     /// Lowering may use only exclusions for the exact selected body.

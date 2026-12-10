@@ -537,7 +537,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
 }
 
 pub(super) struct CheckedLexicalBody<'ctx, 'body> {
-    pub(super) runtime_branches: Option<&'body PreparedBranchView>,
+    pub(super) runtime_branches: Option<&'body PreparedBodyView>,
     pub(super) occurrence: crate::scalar::control::AuthoredLexicalOccurrence<'body>,
     pub(super) nodes: CallableBodyCallNodes<'body>,
     pub(super) cfg: &'body ScalarReferenceCfg,
@@ -629,7 +629,7 @@ pub(super) enum LexicalReservationOwner {
 
 type RuntimeLexicalBinding<'query, 'body> = (
     &'query dyn Fn(crate::scalar::control::AuthoredLexicalOccurrence<'body>) -> Option<crate::SemanticClosureSite>,
-    &'query dyn Fn(&[crate::SemanticClosureSite]) -> Option<&'body PreparedBranchView>,
+    &'query dyn Fn(&[crate::SemanticClosureSite]) -> Option<&'body PreparedBodyView>,
 );
 
 impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {

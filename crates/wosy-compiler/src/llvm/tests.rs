@@ -514,6 +514,37 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_value_only_array_does_not_call_its_selected_allocator() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+u8() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, alignment) { core.system_panic(); null };
+        .free = fn(address) { address; };
+    };
+    $heap u8[2] values = [2, 7];
+    values[1]
+};
+if (inspect() != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let plan = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert!(plan.local_value_bindings().any(|(scope, instance, _)|
+            matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect")
+                && instance.is_none()), "{target:?}");
+        let build = analyze_scalar_build(&prepared);
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&build, &plan,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
+        run_linked_ownership_fixture("value-only-custom-fixed-array", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_named_wasm_export_uses_the_same_owner_transport_partition() {
     let source = r#"%%start
 struct Packet { u32 pad; u32 value; }
