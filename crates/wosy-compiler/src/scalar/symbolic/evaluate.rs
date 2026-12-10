@@ -317,15 +317,24 @@ impl BackedStorage {
 enum ReleasedDescriptor {
     Array { cell: CellId, generation: super::ArrayInstance },
     Object { cell: CellId, binding: Arc<BackedStorage> },
+    Subplace { generation: ArrayInstance },
 }
 
 impl ReleasedDescriptor {
+    fn generation(&self) -> &ArrayInstance {
+        match self {
+            Self::Array { generation, .. } | Self::Subplace { generation } => generation,
+            Self::Object { binding, .. } => &binding.generation,
+        }
+    }
+
     fn current<'a>(&self, memory: &'a Memory<Value>) -> Option<&CellId> {
         match self {
             Self::Array { cell, generation } => matches!(initialized_cell(cell, memory),
                 Some(Value::ReboundArray(array)) if &array.generation == generation).then_some(cell),
             Self::Object { cell, binding } => matches!(initialized_cell(cell, memory),
                 Some(Value::BackedStorage(current)) if Arc::ptr_eq(current, binding)).then_some(cell),
+            Self::Subplace { .. } => None, // never release the parent binding
         }
     }
 }
@@ -5100,10 +5109,10 @@ impl PreparedExecution<'_> {
                         let node = Node::Expression(ordinal);
                         let parent = state.frames.last_mut().expect("caller frame");
                         if let Some(descriptor) = parent.release_on_return.remove(&ordinal) {
-                            if descriptor.current(&state.memory).is_some_and(|cell| {
-                                let cell = cell.clone();
-                                !state.memory.release(ids, &cell)
-                            }) {
+                            let slot = descriptor.current(&state.memory).cloned();
+                            if !state.memory.retire_allocation_view(descriptor.generation().clone())
+                                || slot.is_some_and(|cell| !state.memory.release(ids, &cell))
+                            {
                                 result.pending.push(PendingExecution { root: parent.graph.root().clone(),
                                     point: Point::Leave(node), trace: state.trace, path: state.path });
                                 break 'step;
@@ -6071,9 +6080,16 @@ impl PreparedExecution<'_> {
         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
         let cell = match operation.ty.substitute_arguments(arguments)? {
             SemanticType::CheckedReference { .. } => {
-                let Value::Place(SymbolicPlace::Cell(cell)) = one(&frame.values, Node::Expression(operand))?
-                    else { return None; };
-                cell
+                let Value::Place(place) = one(&frame.values, Node::Expression(operand))? else { return None; };
+                match place {
+                    SymbolicPlace::Cell(cell) => cell,
+                    SymbolicPlace::ArrayView { source, .. } => {
+                        let SymbolicPlace::Cell(cell) = source.as_ref() else { return None; };
+                        observe_place(place, memory)?;
+                        cell
+                    }
+                    _ => return None,
+                }
             }
             SemanticType::Struct { .. } => {
                 let SemanticLookup::Found(storage) = self.storage(root, operand) else { return None; };
@@ -6987,7 +7003,7 @@ impl PreparedExecution<'_> {
                     }
                 }
                 let place = if matches!(op.operation, Op::CheckedAddress(_)) {
-                    freeze_array_place(place, memory, includes_indexed_projection(place))
+                    freeze_array_place(place, memory, true)
                 } else if let Some((object, _, _, offset)) = backed_place_geometry(self, root, place, path, memory) {
                     SymbolicPlace::Raw { allocation: object.allocation.clone(), offset }
                 } else if contains_array_view(place) || rebound_storage(place, memory).is_some() {
@@ -7238,15 +7254,29 @@ fn owned_backing_release(
     let [Value::Place(place)] = arguments else { return None; };
     match (place, observe_place(place, memory)?) {
         (SymbolicPlace::ArrayView { source, .. }, Value::ReboundArray(array)) => {
-            let SymbolicPlace::Cell(cell) = source.as_ref() else { return None; };
             let release = array.release.as_ref()?.clone();
+            if !matches!(initialized_cell(&array.allocation, memory), Some(Value::RawAllocation(_))) { return None; }
             let raw = SymbolicPlace::Raw { allocation: array.allocation.clone(), offset: array.address.clone() };
-            Some((release, raw, ReleasedDescriptor::Array { cell: cell.clone(), generation: array.generation.clone() }))
+            let generation = array.generation.clone();
+            let descriptor = match source.as_ref() {
+                SymbolicPlace::Cell(cell) => ReleasedDescriptor::Array { cell: cell.clone(), generation },
+                SymbolicPlace::Field { .. } | SymbolicPlace::Payload { .. } =>
+                    ReleasedDescriptor::Subplace { generation },
+                _ => return None,
+            };
+            Some((release, raw, descriptor))
         }
-        (SymbolicPlace::Cell(cell), Value::BackedStorage(object)) => Some((
-            object.release.as_ref()?.clone(), object.raw(),
-            ReleasedDescriptor::Object { cell: cell.clone(), binding: Arc::clone(object) },
-        )),
+        (SymbolicPlace::Cell(cell), Value::BackedStorage(object)) => {
+            if !matches!(initialized_cell(&object.allocation, memory), Some(Value::RawAllocation(_))) { return None; }
+            Some((object.release.as_ref()?.clone(), object.raw(),
+                ReleasedDescriptor::Object { cell: cell.clone(), binding: Arc::clone(object) }))
+        }
+        (SymbolicPlace::ArrayView { source, .. }, Value::BackedStorage(object)) => {
+            let SymbolicPlace::Cell(cell) = source.as_ref() else { return None; };
+            if !matches!(initialized_cell(&object.allocation, memory), Some(Value::RawAllocation(_))) { return None; }
+            Some((object.release.as_ref()?.clone(), object.raw(),
+                ReleasedDescriptor::Object { cell: cell.clone(), binding: Arc::clone(object) }))
+        }
         _ => None,
     }
 }
@@ -7647,12 +7677,13 @@ fn callable_value(value: &Value, signature: &SemanticType) -> Option<SelectedCal
 }
 
 fn observed_region_available(value: &Value, memory: &Memory<Value>) -> bool {
-    let lifetime = match value {
-        Value::ReboundArray(array) => array.region.as_ref(),
-        Value::BackedStorage(object) => object.region.as_ref(),
-        _ => None,
+    let (generation, lifetime) = match value {
+        Value::ReboundArray(array) => (&array.generation, array.region.as_ref()),
+        Value::BackedStorage(object) => (&object.generation, object.region.as_ref()),
+        _ => return true,
     };
-    lifetime.is_none_or(|region| memory.region_view_is_available(region))
+    memory.allocation_view_is_available(generation)
+        && lifetime.is_none_or(|region| memory.region_view_is_available(region))
 }
 
 fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m Value> {
@@ -7906,7 +7937,8 @@ impl ReboundArray {
     ) -> Option<(&'a super::RawAllocation, &'a super::RawByteAddress, &'a super::super::ScalarLayout, &'a ArrayIndex)> {
         let report = observations.report_memory.as_ref()?;
         if &self.element != element || !Arc::ptr_eq(&report.prepared, prepared.live_snapshot_token()) { return None; }
-        if self.region.as_ref().is_some_and(|region| !report.memory.region_view_is_available(region)) { return None; }
+        if !report.memory.allocation_view_is_available(&self.generation)
+            || self.region.as_ref().is_some_and(|region| !report.memory.region_view_is_available(region)) { return None; }
         let Value::RawAllocation(allocation) = initialized_cell(&self.allocation, &report.memory)? else { return None; };
         Some((allocation, &self.address, &self.layout, &self.extent))
     }

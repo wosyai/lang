@@ -1,7 +1,7 @@
 //! Persistent cell store and activation snapshots for one symbolic execution.
 //! A new execution owns a new identity space; these IDs are not cache keys.
 
-use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}};
 use num_bigint::BigUint;
 
 use super::super::{SemanticExecutionAddress, SemanticExternLink, SemanticInstanceId, SemanticSymbolId, SemanticType, SemanticPrimitive};
@@ -298,6 +298,7 @@ struct LiveRegion {
 #[derive(Clone, Debug, Default)]
 struct RegionLifetimes {
     live: BTreeMap<RegionOrigin, LiveRegion>,
+    retired_allocations: BTreeSet<ArrayInstance>,
     unanchored: bool,
 }
 
@@ -329,7 +330,8 @@ impl<V> Memory<V> {
     pub fn same_snapshot(&self, other: &Self) -> bool {
         if !Arc::ptr_eq(&self.regions, &other.regions)
             && (self.regions.unanchored || other.regions.unanchored
-                || !self.regions.live.is_empty() || !other.regions.live.is_empty())
+                || !self.regions.live.is_empty() || !other.regions.live.is_empty()
+                || self.regions.retired_allocations != other.regions.retired_allocations)
         { return false; }
         match (&self.root, &other.root) {
             (None, None) => true,
@@ -358,7 +360,18 @@ impl<V> Memory<V> {
         let retirement = !Arc::ptr_eq(&self.regions, &older.regions)
             && visible.regions.live.values().any(|row|
                 older.region_view_is_available(&row.lifetime) && !self.region_view_is_available(&row.lifetime));
-        Some(changed || retirement)
+        let individual = !Arc::ptr_eq(&self.regions, &older.regions)
+            && self.regions.retired_allocations != older.regions.retired_allocations;
+        Some(changed || retirement || individual)
+    }
+
+    pub(super) fn allocation_view_is_available(&self, generation: &ArrayInstance) -> bool {
+        !self.regions.retired_allocations.contains(generation)
+    }
+
+    pub(super) fn retire_allocation_view(&mut self, generation: ArrayInstance) -> bool {
+        if !self.allocation_view_is_available(&generation) { return false; }
+        Arc::make_mut(&mut self.regions).retired_allocations.insert(generation)
     }
 
     pub(super) fn observe_region_member(&mut self, ids: &mut EvaluationIds, owner: Option<RegionOrigin>,
