@@ -432,17 +432,25 @@ enum LiveReadStatus {
 /// `reuse_at` as independently reusable evidence. That requires the live
 /// consumer's occurrence anchors and matching context dependencies.
 pub fn live_receipts(
-    prepared: &crate::prepare::PreparedRevision, preparation_root: NodeId, reads: &SemanticReads,
+    prepared: &crate::prepare::PreparedRevision, selected: &crate::graph::GraphRead<'_>, reads: &SemanticReads,
 ) -> Result<LiveReceipts, Error> {
+    let typed = prepared.resident_typed().ok_or(Error::Invalid("live receipt Prepare must already be resident"))?;
+    if !reads.belongs_to(typed) || selected.selected_root() != prepared.snapshot {
+        return Err(Error::Invalid("live compilation evidence belongs to a different selected Prepare"));
+    }
+    let preparation_root = selected.component(crate::graph::RootKind::Preparation)?
+        .ok_or(Error::Invalid("compiler evidence has no admitted Prepare root"))?.id()?;
     let mut nodes = Vec::new();
+    let mut facts = std::collections::BTreeMap::new();
     let mut members = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: preparation_root }];
     for (slot, (query, lookup)) in reads.reads().enumerate() {
         let mut edges = vec![Edge { kind: EdgeKind::About, slot: 0, to: preparation_root }];
         let status = match lookup {
             SemanticLookup::Found(value) => {
                 let fact = Node::new(NodeKind::PreparedFact, serde_json::to_vec(value)?, Vec::new())?;
-                edges.push(Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: fact.id()? });
-                nodes.push(fact);
+                let id = fact.id()?;
+                edges.push(Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: id });
+                facts.entry(id).or_insert(fact);
                 LiveReadStatus::Fact
             }
             SemanticLookup::Absent => LiveReadStatus::Absent,
@@ -460,6 +468,7 @@ pub fn live_receipts(
         "live-prepare-receipt-set-v1", prepared.occurrence_context, preparation_root,
     ))?, members)?;
     let root = set.id()?;
+    nodes.extend(facts.into_values());
     nodes.push(set);
     Ok(LiveReceipts { root, nodes })
 }

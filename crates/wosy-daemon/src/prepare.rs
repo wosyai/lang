@@ -1025,19 +1025,26 @@ mod tests {
         assert_eq!((after_gap.files_rederived, after_gap.files_reused), (0, 2));
         assert!(!after_gap.typed_is_resident());
         assert_ne!(after_gap.occurrence_context, same_inputs.occurrence_context);
-        let capture = |prepared: &PreparedRevision| {
+        let capture = async |prepared: &PreparedRevision| {
             use wosy_compiler::{SemanticLookup, SemanticModuleId, SemanticQuery};
-            let exact = store.snapshot(prepared.snapshot).unwrap().unwrap().roots[&crate::graph::RootKind::Preparation];
             let typed = prepared.typed(&store).unwrap();
             let module = SemanticModuleId::from(&typed.project().modules[0].source);
             let mut read = typed.semantic_queries();
             assert!(matches!(read.read(SemanticQuery::TargetLayout(module.clone())), SemanticLookup::Found(_)));
             assert!(matches!(read.read(SemanticQuery::ModuleMember { module, name: "not_declared".into() }),
                 SemanticLookup::Absent));
-            crate::semantic::live_receipts(prepared, exact, &read.finish()).unwrap()
+            let reads = read.finish();
+            let selected = store.read(prepared.snapshot).await.unwrap().unwrap();
+            crate::semantic::live_receipts(prepared, &selected, &reads).unwrap()
         };
-        let initial = capture(&same_inputs);
-        let again = capture(&after_gap);
+        let initial = capture(&same_inputs).await;
+        let again = capture(&after_gap).await;
+        {
+            let foreign = same_inputs.typed(&store).unwrap().semantic_queries().finish();
+            let selected = store.read(after_gap.snapshot).await.unwrap().unwrap();
+            assert!(matches!(crate::semantic::live_receipts(&after_gap, &selected, &foreign),
+                Err(Error::Invalid("live compilation evidence belongs to a different selected Prepare"))));
+        }
         assert_ne!(initial.root, again.root, "an exact fact is not continuity of a session receipt");
         assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 1);
         assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::ReadReceipt).count(), 2);

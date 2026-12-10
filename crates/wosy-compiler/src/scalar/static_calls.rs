@@ -174,6 +174,7 @@ impl PreparedProgram {
 }
 
 pub struct PreparedScalarProject {
+    live_snapshot: std::sync::Arc<()>,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
@@ -246,7 +247,8 @@ impl ScalarProjectPreparationRejection {
         let ProjectPreparationRejectionKind::ComptimePlanning(calls) = self.kind else { return None; };
         Some(ScalarComptimePreparation {
             prepared: PreparedScalarProject {
-                project: self.inspection.project, calls, semantic_modules: std::sync::OnceLock::new(),
+                project: self.inspection.project, calls, live_snapshot: std::sync::Arc::new(()),
+                semantic_modules: std::sync::OnceLock::new(),
             },
             types: self.comptime_types,
         })
@@ -284,6 +286,8 @@ impl ScalarProjectPreparationRejection {
 }
 
 impl PreparedScalarProject {
+    pub(super) fn live_snapshot_token(&self) -> &std::sync::Arc<()> { &self.live_snapshot }
+
     #[cfg(test)]
     pub(super) fn function_calls(
         &self,
@@ -364,7 +368,7 @@ impl PreparedScalarProject {
                 comptime_types,
             });
         }
-        Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new() })
+        Ok(Self { project, calls, live_snapshot: std::sync::Arc::new(()), semantic_modules: std::sync::OnceLock::new() })
     }
 
     fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {

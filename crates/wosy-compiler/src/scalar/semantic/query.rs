@@ -124,10 +124,18 @@ pub struct SemanticQuerySession<'a> {
     receipts: SemanticReads,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct SemanticReads {
     rows: BTreeMap<SemanticQuery, SemanticLookup<SemanticFact>>,
+    // Live process identity only. Never a durable graph identity.
+    prepare: Option<std::sync::Weak<()>>,
 }
+
+// Equal observations can compare independently of their live authority.
+impl PartialEq for SemanticReads {
+    fn eq(&self, other: &Self) -> bool { self.rows == other.rows }
+}
+impl Eq for SemanticReads {}
 
 impl<'a> SemanticQuerySession<'a> {
     pub(in crate::scalar) fn new(prepared: &'a PreparedScalarProject) -> Self {
@@ -176,11 +184,18 @@ impl<'a> SemanticQuerySession<'a> {
     }
 
     pub fn finish(self) -> SemanticReads {
-        self.receipts
+        let mut reads = self.receipts;
+        reads.prepare = Some(std::sync::Arc::downgrade(self.prepared.live_snapshot_token()));
+        reads
     }
 }
 
 impl SemanticReads {
+    pub fn belongs_to(&self, prepared: &PreparedScalarProject) -> bool {
+        self.prepare.as_ref().is_some_and(|authority|
+            authority.as_ptr() == std::sync::Arc::as_ptr(prepared.live_snapshot_token()))
+    }
+
     pub fn reads(&self) -> impl Iterator<Item = (&SemanticQuery, &SemanticLookup<SemanticFact>)> {
         self.rows.iter()
     }
