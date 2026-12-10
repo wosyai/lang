@@ -1109,7 +1109,7 @@ pub(super) fn local_region_lifetime(
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).copied().any(member_loan)
         || observed.call_ports.projected_arguments.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
-        || observed.captured_publications.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
+        || observed.escaping_captures().flat_map(|row| &row.possible_loans).copied().any(member_loan)
         || observed.returns.iter().any(|(output, loans)| loans.iter().copied().any(|loan|
             member_loan(loan) && !publication.is_some_and(|publish|
                 publish.returned_checked.get(&(*output, Vec::new())).is_some_and(|allowed| allowed.contains(&loan)))))
@@ -1348,7 +1348,7 @@ pub(super) fn local_qualified_field_release(
             .flat_map(|(_, loans)| loans).copied().any(dependent)
         || observed.call_ports.projected_outputs.iter().flat_map(|(_, loans)| loans).copied().any(dependent)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(dependent)
-        || observed.captured_publications.iter().flat_map(|row| &row.possible_loans).copied().any(dependent)
+        || observed.escaping_captures().flat_map(|row| &row.possible_loans).copied().any(dependent)
         || observed.environment_cells.iter().any(|row| row.cell.owner == facts.root
             && transfers.holders.iter().any(|path| path.storage_root() == Some(&row.cell.storage)))
         || observed.referent_uses.iter().any(|row|
@@ -1485,7 +1485,7 @@ pub(super) fn local_imported_reference_release(
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).any(tracks)
         || observed.call_ports.projected_arguments.iter().flat_map(|(_, loans)| loans).any(tracks)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).any(tracks)
-        || observed.captured_publications.iter().flat_map(|row| &row.possible_loans).any(tracks)
+        || observed.escaping_captures().flat_map(|row| &row.possible_loans).any(tracks)
         || observed.environment_cells.iter().any(|row| row.cell.owner == facts.root
             && row.cell.storage == site.storage)
         || observed.moved_storage.iter().any(|row| matches!(&row.place.root,
@@ -1795,7 +1795,7 @@ fn route_owner(
         .any(|(point, origin)| reaching_loans(solver, point, origin)
             .into_iter().any(refers_to_route));
     if passes_through_aggregate
-        || observed.captured_publications.iter().flat_map(|row| &row.possible_loans)
+        || observed.escaping_captures().flat_map(|row| &row.possible_loans)
             .copied().any(refers_to_route)
         || observed.returns.iter().any(|(&position, loans)| loans.iter().copied().any(|loan|
             refers_to_route(loan) && !matches!((departure, returned_reference),
@@ -1805,7 +1805,7 @@ fn route_owner(
         || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))
         || observed.environment_cells.iter().any(|cell|
             cell.cell.owner == facts.root && binding(&cell.cell.storage).is_some_and(|index| reached_holders.contains(&index))
-                && (!cell.publications.is_empty() || !cell.pending_uses.is_empty()))
+                && observed.environment_cell_may_escape(facts, cell))
     {
         return Err(PendingRoute::Escape);
     }

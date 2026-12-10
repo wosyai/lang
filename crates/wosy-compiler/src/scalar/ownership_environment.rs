@@ -266,6 +266,32 @@ impl super::ownership_analysis::OwnershipDerivation<'_> {
     }
 }
 
+pub(super) fn record_confined_descriptor_passes(
+    analysis: &mut super::ownership_analysis::OwnershipDerivation<'_>,
+) {
+    use super::ownership_analysis::BodyDerivation;
+    use super::ownership_flow::descriptor_pass_site;
+    let mut proved = Vec::new();
+    for (context, body) in &analysis.bodies {
+        let BodyDerivation::Observed { local, observed, environments, .. } = body else { continue; };
+        if environments.is_empty() { continue; }
+        let distinct = observed.descriptors.iter().filter_map(|row| descriptor_pass_site(local, row))
+            .collect::<std::collections::HashSet<_>>();
+        // Preserve deterministic authored point ordering, independent
+        // of hash table insertion order and lexical cell count.
+        let mut sorted = distinct.into_iter().collect::<Vec<_>>();
+        sorted.sort_by_key(|&(selected, position)| (local.points[&selected].0, position));
+        let rows = sorted.into_iter().filter_map(|(selected, position)|
+            analysis.confined_unused_descriptor_argument(context, selected, position)).collect::<Vec<_>>();
+        if !rows.is_empty() { proved.push((context.clone(), rows)); }
+    }
+    for (context, rows) in proved {
+        if let Some(BodyDerivation::Observed { observed, .. }) = analysis.bodies.get_mut(&context) {
+            observed.confined_passes = rows;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct EnvironmentPlacementProof {
     pub(super) cell: SemanticCaptureFact,
@@ -284,7 +310,7 @@ impl super::ownership_analysis::OwnershipDerivation<'_> {
         selected: &SemanticCaptureFact,
     ) -> Option<EnvironmentPlacementProof> {
         use super::ownership_analysis::BodyDerivation;
-        let BodyDerivation::Observed { environments, .. } = self.bodies.get(caller)?
+        let BodyDerivation::Observed { environments, observed, .. } = self.bodies.get(caller)?
             else { return None; };
         let cell = environments.iter().find(|cell| &cell.cell == selected)?;
         let mut proof = EnvironmentPlacementProof { cell: cell.cell.clone(),
@@ -294,8 +320,9 @@ impl super::ownership_analysis::OwnershipDerivation<'_> {
         }
         let candidates = cell.boundaries.iter().map(|boundary| {
             let EnvironmentChannel::Argument { selected, position } = boundary.channel else { return None; };
-            let argument = self.confined_unused_descriptor_argument(caller, selected, position)?;
-            argument.cells.contains(&cell.cell).then_some(argument)
+            observed.confined_passes.iter().find(|argument|
+                argument.selected == selected && argument.formal == position && argument.cells.contains(&cell.cell))
+                .cloned()
         }).collect::<Option<Vec<_>>>();
         if let Some(candidates) = candidates {
             proof.placement = CellPlacement::Local;

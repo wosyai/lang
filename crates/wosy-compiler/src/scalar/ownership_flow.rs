@@ -1041,12 +1041,22 @@ pub(super) enum CaptureBoundaryKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CapturedPublication {
     pub(super) kind: CaptureBoundaryKind,
+    pub(super) pass: Option<(SemanticFlowPoint, usize)>,
     pub(super) descriptor: usize,
     pub(super) source: SemanticCaptureFact,
     pub(super) point: Point,
     pub(super) projection: Option<Vec<super::ownership_subplaces::Segment>>,
     pub(super) origin: Option<Origin>,
     pub(super) possible_loans: Vec<Loan>,
+}
+
+pub(super) fn descriptor_pass_site(
+    local: &LocalOriginFacts,
+    observed: &super::ownership_closures::DescriptorObservation,
+) -> Option<(SemanticFlowPoint, usize)> {
+    let super::ownership_closures::DescriptorDemand::Pass { transport } = observed.demand else { return None; };
+    let TransferTarget::Argument { selection, position } = local.transfers.get(transport)?.target else { return None; };
+    Some((*local.point_anchors.get(selection.0)?, position))
 }
 
 fn captured_publications(
@@ -1073,13 +1083,14 @@ fn captured_publications(
                 | DescriptorDemand::Store { external: false, .. } => CaptureBoundaryKind::NeedsEscapeProof,
             _ => continue,
         };
+        let pass = descriptor_pass_site(facts, observed);
         for &descriptor in &observed.constructions {
             for cell in &facts.closures[descriptor].construction.cells {
                 if !has_open_leaves(&cell.ty) { continue; }
                 let own = cell.owner == facts.root;
                 if matches!(cell.ty, SemanticType::CheckedReference { .. }) {
                     let origin = own.then(|| facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
-                    uses.push(CapturedPublication { kind, descriptor, source: cell.clone(), point: observed.point,
+                    uses.push(CapturedPublication { kind, pass, descriptor, source: cell.clone(), point: observed.point,
                         projection: Some(Vec::new()), origin, possible_loans: Vec::new() });
                     continue;
                 }
@@ -1100,11 +1111,11 @@ fn captured_publications(
                         index
                     });
                     for &(path, origin) in by_storage.get(&cell.storage).into_iter().flatten() {
-                        uses.push(CapturedPublication { kind, descriptor, source: cell.clone(), point: observed.point,
+                        uses.push(CapturedPublication { kind, pass, descriptor, source: cell.clone(), point: observed.point,
                             projection: Some(path.to_vec()), origin: Some(origin), possible_loans: Vec::new() });
                     }
                 }
-                uses.push(CapturedPublication { kind, descriptor, source: cell.clone(), point: observed.point,
+                uses.push(CapturedPublication { kind, pass, descriptor, source: cell.clone(), point: observed.point,
                     projection: None, origin: None, possible_loans: Vec::new() });
             }
         }
@@ -1230,6 +1241,7 @@ pub(super) struct BodyObservations {
     pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     pub(super) captured_call_values: Vec<CapturedCallValue>,
     pub(super) captured_publications: Vec<CapturedPublication>,
+    pub(super) confined_passes: Vec<super::ownership_environment::ConfinedDescriptorPass>,
     pub(super) environment_cells: Vec<super::ownership_closures::EnvironmentCell>,
     pub(super) moved_storage: Vec<MoveCandidate>,
     pub(super) unresolved_transfers: Vec<usize>,
@@ -1252,6 +1264,26 @@ pub(super) struct BodyObservations {
 /// body, refining only the issues and operands actually demanded. These
 /// observations are not an acceptance verdict: incoming authority and
 /// reached allocation state are handled by subsequent consumers.
+impl BodyObservations {
+    fn pass_is_confined(&self, pass: Option<(SemanticFlowPoint, usize)>, cell: &SemanticCaptureFact) -> bool {
+        let Some((selected, position)) = pass else { return false; };
+        self.confined_passes.iter().any(|row|
+            row.selected == selected && row.formal == position && row.cells.contains(cell))
+    }
+
+    pub(super) fn escaping_captures(&self) -> impl Iterator<Item = &CapturedPublication> {
+        self.captured_publications.iter().filter(|row|
+            row.kind == CaptureBoundaryKind::Published || !self.pass_is_confined(row.pass, &row.source))
+    }
+
+    pub(super) fn environment_cell_may_escape(
+        &self, local: &LocalOriginFacts, cell: &super::ownership_closures::EnvironmentCell,
+    ) -> bool {
+        !cell.publications.is_empty() || cell.pending_uses.iter().any(|&index|
+            !self.pass_is_confined(self.descriptors.get(index).and_then(|row| descriptor_pass_site(local, row)), &cell.cell))
+    }
+}
+
 pub(super) fn observe_body(
     facts: &LocalOriginFacts,
     mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
@@ -1321,7 +1353,7 @@ pub(super) fn observe_body_anchored(
         .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
+        captured_call_values, captured_publications, confined_passes: Vec::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]

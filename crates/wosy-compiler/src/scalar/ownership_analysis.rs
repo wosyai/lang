@@ -1592,8 +1592,10 @@ pub(super) fn derive_with_runtime_facts(
     let referent_effects = ownership_effects::summarize(&available, &returned_grants, &reached_descriptors);
     let borrowed_region_calls = bind_borrowed_region_calls(&bodies);
     let runtime_evidence = runtime.bodies.into_iter().map(|(context, body)| (context, body.rows)).collect();
-    OwnershipDerivation { prepared, bodies, returns: returns.scalar, projected_returns: returns.projected,
-        reached_descriptors, returned_grants, referent_effects, borrowed_region_calls, runtime_evidence }
+    let mut analysis = OwnershipDerivation { prepared, bodies, returns: returns.scalar, projected_returns: returns.projected,
+        reached_descriptors, returned_grants, referent_effects, borrowed_region_calls, runtime_evidence };
+    ownership_environment::record_confined_descriptor_passes(&mut analysis);
+    analysis
 }
 
 /// These demands identify the evaluated actual argument and the callee's
