@@ -140,32 +140,21 @@ impl PrepareBatch {
         Self { source, producer, validated_previous: None, inputs: Vec::new() }
     }
 
-    /// Use both snapshot capabilities instead of opening an arbitrary graph
-    /// node by digest. No declaration is obtained from the client transport.
-    fn from_previous_asts(
+    /// Every file is selected through a source capability; candidates in
+    /// the global store are valid only for the exact file and AST producer.
+    fn from_source(
         current: &crate::graph::GraphRead<'_>,
-        previous: Vec<Node>,
         validated_previous: Option<crate::graph::NodeId>,
         producer: [u8; 32],
         files: impl IntoIterator<Item = SelectedSource>,
     ) -> Result<Self, Error> {
-        use std::collections::BTreeMap;
-        let mut previous_asts = BTreeMap::new();
-        for ast in previous {
-            match (ast.kind(), ast.edges()) {
-                (NodeKind::Ast, [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to }]) => {
-                    previous_asts.insert(*to, ast);
-                }
-                _ => return Err(Error::Invalid("malformed persisted Prepare AST entry")),
-            }
-        }
         let mut batch = Self::new(current.selected_snapshot()?, producer);
         batch.validated_previous = validated_previous;
         for entry in files {
-            let (file_id, source) = current.selected_file_provenance(
-                entry.package, &entry.path, entry.project_name, entry.package_name,
+            let (file_id, source, candidate) = current.selected_file_ast(
+                entry.package, &entry.path, entry.project_name, entry.package_name, producer,
             )?.ok_or(Error::Invalid("resolved source is absent from the accepted snapshot"))?;
-            let ast = if let Some(cached) = retained_file(file_id, &source, producer, previous_asts.get(&file_id))? {
+            let ast = if let Some(cached) = retained_file(file_id, &source, producer, candidate.as_ref())? {
                 cached
             } else {
                 let file = current.selected_file(entry.package, &entry.path)?
@@ -297,18 +286,13 @@ pub async fn prepare_revision(
     let publication = SourcePublication::prepare(
         base.as_ref(), &request.revision, &request.deltas, schema, inputs.dependency_roots,
     )?;
-    let (previous, validated_previous) = if let Some(read) = base {
-        let role = crate::graph::RootKind::Preparation;
-        let identity = read.component(role)?.as_ref().map(Node::id).transpose()?;
-        (read.component_children(role, EdgeKind::Contains)?, identity)
-    } else {
-        (Vec::new(), None)
-    };
+    let validated_previous = base.map(|read| read.component(crate::graph::RootKind::Preparation))
+        .transpose()?.flatten().as_ref().map(Node::id).transpose()?;
     let current = publication.publish_for_session(store, source).await?;
     let batch = {
         let Some((_, read)) = store.read_authorized(current.wire(), source.principal, now_unix_millis).await?
             else { return Ok(PreparationResponse::ReconcileBase); };
-        PrepareBatch::from_previous_asts(&read, previous, validated_previous, prepare_producer, inputs.selected_files)?
+        PrepareBatch::from_source(&read, validated_previous, prepare_producer, inputs.selected_files)?
     };
     match batch.finish(store, prepared, inputs.initialization_order, inputs.target).await {
         Ok(value) => Ok(PreparationResponse::Prepared(value)),

@@ -119,6 +119,7 @@ impl GraphStore {
                 tx.delete(key(INTERN, id))?;
                 super::packages::remove(&mut tx, id, &node)?;
                 super::artifacts::remove(&mut tx, id, &node)?;
+                super::asts::remove(&mut tx, id, &node)?;
                 for &edge in node.edges() {
                     tx.delete(adjacency(OUT, id, edge, edge.to))?;
                     tx.delete(adjacency(IN, edge.to, edge, id))?;

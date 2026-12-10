@@ -16,6 +16,7 @@ mod forest;
 mod impact;
 mod packages;
 mod artifacts;
+mod asts;
 pub use packages::{GitPackageKey, PackageRevision};
 pub use impact::Affected;
 pub use forest::{SourceForest, SourceForestDelta};
@@ -334,11 +335,6 @@ impl GraphRead<'_> {
         Ok(Some(node))
     }
 
-    pub(crate) fn component_children(&self, role: RootKind, kind: EdgeKind) -> Result<Vec<Node>, Error> {
-        let Some(parent) = self.component(role)? else { return Ok(Vec::new()); };
-        self.children(&parent, kind)
-    }
-
     fn children(&self, parent: &Node, kind: EdgeKind) -> Result<Vec<Node>, Error> {
         parent.edges().iter().filter(|edge| edge.kind == kind)
             .map(|edge| load(&self.tx, edge.to)).collect()
@@ -450,6 +446,7 @@ fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result
     tx.set(key(INTERN, id), id.0.to_vec())?;
     packages::register(tx, id, node)?;
     artifacts::register(tx, id, node)?;
+    asts::register(tx, id, node)?;
     for &edge in &node.edges {
         tx.set(adjacency(OUT, id, edge, edge.to), Vec::new())?;
         tx.set(adjacency(IN, edge.to, edge, id), Vec::new())?;
