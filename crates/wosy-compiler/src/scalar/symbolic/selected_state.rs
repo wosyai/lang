@@ -307,13 +307,24 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
         if let Value::IntegerFloat(image) = value {
             if image.order() != order { return None; }
             let integer = image.integer();
-            let bounds = super::pure::integer_bounds(path, integer)?;
             let step = match integer {
                 Value::ScaledInteger(value) if value.scale < BigInt::ZERO => -&value.scale,
                 Value::ScaledInteger(value) if value.scale > BigInt::ZERO => value.scale.clone(),
                 _ => BigInt::from(1),
             };
-            strides.insert(IntegerProgression { low: bounds.low?, high: bounds.high?, step });
+            let paths = if image.negative_zero() {
+                let is_zero = super::pure::integer_comparison(path, integer,
+                    &Value::Integer(Term::constant(0)), super::Relation::Eq)?;
+                if !path.refine(&is_zero, true).is_empty() {
+                    let rank = BigInt::from(order.negative_zero_rank()?);
+                    intervals.push(IntegerInterval { low: rank.clone(), high: rank });
+                }
+                path.refine(&is_zero, false)
+            } else { vec![path.clone()] };
+            for path in paths {
+                let bounds = super::pure::integer_bounds(&path, integer)?;
+                strides.insert(IntegerProgression { low: bounds.low?, high: bounds.high?, step: step.clone() });
+            }
         } else {
             let (actual, rank) = FiniteOrder::rank_expression(value)?;
             if actual != order { return None; }

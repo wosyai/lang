@@ -274,9 +274,7 @@ pub(super) fn transfer(
                 let bounds = super::pure::integer_bounds(path, integer)?;
                 (&bounds.low? >= target.low() && &bounds.high? <= target.high()).then(|| integer.clone())
             }
-            FloatTrunc | FloatExtend => Some(Value::IntegerFloat(super::IntegerFloat::new(
-                float_order(*primitive)?, path, integer,
-            )?)),
+            FloatTrunc | FloatExtend => Some(Value::IntegerFloat(image.into_format(float_order(*primitive)?, path)?)),
             FloatFloor | FloatCeil | FloatRoundNearest
                 if float_order(*primitive)? == image.order() => Some(value.clone()),
             _ => None,

@@ -3215,13 +3215,14 @@ fn an_exact_integer_float_image_keeps_the_full_integer_domain_and_real_zero_bits
     let source = SourceIdentity::new("project".into(), "fixture".into(), "integer-float-image.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         f32(u16) projected = fn(input) { core.uint_to_float<f32>(input) };
+        f32(u16) reflected = fn(input) { -projected(input) };
         bool(u16) contract = fn(input) {
             f32 value = projected(input);
             f64 widened = core.float_extend<f64>(value);
             u16 recovered = core.float_to_uint_trunc<u16>(widened);
             (value < 127.5) == (input <= 127)
                 && (127.5 < value) == (input >= 128)
-                && recovered == input
+                && recovered == input && core.float_to_uint_trunc<u16>(-(-value)) == input
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -3259,4 +3260,19 @@ fn an_exact_integer_float_image_keeps_the_full_integer_domain_and_real_zero_bits
     let zero = row.path.constrain_integer(input, 0, 0).expect("input zero is admissible");
     assert!(zero.same_observed_value(value, &Value::Float32(0.0f32.to_bits())));
     assert!(!zero.same_observed_value(value, &Value::Float32((-0.0f32).to_bits())));
+    let SemanticLookup::Found(reflection) = evaluator.partition_symbolic_callable(&extract("reflected".into()))
+        else { panic!("exact reflected image"); };
+    let Some(root) = reflection.root_call.as_ref() else { panic!("observed root"); };
+    let [Value::Integer(input)] = &root.activation.arguments[..] else { panic!("observed input"); };
+    let [row] = &reflection.returns[..] else { panic!("single reflected expression"); };
+    let [value @ Value::IntegerFloat(_)] = &row.outputs[..] else { panic!("retain the reflected discrete image"); };
+    let at_zero = row.path.constrain_integer(input, 0, 0).unwrap();
+    assert!(at_zero.same_observed_value(value, &Value::Float32((-0.0f32).to_bits())));
+    assert!(!at_zero.same_observed_value(value, &Value::Float32(0.0f32.to_bits())));
+    let state = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32),
+        &[(row.path.clone(), value.clone())]).expect("finite selection retains negative zero separately");
+    assert!(matches!(state.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions { intervals, strides, .. }
+        if matches!(&intervals[..], [zero] if zero.low == num_bigint::BigInt::from(0x7fff_ffff_u32) && zero.low == zero.high)
+        && matches!(&strides[..], [nonzero] if nonzero.low == num_bigint::BigInt::from(-65535)
+            && nonzero.high == num_bigint::BigInt::from(-1) && nonzero.step == num_bigint::BigInt::from(1))));
 }

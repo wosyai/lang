@@ -15,6 +15,7 @@ pub enum FiniteOrder { Char, F32, F64 }
 pub struct IntegerFloat {
     order: FiniteOrder,
     integer: Arc<Value>,
+    negative_zero: bool,
 }
 
 impl IntegerFloat {
@@ -24,16 +25,37 @@ impl IntegerFloat {
         let largest = BigInt::from(1) << digits;
         let bounds = super::pure::integer_bounds(path, integer)?;
         (bounds.low? >= -&largest && bounds.high? <= largest).then(|| Self {
-            order, integer: Arc::new(integer.clone()),
+            order, integer: Arc::new(integer.clone()), negative_zero: false,
         })
     }
 
     pub(super) fn order(&self) -> FiniteOrder { self.order }
     pub(super) fn integer(&self) -> &Value { &self.integer }
+    pub(super) fn negative_zero(&self) -> bool { self.negative_zero }
+
+    pub(super) fn into_format(&self, order: FiniteOrder, path: &PathCondition) -> Option<Self> {
+        let mut image = Self::new(order, path, &self.integer)?;
+        image.negative_zero = self.negative_zero;
+        Some(image)
+    }
+
+    fn negated(&self, path: &PathCondition) -> Option<Self> {
+        // An exact f32/f64 integer image fits in I64, including after negation.
+        let ty = super::IntegerType::from_primitive(super::super::SemanticPrimitive::I64)?;
+        let zero = Value::Integer(Term::constant(0));
+        let transfer = super::PureOp::SubChecked(ty).transfer(path, &[zero, self.integer().clone()])?;
+        let [(_, value)] = transfer.values.as_slice() else { return None; };
+        if !transfer.arithmetic_violation.is_empty() { return None; }
+        let mut image = Self::new(self.order, path, value)?;
+        image.negative_zero = !self.negative_zero;
+        Some(image)
+    }
 
     pub(super) fn exact(&self, path: &PathCondition) -> Option<Value> {
         let number = i64::try_from(super::pure::exact_integer_value(path, &self.integer)?).ok()?;
         Some(match self.order {
+            FiniteOrder::F32 if number == 0 && self.negative_zero => Value::Float32((-0.0f32).to_bits()),
+            FiniteOrder::F64 if number == 0 && self.negative_zero => Value::Float64((-0.0f64).to_bits()),
             FiniteOrder::F32 => Value::Float32((number as f32).to_bits()),
             FiniteOrder::F64 => Value::Float64((number as f64).to_bits()),
             FiniteOrder::Char => return None,
@@ -81,6 +103,14 @@ impl FiniteOrder {
             _ => return None,
         };
         Some((order, Term::constant(rank)))
+    }
+
+    pub(super) fn negative_zero_rank(self) -> Option<u64> {
+        match self {
+            Self::F32 => Some(0x7fff_ffff),
+            Self::F64 => Some(0x7fff_ffff_ffff_ffff),
+            Self::Char => None,
+        }
     }
 
     // Flipping the IEEE sign bit exchanges the ascending positive and
@@ -135,6 +165,7 @@ impl FiniteOrder {
             };
         }
         match value {
+            Value::IntegerFloat(image) => Some(Value::IntegerFloat(image.negated(path)?)),
             Value::OrderedScalar { order, rank } if order.reflection_center().is_some() =>
                 Some(Value::ReflectedFloat { order: *order, original_rank: rank.clone() }),
             Value::ReflectedFloat { order, original_rank } if order.reflection_center().is_some() =>
@@ -208,8 +239,12 @@ fn compare_integer_float(
 ) -> Option<Condition> {
     let (image, other, relation) = match (left, right) {
         (Value::IntegerFloat(a), Value::IntegerFloat(b)) => {
-            return (a.order == b.order).then_some(())
-                .and_then(|_| super::pure::integer_comparison(path, a.integer(), b.integer(), relation));
+            if a.order != b.order { return None; }
+            let numeric = super::pure::integer_comparison(path, a.integer(), b.integer(), relation)?;
+            if !representation || a.negative_zero == b.negative_zero { return Some(numeric); }
+            let zero = Value::Integer(Term::constant(0));
+            let nonzero = super::pure::integer_comparison(path, a.integer(), &zero, Relation::Ne)?;
+            return Some(Condition::And(Box::new(numeric), Box::new(nonzero)));
         }
         (Value::IntegerFloat(a), other) => (a, other, relation),
         (other, Value::IntegerFloat(b)) => (b, other, match relation {
@@ -224,8 +259,8 @@ fn compare_integer_float(
         (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(bits),
         _ => return None,
     };
-    if representation && number == 0.0 && number.is_sign_negative() {
-        return Some(Condition::Constant(false)); // Integer zero converts to +0.
+    if representation && number == 0.0 && number.is_sign_negative() != image.negative_zero() {
+        return Some(Condition::Constant(false));
     }
     let (cut, relation) = if number.fract() == 0.0 { (number, relation) } else {
         match relation {
