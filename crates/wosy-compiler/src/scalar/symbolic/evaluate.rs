@@ -1085,7 +1085,7 @@ enum Resume {
     Call { occurrence: usize, activation: ActivationId },
     Compound { site: SemanticAssignmentSite, lane: usize, activation: ActivationId },
     Allocation { block: usize, item: usize, resume: Point, activation: ActivationId },
-    CheckedAccess { occurrence: usize, activation: ActivationId },
+    CheckedAccess { occurrence: usize, resume: Point, activation: ActivationId },
     Initialization { resume: Point },
 }
 
@@ -1228,7 +1228,7 @@ struct Frame {
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
     expression_install: Option<FrozenAssignment>,
-    checked_access_after: Option<usize>,
+    checked_access_after: Option<Point>,
     access_requirement_satisfied: bool,
     materialized: BTreeMap<(usize, usize), bool>,
     allocator_returns: BTreeMap<(usize, usize), Value>,
@@ -1661,7 +1661,8 @@ impl ExecutionPartition {
             ObservedCallSite::CheckedAccess { occurrence } => (
                 TraceStep::CheckedAccessCall { caller: root.clone(), occurrence,
                     target: target.nominal().expect("prepared checked-access ABI is nominal").clone() },
-                Resume::CheckedAccess { occurrence, activation: id.clone() },
+                Resume::CheckedAccess { occurrence,
+                    resume: selected.resume_at.expect("checked access has an exact resume point"), activation: id.clone() },
             ),
             ObservedCallSite::Expression(_) => unreachable!("ordinary invocations use the observed expression"),
         };
@@ -2823,21 +2824,24 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                 }
-                if let Point::Leave(Node::Place(occurrence)) = point {
-                    if frame.checked_access_after == Some(occurrence) {
+                if let Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) = point {
+                    if frame.checked_access_after == Some(point) {
                         frame.checked_access_after = None;
                     } else if self.prepared.checked_access_policy().is_some() {
-                        if let Some(request) = self.runtime_array_access(root, occurrence, frame, &state.memory) {
+                        let non_null = matches!(point, Point::Execute(_));
+                        let request = if non_null { self.checked_pointer_access(root, occurrence, frame) }
+                            else { self.runtime_array_access(root, occurrence, frame, &state.memory) };
+                        if let Some(request) = request {
                             let ready = request.and_then(|arguments| {
                                 let SemanticLookup::Found(binding) = self.effective_checked_access_policy()
                                     else { return None; };
-                                let callee = binding.in_extent;
+                                let callee = if non_null { binding.non_null } else { binding.in_extent };
                                 let target = ActivationTarget::Nominal(callee.clone());
                                 if state.frames.iter().any(|frame| frame.instance.as_ref() == Some(&target)) { return None; }
                                 let SemanticLookup::Found(graph) = self.graph(&target.root()) else { return None; };
                                 Some(ImplicitCall { site: ObservedCallSite::CheckedAccess { occurrence },
                                     graph, callee: SelectedCallee::Nominal(callee.clone()),
-                                    selector: SemanticInvocationTarget::Instance(callee), arguments, resume_at: None })
+                                    selector: SemanticInvocationTarget::Instance(callee), arguments, resume_at: Some(point) })
                             });
                             if let Some(call) = ready {
                                 result.start_implicit(work, state, current_activation.as_ref(), ids, call);
@@ -4502,8 +4506,7 @@ impl PreparedExecution<'_> {
                             });
                             work.returned(&activation, row, (destination, state));
                         }
-                        Some(Resume::CheckedAccess { occurrence, activation }) => {
-                            let destination = Point::Leave(Node::Place(occurrence));
+                        Some(Resume::CheckedAccess { occurrence, resume: destination, activation }) => {
                             if !matches!(outputs.as_slice(), [Value::Unit])
                                 || (!purpose.erases_analysis_contracts() && !returned.access_requirement_satisfied)
                             {
@@ -4512,7 +4515,7 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             }
                             let parent = state.frames.last_mut().expect("checked-access caller");
-                            parent.checked_access_after = Some(occurrence);
+                            parent.checked_access_after = Some(destination);
                             state.trace.push(TraceStep::CheckedAccessReturn { caller: parent.graph.root().clone(), occurrence });
                             let row = result.call_returns.len();
                             result.call_returns.push(ReturningState {
@@ -4935,6 +4938,29 @@ impl PreparedExecution<'_> {
                 _ => None,
             }
         })())
+    }
+
+    /// The typed checked name/call dereference uses the same observed
+    /// pointer representation as the backend's non-null policy. The
+    /// argument carries no new address or lifetime premise.
+    fn checked_pointer_access(
+        &mut self, root: &Root, occurrence: usize, frame: &Frame,
+    ) -> Option<Option<Vec<Value>>> {
+        let SemanticLookup::Found(place) = self.operation(root, occurrence) else { return None; };
+        if place.operation != (Op::IndirectPlace { explicit_raw: false }) { return None; }
+        let node = Node::Place(occurrence);
+        let SemanticLookup::Found(operands) = self.operands(root, node) else { return Some(None); };
+        let Some(pointer) = operands.iter().find(|operand| operand.role == Role::DereferencePointer) else { return Some(None); };
+        let Node::Expression(ordinal) = pointer.child else { return Some(None); };
+        let SemanticLookup::Found(typed) = self.operation(root, ordinal) else { return Some(None); };
+        if !matches!(typed.operation, Op::ReadName | Op::InvokeName | Op::InvokePlace) { return None; }
+        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+        let Some(ty) = typed.ty.substitute_arguments(arguments) else { return Some(None); };
+        if !matches!(ty, SemanticType::CheckedReference { .. }) { return None; }
+        Some(one(&frame.values, pointer.child).and_then(|observed| match observed {
+            Value::Null | Value::Place(_) | Value::OpaqueCheckedReference(_) => Some(vec![observed.clone()]),
+            _ => None,
+        }))
     }
 
     /// Resolve the exact runtime-array guard at the same prepared

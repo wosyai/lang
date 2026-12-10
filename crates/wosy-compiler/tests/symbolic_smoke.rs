@@ -309,6 +309,54 @@ fn runtime_array_access_observes_the_selected_std_requirement_before_any_element
 }
 
 #[test]
+fn checked_dereference_runs_the_selected_non_null_requirement_before_loading() {
+    use wosy_compiler::StdlibPolicySource;
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for (initial, missing) in [("&real", false), ("null", true)] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "pointer-access.w".into(), "r1".into());
+        let authored = format!(r#"%%start
+            bool() probe = fn {{
+                u8 real = 7;
+                real;
+                *u8 pointer = {initial};
+                *pointer == 7
+            }};
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let policy_source = SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "patched".into());
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: policy_source.clone(),
+            text: include_str!("../../../stdlib/src/checked_access.w")
+                .replace("checked access through null", "patched null obligation"),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("effective checked accessor");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+            else { panic!("typed root"); };
+        let work = roots.additional.iter().find(|root| root.template.function.name == "probe").unwrap();
+        let [context] = work.contexts.as_slice() else { panic!("one entered root"); };
+        let SemanticLookup::Found(run) = &context.execution else { panic!("real execution"); };
+        assert!(run.calls.iter().any(|call| matches!(call.site, ObservedCallSite::CheckedAccess { .. })
+            && call.activation.target.nominal().is_some_and(|instance| instance.template.function.name == "check_non_null_address")));
+        if missing {
+            assert!(run.returns.is_empty() && run.pending.is_empty());
+            let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+                else { panic!("the actual null passed through the selected rule"); };
+            assert_eq!(output.stderr, "patched null obligation");
+        } else {
+            assert!(run.pending.is_empty() && run.contract_failures.is_empty());
+            assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..], [Value::Bool(condition)]
+                if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+        }
+    }
+}
+
+#[test]
 fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {
