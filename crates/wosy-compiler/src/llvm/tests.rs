@@ -211,6 +211,30 @@ if (inspect<u8>(0) != 1 || inspect<i8>(0) != 1) { core.system_panic(); };
     }
 }
 
+fn render_prepared_qualified_element_case(
+    text: &str, target: ScalarTargetLayout, shape: crate::scalar::OwnerResultSlot,
+) -> (String, String) {
+    let prepared = prepare_initializer_test(text, target);
+    let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+        matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+    let make = definition("make");
+    let inspect = definition("inspect");
+    let fixture = crate::scalar::ProjectedRetainedFixture::qualified_field(&prepared, make, inspect, 0,
+        shape).unwrap_or_else(|why| panic!("{target:?}: {why}"));
+    let layout = fixture.body.resolved(&prepared).unwrap();
+    use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
+    let plan = ProjectedProducerDefinition {
+        prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+        lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
+        ordinary_callers: vec![(ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+            ProjectedCallUse::Retain(fixture.authorization()))],
+    };
+    let ir = render_prepared_projected_case(&prepared, &plan)
+        .unwrap_or_else(|why| panic!("{target:?}: {why}"));
+    let symbol = project_function_name(&prepared.project().modules[0].source, "make");
+    (ir, symbol)
+}
+
 #[test]
 fn prepared_projected_field_keeps_original_array_past_parent_cleanup() {
     let text = r#"%%start
@@ -232,33 +256,45 @@ if (inspect() != 1) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let prepared = prepare_initializer_test(text, target);
-        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
-            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
-        let make = definition("make");
-        let inspect = definition("inspect");
-        let fixture = crate::scalar::ProjectedRetainedFixture::qualified_field(&prepared, make, inspect, 0,
-            crate::scalar::OwnerResultSlot::Projected).unwrap_or_else(|why| panic!("{target:?}: {why}"));
-        let layout = fixture.body.resolved(&prepared).unwrap();
-        use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
-        let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
-            lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
-            ordinary_callers: vec![(ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
-                ProjectedCallUse::Retain(fixture.authorization()))],
-        };
-        let ir = render_prepared_projected_case(&prepared, &plan)
-            .unwrap_or_else(|why| panic!("{target:?}: {why}"));
+        let (ir, symbol) = render_prepared_qualified_element_case(text, target, crate::scalar::OwnerResultSlot::Projected);
         assert!(ir.contains("exported_field_descriptor") && ir.contains("projected_field_array_drop"),
             "{target:?}: {ir}");
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
-        let symbol = project_function_name(&prepared.project().modules[0].source, "make");
         let producer = ir.split("\ndefine ").find(|part| part.lines().next()
             .is_some_and(|header| header.contains(&format!("@{symbol}(")))).expect("find the producer body");
         let body = producer.split("\n}").next().expect("the emitted producer is finite");
         assert_eq!(body.matches("call void @__wosy_internal_array_drop_").count(), 2,
             "the producer keeps cleanup of its container (the exported field slot is already empty): {target:?}: {body}");
         run_linked_ownership_fixture("qualified-field-element", target, &ir);
+    }
+}
+
+#[test]
+fn prepared_projected_field_transports_extent_for_owned_elements() {
+    let text = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Row { u8[] values; }
+struct Packet { Row[] body; }
+*Row() make = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    Packet packet = { $heap .body = [{ .values = [7]; }, { .values = [9]; }]; };
+    &packet.body[0]
+};
+u8() inspect = fn {
+    *Row value = make();
+    if (value == null) { 0 } else { (*value).values[0] }
+};
+if (inspect() != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let (ir, _) = render_prepared_qualified_element_case(text, target, crate::scalar::OwnerResultSlot::ProjectedArray);
+        assert!(ir.contains("returned_array_extent") && ir.contains("array.owner.has_element"),
+            "a typed extent must drive nested cleanup from the original array backing: {target:?}: {ir}");
+        run_linked_ownership_fixture("qualified-field-owned-elements", target, &ir);
     }
 }
 
