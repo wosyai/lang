@@ -12,18 +12,21 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(super) enum DescriptorPort {
     Invocation { caller: Context, index: usize },
     Publication { callee: Context, position: usize },
+    Input { caller: Context, index: usize, position: usize },
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Provider {
     Declaration(Context),
     Lexical { body: Context, construction: usize },
+    Formal { body: Context, position: usize },
 }
 
 impl Provider {
     fn selected_body(&self, bodies: &Bodies<'_>) -> Option<Context> {
         match self {
             Self::Declaration(body) => Some(body.clone()),
+            Self::Formal { .. } => None,
             Self::Lexical { body, construction } => {
                 let scope = &bodies.get(body)?.0.closures.get(*construction)?.construction.invocation_root;
                 Context::validated(scope, body.instance.as_ref()).ok()
@@ -39,7 +42,16 @@ struct ProviderGraph {
     facts: BTreeMap<DescriptorPort, BTreeSet<Provider>>,
     listeners: BTreeMap<DescriptorPort, BTreeSet<(DescriptorPort, usize)>>,
     copies: BTreeMap<DescriptorPort, BTreeSet<DescriptorPort>>,
+    bindings: BTreeMap<DescriptorPort, BTreeSet<ReturnBinding>>,
     work: VecDeque<(DescriptorPort, Provider)>,
+}
+
+/// Substitute at the actual call that produced the callable value.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ReturnBinding {
+    caller: Context,
+    invocation: usize,
+    destination: DescriptorPort,
 }
 
 impl ProviderGraph {
@@ -55,11 +67,35 @@ impl ProviderGraph {
             for provider in reached { self.record(target.clone(), provider); }
         }
     }
+
+    fn bind_output(&mut self, output: DescriptorPort, bound: ReturnBinding) {
+        if self.bindings.entry(output.clone()).or_default().insert(bound.clone()) {
+            for provider in self.facts.get(&output).cloned().unwrap_or_default() {
+                self.substitute(&output, provider, &bound);
+            }
+        }
+    }
+
+    fn substitute(&mut self, source: &DescriptorPort, provider: Provider, bound: &ReturnBinding) {
+        if let Provider::Formal { ref body, position } = provider {
+            if matches!(source, DescriptorPort::Publication { callee, .. } if callee == body) {
+                self.copy(DescriptorPort::Input { caller: bound.caller.clone(),
+                    index: bound.invocation, position }, bound.destination.clone());
+            }
+            // A formal belonging to a different environment is not a
+            // callable with the current invocation's formal slot.
+            return;
+        }
+        self.record(bound.destination.clone(), provider);
+    }
+
 }
 
 pub(super) fn reached_providers(bodies: &Bodies<'_>) -> BTreeMap<DescriptorPort, BTreeSet<Provider>> {
     let mut graph = ProviderGraph::default();
     for (body, (facts, observed)) in bodies {
+        let invoke_at = facts.calls.iter().enumerate().map(|(index, call)| (call.point, index))
+            .collect::<BTreeMap<_, _>>();
         for (index, call) in facts.calls.iter().enumerate() {
             let SemanticInvocationTarget::Instance(id) = &call.invocation.call.target else { continue; };
             let scope = SemanticExecutionAddress::Callable(id.template.clone());
@@ -75,10 +111,19 @@ pub(super) fn reached_providers(bodies: &Bodies<'_>) -> BTreeMap<DescriptorPort,
                     let TransferTarget::Published { output, .. } = &facts.transfers[transport].target else { continue; };
                     DescriptorPort::Publication { callee: body.clone(), position: *output }
                 }
+                DescriptorDemand::Pass { transport } => {
+                    let passed = &facts.transfers[transport];
+                    let TransferTarget::Argument { position, .. } = &passed.target else { continue; };
+                    let Some(&index) = invoke_at.get(&passed.commit) else { continue; };
+                    DescriptorPort::Input { caller: body.clone(), index, position: *position }
+                }
                 _ => continue,
             };
             for &construction in &observation.constructions {
                 graph.record(destination.clone(), Provider::Lexical { body: body.clone(), construction });
+            }
+            for &position in &observation.formal_providers {
+                graph.record(destination.clone(), Provider::Formal { body: body.clone(), position });
             }
             for produced_at in &observation.invocation_outputs {
                 let key = DescriptorPort::Invocation { caller: body.clone(), index: produced_at.invocation };
@@ -92,9 +137,14 @@ pub(super) fn reached_providers(bodies: &Bodies<'_>) -> BTreeMap<DescriptorPort,
         for target in graph.copies.get(&port).cloned().unwrap_or_default() {
             graph.record(target, provider.clone());
         }
+        for bound in graph.bindings.get(&port).cloned().unwrap_or_default() {
+            graph.substitute(&port, provider.clone(), &bound);
+        }
+        let DescriptorPort::Invocation { caller, index } = &port else { continue; };
         if let Some(callee) = provider.selected_body(bodies) {
             for (target, position) in graph.listeners.get(&port).cloned().unwrap_or_default() {
-                graph.copy(DescriptorPort::Publication { callee: callee.clone(), position }, target);
+                graph.bind_output(DescriptorPort::Publication { callee: callee.clone(), position },
+                    ReturnBinding { caller: caller.clone(), invocation: *index, destination: target });
             }
         }
     }

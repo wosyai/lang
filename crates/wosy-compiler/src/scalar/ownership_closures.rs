@@ -36,6 +36,7 @@ pub(super) struct DescriptorObservation {
     pub(super) point: Point,
     pub(super) constructions: Vec<usize>,
     pub(super) invocation_outputs: Vec<ReturnedDescriptor>,
+    pub(super) formal_providers: Vec<usize>,
     /// An argument, load, nested output or context not yet resolved to
     /// a concrete descriptor. This is never evidence of local placement.
     pub(super) includes_unresolved: bool,
@@ -324,12 +325,25 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
         return Vec::new();
     }
 
-    let unresolved = Loan(facts.closures.len() + returned.len());
+    let formal_index = table.origins.iter().filter_map(|(key, &origin)| match key {
+        OriginKey::Slot(SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position })) =>
+            Some((*position, origin)),
+        _ => None,
+    }).collect::<BTreeMap<_, _>>();
+    let formal_base = facts.closures.len() + returned.len();
+    let formals = formal_index.iter().enumerate()
+        .map(|(index, (&position, &origin))| (position, Issuance { origin, loan: Loan(formal_base + index) }))
+        .collect::<Vec<_>>();
+    let unresolved = Loan(formal_base + formals.len());
+    for (_, formal) in &formals {
+        table.unknown_storages.remove(&formal.origin);
+    }
     table.unknown_storages.extend(table.unresolved);
     let graph = Graph {
         points: facts.graph.points, origins: table.origins.len(), entry: facts.graph.entry,
         incoming_loans: table.unknown_storages.into_iter().map(|origin|
-            Issuance { origin, loan: unresolved }).collect(),
+            Issuance { origin, loan: unresolved })
+            .chain(formals.iter().map(|(_, row)| Issuance { origin: row.origin, loan: row.loan })).collect(),
         uses: demands.iter().map(|(_, point, origin)| (*point, *origin)).collect(),
         edges: facts.graph.edges.iter().enumerate().map(|(index, edge)| {
             let local = table.local.get(&edge.from);
@@ -352,6 +366,7 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
         let candidates = analysis.candidate_loans(point, origin).collect::<Vec<_>>();
         let mut constructions = Vec::new();
         let mut invocation_outputs = Vec::new();
+        let mut formal_providers = Vec::new();
         let mut includes_unresolved = false;
         for loan in candidates {
             if analysis.resolve_live(Candidate { point, origin, loan }) != OriginVerdict::ReachesPoint {
@@ -361,11 +376,13 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
                 includes_unresolved = true;
             } else if loan.0 < facts.closures.len() {
                 constructions.push(loan.0);
-            } else {
+            } else if loan.0 < formal_base {
                 invocation_outputs.push(returned[loan.0 - facts.closures.len()]);
+            } else {
+                formal_providers.push(formals[loan.0 - formal_base].0);
             }
         }
-        includes_unresolved |= constructions.is_empty() || !invocation_outputs.is_empty();
-        DescriptorObservation { demand, point, constructions, invocation_outputs, includes_unresolved }
+        includes_unresolved |= constructions.is_empty() || !invocation_outputs.is_empty() || !formal_providers.is_empty();
+        DescriptorObservation { demand, point, constructions, invocation_outputs, formal_providers, includes_unresolved }
     }).collect()
 }
