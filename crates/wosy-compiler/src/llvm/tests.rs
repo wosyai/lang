@@ -122,6 +122,50 @@ u8() inspect = fn {
 }
 
 #[test]
+fn prepared_projected_retention_moves_the_group_once_and_cleans_its_scope() {
+    let text = r#"%%start
+struct Packet { u8 first; u8 second; }
+(*u8, *u8)() make = fn {
+    Packet packet = { .first = 3; .second = 7; };
+    &packet.first, &packet.second
+};
+u8() inspect = fn {
+    *u8 first, *u8 second = make();
+    if (first == null || second == null) { 0 } else { 1 }
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedRetainedFixture::derive(&prepared, make, inspect, 0).unwrap();
+        let layout = fixture.body.resolved(&prepared).unwrap();
+        assert_eq!(layout.lanes, vec![(0, crate::scalar::OwnerResultSlot::Projected),
+            (1, crate::scalar::OwnerResultSlot::SharedAlias { owner_output: 0 })]);
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: &fixture.body.scope,
+            lanes: layout.lanes, sites: layout.projected_sites,
+            ordinary_caller: Some((inspect, super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))),
+        };
+        let build = analyze_scalar_build(&prepared);
+        let partition = super::emit_project_llvm_inner(
+            prepared.project(), &|module| prepared.initialization_region(module),
+            super::GenericInitializerInput::PreparedRows(&prepared, &build),
+            &|reservations| build.aggregate(reservations),
+            &|module, item, arm, _| build.reference_cfg(module, item, arm),
+            Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(&plan),
+        ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
+        let ir = partition.into_text();
+        assert!(ir.contains("forwarded_original_backing"), "{target:?}: {ir}");
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        assert!(!ir.contains("projected_transfer.live"), "must not retest an unconditional owner");
+    }
+}
+
+#[test]
 fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("returned independent runtime arrays of captured callables", include_str!("../../../../tests/fixtures/build/array_factory_order/returned-callable-arrays.w")),

@@ -171,32 +171,62 @@ impl<'p> ProjectedDiscardFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
     ) -> Result<Self, String> {
-        use super::SemanticExecutionAddress::Callable;
-        let caller_template = prepared.bind_emission_template(caller.0, caller.1, None)
-            .ok_or("missing prepared caller template")?;
-        let producer_template = prepared.bind_emission_template(producer.0, producer.1, None)
-            .ok_or("missing prepared producer template")?;
-        let caller_context = Context::validated(&Callable(caller_template), None).map_err(|why| format!("{why:?}"))?;
-        let closed = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()], |_, _|
-            super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
-        let analysis = &closed.analysis;
-        let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&caller_context)
-            else { return Err("missing observed caller".into()); };
-        let [call] = local.calls.as_slice() else { return Err("expected one authored invocation".into()); };
-        let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
-        let scope = Callable(producer_template);
-        if context.scope != scope {
-            return Err("the prepared call chose a different producer".into());
-        }
-        let abi = analysis.owner_result_abi_for_direct_local_return(&context, output).map_err(|why| format!("{why:?}"))?;
-        let discard = analysis.projected_discard_emission_plan(&caller_context, call.invocation.selection, output, &abi)
+        let (body, analysis, caller_context, selected) = projected_call_fixture(
+            prepared, producer, caller, output,
+        )?;
+        let discard = analysis.projected_discard_emission_plan(&caller_context, selected, output, &body.abi)
             .map_err(|why| format!("{why:?}"))?;
-        Ok(Self { body: ProjectedBodyFixture { scope, context, abi }, discard })
+        Ok(Self { body, discard })
     }
 
     pub(crate) fn authorization(&self) -> Result<ProjectedDiscardEdge<'_>, String> {
         self.discard.single_release_edge().map_err(|why| format!("{why:?}"))
     }
+}
+
+pub(crate) struct ProjectedRetainedFixture<'p> {
+    pub(crate) body: ProjectedBodyFixture<'p>,
+    retained: InvocationEmission<'p, ProjectedInvocationResult<ReturnedReferenceBoundary>>,
+}
+
+impl<'p> ProjectedRetainedFixture<'p> {
+    pub(crate) fn derive(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
+    ) -> Result<Self, String> {
+        let (body, analysis, caller_context, selected) = projected_call_fixture(prepared, producer, caller, output)?;
+        let retained = analysis.projected_retained_emission_plan(&caller_context, selected, output, &body.abi)
+            .map_err(|why| format!("{why:?}"))?;
+        Ok(Self { body, retained })
+    }
+
+    pub(crate) fn authorization(&self) -> ProjectedRetainedReceivers<'_> {
+        self.retained.retained_receivers()
+    }
+}
+
+fn projected_call_fixture<'p>(
+    prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
+) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
+    use super::SemanticExecutionAddress::Callable;
+    let caller_template = prepared.bind_emission_template(caller.0, caller.1, None)
+        .ok_or("missing prepared caller template")?;
+    let producer_template = prepared.bind_emission_template(producer.0, producer.1, None)
+        .ok_or("missing prepared producer template")?;
+    let caller_context = Context::validated(&Callable(caller_template), None).map_err(|why| format!("{why:?}"))?;
+    let closed = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()], |_, _|
+        super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
+    let analysis = closed.analysis;
+    let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&caller_context)
+        else { return Err("missing observed caller".into()); };
+    let [call] = local.calls.as_slice() else { return Err("expected one authored invocation".into()); };
+    let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
+    let scope = Callable(producer_template);
+    if context.scope != scope {
+        return Err("the prepared call chose a different producer".into());
+    }
+    let abi = analysis.owner_result_abi_for_direct_local_return(&context, output).map_err(|why| format!("{why:?}"))?;
+    let selected = call.invocation.selection;
+    Ok((ProjectedBodyFixture { scope, context, abi }, analysis, caller_context, selected))
 }
 
 impl OwnerResultAbi<'_> {
