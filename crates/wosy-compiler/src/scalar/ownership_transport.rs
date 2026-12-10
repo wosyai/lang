@@ -5,7 +5,7 @@ use super::ownership_flow::{LocalOriginFacts, LoweringError};
 use super::ownership_origins::{Origins, Point};
 use super::ownership_prepare::{self, AccessIntent, IndexComparison, IndexRelation, PlaceRelation, PlaceRoot,
     PlaceStep, PreparedPlace, ValueSource, ValueTransport};
-use super::{CopyPolicy, SemanticBindingStep, SemanticBindingValue, SemanticExecutionAddress, SemanticFact,
+use super::{CopyPolicy, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticExecutionAddress, SemanticFact,
     SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -200,6 +200,9 @@ pub(super) struct PossibleMovedUse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct InstalledBackingMove {
     pub(super) taken: Point,
+    /// In a closed statement permutation the old holders are all
+    /// staged by actual RHS moves, rather than implicitly overwritten.
+    pub(super) permutation: Option<Point>,
     pub(super) installed: Point,
     pub(super) from: super::ownership_subplaces::Path,
     pub(super) to: super::ownership_subplaces::Path,
@@ -213,6 +216,53 @@ pub(super) struct BackingMoves {
     /// qualifier, or call-boundary proof before deallocation can be
     /// planned through them.
     pub(super) unresolved: BTreeSet<usize>,
+}
+
+/// A statement group can forward all old backing without releasing
+/// any of its overwritten positions iff the real staged moves form a
+/// closed permutation of pairwise disjoint direct paths. Expression
+/// groups publish old values and need a different proof.
+fn assignment_permutations(
+    facts: &LocalOriginFacts,
+    moves: &[MoveCandidate],
+    uncertain: &BTreeSet<usize>,
+) -> HashMap<usize, super::ownership_subplaces::Path> {
+    use super::ownership_subplaces::{place_path, Path};
+    let mut replacements = BTreeMap::<Point, Vec<(usize, &PreparedPlace)>>::new();
+    for (index, transfer) in facts.transfers.iter().enumerate() {
+        if let TransferTarget::Assignment { previous, destination } = &transfer.target {
+            if matches!(facts.point_anchors[previous.0],
+                SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Block { .. }))
+            {
+                replacements.entry(*previous).or_default().push((index, destination));
+            }
+        }
+    }
+    let mut taken = HashMap::<usize, Option<Path>>::new();
+    for (index, row) in moves.iter().enumerate() {
+        let mut targets = row.destinations.iter();
+        let Some(&only) = targets.next() else { continue; };
+        if targets.next().is_some() || uncertain.contains(&index) { continue; }
+        let Some(path) = place_path(&row.place) else { continue; };
+        taken.entry(only).and_modify(|old| *old = None).or_insert(Some(path));
+    }
+    let mut established = HashMap::new();
+    for destinations in replacements.into_values() {
+        let mut rows = Vec::new();
+        let mut sources = HashSet::new();
+        for (index, place) in &destinations {
+            let Some((source, target)) = taken.get(index).and_then(Option::as_ref).zip(place_path(place))
+                else { break; };
+            if !sources.insert(source.clone()) || rows.iter().any(|(_, prior): &(usize, Path)| prior.overlaps(&target)) {
+                break;
+            }
+            rows.push((*index, target));
+        }
+        if rows.len() == destinations.len() && rows.iter().all(|(_, target)| sources.contains(target)) {
+            established.extend(rows);
+        }
+    }
+    established
 }
 
 /// The resource's path is transported independently of its aggregate
@@ -233,6 +283,7 @@ pub(super) fn installed_backing_moves(
             _ => { opaque.insert(index); }
         }
     }
+    let permutations = assignment_permutations(facts, moves, uncertain);
     let mut result = BackingMoves { holders: Vec::new(), installed: Vec::new(), unresolved: opaque };
     let mut work = vec![initial];
     let mut seen = HashSet::new();
@@ -244,18 +295,23 @@ pub(super) fn installed_backing_moves(
             let Some(source) = place_path(&row.place) else { result.unresolved.insert(index); continue; };
             if !path.overlaps(&source) { continue; }
             let mut destinations = row.destinations.iter();
-            let Some(channel) = destinations.next().and_then(|&id| facts.transfers.get(id))
+            let Some((&id, channel)) = destinations.next().and_then(|id| facts.transfers.get(*id).map(|row| (id, row)))
                 else { result.unresolved.insert(index); continue; };
             if destinations.next().is_some() || uncertain.contains(&index) {
                 result.unresolved.insert(index);
                 continue;
             }
-            let TransferTarget::Binding(receiver) = &channel.target else {
-                if path.relocated(&source, Path::stored(storage)).is_some() { result.unresolved.insert(index); }
-                continue;
+            let (receiving, permutation) = match &channel.target {
+                TransferTarget::Binding(receiver) => (Path::stored(receiver), None),
+                TransferTarget::Assignment { previous, .. } if permutations.contains_key(&id) =>
+                    (permutations[&id].clone(), Some(*previous)),
+                _ => {
+                    if path.relocated(&source, Path::stored(storage)).is_some() { result.unresolved.insert(index); }
+                    continue;
+                }
             };
-            let Some(target) = path.relocated(&source, Path::stored(receiver)) else { continue; };
-            result.installed.push(InstalledBackingMove { taken: row.at, installed: channel.commit,
+            let Some(target) = path.relocated(&source, receiving) else { continue; };
+            result.installed.push(InstalledBackingMove { taken: row.at, installed: channel.commit, permutation,
                 from: path.clone(), to: target.clone() });
             work.push(target);
         }

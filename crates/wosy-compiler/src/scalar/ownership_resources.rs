@@ -1037,8 +1037,15 @@ pub(super) fn local_qualified_field_release(
     };
     let dependent = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0)
         .is_some_and(|borrow| overlaps(&borrow.place));
+    let covered_exchange_write = |row: &super::ownership_prepare::AccessOccurrence| {
+        if row.intent != AccessIntent::Write { return false; }
+        let Some(path) = place_path(&row.place) else { return false; };
+        transfers.installed.iter().any(|movement| movement.permutation.is_some()
+            && movement.installed == facts.points[&row.point] && movement.to.overlaps(&path))
+    };
     if facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress | AccessIntent::Write)
-            && overlaps(&row.place) && input.solver.is_reachable(facts.points[&row.point]))
+            && overlaps(&row.place) && input.solver.is_reachable(facts.points[&row.point])
+            && !covered_exchange_write(row))
         || observed.returns.values().flatten().copied().any(dependent)
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).copied().any(dependent)
         || observed.call_ports.projected_arguments.iter()
@@ -1109,7 +1116,9 @@ pub(super) fn local_qualified_field_release(
     }
     for (index, movement) in transfers.installed.iter().enumerate() {
         let receiving = binding(&movement.to).ok_or(PendingRoute::UnknownHolder)?;
-        if receiving.install != movement.installed || receiving.success_edge.is_some() {
+        if movement.permutation.is_none()
+            && (receiving.install != movement.installed || receiving.success_edge.is_some())
+        {
             return Err(PendingRoute::UnresolvedTransport);
         }
         let handoff = Holder(temporary.0 + index + 1);
