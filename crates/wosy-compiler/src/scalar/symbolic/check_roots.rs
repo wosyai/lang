@@ -298,6 +298,10 @@ impl PreparedExecution<'_> {
             };
             return Ok((Some(CheckVerdict::Failure(CheckFailure::Authored(output))), span));
         }
+        // A closed transfer partition can still contain a failure whose
+        // structural witness is not yet materializable. Its presence
+        // rules out Success independently of replay/serialization readiness.
+        if roots.violations().next().is_some() { return Ok((None, None)); }
         let open_parametric_proof = roots.partitions().filter_map(|run| run.root_call.as_ref()).any(|root| {
             matches!(root.activation.target, super::ActivationTarget::ParametricRoot { .. })
                 && !resolver.parametric_proof_obligations_closed(root)
