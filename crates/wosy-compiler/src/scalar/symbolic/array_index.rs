@@ -65,9 +65,13 @@ impl ArrayIndex {
     }
 
     pub(super) fn within(&self, path: &PathCondition, extent: &Term) -> Option<Condition> {
+        self.within_extent(path, &extent.clone().into())
+    }
+
+    pub(super) fn within_extent(&self, path: &PathCondition, extent: &Self) -> Option<Condition> {
         Some(Condition::And(
-            Box::new(self.condition(path, &Term::constant(0).into(), Relation::Ge)?),
-            Box::new(self.condition(path, &extent.clone().into(), Relation::Lt)?),
+            Box::new(self.against_constant(&BigInt::ZERO, Relation::Ge)),
+            Box::new(self.condition(path, extent, Relation::Lt)?),
         ))
     }
 

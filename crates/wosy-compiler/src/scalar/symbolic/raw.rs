@@ -76,8 +76,14 @@ impl RawAllocation {
     pub(super) fn backing_range(
         &self, path: &PathCondition, offset: &RawByteAddress, length: &Term, layout: &ScalarLayout,
     ) -> Option<Condition> {
+        self.backing_range_for_value(path, offset, &Value::Integer(length.clone()), layout)
+    }
+
+    fn backing_range_for_value(
+        &self, path: &PathCondition, offset: &RawByteAddress, length: &Value, layout: &ScalarLayout,
+    ) -> Option<Condition> {
         if self.alignment < layout.alignment || !offset.aligned(path, layout.alignment) { return None; }
-        let end = offset.index(path, &Value::Integer(length.clone()), layout.size)?;
+        let end = offset.index(path, length, layout.size)?;
         Some(Condition::And(
             Box::new(offset.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
             Box::new(end.compare(&self.extent, path, Relation::Le)?),
@@ -103,12 +109,13 @@ impl RawAllocation {
     pub(super) fn written_generated(
         &self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout, array: &super::SparseArray,
     ) -> Option<Self> {
-        let contained = self.backing_range(path, offset, &array.extent, layout)?;
+        let extent = array.extent.value();
+        let contained = self.backing_range_for_value(path, offset, &extent, layout)?;
         if path.fact(&contained) != super::ConditionFact::AlwaysTrue { return None; }
-        if layout.size == 0 || path.fact(&compare(array.extent.clone(), Term::constant(0), Relation::Eq))
+        if layout.size == 0 || path.fact(&array.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Eq))
             == super::ConditionFact::AlwaysTrue
         { return Some(self.clone()); }
-        let end = offset.index(path, &Value::Integer(array.extent.clone()), layout.size)?;
+        let end = offset.index(path, &extent, layout.size)?;
         Some(Self {
             extent: self.extent.clone(), alignment: self.alignment, target: self.target,
             history: RawHistory(Some(Arc::new(RawWrite {
@@ -253,8 +260,12 @@ impl RawAllocation {
                 let Some(write) = write.typed() else {
                     let RawWriteValue::Generated { array, layout: stored_layout, end } = &write.content else { unreachable!() };
                     if &array.cells.element == ty && stored_layout == layout {
-                        if let Some(index) = offset.relative_element(&write.offset, &state, layout.size) {
-                            let inside = super::array::within_length(&index, array.extent.clone());
+                        if let Some((index, inside)) = offset.relative_element(&write.offset, &state, layout.size)
+                            .and_then(|index| {
+                                let inside = super::ArrayIndex::from(index.clone()).within_extent(&state, &array.extent)?;
+                                Some((index, inside))
+                            })
+                        {
                             older.extend(state.refine(&inside, false));
                             for admissible in state.refine(&inside, true) {
                                 for (condition, content) in array.cells.read(&admissible, &index) {

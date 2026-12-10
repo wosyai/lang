@@ -180,7 +180,7 @@ fn list_length(values: &Values) -> Result<usize, AuthoredOutputError> {
         Value::AnalysisList(items) => Some(items.len()),
         Value::Array(items) => Some(items.authored_length()),
         Value::SparseArray(items) => {
-            let bounds = path.integers().bounds(&items.extent);
+            let bounds = items.extent.bounds(path);
             let low = bounds.low?;
             if bounds.high? != low { return None; }
             usize::try_from(low).ok()

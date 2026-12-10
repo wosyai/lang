@@ -488,8 +488,8 @@ impl PathCondition {
                 }
                 (Array(left), Array(right)) if left.same_snapshot(right) => (),
                 (SparseArray(left), SparseArray(right)) if left.cells.same_snapshot(&right.cells)
-                    && self.fact(&Condition::Compare(super::Difference::new(left.extent.clone(), right.extent.clone()),
-                        Relation::Eq)) == ConditionFact::AlwaysTrue => (),
+                    && left.extent.condition(self, &right.extent, Relation::Eq)
+                        .is_some_and(|same| self.fact(&same) == ConditionFact::AlwaysTrue) => (),
                 (Callable(left), Callable(right)) if left == right => (),
                 (OpaqueCallable(left), OpaqueCallable(right)) if left == right => (),
                 (Closure(left), Closure(right)) if left.target == right.target => (),
@@ -2513,7 +2513,7 @@ impl PreparedExecution<'_> {
                                 edge.guard == (Guard::Iteration { generator, more: false }));
                             if let (Some((factory, initial)), Some(done)) = (certificate, done) {
                                 let is_empty = Condition::Compare(Difference::new(input.extent.clone(), Term::constant(0)), Relation::Eq);
-                                let array = SparseArray { extent: input.extent.clone(), cells: super::ArrayCells::with_initial(
+                                let array = SparseArray { extent: input.extent.clone().into(), cells: super::ArrayCells::with_initial(
                                     ids.array_instance(), input.element.clone(), initial,
                                 ) };
                                 for empty in [true, false] {
@@ -4594,12 +4594,12 @@ impl PreparedExecution<'_> {
                         }
                         SemanticBindingStep::AllocationExtent(lengths) => {
                             let (element, extent) = match &receiver.ty {
-                                SemanticType::Array { element, length } => (element, Term::constant(*length)),
+                                SemanticType::Array { element, length } => (element, Term::constant(*length).into()),
                                 SemanticType::RuntimeArray { element } => {
                                     let Some((_, ordinal)) = lengths.iter().find(|(slot, _)| *slot == receiver.position)
                                         else { return false; };
                                     let Some(extent) = one(&state.values, Node::Expression(*ordinal))
-                                        .and_then(|value| super::pure::coordinate_term(path, value))
+                                        .and_then(|value| ArrayIndex::observed(path, value))
                                         else { return false; };
                                     (element, extent)
                                 }
@@ -4623,7 +4623,7 @@ impl PreparedExecution<'_> {
                             }
                             RawArrayPayload::Generated => {
                                 let Value::SparseArray(array) = initialized else { return false; };
-                                if array.extent != view.extent || array.cells.element != view.element { return false; }
+                                if array.extent.as_term() != Some(&view.extent) || array.cells.element != view.element { return false; }
                                 let Some(stored) = data.written_generated(path, &view.address, &view.layout, array)
                                     else { return false; };
                                 stored
@@ -5325,12 +5325,12 @@ fn mechanical_core(
     if operation == CoreOperationId::ArrayLen {
         let [Value::Place(place)] = arguments else { return None; };
         let extent = match observe_place(place, memory)? {
-            Value::Array(array) => array.length(),
-            Value::SparseArray(array) => array.extent.clone(),
-            Value::ReboundArray(array) => array.extent.clone(),
+            Value::Array(array) => Value::Integer(array.length()),
+            Value::SparseArray(array) => array.extent.value(),
+            Value::ReboundArray(array) => Value::Integer(array.extent.clone()),
             _ => return None,
         };
-        return Some(vec![(path.clone(), Value::Integer(extent))]);
+        return Some(vec![(path.clone(), extent)]);
     }
     if let ([input], [argument]) = (input_types, arguments) {
         if operation == CoreOperationId::Bitcast {
@@ -5438,7 +5438,7 @@ fn update_place(
                 Value::Array(array.written(index.clone(), value))
             }
             Value::SparseArray(array) => {
-                let Some(inside) = index.within(path, &array.extent) else { return false; };
+                let Some(inside) = index.within_extent(path, &array.extent) else { return false; };
                 if path.fact(&inside) != ConditionFact::AlwaysTrue { return false; }
                 Value::SparseArray(SparseArray {
                     extent: array.extent.clone(), cells: array.cells.written(index.clone(), value),
@@ -5768,9 +5768,10 @@ impl PlaceObservations {
                     let instance = &array.cells.instance;
                     if !boundary.includes(&instance.0) { return None; }
                     if !owned.insert(instance.clone()) { continue; }
-                    if array.extent.exact_constant().is_none() {
-                        if !array.extent.is_binder_since(boundary) { return None; }
-                        projected = projected.project_input_out(&Value::Integer(array.extent.clone()))?;
+                    let extent = array.extent.as_term()?;
+                    if extent.exact_constant().is_none() {
+                        if !extent.is_binder_since(boundary) { return None; }
+                        projected = projected.project_input_out(&Value::Integer(extent.clone()))?;
                     }
                     if let Some(memo) = self.initial_arrays.get(instance) {
                         for read in memo.reads() {
@@ -5952,7 +5953,7 @@ fn read_place(
                     }
                 }
                 Value::SparseArray(array) => {
-                    let Some(inside) = index.within(&path, &array.extent) else { projected.outside.push(path); continue; };
+                    let Some(inside) = index.within_extent(&path, &array.extent) else { projected.outside.push(path); continue; };
                     projected.outside.extend(path.refine(&inside, false));
                     for path in path.refine(&inside, true) {
                         for (path, cell) in array.cells.read_index(&path, index) {
@@ -6094,7 +6095,7 @@ mod tests {
         let start = PathCondition::default();
         let [(path, binder)]: [(PathCondition, Value); 1] = evaluator.typed_value_partitions(&ty, &start, &mut ids).unwrap().try_into().unwrap();
         let Value::SparseArray(array) = &binder else { panic!("lazy runtime array"); };
-        let extent = path.integers().bounds(&array.extent);
+        let extent = array.extent.bounds(&path);
         assert_eq!(extent.low, Some(0.into()));
         assert_eq!(extent.high, Some(u64::MAX.into()));
         let (projected, _) = PlaceObservations::default().project_quantified_input_out(&path, &binder, &boundary)

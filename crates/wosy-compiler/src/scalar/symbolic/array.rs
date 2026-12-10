@@ -12,17 +12,17 @@ pub struct InitializedArray { elements: Arc<[Value]>, writes: WriteHistory }
 /// allocated by the checker. Contents are read from the sparse write history.
 #[derive(Clone, Debug)]
 pub struct SparseArray {
-    pub extent: Term,
+    pub extent: ArrayIndex,
     pub cells: ArrayCells,
 }
 
 impl SparseArray {
-    pub fn unwritten(instance: ArrayInstance, element: super::super::SemanticType, extent: Term) -> Self {
-        Self { extent, cells: ArrayCells::unwritten(instance, element) }
+    pub fn unwritten(instance: ArrayInstance, element: super::super::SemanticType, extent: impl Into<ArrayIndex>) -> Self {
+        Self { extent: extent.into(), cells: ArrayCells::unwritten(instance, element) }
     }
 
     pub(super) fn complete_input(instance: ArrayInstance, element: super::super::SemanticType, extent: Term) -> Self {
-        Self { extent, cells: ArrayCells::with_initial(instance, element, ArrayInitial::CompleteInput) }
+        Self { extent: extent.into(), cells: ArrayCells::with_initial(instance, element, ArrayInitial::CompleteInput) }
     }
 }
 
