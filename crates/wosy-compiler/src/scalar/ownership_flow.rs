@@ -74,6 +74,15 @@ pub(super) struct LocalOriginFacts {
     pub(super) bindings: Vec<BindingSite>,
     pub(super) value_sources: Vec<ValueTransport>,
     pub(super) transfers: Vec<TransferUse>,
+    pub(super) closures: Vec<ClosureConnection>,
+}
+
+/// A closure's descriptor designates actual lexical cells, not values
+/// frozen at this point. They are observed by invocation/escape analysis
+/// at the relevant use, rather than prolonging a stale loan at creation.
+pub(super) struct ClosureConnection {
+    pub(super) at: Point,
+    pub(super) construction: ownership_prepare::ClosureConstruction,
 }
 
 /// A destination's guarded creation and lexical exit expressed in the
@@ -662,6 +671,10 @@ pub(super) fn lower_local_origins(
         }
     }
 
+    let closures = access.closures.iter().map(|closure| {
+        let at = points.get(&closure.point).copied().ok_or(LoweringError::InvalidPoint)?;
+        Ok(ClosureConnection { at, construction: closure.clone() })
+    }).collect::<Result<_, LoweringError>>()?;
     let bindings = lower_binding_sites(&access, &points)?;
     let transfers = transfer_uses(session, root, &access, &points)?;
     let completion = points.get(&access.flow.completion).copied().ok_or(LoweringError::InvalidPoint)?;
@@ -720,7 +733,7 @@ pub(super) fn lower_local_origins(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         root: root.clone(), graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        checked_returns, resource_observations, completion, bindings, value_sources: access.value_sources, transfers,
+        checked_returns, resource_observations, completion, bindings, value_sources: access.value_sources, transfers, closures,
     })
 }
 
@@ -1151,6 +1164,26 @@ mod tests {
         let origin = facts.keys[&OriginKey::Value { occurrence, output: 0 }];
         let point = facts.points[&dereference.point];
         (facts, point, origin)
+    }
+
+    #[test]
+    fn returned_callable_captures_the_lexical_binding_cell() {
+        let (prepared, root) = prepare(r#"
+i32(i32)(i32) inspect = fn(amount) {
+    i32(i32) add = fn(value) {
+        value + amount
+    };
+    add
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("same prepared capture topology");
+        let [closure] = facts.closures.as_slice() else { panic!("expected one construction"); };
+        let [cell] = closure.construction.cells.as_slice() else { panic!("expected one outer cell"); };
+        assert_eq!(cell.owner, root);
+        assert!(matches!(cell.storage, SemanticStorageFact::Local(_)));
+        assert_ne!(closure.at, facts.completion);
+        assert!(matches!(closure.construction.invocation_root, SemanticExecutionAddress::Closure { .. }));
     }
 
     #[test]

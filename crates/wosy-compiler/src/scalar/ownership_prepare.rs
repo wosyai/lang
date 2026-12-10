@@ -4,7 +4,7 @@
 
 use super::{
     CopyPolicy, CoreOperationId, ScalarReferenceMutability, SemanticAllocatorProtocol, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticCaptureFact, SemanticConstant,
-    SemanticExecutionAddress, SemanticFact,
+    SemanticClosureSite, SemanticExecutionAddress, SemanticFact, SemanticLexicalRoot,
     SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocation,
     SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticNode,
     SemanticNominalId, SemanticNominalKind,
@@ -524,6 +524,41 @@ fn inspect_value_transport(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ClosureConstruction {
+    pub(super) site: SemanticClosureSite,
+    pub(super) point: SemanticFlowPoint,
+    pub(super) invocation_root: SemanticExecutionAddress,
+    pub(super) cells: Vec<SemanticCaptureFact>,
+}
+
+fn closure_constructions(
+    session: &mut SemanticQuerySession<'_>,
+    parent: &SemanticExecutionAddress,
+) -> Result<Vec<ClosureConstruction>, MissingPlaceFact> {
+    use SemanticExecutionAddress as Address;
+    let SemanticFact::ClosureSites(sites) = read(session, SemanticQuery::ClosureSites(parent.clone()))?
+    else { return Err(MissingPlaceFact::InvalidShape); };
+    let (outer, prefix) = match parent {
+        Address::Callable(id) => (SemanticLexicalRoot::Callable(id.clone()), &[][..]),
+        Address::ModuleInitialization(id) => (SemanticLexicalRoot::ModuleInitialization(id.clone()), &[][..]),
+        Address::Closure { root, path } => (root.clone(), path.as_slice()),
+    };
+    sites.into_iter().map(|site| {
+        let point = match site {
+            SemanticClosureSite::LocalFunction { block, item } => SemanticFlowPoint::Item { block, item },
+            SemanticClosureSite::Literal { occurrence } =>
+                SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)),
+        };
+        let mut path = prefix.to_vec();
+        path.push(site);
+        let invocation_root = Address::Closure { root: outer.clone(), path };
+        let SemanticFact::ClosureCaptures(cells) = read(session, SemanticQuery::ClosureCaptures(invocation_root.clone()))?
+        else { return Err(MissingPlaceFact::InvalidShape); };
+        Ok(ClosureConstruction { site, point, invocation_root, cells })
+    }).collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedAccesses {
     pub(super) flow: SemanticFlow,
     pub(super) places: Vec<AccessOccurrence>,
@@ -533,6 +568,7 @@ pub(super) struct PreparedAccesses {
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
     pub(super) expression_assignments: Vec<ExpressionAssignment>,
     pub(super) aggregate_inputs: Vec<AggregateInput>,
+    pub(super) closures: Vec<ClosureConstruction>,
     pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
     pub(super) fallible_materializations: Vec<FallibleMaterialization>,
     pub(super) qualifiers: Vec<AllocationQualifier>,
@@ -857,12 +893,13 @@ pub(super) fn place_accesses(
         }
     }
     let materializations = fallible_materializations(session, root, &flow, &bindings)?;
+    let closures = closure_constructions(session, root)?;
     let resource_intents = calls.iter().filter_map(|call| {
         call.resource_intent().transpose().map(|intent| intent.map(|intent| (call.execution, intent)))
     }).collect::<Result<_, _>>()?;
     Ok(PreparedAccesses {
         flow, places, calls, value_sources, resource_intents, block_assignments, bindings,
-        fallible_materializations: materializations, qualifiers, expression_assignments, aggregate_inputs,
+        fallible_materializations: materializations, qualifiers, expression_assignments, aggregate_inputs, closures,
     })
 }
 
