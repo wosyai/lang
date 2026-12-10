@@ -1546,6 +1546,7 @@ pub(super) fn materialize_named_object<'ctx, 'module>(
 pub(super) struct MaterializedNamedBinding<'ctx> {
     pub(super) storage: NamedObjectStorage<'ctx>,
     pub(super) live: PointerValue<'ctx>,
+    pub(super) captured_allocator: bool,
 }
 
 /// Install a record in the selected physical storage only after allocation
@@ -1560,6 +1561,7 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
     fallible: bool,
 ) -> Result<MaterializedNamedBinding<'ctx>, String> {
     let selection = select_array_allocator(state, receiver.allocator.as_ref())?;
+    let captured_allocator = selection.is_some();
     let (storage, present) = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
     let live = storage.live_flag(context, state, present)?;
     let initialize = |state: &mut EmitState<'ctx, 'module>| -> Result<(), String> {
@@ -1602,7 +1604,7 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
         Some(receiver.name_span));
     state.storage.named_object_owners.insert(storage.pointer, (storage, live));
     associate_regional_storage(state, storage.pointer, &receiver.ty, receiver.allocator.as_ref())?;
-    Ok(MaterializedNamedBinding { storage, live })
+    Ok(MaterializedNamedBinding { storage, live, captured_allocator })
 }
 
 /// Preserve the success of the allocator's actual branch. An array
