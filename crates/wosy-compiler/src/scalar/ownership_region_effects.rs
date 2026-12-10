@@ -8,6 +8,18 @@ use super::ownership_resources::{self, AllocatorVersion, PendingRoute};
 use super::ownership_specialization::Context;
 use super::{SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type AuthoredDischarges = Arc<[(Context, SemanticFlowEdge)]>;
+type PerContext = Arc<OnceLock<Result<AuthoredDischarges, OpenReleaseSchedule>>>;
+
+/// In-process sharing only. The owner holds the one Prepare snapshot
+/// from which this memo was built. Durable reuse belongs to real query
+/// receipts from its callable contexts, not this address.
+#[derive(Default)]
+pub(super) struct RegionEffectMemo {
+    queries: Mutex<BTreeMap<(Context, usize), PerContext>>,
+}
 
 /// Counts of only the authored `free_all` effects proved to use this
 /// actual formal. Completion and termination cannot be conflated:
@@ -80,20 +92,33 @@ pub(super) struct BorrowedDischargeBoundary {
     pub(super) invoked: SemanticFlowPoint,
     pub(super) actual: ResourcePort,
     pub(super) local_version: Option<AllocatorVersion>,
-    pub(super) authored: Vec<(Context, SemanticFlowEdge)>,
+    pub(super) authored: AuthoredDischarges,
 }
 
 impl OwnershipDerivation<'_> {
+    fn composed_borrowed_discharge(
+        &self,
+        from: &Context,
+        position: usize,
+    ) -> Result<AuthoredDischarges, OpenReleaseSchedule> {
+        let query = {
+            let mut queries = self.region_effects.queries.lock()
+                .map_err(|_| OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease))?;
+            Arc::clone(queries.entry((from.clone(), position)).or_default())
+        };
+        query.get_or_init(|| self.derive_borrowed_discharge(from, position)).clone()
+    }
+
     /// Resolve direct forwarding of the same allocator formal through
     /// ordinary calls, including recursion. The three count classes
     /// form a monotone finite lattice at each concrete port; an empty
     /// callee outcome has no normal continuation until a real returning
     /// path supplies one. Opaque calls never supply a zero-effect proof.
-    fn composed_borrowed_discharge(
+    fn derive_borrowed_discharge(
         &self,
         from: &Context,
         position: usize,
-    ) -> Result<Vec<(Context, SemanticFlowEdge)>, OpenReleaseSchedule> {
+    ) -> Result<AuthoredDischarges, OpenReleaseSchedule> {
         use super::ownership_call_effects::{self, CountedBody, ForwardedCall};
         use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount, Topology};
         type Port = (Context, Option<usize>);
@@ -165,7 +190,7 @@ impl OwnershipDerivation<'_> {
         if results.get(&root).is_some_and(|outcome|
             outcome.normal == BTreeSet::from([EffectCount::Once]) && outcome.terminal.is_empty())
         {
-            Ok(authored)
+            Ok(authored.into())
         } else {
             Err(open())
         }

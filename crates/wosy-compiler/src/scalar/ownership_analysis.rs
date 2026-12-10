@@ -12,7 +12,7 @@ use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginF
 use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
 use super::ownership_origins::{Candidate, Loan, Origins, WitnessBirth};
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
-use super::ownership_region_effects::BorrowedDischargeBoundary;
+use super::ownership_region_effects::{BorrowedDischargeBoundary, RegionEffectMemo};
 use super::ownership_resources::{self, AllocatorVersion, ArgumentDeparture, LocalReleaseRoute, PendingRoute, Placement, RegionInventory, RegionSubject, ReleaseInputs, ScalarPlacement, Violation};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
@@ -41,6 +41,7 @@ pub(super) enum BodyDerivation {
 
 pub(super) struct OwnershipDerivation<'p> {
     pub(super) prepared: &'p PreparedScalarProject,
+    pub(super) region_effects: RegionEffectMemo,
     pub(super) bodies: BTreeMap<Context, BodyDerivation>,
     pub(super) returns: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
     pub(super) reached_descriptors: BTreeMap<DescriptorPort, BTreeSet<Provider>>,
@@ -1592,7 +1593,7 @@ pub(super) fn derive_with_runtime_facts(
     let referent_effects = ownership_effects::summarize(&available, &returned_grants, &reached_descriptors);
     let borrowed_region_calls = bind_borrowed_region_calls(&bodies);
     let runtime_evidence = runtime.bodies.into_iter().map(|(context, body)| (context, body.rows)).collect();
-    let mut analysis = OwnershipDerivation { prepared, bodies, returns: returns.scalar, projected_returns: returns.projected,
+    let mut analysis = OwnershipDerivation { prepared, region_effects: RegionEffectMemo::default(), bodies, returns: returns.scalar, projected_returns: returns.projected,
         reached_descriptors, returned_grants, referent_effects, borrowed_region_calls, runtime_evidence };
     ownership_environment::record_confined_descriptor_passes(&mut analysis);
     analysis
