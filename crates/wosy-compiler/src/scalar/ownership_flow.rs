@@ -1283,6 +1283,31 @@ i32(i32)(i32) inspect = fn(amount) {
     }
 
     #[test]
+    fn structural_ownership_roots_expand_exact_instantiated_callees() {
+        let (prepared, root) = prepare(r#"
+generic T;
+T(T) inner = fn(value) { value };
+generic U;
+U(U) outer = fn(value) { inner(value) };
+*u8(*u8) inspect = fn(value) { outer(value) };
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let result = super::super::ownership_analysis::derive_from_roots(&prepared, [context.clone()],
+            |_, _| IndexRelation::Unknown, |_, _| IndexRelation::Unknown).expect("finite exact specialization closure");
+        assert!(result.opaque_calls.is_empty());
+        let names = result.analysis.bodies.keys().filter_map(|context| match &context.scope {
+            SemanticExecutionAddress::Callable(id) => Some(id.function.name.as_str()),
+            _ => None,
+        }).collect::<BTreeSet<_>>();
+        assert_eq!(names, BTreeSet::from(["inner", "inspect", "outer"]));
+        assert!(result.analysis.bodies.keys().filter(|body| **body != context).all(|body|
+            body.instance.as_ref().is_some_and(|instance|
+                matches!(instance.type_arguments.as_slice(), [SemanticType::CheckedReference { .. }]))));
+        assert!(result.selection_reads.reads().any(|(query, _)|
+            matches!(query, SemanticQuery::Invocation { root: observed, .. } if *observed == root)));
+    }
+
+    #[test]
     fn published_descriptor_keeps_the_formal_reference_received_at_entry() {
         let (prepared, root) = prepare(r#"
 *u8()(*u8) inspect = fn(input) {

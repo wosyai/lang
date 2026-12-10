@@ -3,6 +3,7 @@
 //! This artifact is intentionally not a Build acceptance certificate.
 
 use super::ownership_descriptor_summary::{self, DescriptorPort, Provider};
+use super::ownership_contexts::{self, SelectionError};
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand, TransferTarget};
@@ -281,6 +282,26 @@ impl LocalOriginFacts {
             (loan, OriginPort::DynamicSubplace { read_at: demand.at, indices: demand.indices.clone() }));
         local.chain(input).chain(invoked).chain(dynamic).collect()
     }
+}
+
+/// A single future Build-facing derivation from its authoritative
+/// entry points. Context selection reads and per-body proof reads are
+/// kept separately; neither relies on a prior Check execution.
+pub(super) struct OwnershipFromRoots {
+    pub(super) selection_reads: SemanticReads,
+    pub(super) opaque_calls: BTreeMap<super::SemanticExecutionAddress, BTreeSet<usize>>,
+    pub(super) analysis: OwnershipDerivation,
+}
+
+pub(super) fn derive_from_roots(
+    prepared: &PreparedScalarProject,
+    roots: impl IntoIterator<Item = Context>,
+    compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
+    compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+) -> Result<OwnershipFromRoots, SelectionError> {
+    let selection = ownership_contexts::selected_contexts(prepared, roots)?;
+    let analysis = derive_with_index_literals(prepared, selection.selected, compare_indexes, compare_literal);
+    Ok(OwnershipFromRoots { selection_reads: selection.reads, opaque_calls: selection.opaque_calls, analysis })
 }
 
 /// Derive ownership only for the authoritative selected contexts. An
