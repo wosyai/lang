@@ -1220,7 +1220,7 @@ pub(super) fn emit_runtime_array_allocation<'ctx, 'module>(
     element: &ScalarType,
     length: inkwell::values::IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_physical_backing(context, state, element, length, None, AllocationFailure::Panic).map(|(pointer, _)| pointer)
+    emit_physical_backing(context, state, element, length, None, AllocationFailure::Panic).map(|storage| storage.pointer)
 }
 
 /// The qualifier is resolved in the binding's lexical environment. Capture a
@@ -1353,9 +1353,9 @@ fn describe_array_attempt<'ctx, 'module>(
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
     failure: AllocationFailure,
 ) -> Result<(PointerValue<'ctx>, StructValue<'ctx>), String> {
-    let (pointer, release) = emit_physical_backing(context, state, element, length, qualifier, failure)?;
+    let PhysicalBacking { pointer, release, present } =
+        emit_physical_backing(context, state, element, length, qualifier, failure)?;
     let length = if matches!(failure, AllocationFailure::Nullable) {
-        let present = state.builder.build_is_not_null(pointer, "array_materialized").map_err(builder_error)?;
         state.builder.build_select(present, length, context.i64_type().const_zero(), "array_length_or_zero")
             .map_err(builder_error)?.into_int_value()
     } else {
@@ -1380,10 +1380,9 @@ pub(super) struct NamedObjectStorage<'ctx> {
 impl<'ctx> NamedObjectStorage<'ctx> {
     pub(super) fn live_flag(
         self, context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+        present: inkwell::values::IntValue<'ctx>,
     ) -> Result<PointerValue<'ctx>, String> {
         let flag = entry_alloca(state, context.bool_type().into(), "object_release_live")?;
-        let present = state.builder.build_is_not_null(self.pointer, "object_materialized")
-            .map_err(builder_error)?;
         state.builder.build_store(flag, present).map_err(builder_error)?;
         Ok(flag)
     }
@@ -1521,9 +1520,9 @@ pub(super) fn materialize_named_object<'ctx, 'module>(
     ty: &ScalarType,
     selection: Option<ArrayAllocatorSelection<'ctx>>,
     fallible: bool,
-) -> Result<NamedObjectStorage<'ctx>, String> {
+) -> Result<(NamedObjectStorage<'ctx>, inkwell::values::IntValue<'ctx>), String> {
     let mode = if fallible { AllocationFailure::Nullable } else { AllocationFailure::Panic };
-    let (pointer, release) = emit_physical_backing(
+    let PhysicalBacking { pointer, release, present } = emit_physical_backing(
         context, state, ty, context.i64_type().const_int(1, false), selection, mode,
     )?;
     let release = match (selection, release) {
@@ -1531,7 +1530,7 @@ pub(super) fn materialize_named_object<'ctx, 'module>(
         (None, None) => default_object_release(context, state)?,
         _ => return Err("physical materialization lost its validated release contract".into()),
     };
-    Ok(NamedObjectStorage { pointer, release })
+    Ok((NamedObjectStorage { pointer, release }, present))
 }
 
 /// Install a record in the selected physical storage only after allocation
@@ -1546,8 +1545,8 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
     fallible: bool,
 ) -> Result<NamedObjectStorage<'ctx>, String> {
     let selection = select_array_allocator(state, receiver.allocator.as_ref())?;
-    let storage = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
-    let live = storage.live_flag(context, state)?;
+    let (storage, present) = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
+    let live = storage.live_flag(context, state, present)?;
     let initialize = |state: &mut EmitState<'ctx, 'module>| -> Result<(), String> {
         if let ScalarExpression::StructLiteral { fields, .. } = value {
             return memory::emit_struct_literal_at(context, state, &receiver.ty, fields, path, storage.pointer);
@@ -1593,6 +1592,14 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
     Ok(storage)
 }
 
+/// Preserve the success of the allocator's actual branch. An array
+/// descriptor or owner receipt can reuse it without re-testing storage.
+struct PhysicalBacking<'ctx> {
+    pointer: PointerValue<'ctx>,
+    release: Option<runtime_array::AllocatorRelease<'ctx>>,
+    present: inkwell::values::IntValue<'ctx>,
+}
+
 fn emit_physical_backing<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -1600,7 +1607,7 @@ fn emit_physical_backing<'ctx, 'module>(
     length: inkwell::values::IntValue<'ctx>,
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
     failure: AllocationFailure,
-) -> Result<(PointerValue<'ctx>, Option<runtime_array::AllocatorRelease<'ctx>>), String> {
+) -> Result<PhysicalBacking<'ctx>, String> {
     declare_core_runtime(context, state.module);
     let (element_size, alignment) = allocation_layout(element, state.layouts, state.target_layout)?;
     let function = state
@@ -1739,7 +1746,8 @@ fn emit_physical_backing<'ctx, 'module>(
                 drop_view: merge(policy.drop_view, "array_drop_or_null")?,
             })
         } else { None };
-        return Ok((result, release));
+        let present = state.builder.build_not(failed, "allocation_present").map_err(builder_error)?;
+        return Ok(PhysicalBacking { pointer: result, release, present });
     }
     let continue_block = context.append_basic_block(function, "allocation_continue");
     state
@@ -1757,7 +1765,7 @@ fn emit_physical_backing<'ctx, 'module>(
         .map_err(builder_error)?;
     state.builder.build_unreachable().map_err(builder_error)?;
     state.builder.position_at_end(continue_block);
-    Ok((allocation, release))
+    Ok(PhysicalBacking { pointer: allocation, release, present: context.bool_type().const_all_ones() })
 }
 
 // A receipt carries the release operation of its owning view. This is
