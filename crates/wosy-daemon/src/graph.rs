@@ -738,6 +738,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_comptime_reuses_value_without_losing_invocation_after_reopen() {
+        use crate::comptime::{AcceptedComptime, ComptimeInputs, ComptimeValue, ExpectedInvocation, accept_results};
+        use wosy_protocol::Identity;
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let (mut snapshot, mut nodes) = seed(1);
+        let dependency = leaf(NodeKind::Lowered, 71);
+        let id = dependency.id().unwrap();
+        let input = ComptimeInputs {
+            package: [31; 32], dependency_binding: None, identifier: "compiled_table".into(),
+            fragment_ir: id, result_schema: id, specialize: [9; 32], consumed_values: id,
+            target_and_profile: id, runner_and_toolchain: id, compile_parameters: id,
+            build_permissions: id, comptime_builder: id, watch_rules: id, matching_files: BTreeMap::new(),
+        };
+        let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
+        let invocations = [Identity([7; 32]), Identity([8; 32])];
+        let (root, evaluations) = accept_results(Identity([1; 32]), invocations.iter().map(|&fragment|
+            ExpectedInvocation { fragment, inputs: input.clone(), retained: Some(value.clone()) }).collect(),
+            vec![], |_, _| Ok(())).unwrap();
+        snapshot.roots.insert(RootKind::Comptime, root.id().unwrap());
+        nodes.extend(evaluations);
+        nodes.extend([dependency, root]);
+        let saved = graph.publish(&snapshot, nodes).await.unwrap();
+        graph.close().await.unwrap();
+        drop(graph);
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let read = graph.read(saved).await.unwrap().unwrap();
+        let accepted = AcceptedComptime::read(&read).await.unwrap();
+        let specialization = Identity(input.specialize);
+        assert_eq!(accepted.get(invocations[0], specialization, &input), Some(&value));
+        assert_eq!(accepted.get(invocations[1], specialization, &input), Some(&value));
+        assert!(accepted.get(Identity([6; 32]), specialization, &input).is_none());
+        let changed = ComptimeInputs { identifier: "another_table".into(), ..input };
+        assert!(accepted.get(invocations[0], specialization, &changed).is_none());
+        drop(read);
+        graph.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn completed_projection_is_atomic_and_reused_after_reopen() {
         use crate::projection::{admit_projection, restore_projection, CheckRecord, ProjectionPublication, RestoredProjection};
         use wosy_protocol::{Outcome, Projection};
