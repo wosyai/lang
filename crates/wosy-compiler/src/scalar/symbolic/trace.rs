@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TraceStep {
+    ConditionalReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     Contract { root: SemanticExecutionAddress, occurrence: usize, kind: super::Contract },
     Dispatch { from: SemanticModuleId, item: usize, into: SemanticModuleId },
     Branch { root: SemanticExecutionAddress, edge: SemanticFlowEdge },
@@ -24,6 +25,12 @@ struct TraceNode {
 impl PathTrace {
     pub(crate) fn push(&mut self, step: TraceStep) {
         self.0 = Some(Arc::new(TraceNode { prior: self.0.take(), step }));
+    }
+
+    pub(super) fn could_extend_to(&self, later: &Self) -> bool {
+        let before = self.steps();
+        let after = later.steps();
+        after.starts_with(&before)
     }
 
     pub fn steps(&self) -> Vec<&TraceStep> {

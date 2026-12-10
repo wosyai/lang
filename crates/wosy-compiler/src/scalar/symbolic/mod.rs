@@ -31,12 +31,12 @@ pub use flow::{EdgePath, ExecutionGraph};
 
 mod state;
 
-pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, RefinementEvidence, ReturningState};
+pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, MemoryChange, MemoryChangeKind, RefinementEvidence, ReturningState};
 
 mod scheduler;
 mod evaluate;
 
-pub use evaluate::{AnalysisOperand, CallCompletion, ClosedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
+pub use evaluate::{AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod pure;
 
@@ -62,7 +62,7 @@ mod selected_state;
 pub use selected_state::{IntegerInterval, SelectedState, SelectedValue, SelectedVariant};
 
 mod check_roots;
-pub use check_roots::{AdditionalRoot, CheckFailure, CheckRoots, CheckVerdict, ClosedContracts, RootCoverage};
+pub use check_roots::{AdditionalRoot, CheckFailure, CheckRoots, CheckRun, CheckVerdict, ClosedContracts, RootContext, RootCoverage};
 
 mod authored_output;
 pub use authored_output::{AuthoredCheckOutput, AuthoredFile, AuthoredFileContent, AuthoredOutputError};

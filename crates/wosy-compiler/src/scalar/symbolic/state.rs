@@ -123,16 +123,67 @@ struct Node<V> {
 }
 type Link<V> = Option<Arc<Node<V>>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryChangeKind { Reserve, Write, Release }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemoryChange {
+    pub cell: CellId,
+    pub version: CellVersion,
+    pub kind: MemoryChangeKind,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MemoryJournal(Option<Arc<MemoryEntry>>);
+
+#[derive(Debug)]
+struct MemoryEntry {
+    before: Option<Arc<MemoryEntry>>,
+    observed: MemoryChange,
+}
+
+impl MemoryJournal {
+    fn append(&mut self, observed: MemoryChange) {
+        self.0 = Some(Arc::new(MemoryEntry { before: self.0.take(), observed }));
+    }
+
+    fn newer_than<'a>(&'a self, older: &Self) -> Option<impl Iterator<Item = &'a MemoryChange>> {
+        let mut newest = self.0.as_deref();
+        let mut changes = Vec::new();
+        loop {
+            match (newest, older.0.as_deref()) {
+                (None, None) => break,
+                (Some(entry), Some(prior)) if std::ptr::eq(entry, prior) => break,
+                (Some(entry), _) => {
+                    changes.push(&entry.observed);
+                    newest = entry.before.as_deref();
+                }
+                (None, Some(_)) => return None,
+            }
+        }
+        Some(changes.into_iter().rev())
+    }
+}
+
+impl Drop for MemoryJournal {
+    fn drop(&mut self) {
+        let mut tail = self.0.take();
+        while let Some(entry) = tail.take() {
+            if let Some(mut owned) = Arc::into_inner(entry) { tail = owned.before.take(); }
+        }
+    }
+}
+
 /// Cloning a snapshot is constant time and replacing one cell rewrites only
 /// the balanced tree path. Values in older snapshots are not overwritten.
 #[derive(Debug)]
-pub struct Memory<V> { root: Link<V> }
+pub struct Memory<V> { root: Link<V>, journal: MemoryJournal }
 
 impl<V> Clone for Memory<V> {
-    fn clone(&self) -> Self { Self { root: self.root.clone() } }
+    fn clone(&self) -> Self { Self { root: self.root.clone(), journal: self.journal.clone() } }
 }
 impl<V> Default for Memory<V> {
-    fn default() -> Self { Self { root: None } }
+    fn default() -> Self { Self { root: None, journal: MemoryJournal::default() } }
 }
 
 impl<V> Memory<V> {
@@ -146,20 +197,18 @@ impl<V> Memory<V> {
         }
     }
 
-    /// No input-visible storage has changed. New private cells are not
-    /// evidence of an observable write; a caller separately verifies that
-    /// they do not escape and that no non-memory effect occurred.
+    /// Exact chronological delta; snapshots from unrelated branches are
+    /// not accepted as an effect history of one another.
+    pub fn changes_since<'a>(&'a self, entry: &Self) -> Option<impl Iterator<Item = &'a MemoryChange>> {
+        self.journal.newer_than(&entry.journal)
+    }
+
+    /// No input-visible storage was written or released during this
+    /// derivation. Newly created private cells must separately be checked
+    /// for escape, and non-memory effects require their own observation.
     pub fn preserves_entry_cells(&self, entry: &Self) -> bool {
-        let mut stack = Vec::new();
-        if let Some(root) = &entry.root { stack.push(root.as_ref()); }
-        while let Some(node) = stack.pop() {
-            if self.observe(&node.id).is_none_or(|current| current.version != &node.version) {
-                return false;
-            }
-            if let Some(left) = &node.left { stack.push(left.as_ref()); }
-            if let Some(right) = &node.right { stack.push(right.as_ref()); }
-        }
-        true
+        self.changes_since(entry).is_some_and(|mut changes|
+            changes.all(|event| entry.observe(&event.cell).is_none()))
     }
 
     pub fn reserve(&mut self, ids: &mut EvaluationIds) -> CellId {
@@ -204,6 +253,13 @@ impl<V> Memory<V> {
     }
 
     fn set(&mut self, id: CellId, version: CellVersion, state: CellState<V>) {
+        let kind = match &state {
+            CellState::Unwritten => MemoryChangeKind::Reserve,
+            CellState::Initialized(_) => MemoryChangeKind::Write,
+            CellState::Released => MemoryChangeKind::Release,
+        };
+        self.journal.append(MemoryChange { cell: id.clone(), version: version.clone(), kind });
+
         self.root = Some(insert(&self.root, id, version, Arc::new(state)));
     }
 }
@@ -311,6 +367,8 @@ mod tests {
         assert!(local_only.preserves_entry_cells(&entry_snapshot));
         assert!(mem.write(&mut ids, &cells[5], 71));
         assert!(!mem.preserves_entry_cells(&entry_snapshot));
+        let delta = mem.changes_since(&entry_snapshot).unwrap().collect::<Vec<_>>();
+        assert!(matches!(&delta[..], [change] if change.cell == cells[5] && change.kind == MemoryChangeKind::Write));
         assert!(sibling.write(&mut ids, &cells[5], 72));
         let old = entry_snapshot.observe(&cells[5]).unwrap();
         assert_eq!(old.state, &CellState::Initialized(70));
