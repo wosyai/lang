@@ -4618,3 +4618,33 @@ fn widening_a_projected_f32_round_trips_the_actual_f32_not_a_f64_interval() {
             && band.high == 2.0_f64.to_bits().into() && band.step == (1_u64 << 29).into())));
 
 }
+
+#[test]
+fn dyadic_float_relations_share_the_same_signed_source_and_rounding() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "related-dyadic.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f32) check = fn(input) {
+            if (input >= -1.0 && input <= 1.0) {
+                f32 half = input / 2.0;
+                f32 expanded = input / 0.5;
+                bool accepted = if (input >= 0.0) { half <= input && input <= expanded }
+                    else { half >= input && input >= expanded };
+                accepted && expanded == (input * 2.0)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "check".into(),
+    }).result else { panic!("typed dyadic relation over the same input"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared finite F32 relation"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

@@ -33,14 +33,18 @@ enum FloatMapping {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Directed { Lower, Nearest, Identity, Upper }
 
-fn positive_power_of_two(value: f64) -> bool {
-    if !value.is_finite() || value <= 0.0 { return false; }
+fn power_of_two_exponent(value: f64) -> Option<i32> {
+    if !value.is_finite() || value <= 0.0 { return None; }
     // f64 represents every f32 factor exactly. A normal power has
     // zero mantissa and a subnormal power one set bit.
     let bits = value.to_bits();
-    let exponent = (bits >> 52) & 0x7ff;
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
     let fraction = bits & 0x000f_ffff_ffff_ffff;
-    if exponent == 0 { fraction.is_power_of_two() } else { fraction == 0 }
+    if exponent == 0 {
+        fraction.is_power_of_two().then(|| fraction.trailing_zeros() as i32 - 1074)
+    } else {
+        (fraction == 0).then_some(exponent - 1023)
+    }
 }
 
 /// Canonical normal/sign bands plus one band per subnormal leading
@@ -103,7 +107,7 @@ impl FloatProjection {
             (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(*bits),
             _ => return None,
         };
-        if !positive_power_of_two(value) { return None; }
+        power_of_two_exponent(value)?;
         let reduced = match operation {
             BinaryOperator::Multiply if value <= 1.0 => value,
             BinaryOperator::Divide if value >= 1.0 => value.recip(),
@@ -135,7 +139,7 @@ impl FloatProjection {
                     Value::Float64((-f64::MIN_POSITIVE).to_bits())),
             _ => return None,
         };
-        if !positive_power_of_two(factor_value) { return None; }
+        power_of_two_exponent(factor_value)?;
         let divide = match operation {
             BinaryOperator::Multiply if factor_value > 1.0 => false,
             BinaryOperator::Divide if factor_value < 1.0 => true,
@@ -355,10 +359,61 @@ impl FloatProjection {
         }
     }
 
+    fn dyadic_coordinate(value: &Value) -> Option<(FiniteOrder, FiniteOrder, bool, Value, i32)> {
+        if let Value::FloatProjection(image) = value {
+            let (factor, divide) = match image.mapping {
+                FloatMapping::PowerOfTwoScaleDown { factor } => (factor, false),
+                FloatMapping::PowerOfTwoScaleUp { factor, divide, .. } => (factor, divide),
+                _ => return None,
+            };
+            let factor = match image.source {
+                FiniteOrder::F32 => f64::from(f32::from_bits(u32::try_from(factor).ok()?)),
+                FiniteOrder::F64 => f64::from_bits(factor),
+                FiniteOrder::Char => return None,
+            };
+            let exponent = power_of_two_exponent(factor)?;
+            let exponent = if divide { -exponent } else { exponent };
+            Some((image.source, image.result, image.lifted_f32, image.coordinate().clone(), exponent))
+        } else {
+            let (order, rank) = FiniteOrder::rank_expression(value)?;
+            (order != FiniteOrder::Char).then_some((order, order, false, rank, 0))
+        }
+    }
+
+    /// Powers of two scale the same real input monotonically. IEEE
+    /// rounding can collapse distinct values but never reverse the
+    /// order. Compare coefficients only after proving source identity.
+    fn compare_dyadic(path: &PathCondition, left: &Value, right: &Value, relation: Relation) -> Option<bool> {
+        let (source, output, lifted, x, a) = Self::dyadic_coordinate(left)?;
+        let (other_source, other_output, other_lifted, y, b) = Self::dyadic_coordinate(right)?;
+        if (source, output, lifted) != (other_source, other_output, other_lifted) { return None; }
+        let same = super::pure::integer_comparison(path, &x, &y, Relation::Eq)?;
+        if path.fact(&same) != super::ConditionFact::AlwaysTrue { return None; }
+        let equal = || matches!(relation, Relation::Eq | Relation::Le | Relation::Ge);
+        if a == b { return Some(equal()); }
+        let bounds = super::pure::integer_bounds(path, &x)?;
+        let negative_zero = BigInt::from(source.negative_zero_rank()?);
+        let positive_zero = &negative_zero + 1_u8;
+        let nonnegative = bounds.low.is_some_and(|rank| rank >= negative_zero);
+        let nonpositive = bounds.high.is_some_and(|rank| rank <= positive_zero);
+        if nonnegative && nonpositive { return Some(equal()); }
+        let le = (a < b && nonnegative) || (a > b && nonpositive);
+        let ge = (a > b && nonnegative) || (a < b && nonpositive);
+        match relation {
+            Relation::Le if le => Some(true),
+            Relation::Ge if ge => Some(true),
+            Relation::Lt if ge => Some(false),
+            Relation::Gt if le => Some(false),
+            _ => None,
+        }
+    }
+
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value,
                          relation: Relation, representation: bool) -> Option<Condition> {
         if !representation {
-            if let Some(known) = Self::compare_directed(path, left, right, relation) {
+            if let Some(known) = Self::compare_dyadic(path, left, right, relation)
+                .or_else(|| Self::compare_directed(path, left, right, relation))
+            {
                 return Some(Condition::Constant(known));
             }
         }
