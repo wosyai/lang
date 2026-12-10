@@ -6319,6 +6319,36 @@ fn an_index_factory_with_an_authored_gate_keeps_its_real_failure() {
 }
 
 #[test]
+fn a_fixed_boundary_proves_a_truncated_multiple_in_one_divisor_band() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "multiple-threshold.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64,u64) observe = fn(width, adjust) {
+            if (width >= 100000000 && width <= 106000000 && adjust >= 1 && adjust <= 2) {
+                u64 reduced = core.sub_wrapping<u64>(width, adjust);
+                u64 dividend = core.mul_wrapping<u64>(reduced, 6);
+                u64 quotient = core.div_trunc<u64>(dividend, width);
+                u64 multiple = core.mul_wrapping<u64>(quotient, width);
+                multiple <= 530000000 && multiple >= 500000000
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("the typed divisor range"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual symbolic root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 2 && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn common_scale_cancellation_does_not_rewrite_the_original_divisor() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "proportional-quotients.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

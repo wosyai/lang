@@ -427,6 +427,37 @@ impl DivisorRemainder {
             else { IntegerBounds { low: Some(lower), high: Some(upper) } })
     }
 
+    /// Compare |q*d| to a fixed boundary when the live divisor range
+    /// places that boundary in a single quotient band. This reduces to
+    /// an exact predicate of the original q, not a sample of possible d.
+    fn multiple_constant(&self, path: &PathCondition, point: &BigInt, relation: Relation) -> Option<Condition> {
+        let (point, relation) = if self.numerator_negative {
+            (-point, super::scalar_order::reverse_relation(relation))
+        } else { (point.clone(), relation) };
+        let divisor = self.quotient.denominator.bounds(path);
+        let (low, high) = (divisor.low?, divisor.high?);
+        if low <= BigInt::ZERO { return None; }
+        let at_most = |limit: &BigInt| {
+            if limit < &BigInt::ZERO { return Some(Condition::Constant(false)); }
+            let band = limit / &low;
+            if band != limit / &high { return None; }
+            let (bound, relation) = if self.quotient.negative { (-band, Relation::Ge) }
+                else { (band, Relation::Le) };
+            self.quotient.compare_constant(path, &bound, relation)
+        };
+        let negate = |truth| Condition::Not(Box::new(truth));
+        Some(match relation {
+            Relation::Le => at_most(&point)?,
+            Relation::Lt => at_most(&(point - 1_u8))?,
+            Relation::Gt => negate(at_most(&point)?),
+            Relation::Ge => negate(at_most(&(point - 1_u8))?),
+            Relation::Eq | Relation::Ne => {
+                let test = Condition::And(Box::new(at_most(&point)?), Box::new(negate(at_most(&(point - 1_u8))?)));
+                if relation == Relation::Eq { test } else { negate(test) }
+            }
+        })
+    }
+
     fn multiple_against(&self, path: &PathCondition, other: &Value, relation: Relation)
         -> Option<Condition>
     {
@@ -444,6 +475,9 @@ impl DivisorRemainder {
             let relation = if self.divisor_negative { super::scalar_order::reverse_relation(relation) }
                 else { relation };
             return self.quotient.compare_constant(path, &point, relation);
+        }
+        if let Some(point) = super::pure::exact_integer_value(path, other) {
+            if let Some(test) = self.multiple_constant(path, &point, relation) { return Some(test); }
         }
         if !self.matches_numerator(path, other) { return None; }
         let relation = if self.numerator_negative { super::scalar_order::reverse_relation(relation) }
