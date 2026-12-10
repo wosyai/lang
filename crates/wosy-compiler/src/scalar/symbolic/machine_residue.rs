@@ -133,13 +133,18 @@ impl MachineResidue {
             .then(|| Self::from_basis(ty, Arc::clone(&self.basis), self.step.clone(), self.phase.clone()))
     }
 
-    pub(super) fn combine(&self, other: &Self, subtract: bool) -> Option<Self> {
-        if self.low != other.low || self.high != other.high || self.basis != other.basis {
-            return None;
-        }
+    pub(super) fn combine(&self, other: &Self, subtract: bool, path: &PathCondition) -> Option<Self> {
+        if self.low != other.low || self.high != other.high { return None; }
+        // Re-express the right image in the left basis only when the live
+        // row proves a unique displacement. Equal coarse intervals, or a
+        // displaced solution on a different partition, cannot do this.
+        let displacement = other.basis.displacement_from(&self.basis, path)?;
         let sign = if subtract { -1_i8 } else { 1_i8 };
-        Some(Self { step: &self.step + &other.step * sign,
-            phase: &self.phase + &other.phase * sign, ..self.clone() })
+        Some(Self {
+            step: &self.step + &other.step * sign,
+            phase: &self.phase + (&other.phase + displacement * &other.step) * sign,
+            ..self.clone()
+        })
     }
 
     pub(super) fn translated(&self, adjustment: BigInt) -> Self {
@@ -417,7 +422,7 @@ impl MachineResidue {
                 return Some(Condition::Constant(decided));
             }
             if matches!(relation, Eq | Ne) {
-                if let Some(equals) = a.combine(b, true)
+                if let Some(equals) = a.combine(b, true, path)
                     .and_then(|delta| delta.equal_constant(path, &BigInt::ZERO))
                 {
                     return Some(if relation == Ne { Condition::Not(Box::new(equals)) } else { equals });

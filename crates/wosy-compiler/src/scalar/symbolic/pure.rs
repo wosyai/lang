@@ -258,7 +258,7 @@ impl PureOp {
                 if wraps {
                     let modular = match (left, right) {
                         (Value::MachineResidue(a), Value::MachineResidue(b)) if a.same_type(ty) =>
-                            a.combine(b, subtract),
+                            a.combine(b, subtract, path),
                         (Value::MachineResidue(value), other) if value.same_type(ty) =>
                             exact_integer_value(path, other).map(|adjustment|
                                 value.translated(if subtract { -adjustment } else { adjustment })),

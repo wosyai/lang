@@ -6104,6 +6104,40 @@ fn an_index_factory_with_an_authored_gate_keeps_its_real_failure() {
 }
 
 #[test]
+fn a_proved_displacement_combines_multi_band_wrapping_images() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "displaced-residue.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64,u64) observe = fn(left,right) {
+            if (right > left && core.sub_wrapping<u64>(right,left) == 1) {
+                u64 first = core.mul_wrapping<u64>(left, 6);
+                u64 second = core.mul_wrapping<u64>(right, 10);
+                u64 combined = core.add_wrapping<u64>(first, second);
+                u64 expected = core.add_wrapping<u64>(core.mul_wrapping<u64>(left, 16), 10);
+                combined == expected && combined != core.add_wrapping<u64>(expected, 1)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("the original prepared function"); };
+    let template = body.template_id().expect("single template");
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(template)
+        else { panic!("symbolic root"); };
+    assert!(run.pending.is_empty());
+    assert!(run.returns.len() >= 2, "both the relation and its complement execute");
+    for row in run.returns {
+        let [Value::Bool(truth)] = row.outputs.as_slice() else { panic!("a Bool return"); };
+        assert_eq!(row.path.fact(truth), ConditionFact::AlwaysTrue);
+    }
+}
+
+#[test]
 fn multi_band_machine_wrapping_preserves_its_phase_and_original_coordinate() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "complete-machine-period.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
