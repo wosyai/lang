@@ -156,6 +156,7 @@ struct StorageBindings<'ctx> {
     // Scope undo never reuses the LLVM identity of a retired declaration.
     fallible_slots: HashSet<PointerValue<'ctx>>,
     named_object_owners: HashMap<PointerValue<'ctx>, (ownership::NamedObjectStorage<'ctx>, PointerValue<'ctx>)>,
+    named_retirement_sites: HashMap<PointerValue<'ctx>, crate::scalar::NamedRetirement>,
     region_members: Vec<(PointerValue<'ctx>, PointerValue<'ctx>, ScalarType)>,
     // The canonical instance survives physical slot changes on exact moves.
     region_owner_origins: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
@@ -297,6 +298,7 @@ struct PreparedBodyView {
     booleans: BTreeMap<usize, u8>,
     match_arms: BTreeMap<usize, BTreeSet<(usize, u32)>>,
     local_fixed: HashMap<crate::SemanticFlowPoint, crate::scalar::PreparedLocalBacking>,
+    named_retirements: HashMap<crate::SemanticFlowPoint, crate::scalar::NamedRetirement>,
 }
 type PreparedBodyViews = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), PreparedBodyView>;
 
@@ -305,6 +307,9 @@ fn prepared_body_views(transport: &crate::scalar::PreparedProjectedTransport<'_>
     let mut result = PreparedBodyViews::new();
     for (scope, instance, point, backing) in transport.local_fixed_bindings() {
         result.entry((scope.clone(), instance.cloned())).or_default().local_fixed.insert(point, backing);
+    }
+    for (scope, instance, row) in transport.named_scope_retirements() {
+        result.entry((scope.clone(), instance.cloned())).or_default().named_retirements.insert(row.installed, row);
     }
     for (scope, instance, edge, _) in transport.runtime_unreachable_edges() {
         match edge.guard {
@@ -5011,7 +5016,7 @@ fn emit_block_at<'ctx, 'module>(
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
-    ownership::release_scope_named_objects(context, state, &storage_scope)?;
+    ownership::release_scope_named_objects(context, state, &storage_scope, None)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -5145,7 +5150,9 @@ fn emit_project_block_at<'ctx, 'module>(
             caller.finish_retained_scope(context, state.builder, leave)?;
         }
     }
-    ownership::release_scope_named_objects(context, state, &storage_scope)?;
+    let prepared_exit = state.body_call_nodes.and_then(|nodes| nodes.semantic_scope_exit(block))
+        .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.semantic_scope_exit(block)));
+    ownership::release_scope_named_objects(context, state, &storage_scope, prepared_exit)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -7529,24 +7536,25 @@ fn emit_block_item<'ctx, 'module>(
 fn projected_installation(
     state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
 ) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
-    let install = if let Some(nodes) = state.body_call_nodes {
-        nodes.semantic_binding_install(binding)?
-    } else {
-        state.initializer_nodes?.semantic_binding_install(binding)?
-    };
+    let install = prepared_binding_installation(state, binding)?;
     Some((install, state.projected_callers.installed_at(install)?))
+}
+
+fn prepared_binding_installation(
+    state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
+) -> Option<crate::SemanticFlowPoint> {
+    if let Some(nodes) = state.body_call_nodes {
+        nodes.semantic_binding_install(binding)
+    } else {
+        state.initializer_nodes?.semantic_binding_install(binding)
+    }
 }
 
 fn local_fixed_binding(
     state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
 ) -> Option<crate::scalar::PreparedLocalBacking> {
     let proof = state.runtime_branches?;
-    let install = if let Some(nodes) = state.body_call_nodes {
-        nodes.semantic_binding_install(binding)
-    } else {
-        state.initializer_nodes.and_then(|nodes| nodes.semantic_binding_install(binding))
-    };
-    proof.local_fixed.get(&install?).copied()
+    proof.local_fixed.get(&prepared_binding_installation(state, binding)?).copied()
 }
 
 fn emit_project_block_item<'ctx, 'module>(
@@ -7590,6 +7598,13 @@ fn emit_project_block_item<'ctx, 'module>(
                         let nodes = state.body_call_nodes.ok_or("projected return lost its prepared binding nodes")?;
                         let producer = state.projected_producer.as_mut().ok_or("projected return lost its producer")?;
                         producer.install(nodes, binding, 0, selected, materialized)?;
+                    } else if let Some(retirement) = state.runtime_branches.and_then(|body|
+                        body.named_retirements.get(&prepared_binding_installation(state, binding)?)).copied()
+                    {
+                        if retirement.receiver != 0 {
+                            return Err("named retirement does not match its materialized receiver".into());
+                        }
+                        state.storage.named_retirement_sites.insert(materialized.storage.pointer, retirement);
                     }
                     owner_receipt::capture_installed_field_binding(context, state, binding)?;
                     return Ok(EmitValue::Unit);

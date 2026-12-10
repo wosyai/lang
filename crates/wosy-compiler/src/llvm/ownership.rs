@@ -885,10 +885,22 @@ pub(super) fn release_scope_named_objects<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     scope: &StorageScope,
+    prepared_exit: Option<crate::SemanticFlowPoint>,
 ) -> Result<(), String> {
+    use crate::scalar::NamedRetirementGuard;
     for (_, (pointer, ty)) in state.storage.introduced_in(scope) {
+        let retirement = state.storage.named_retirement_sites.remove(&pointer);
         if let Some((allocation, live)) = state.storage.named_object_owners.remove(&pointer) {
-            allocation.finish(context, state, live, &ty)?;
+            match retirement {
+                Some(row) if prepared_exit != Some(row.endpoint.to) =>
+                    return Err("prepared named retirement resolved to a different scope endpoint".into()),
+                Some(row) if row.guard == NamedRetirementGuard::ProvenLive =>
+                    allocation.retire_live(context, state, live, &ty)?,
+                // Fallible storage keeps the actual materialization flag.
+                Some(_) | None => allocation.finish(context, state, live, &ty)?,
+            }
+        } else if retirement.is_some() {
+            return Err("prepared named retirement lost its materialized owner".into());
         }
     }
     Ok(())
