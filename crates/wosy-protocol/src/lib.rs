@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Wire identities are opaque. A daemon resolves them only in the supplied
 /// snapshot/workspace context, not as permission for global graph traversal.
@@ -69,6 +69,12 @@ pub struct CstDelta {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommandTarget {
+    pub target: String,
+    pub profile: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceRevision {
     /// Revision event is not the hash of file bytes; A→B→A are three events.
     pub event: Identity,
@@ -82,6 +88,7 @@ pub struct WorkspaceRevision {
     pub grammar: Identity,
     pub lowering: Identity,
     pub profile: Identity,
+    pub target: Option<CommandTarget>,
     /// Authored command overrides. The resolver applies and validates these
     /// against real declarations before confirming the effective profile.
     pub parameter_overrides: std::collections::BTreeMap<String, String>,

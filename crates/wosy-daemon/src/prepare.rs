@@ -304,6 +304,7 @@ pub struct ResolutionIdentity {
 pub struct ResolvedConfiguration {
     pub identity: ResolutionIdentity,
     pub dependency_roots: Vec<crate::graph::NodeId>,
+    pub dependency_nodes: Vec<Node>,
 }
 
 pub struct ResolvedRouting {
@@ -381,7 +382,7 @@ pub async fn prepare_revision(
         None
     };
     let publication = SourcePublication::prepare(
-        base.as_ref(), &request.revision, &request.deltas, schema, inputs.dependency_roots,
+        base.as_ref(), &request.revision, &request.deltas, schema, inputs.dependency_roots, inputs.dependency_nodes,
     )?;
     let previous_preparation = base.as_ref().map(|read| read.component(crate::graph::RootKind::Preparation))
         .transpose()?.flatten();
@@ -478,7 +479,7 @@ mod tests {
             identity: ResolutionIdentity {
                 project_config: Identity([1; 32]), dependencies: Identity([2; 32]), profile: Identity([3; 32]),
             },
-            dependency_roots: vec![],
+            dependency_roots: vec![], dependency_nodes: vec![],
         };
         let mut selected_files = files.iter().map(|(path, _)| SelectedSource {
             package, path: (*path).into(), project_name: "worktree".into(),
@@ -531,7 +532,7 @@ mod tests {
             executable_inputs: Identity([event; 32]), git: None,
             project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
             grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
-            parameter_overrides: Default::default(),
+            target: None, parameter_overrides: Default::default(),
         };
         let PreparationResponse::Prepared(cold) = prepare_fixture(&store, scope(1), PreparationRequest {
             projection: wosy_protocol::Projection::Build, base: None, revision: revision(1), deltas: vec![
@@ -557,7 +558,7 @@ mod tests {
             identity: ResolutionIdentity {
                 project_config: Identity([1; 32]), dependencies: Identity([2; 32]), profile: Identity([3; 32]),
             },
-            dependency_roots: Vec::new(),
+            dependency_roots: Vec::new(), dependency_nodes: Vec::new(),
         }, |_| panic!("same accepted inputs must not reroute or deserialize ASTs")).await.unwrap() else { panic!("unchanged Prepare lost its root"); };
         assert_eq!((same_inputs.files_rederived, same_inputs.files_reused), (0, 2));
         assert!(!same_inputs.typed_is_resident());
@@ -641,7 +642,7 @@ mod tests {
         let configuration = || ResolvedConfiguration {
             identity: ResolutionIdentity {
                 project_config: Identity([1; 32]), dependencies: Identity([2; 32]), profile: Identity([3; 32]),
-            }, dependency_roots: Vec::new(),
+            }, dependency_roots: Vec::new(), dependency_nodes: Vec::new(),
         };
         let packages = std::collections::BTreeMap::new();
         let addresses = std::collections::BTreeMap::from([(("worktree".into(), "main".into()), package)]);

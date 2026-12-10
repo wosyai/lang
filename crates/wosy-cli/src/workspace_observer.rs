@@ -4,7 +4,7 @@
 use crate::{cst_store::CstStore, incremental_session::RequestedRevision, source_plan::SourcePlan};
 use std::{collections::BTreeMap, fmt, io};
 use wosy_project::incremental_state::{ClientState, SourceRoots};
-use wosy_protocol::{GitSource, Identity, Projection, WorkspaceRevision};
+use wosy_protocol::{CommandTarget, GitSource, Identity, Projection, WorkspaceRevision};
 use wosy_syntax::{SourceIdentity, SyntaxError};
 
 pub struct Inputs {
@@ -14,6 +14,7 @@ pub struct Inputs {
     pub grammar: Identity,
     pub lowering: Identity,
     pub profile: Identity,
+    pub target: Option<CommandTarget>,
     pub statement_limit: i64,
     pub parameter_overrides: BTreeMap<String, String>,
 }
@@ -159,7 +160,7 @@ pub(crate) fn observe_canonical_sources(
         previous_observation: local.previous_observation().map(Identity),
         executable_inputs: Identity(local.roots.input),
         git: inputs.git, project_config: inputs.project_config, dependencies: inputs.dependencies,
-        grammar: inputs.grammar, lowering: inputs.lowering, profile: inputs.profile,
+        grammar: inputs.grammar, lowering: inputs.lowering, profile: inputs.profile, target: inputs.target,
         parameter_overrides: inputs.parameter_overrides,
     };
     Ok(Observation { request: RequestedRevision { wire, local, source, projection }, parsed, reused })
@@ -189,6 +190,7 @@ fn raw_input(
     for id in [inputs.project_config, inputs.dependencies, inputs.grammar, inputs.lowering, inputs.profile] {
         observed.update(&id.0);
     }
+    sized(&mut observed, &serde_json::to_vec(&inputs.target).map_err(io::Error::other)?);
     sized(&mut observed, &serde_json::to_vec(&inputs.git).map_err(io::Error::other)?);
     observed.update(&inputs.statement_limit.to_be_bytes());
     sized(&mut observed, &serde_json::to_vec(&inputs.parameter_overrides).map_err(io::Error::other)?);

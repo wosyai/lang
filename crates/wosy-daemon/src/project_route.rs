@@ -13,6 +13,115 @@ use wosy_project::{
 use wosy_protocol::{Diagnostic, DiagnosticLabel, Identity, Severity};
 use wosy_syntax::{SourceIdentity as CompilerSource, SourceSpan as CompilerSpan};
 
+/// Resolves a command against the authenticated workspace selected by the
+/// host. Target names are requests; identities and dependency nodes are
+/// independently constructed from the project's ordinary PackageManager.
+pub struct CommandPlan {
+    selection: wosy_project::compilation_selection::Selection,
+    package_sources: BTreeMap<(String, String), Identity>,
+}
+
+impl CommandPlan {
+    pub fn load(workspace: &std::path::Path, requested: &crate::prepare::PreparationRequest) -> Result<Self, Error> {
+        let target = requested.revision.target.as_ref().ok_or(Error::Invalid("command has no selected target/profile"))?;
+        let selection = wosy_project::compilation_selection::Selection::load(
+            workspace, Some(&target.target), Some(&target.profile), &requested.revision.parameter_overrides,
+        ).map_err(std::io::Error::other)?;
+        let package_sources = selection.package_sources.iter().map(|(key, value)| (key.clone(), Identity(*value))).collect();
+        let plan = Self { selection, package_sources };
+        let identities = plan.identities();
+        if identities.project_config != requested.revision.project_config
+            || identities.dependencies != requested.revision.dependencies
+            || identities.profile != requested.revision.profile
+        {
+            return Err(Error::Invalid("selected target metadata changed since client observation"));
+        }
+        Ok(plan)
+    }
+
+    pub fn selected(&self) -> &wosy_project::compilation_selection::Selection { &self.selection }
+
+    fn identities(&self) -> crate::prepare::ResolutionIdentity {
+        crate::prepare::ResolutionIdentity {
+            project_config: Identity(self.selection.project_configuration),
+            dependencies: Identity(self.selection.dependency_inputs),
+            profile: Identity(self.selection.profile_inputs),
+        }
+    }
+
+    fn packages(&self) -> NamespacePackages<'_> {
+        NamespacePackages {
+            root_name: &self.selection.project.package,
+            root_source: self.selection.configuration.module_source_root.as_ref(),
+            dependencies: &self.selection.configuration.resolved_packages,
+        }
+    }
+
+    fn project_name(&self) -> Result<&str, Error> {
+        self.selection.project.root.to_str().ok_or(Error::Invalid("selected workspace has no UTF-8 identity"))
+    }
+
+    pub fn route(&self, catalog: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError> {
+        let project = &self.selection.project;
+        let root = PackageRelativePath::source_file(project.source_root.clone()).map_err(std::io::Error::other)
+            .map_err(Error::from)?;
+        let entry = SourceIdentity::new(self.project_name()?.to_owned(), project.package.clone(), root);
+        let layout = self.selection.target_layout;
+        let target_layout = match (layout.pointer_size, layout.pointer_alignment) {
+            (4, 4) => wosy_compiler::ScalarTargetLayout::WASM32,
+            (8, 8) => wosy_compiler::ScalarTargetLayout::NATIVE64,
+            _ => return Err(Error::Invalid("selected project target layout is not supported").into()),
+        };
+        resolve(catalog, ProjectRoute {
+            entry, packages: self.packages(), package_sources: &self.package_sources,
+            target: ScalarPreparationInputs { target_layout },
+        })
+    }
+
+    pub fn policy_sources(&self, read: &crate::graph::GraphRead<'_>) -> Result<crate::canonical_build::PolicySources, Error> {
+        crate::canonical_build::PolicySources::resolve(read, &self.packages(), self.project_name()?, &self.package_sources)
+    }
+
+    pub fn configuration(&self) -> Result<crate::prepare::ResolvedConfiguration, Error> {
+        use crate::graph::{Edge, EdgeKind, Node, NodeId, NodeKind};
+        let packages = &self.selection.configuration.resolved_packages;
+        fn visit(
+            name: &str, packages: &BTreeMap<String, wosy_project::ResolvedPackage>,
+            addresses: &BTreeMap<(String, String), Identity>, known: &mut BTreeMap<String, NodeId>,
+            active: &mut std::collections::BTreeSet<String>, nodes: &mut Vec<Node>,
+        ) -> Result<NodeId, Error> {
+            if let Some(&node) = known.get(name) { return Ok(node); }
+            if !active.insert(name.to_owned()) { return Err(Error::Invalid("resolved package graph contains a cycle")); }
+            let package = packages.get(name).ok_or(Error::Invalid("resolved package points outside its closure"))?;
+            let address = addresses.get(&(package.identity.project.clone(), name.to_owned()))
+                .ok_or(Error::Invalid("resolved dependency has no package source address"))?;
+            let mut links = Vec::with_capacity(package.dependencies.len());
+            for (slot, dependency) in package.dependencies.iter().enumerate() {
+                links.push(Edge { kind: EdgeKind::Uses, to: visit(dependency, packages, addresses, known, active, nodes)?,
+                    slot: u32::try_from(slot).map_err(|_| Error::Invalid("resolved package dependency index overflow"))? });
+            }
+            let data = serde_json::to_vec(&(name, address, &package.git_pin_identity, &package.patch_stack_id,
+                &package.identity.path, &package.comment_categories))?;
+            let node = Node::new(NodeKind::Dependency, data, links)?;
+            let id = node.id()?;
+            nodes.push(node);
+            active.remove(name);
+            known.insert(name.to_owned(), id);
+            Ok(id)
+        }
+        let mut nodes = Vec::new();
+        let mut known = BTreeMap::new();
+        let mut active = std::collections::BTreeSet::new();
+        let mut roots = Vec::new();
+        for name in self.selection.configuration.dependencies.keys() {
+            roots.push(visit(name, packages, &self.package_sources, &mut known, &mut active, &mut nodes)?);
+        }
+        Ok(crate::prepare::ResolvedConfiguration {
+            identity: self.identities(), dependency_roots: roots, dependency_nodes: nodes,
+        })
+    }
+}
+
 pub struct ProjectRoute<'a> {
     pub packages: NamespacePackages<'a>,
     pub entry: SourceIdentity,

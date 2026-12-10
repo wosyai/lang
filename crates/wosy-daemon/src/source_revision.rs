@@ -45,6 +45,7 @@ impl SourcePublication {
         deltas: &[CstDelta],
         producer: ProducerSchema,
         dependency_roots: impl IntoIterator<Item = NodeId>,
+        dependency_nodes: impl IntoIterator<Item = Node>,
     ) -> Result<Self, Error> {
         if revision.grammar != producer.grammar || revision.lowering != producer.lowering {
             return Err(Error::Invalid("incompatible grammar or lowering producer"));
@@ -53,6 +54,7 @@ impl SourcePublication {
         for delta in deltas { forest.apply(delta)?; }
         let source = forest.finish()?;
         let mut nodes = source.nodes;
+        nodes.extend(dependency_nodes);
 
         let configuration = Node::new(NodeKind::ProjectConfig, serde_json::to_vec(&Configuration {
             project_config: revision.project_config,

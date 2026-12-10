@@ -36,6 +36,7 @@ impl SelectedProject {
                 git, grammar, lowering, project_config: Identity(selected.project_configuration),
                 dependencies: Identity(selected.dependency_inputs), profile: Identity(selected.profile_inputs),
                 statement_limit: selected.statement_limit, parameter_overrides: selected.parameter_overrides,
+                target: Some(wosy_protocol::CommandTarget { target: selected.target, profile: selected.profile }),
             },
             package_sources: selected.package_sources.into_iter().map(|(name, address)| (name, Identity(address))).collect(),
         }
@@ -199,7 +200,7 @@ mod tests {
             inputs: Inputs {
                 git: None, project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
                 grammar: Identity([3; 32]), lowering: Identity([4; 32]), profile: Identity([5; 32]),
-                statement_limit: 1000, parameter_overrides: Default::default(),
+                statement_limit: 1000, target: None, parameter_overrides: Default::default(),
             },
         };
         let mut state = ClientState::open(&directory).unwrap();
