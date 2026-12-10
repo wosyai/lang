@@ -4184,7 +4184,7 @@ impl PreparedExecution<'_> {
                             Selected::Core { operation, ty, inputs, type_arguments }
                         }
                         selector => {
-                            let Some(callee) = self.observed_callable(&invocation, frame, &state.modules, &state.memory) else {
+                            let Some(callee) = self.observed_callable(&invocation, frame, &state.path, &state.modules, &state.memory) else {
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                 break 'step;
                             };
@@ -6214,7 +6214,7 @@ impl PreparedExecution<'_> {
 
     fn observed_callable(
         &mut self, invocation: &SemanticInvocation, frame: &Frame,
-        modules: &ModuleCells, memory: &Memory<Value>,
+        path: &PathCondition, modules: &ModuleCells, memory: &Memory<Value>,
     ) -> Option<SelectedCallee> {
         let signature = SemanticType::Callable {
             parameters: invocation.signature.inputs.clone(),
@@ -6234,6 +6234,22 @@ impl PreparedExecution<'_> {
             } => {
                 let record = match stored_value(receiver, frame, modules, memory)? {
                     Value::Record(record) => record,
+                    Value::BackedStorage(object) => {
+                        // Capture this *one* typed field now, before any
+                        // argument runs. Unrelated fields or later writes
+                        // cannot change the already selected callable.
+                        let SemanticType::Struct { module, name: record } = &object.ty else { return None; };
+                        if module != &owner.module || record != &owner.name { return None; }
+                        let Value::RawAllocation(raw) = initialized_cell(&object.allocation, memory)? else { return None; };
+                        let geometry = super::raw::prepared_record_geometry(self, raw.target_layout(), owner)?;
+                        let (field, offset, layout) = geometry.into_iter().find(|(field, _, _)| &field.name == name)?;
+                        if field.ty != signature { return None; }
+                        let (mut selected, outside) = raw.read_in_context(self, path, &object.address.translated(offset),
+                            &signature, &layout)?;
+                        if !outside.is_empty() || selected.len() != 1 { return None; }
+                        let (covered, value) = selected.pop()?;
+                        return if covered.covers(path) { callable_value(&value, &signature) } else { None };
+                    }
                     Value::Place(place) => match observe_place(place, memory)? {
                         Value::Record(record) => record,
                         _ => return None,

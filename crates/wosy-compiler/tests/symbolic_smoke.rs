@@ -4923,6 +4923,51 @@ fn a_custom_allocation_failure_uses_the_selected_closure_and_skips_initializer()
 }
 
 #[test]
+fn named_callable_fields_load_from_the_live_backing_version() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "callable-raw-record-field.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Owner { *?u8(u64, u64) alloc; unit(*?u8) free; }
+        struct Boxed { u8(u8) apply; }
+        u8(u8) first = fn(n) { core.add_wrapping<u8>(n, 1) };
+        u8(u8) second = fn(n) { core.add_wrapping<u8>(n, 2) };
+        bool() trial = fn {
+            Owner heap = {
+                .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+                .free = fn(pointer) { unsafe { core.free(pointer, core.global_region()); }; },
+            };
+            $heap Boxed item =? {.apply = first;};
+            if (&item == null) { true } else {
+                u8 original = item.apply(7);
+                item.apply = second;
+                u8 changed = item.apply(7);
+                core.free(&item);
+                original == 8 && changed == 9
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed callable fixture"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("real trial"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(known)] if row.path.fact(known) == ConditionFact::AlwaysTrue)));
+    let calls = run.calls.iter().filter(|call| matches!(call.selector,
+        wosy_compiler::SemanticInvocationTarget::Field { .. })).filter_map(|call|
+            call.activation.target.nominal().map(|target| target.template.function.name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(calls, ["first", "second"], "freeze the actual selected ABI/callback before each argument list");
+}
+
+#[test]
 fn a_backed_allocator_uses_its_actual_typed_record_and_byte_version() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-backed-record-owner.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
