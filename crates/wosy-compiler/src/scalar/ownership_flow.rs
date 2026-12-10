@@ -1610,8 +1610,9 @@ struct Packet { u8 payload; }
             Placement { receiver, materialization: *materialization }, 0)
             .expect("exact individual allocator selection");
         let receipt = result.returned_allocator.as_ref().expect("custom owner has a captured callback");
-        assert_eq!(receipt.acquired, super::super::ownership_analysis::edge_anchor(local, *materialization).unwrap());
-        assert_ne!(receipt.acquired, result.returned_owner[0].edge);
+        assert_eq!(receipt.owner, local.resource_ports().bindings[0]);
+        assert_eq!(receipt.captured_callback.acquired, super::super::ownership_analysis::edge_anchor(local, *materialization).unwrap());
+        assert_ne!(receipt.captured_callback.acquired, result.returned_owner[0].edge);
         assert!(!result.requires_original_base());
     }
 

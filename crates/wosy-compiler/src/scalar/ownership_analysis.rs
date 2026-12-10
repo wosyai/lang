@@ -1059,6 +1059,11 @@ pub(super) struct OriginalBacking {
     pub(super) ty: SemanticType,
 }
 
+pub(super) struct TransportedAllocator {
+    pub(super) owner: ResourcePort,
+    pub(super) captured_callback: super::ownership_emission::AllocatorReceipt,
+}
+
 pub(super) struct PlannedOwnerHandoff {
     /// A receipt must not materialize ownership on a normal return
     /// where the producing body never transferred the backing.
@@ -1071,7 +1076,7 @@ pub(super) struct PlannedOwnerHandoff {
     pub(super) original_backing: Option<OriginalBacking>,
     /// An individual custom backing retains this exact callback and its
     /// environment; it never silently becomes a standard allocation.
-    pub(super) returned_allocator: Option<super::ownership_emission::AllocatorReceipt>,
+    pub(super) returned_allocator: Option<TransportedAllocator>,
 }
 
 impl PlannedOwnerHandoff {
@@ -1115,6 +1120,7 @@ pub(super) fn local_reference_owner_handoff(
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
     let binding = &local.bindings[placement.receiver];
     let birth = binding.success_edge.filter(|&edge| edge == placement.materialization);
+    let returned_allocator_version = route.returned_allocator_version;
     let mut plan = anchor_owner_handoff(local, ports, allocation, route, birth)?;
     let acquired = edge_anchor(local, placement.materialization)?;
     if plan.requires_original_base() {
@@ -1122,8 +1128,14 @@ pub(super) fn local_reference_owner_handoff(
             resource: allocation.clone(), acquired, ty: binding.ty.clone(),
         });
     }
-    if let Some(allocator) = &binding.allocator {
-        plan.returned_allocator = Some(local.capture_allocator(allocator, acquired, placement.materialization)?);
+    match (&binding.allocator, returned_allocator_version) {
+        (Some(allocator), Some(version)) => {
+            let owner = ports.bindings.get(version.binding).cloned().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+            let captured_callback = local.capture_allocator(allocator, acquired, placement.materialization)?;
+            plan.returned_allocator = Some(TransportedAllocator { owner, captured_callback });
+        }
+        (None, None) => {}
+        _ => return Err(OpenReleaseSchedule::MissingAnchor),
     }
     Ok(plan)
 }

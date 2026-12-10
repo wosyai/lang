@@ -104,5 +104,5 @@ pub(in crate::scalar) fn discarded_previous(
         }
     }
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point)).cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([0, 1]), published: None, returned_address: None, argument: None, obligations, terminal_states })
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([0, 1]), published: None, returned_address: None, returned_allocator_version: None, argument: None, obligations, terminal_states })
 }

@@ -1353,6 +1353,7 @@ pub(super) struct LocalReleaseRoute {
     pub(super) published: Option<usize>,
     /// Authored checked address, which is not necessarily the allocation base.
     pub(super) returned_address: Option<Path>,
+    pub(super) returned_allocator_version: Option<AllocatorVersion>,
     pub(super) argument: Option<ArgumentDeparture>,
     pub(super) obligations: Obligations,
     /// Domain states seen on a real Prepare transfer to Terminal. Do not
@@ -1691,7 +1692,7 @@ pub(super) fn local_imported_reference_release(
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_address: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_address: None, returned_allocator_version: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1746,7 +1747,7 @@ pub(super) fn local_discarded_reference_release(
         &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, returned_address: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, returned_address: None, returned_allocator_version: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1853,36 +1854,37 @@ fn route_owner(
         if let Some(site) = facts.bindings.get(index) { return Some(&site.storage); }
         input.formals.get(index.checked_sub(local_count)?)
     };
-    let (receiver, birth_edge, initial, policy) = match entry {
+    let (receiver, birth_edge, initial, policy, returned_allocator_version) = match entry {
         OwnerEntry::Binding(placement) => {
             let birth = facts.bindings.get(placement.receiver).ok_or(PendingRoute::UnknownPlacement)?;
             let edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
             if birth.success_edge.map_or(edge.from != birth.install, |edge| edge != placement.materialization) {
                 return Err(PendingRoute::UnknownPlacement);
             }
-            if let (Some(departure), Some(allocator)) = (departure, birth.allocator.as_ref()) {
+            let returned_allocator_version = if let (Some(departure), Some(allocator)) = (departure, birth.allocator.as_ref()) {
                 // A region-owning result has a different token and
                 // transfer rule. This path certifies only an individual
                 // allocation and its exact sampled callback.
                 if !matches!(departure, OwnerDeparture::ThroughReference(_))
                     || allocator.protocol.free.is_none() || allocator.protocol.free_all.is_some()
-                    || lexical_allocator_version(facts,
-                        &AllocatorSelections::new(facts, observed, input.topology), input.topology, allocator).is_none()
                 {
                     return Err(PendingRoute::Escape);
                 }
-            }
+                let selections = AllocatorSelections::new(facts, observed, input.topology);
+                Some(lexical_allocator_version(facts, &selections, input.topology, allocator)
+                    .ok_or(PendingRoute::Escape)?)
+            } else { None };
             let policy = match birth.allocator.as_ref().map(|allocator| &allocator.protocol) {
                 None => ReleasePolicy::Individual,
                 Some(row) if row.free.is_some() && row.free_all.is_some() => ReleasePolicy::IndividualAndRegion,
                 Some(row) if row.free.is_some() => ReleasePolicy::Individual,
                 Some(_) => return Err(PendingRoute::UnresolvedRelease),
             };
-            (placement.receiver, Some(placement.materialization), State::Unmaterialized, policy)
+            (placement.receiver, Some(placement.materialization), State::Unmaterialized, policy, returned_allocator_version)
         }
         OwnerEntry::StandardFormal(position) if position < input.formals.len() => {
             let receiver = local_count + position;
-            (receiver, None, State::Owned(Holder(receiver)), ReleasePolicy::Individual)
+            (receiver, None, State::Owned(Holder(receiver)), ReleasePolicy::Individual, None)
         }
         OwnerEntry::StandardFormal(_) => return Err(PendingRoute::UnknownHolder),
     };
@@ -2163,7 +2165,7 @@ fn route_owner(
     };
     let argument = match departure { Some(OwnerDeparture::Argument(site)) => Some(site), _ => None };
     Ok(LocalReleaseRoute { holders: reached_holders, published,
-        returned_address: returned_reference.map(|row| row.address), argument, obligations, terminal_states })
+        returned_address: returned_reference.map(|row| row.address), returned_allocator_version, argument, obligations, terminal_states })
 }
 
 #[cfg(test)]
