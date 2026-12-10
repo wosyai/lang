@@ -663,6 +663,7 @@ pub(super) enum PendingRoute {
     UnresolvedTransport,
     UnresolvedRelease,
     UnresolvedFalliblePublication { output: usize, why: super::ownership_origins::BirthMismatch },
+    IndependentFieldPublication { output: usize },
     Escape,
     DependentLoan,
 }
@@ -1937,6 +1938,10 @@ fn route_owner(
             (slot == &binding.storage).then_some((edge, *live))).collect::<HashMap<_, _>>()
     });
     let mut birth_paths = None;
+    let qualified_fields = facts.qualified_fields.iter().filter_map(|site| match &site.field {
+        super::SemanticProjection::Field { owner, name, .. } => Some((owner, name.as_str())),
+        _ => None,
+    }).collect::<HashSet<_>>();
     let mut prove_reference_output = |position| -> Result<PublishedReference, PendingRoute> {
         let mut producers = facts.checked_returns.iter().filter(|&&(index, _, _)| index == position);
         let &(_, at, origin) = producers.next().ok_or(PendingRoute::Escape)?;
@@ -1954,6 +1959,16 @@ fn route_owner(
         let mut addresses = reaching.iter().map(|&loan| {
             let site = facts.sites.get(loan.0).ok_or(PendingRoute::Escape)?;
             if input.solver.can_reissue(site.creation) { return Err(PendingRoute::Escape); }
+            if !qualified_fields.is_empty() && site.place.steps.iter().any(|step| match step {
+                super::ownership_prepare::PlaceStep::Field(super::SemanticProjection::Field { owner, name, .. }) =>
+                    qualified_fields.contains(&(owner, name.as_str())),
+                _ => false,
+            }) {
+                // A reference through an independently qualified member
+                // needs its exact field authority. The containing root
+                // can be the same even though the physical owner differs.
+                return Err(PendingRoute::IndependentFieldPublication { output: position });
+            }
             let address = place_path(&site.place).ok_or(PendingRoute::Escape)?;
             Ok((site.creation, address))
         });
