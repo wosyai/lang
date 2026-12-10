@@ -265,6 +265,18 @@ impl InitialCells {
         Self { memo: ArrayCells::unwritten(instance, element), entries: 0 }
     }
 
+    /// Only replay an initial element that this immutable snapshot already
+    /// observed; do not intern an index or materialize the input's type.
+    pub(super) fn known_index(&self, path: &PathCondition, instance: &ArrayInstance,
+        element: &SemanticType, index: &ArrayIndex) -> Option<Value>
+    {
+        if &self.memo.instance != instance || &self.memo.element != element { return None; }
+        let HistoryRead { mut values, remaining, unresolved } = self.memo.history.read(path, index);
+        if !remaining.is_empty() || !unresolved.is_empty() || values.len() != 1 { return None; }
+        let (covered, value) = values.pop()?;
+        covered.covers(path).then_some(value)
+    }
+
     pub(super) fn reads(&self) -> impl Iterator<Item = InitialRead<'_>> {
         std::iter::successors(self.memo.history.0.as_deref(), |write| write.before.as_deref())
             .map(|write| InitialRead { instance: &self.memo.instance, element: &self.memo.element,
