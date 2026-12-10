@@ -1958,6 +1958,43 @@ fn independent_wrapping_factors_keep_only_a_proved_invariant_residue() {
 }
 
 #[test]
+fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u16) unsigned = fn(divisor) {
+            if (divisor != 0) {
+                u16 quotient = core.div_trunc<u16>(1000, divisor);
+                (quotient <= 2) == (divisor >= 334)
+            } else { true }
+        };
+        bool(i16) signed = fn(divisor) {
+            if (divisor > 0) {
+                i16 quotient = core.div_trunc<i16>(-1000, divisor);
+                ((quotient <= -2) == (divisor <= 500))
+                    && ((quotient == -3) == (divisor > 250 && divisor <= 333))
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for name in ["unsigned", "signed"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed {name}"); };
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual {name} paths"); };
+        assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!run.returns.is_empty());
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+}
+
+#[test]
 fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "varying-unit-quotients.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

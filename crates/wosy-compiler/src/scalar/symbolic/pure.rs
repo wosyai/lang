@@ -410,7 +410,12 @@ impl PureOp {
                     // An interval can certify one exact quotient even
                     // when neither argument is fixed. The remainder must
                     // still be computed from those same live operands.
-                    let quotient = fixed_varying_quotient(ty, path, left, right)?;
+                    let Some(quotient) = fixed_varying_quotient(ty, path, left, right) else {
+                        if remainder { return None; }
+                        let numerator = exact_integer_value(path, left)?;
+                        let value = super::ReciprocalQuotient::observed(ty, path, numerator, right)?;
+                        return one(Value::ReciprocalQuotient(std::sync::Arc::new(value)));
+                    };
                     if !remainder { return one(Value::Integer(Term::constant(quotient))); }
                     if quotient == BigInt::ZERO { return one(left.clone()); }
                     let (term, scale, bias) = match right {
@@ -625,6 +630,26 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::ReciprocalQuotient(_)) || matches!(right, Value::ReciprocalQuotient(_)) {
+        if matches!((left, right), (Value::ReciprocalQuotient(a), Value::ReciprocalQuotient(b)) if a == b) {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        if let Value::ReciprocalQuotient(quotient) = left {
+            if let Some(point) = exact_integer_value(path, right) {
+                return Some(quotient.compare_constant(&point, relation));
+            }
+        }
+        if let Value::ReciprocalQuotient(quotient) = right {
+            if let Some(point) = exact_integer_value(path, left) {
+                return Some(quotient.compare_constant(&point, super::scalar_order::reverse_relation(relation)));
+            }
+        }
+        let (a, b) = (integer_bounds(path, left)?, integer_bounds(path, right)?);
+        return super::IntegerBounds {
+            low: a.low.zip(b.high).map(|(x, y)| x - y),
+            high: a.high.zip(b.low).map(|(x, y)| x - y),
+        }.decide_zero(relation).map(Condition::Constant);
+    }
     if matches!(left, Value::IntegerProduct(_)) || matches!(right, Value::IntegerProduct(_)) {
         if matches!((left, right), (Value::IntegerProduct(a), Value::IntegerProduct(b)) if a.same_product(path, b)) {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
@@ -911,6 +936,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
         Value::IntegerDifference(term) => Some(path.integers().difference_bounds(term)),
         Value::IntegerQuotient(value) => Some(value.bounds(path)),
         Value::IntegerProduct(value) => value.bounds(path),
+        Value::ReciprocalQuotient(value) => value.bounds(path),
         Value::MachineResidue(value) => Some(value.bounds(path)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
         Value::FloatIntegerProjection(value) => value.bounds(path),

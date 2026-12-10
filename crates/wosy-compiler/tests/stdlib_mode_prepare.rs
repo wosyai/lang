@@ -485,3 +485,40 @@ fn regular_multiplication_uses_the_selected_std_only_as_a_check_contract() {
         }
     }
 }
+
+#[test]
+fn checked_multiply_closes_a_range_of_actual_varying_factors_via_the_authored_policy() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "mul-domain.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u8, u8) safe = fn(left, right) {
+            if (left <= 7 && right >= 2 && right <= 8) {
+                u8 result = left * right;
+                result <= 56
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let policy = StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "mul-policy".into()),
+        text: include_str!("../../../stdlib/src/integer_modes.w").into(), comment_categories: Vec::new(),
+        used: AtomicBool::new(false),
+    };
+    let prepared = prepare_scalar_project(vec![
+        (derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])
+    ], vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 })
+        .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+        .with_effective_integer_policy(&policy).expect("exact selected authored multiplication");
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = execution.check_roots(
+        &(&source).into(), RootCoverage::Package, &mut NoDemands,
+    ) else { panic!("real root inventory"); };
+    assert_eq!(execution.finish_closed_contracts(&roots).unwrap(), Some(ClosedContracts::NoViolation));
+    assert!(roots.additional.iter().any(|entry| entry.template.function.name == "safe" && !entry.contexts.is_empty()));
+}
