@@ -153,8 +153,9 @@ pub(super) fn transfer_uses(
             discard_single_receiver_surplus(*producer, &mut records)?;
         }
     }
-    let blocks = points.keys().filter_map(|event| match event {
-        SemanticFlowPoint::Leave(SemanticNode::Block(block)) => Some(*block),
+    let blocks = std::iter::once(access.flow.entry)
+        .chain(access.flow.edges.iter().flat_map(|edge| [edge.from, edge.to])).filter_map(|event| match event {
+        SemanticFlowPoint::Leave(SemanticNode::Block(block)) => Some(block),
         _ => None,
     }).collect::<BTreeSet<_>>();
     for block in blocks {

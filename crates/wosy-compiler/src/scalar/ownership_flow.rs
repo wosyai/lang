@@ -438,7 +438,9 @@ pub(super) fn lower_origins_with_demand(
     let transports = transfer_uses(session, root, &access, &points)?;
     let old_value_backing_moves = super::ownership_transport::retained_owner_snapshots(session, &access, &transports, &points);
     let old_value_discards = super::ownership_transport::discarded_owner_snapshots(session, &access, &transports, &points);
-    let projected_returns = if projected_outputs.is_empty() {
+    let completes = access.flow.entry == access.flow.completion
+        || access.flow.edges.iter().any(|edge| edge.to == access.flow.completion);
+    let projected_returns = if projected_outputs.is_empty() || !completes {
         Vec::new()
     } else {
         let Flow::Leave(SemanticNode::Block(block)) = access.flow.completion else {
@@ -723,8 +725,12 @@ pub(super) fn lower_origins_with_demand(
         Ok(ResourceObservation { intent, point: points[&point], checked_origin,
             region_selection: region_selectors.get(&point).copied() })
     }).collect::<Result<_, _>>()?;
-    let checked_returns = retain_return_origins(session, root, &access.flow, &declared_outputs, &mut lower)?
-        .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect();
+    let checked_returns = if completes {
+        retain_return_origins(session, root, &access.flow, &declared_outputs, &mut lower)?
+            .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect()
+    } else {
+        Vec::new()
+    };
     let projected_returns = projected_returns.into_iter().map(|(demand, path)| {
         let origin = lower.origin(path.origin());
         lower.uses.insert((access.flow.completion, origin));
