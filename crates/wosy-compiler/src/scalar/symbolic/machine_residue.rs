@@ -32,6 +32,20 @@ impl ResidueBasis {
         }
     }
 
+    fn displacement_from(&self, other: &Self, path: &PathCondition) -> Option<BigInt> {
+        if self == other { return Some(BigInt::ZERO); }
+        let (Self::Difference(left), Self::Difference(right)) = (self, other) else { return None; };
+        let exact_displacement = |a: &super::Term, b: &super::Term| {
+            let bound = path.integers().difference_bounds(&Difference::new(a.clone(), b.clone()));
+            let low = bound.low?;
+            (bound.high? == low).then_some(low)
+        };
+        // Preserve the actual relationship among both sides; identical
+        // interval envelopes alone are not a displacement witness.
+        Some(exact_displacement(&left.left, &right.left)?
+            - exact_displacement(&left.right, &right.right)?)
+    }
+
     fn equals(&self, value: BigInt) -> Condition {
         match self {
             Self::Difference(term) => Condition::Compare(term.translate(-value), Relation::Eq),
@@ -359,12 +373,14 @@ impl MachineResidue {
     /// Bounds obtained from this relationship remain valid over an
     /// arbitrary number of bands, even when neither operand has a
     /// differentiable affine view on this path.
-    fn nested_period_difference(narrower: &Self, wider: &Self) -> Option<IntegerBounds> {
-        if narrower.basis != wider.basis || narrower.modulus >= wider.modulus
+    fn nested_period_difference(narrower: &Self, wider: &Self, path: &PathCondition) -> Option<IntegerBounds> {
+        if narrower.modulus >= wider.modulus
             || &wider.modulus % &narrower.modulus != BigInt::ZERO
             || (&wider.step - &narrower.step) % &narrower.modulus != BigInt::ZERO
-            || ((&wider.phase - &wider.low) - (&narrower.phase - &narrower.low)) % &narrower.modulus != BigInt::ZERO
-        {
+        { return None; }
+        let displacement = wider.basis.displacement_from(&narrower.basis, path)?;
+        let displaced = &wider.phase - &wider.low + displacement * &wider.step;
+        if (displaced - (&narrower.phase - &narrower.low)) % &narrower.modulus != BigInt::ZERO {
             return None;
         }
         let anchor = &narrower.low - &wider.low;
@@ -379,17 +395,23 @@ impl MachineResidue {
     {
         use Relation::*;
         if let (Value::MachineResidue(a), Value::MachineResidue(b)) = (left, right) {
-            if a.modulus == b.modulus && a.basis == b.basis
-                && (&a.step - &b.step) % &a.modulus == BigInt::ZERO
-                && ((&a.phase - &a.low) - (&b.phase - &b.low)) % &a.modulus == BigInt::ZERO
-            {
-                let delta = &a.low - &b.low;
-                return Some(Condition::Constant(IntegerBounds { low: Some(delta.clone()), high: Some(delta) }
-                    .decide_zero(relation)?));
+            if a.modulus == b.modulus && (&a.step - &b.step) % &a.modulus == BigInt::ZERO {
+                if let Some(displacement) = a.basis.displacement_from(&b.basis, path) {
+                    let displaced = &a.phase - &a.low + displacement * &a.step;
+                    let phase_difference = (displaced - (&b.phase - &b.low)) % &a.modulus;
+                    if phase_difference == BigInt::ZERO {
+                        let delta = &a.low - &b.low;
+                        return Some(Condition::Constant(IntegerBounds { low: Some(delta.clone()), high: Some(delta) }
+                            .decide_zero(relation)?));
+                    }
+                    if a.low == b.low && matches!(relation, Eq | Ne) {
+                        return Some(Condition::Constant(relation == Ne));
+                    }
+                }
             }
-            if let Some(decided) = Self::nested_period_difference(a, b)
+            if let Some(decided) = Self::nested_period_difference(a, b, path)
                 .and_then(|difference| difference.decide_zero(relation))
-                .or_else(|| Self::nested_period_difference(b, a)
+                .or_else(|| Self::nested_period_difference(b, a, path)
                     .and_then(|difference| difference.decide_zero(super::scalar_order::reverse_relation(relation))))
             {
                 return Some(Condition::Constant(decided));

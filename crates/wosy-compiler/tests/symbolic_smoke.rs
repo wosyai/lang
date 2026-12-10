@@ -607,6 +607,26 @@ fn wrapping_translation_does_not_create_a_different_low_bit_origin() {
 }
 
 #[test]
+fn wrapped_views_share_only_a_displacement_proved_on_the_current_path() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
+    let (path, left) = ty.constrain_input(&PathCondition::default(), Variable(45)).unwrap();
+    let (path, right) = ty.constrain_input(&path, Variable(46)).unwrap();
+    let mask = |value: wosy_compiler::symbolic::Term| {
+        let result = PureOp::Bitwise(BinaryOperator::BitAnd, ty.clone())
+            .transfer(&path, &[Value::Integer(value), Value::Integer(Term::constant(255))]).unwrap();
+        let [(_, outcome)] = result.values.as_slice() else { panic!("one modular observation"); };
+        outcome.clone()
+    };
+    let inputs = [mask(left.clone()), mask(right.clone())];
+    for (offset, expected) in [(256, ConditionFact::AlwaysTrue), (255, ConditionFact::AlwaysFalse)] {
+        let relation = Condition::Compare(Difference::new(left.clone(), right.translate(offset)), Relation::Eq);
+        let [row] = path.refine(&relation, true).try_into().expect("one observed displacement");
+        let compared = PureOp::CompareIntegers(Relation::Eq).transfer(&row, &inputs).unwrap();
+        assert!(matches!(compared.values.as_slice(), [(_, Value::Bool(test))] if row.fact(test) == expected));
+    }
+}
+
+#[test]
 fn an_interior_machine_bit_run_keeps_its_original_signed_coordinate() {
     let ty = IntegerType::from_primitive(SemanticPrimitive::I128).unwrap();
     let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(43)).unwrap();
