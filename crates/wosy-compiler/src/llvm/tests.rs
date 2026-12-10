@@ -63,6 +63,35 @@ fn render_prepared_partition(
     Ok(partition.into_text())
 }
 
+/// The release-slot harness opts into linking the verified partition
+/// with the same runtime and scripts a stock project uses.
+fn run_linked_ownership_fixture(name: &str, target: ScalarTargetLayout, ir: &str) {
+    use std::{fs, path::PathBuf, process::Command};
+    let Some(root) = std::env::var_os("WOSY_OWNERSHIP_LINKED_SMOKE_DIR") else { return; };
+    let (suffix, runtime_kind, build) = if target == ScalarTargetLayout::NATIVE64 {
+        ("native", "native", include_str!("../../../wosy-project/src/packages/init_templates/build-native"))
+    } else {
+        ("wasi", "wasm-wasip1", include_str!("../../../wosy-project/src/packages/init_templates/build-wasm"))
+    };
+    let root = PathBuf::from(root).join(format!("{name}-{suffix}"));
+    let scripts = root.join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(root.join("partition.ll"), ir).unwrap();
+    fs::write(root.join("runtime.ll"), crate::core_runtime("llvm", runtime_kind).unwrap()).unwrap();
+    fs::write(scripts.join("build"), build).unwrap();
+    fs::write(scripts.join("start.ll"), include_str!("../../../wosy-project/src/packages/init_templates/start.ll")).unwrap();
+    let built = Command::new("sh").current_dir(&root)
+        .args(["scripts/build", "partition.ll", ".", "manifest.json", "runtime.ll"]).output().unwrap();
+    assert!(built.status.success(), "{name}/{suffix}: {}", String::from_utf8_lossy(&built.stderr));
+    let run = if suffix == "native" {
+        Command::new("./main").current_dir(&root).output().unwrap()
+    } else {
+        Command::new("wasmtime").current_dir(&root).args(["run", "main"]).output().unwrap()
+    };
+    assert!(run.status.success(), "{name}/{suffix}: {}", String::from_utf8_lossy(&run.stderr));
+    println!("linked ownership fixture {name}: {suffix} ran successfully");
+}
+
 #[test]
 fn prepared_projected_producer_publishes_the_original_record_before_scope_cleanup() {
     let text = r#"%%start
@@ -396,8 +425,9 @@ u8() inspect = fn {
         &packet.payload
     };
     *u32 value = make();
-    if (value == null) { 0 } else { 1 }
+    if (value != null && *value == 7) { 1 } else { 0 }
 };
+if (inspect() != 1) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -425,6 +455,7 @@ u8() inspect = fn {
         let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
         assert!(ir.contains("call ptr %callable_code("), "{target:?}: {ir}");
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("lexical-producer", target, &ir);
     }
 }
 
@@ -537,6 +568,7 @@ u8() inspect = fn {
     u8 second = large();
     first + second
 };
+if (inspect() != 3) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -565,6 +597,7 @@ u8() inspect = fn {
             else { None }
         }).collect();
         assert_eq!(steps, ["small", "drop", "large", "drop"], "{target:?}: {ir}");
+        run_linked_ownership_fixture("two-producers", target, &ir);
     }
 }
 
