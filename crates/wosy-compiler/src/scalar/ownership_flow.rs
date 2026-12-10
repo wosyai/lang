@@ -1500,6 +1500,30 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn owned_actual_selects_the_callees_value_formal() {
+        let (prepared, root) = prepare(r#"
+struct Packet {
+    u8 value;
+}
+u8(Packet) consume = fn(packet) { packet.value };
+u8() inspect = fn {
+    Packet packet = {.value = 4};
+    consume(packet)
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let result = super::super::ownership_analysis::derive_from_roots(&prepared, [caller.clone()],
+            |_, _| IndexRelation::Unknown, |_, _| IndexRelation::Unknown).expect("prepared direct call");
+        let super::super::ownership_analysis::BodyDerivation::Observed { local, .. } = &result.analysis.bodies[&caller]
+            else { panic!("prepared caller"); };
+        let moved = result.analysis.direct_owner_call(&caller, local.calls[0].invocation.selection, 0)
+            .expect("one actual owned movement");
+        assert_eq!(moved.formal, super::super::ownership_analysis::ResourcePort::Formal { position: 0 });
+        assert_eq!(moved.possible_handoffs.len(), 1);
+        assert_eq!(moved.executed, local.calls[0].invocation.execution);
+    }
+
+    #[test]
     fn owning_formal_uses_the_callee_scope_without_another_birth() {
         use super::super::ownership_analysis::{formal_owner_schedule, ResourcePort};
         let (prepared, root) = prepare(r#"

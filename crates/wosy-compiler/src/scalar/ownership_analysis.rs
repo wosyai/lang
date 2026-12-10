@@ -268,6 +268,53 @@ fn ownership_transfers(
     result
 }
 
+/// A caller's logical movement and the exact value formal receiving
+/// it. This does not itself demonstrate physical materialization or
+/// that its allocator can cross the call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct OwnerCallBoundary {
+    pub(super) caller: Context,
+    pub(super) callee: Context,
+    pub(super) executed: SemanticFlowPoint,
+    pub(super) formal: ResourcePort,
+    pub(super) possible_handoffs: Vec<OwnerTransfer>,
+}
+
+impl OwnershipDerivation {
+    pub(super) fn direct_owner_call(
+        &self,
+        caller: &Context,
+        selected: SemanticFlowPoint,
+        position: usize,
+    ) -> Option<OwnerCallBoundary> {
+        let BodyDerivation::Observed { local, ownership_transfers, .. } = self.bodies.get(caller)? else {
+            return None;
+        };
+        let site = local.calls.iter().find(|site| site.invocation.selection == selected)?;
+        let SemanticInvocationTarget::Instance(id) = &site.invocation.call.target else {
+            return None;
+        };
+        if site.invocation.call.signature.inputs.get(position).is_none() {
+            return None;
+        }
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+            (id.template.generic_arity != 0).then_some(id)).ok()?;
+        let BodyDerivation::Observed { local: receiving, .. } = self.bodies.get(&callee)? else {
+            return None;
+        };
+        let formal = receiving.resource_ports().formals.get(position)?.clone();
+        let possible_handoffs = ownership_transfers.iter().filter(|row| matches!(&row.to,
+            TransferPort::Argument { selected: from, callee: SemanticInvocationTarget::Instance(target),
+                position: input } if *from == selected && target == id && *input == position
+        )).cloned().collect::<Vec<_>>();
+        if possible_handoffs.is_empty() {
+            return None;
+        }
+        Some(OwnerCallBoundary { caller: caller.clone(), callee, executed: site.invocation.execution,
+            formal, possible_handoffs })
+    }
+}
+
 /// Backend-neutral schedule for one unescaped local allocation. This
 /// deliberately does not certify unsupported bodies or decide if any
 /// allocation is necessary. The same rows can drive Native64 and WASI.
