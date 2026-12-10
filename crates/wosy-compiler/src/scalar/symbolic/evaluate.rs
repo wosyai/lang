@@ -3845,6 +3845,16 @@ impl PreparedExecution<'_> {
             else { return None; };
         let place = operands.into_iter().find(|operand| operand.role == Role::ExpressionPlace)?;
         let Value::Place(place) = one(&frame.values, place.child)? else { return None; };
+        if matches!(place, SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }) {
+            if let Some((object, ty, layout, offset)) = backed_place_geometry(self, root, place, path, memory) {
+                let Value::RawAllocation(data) = initialized_cell(&object.allocation, memory)? else { return None; };
+                let (observed, outside) = data.read_in_context(self, path, &offset, &ty, &layout)?;
+                return Some(PlaceRead {
+                    values: observed.into_iter().map(|(path, value)| (path, value, initial_arrays.clone())).collect(),
+                    outside,
+                });
+            }
+        }
         let raw = match place {
             SymbolicPlace::Raw { allocation, offset } => Some((allocation, offset, None)),
             SymbolicPlace::Index { source, index } => match source.as_ref() {
@@ -4686,7 +4696,7 @@ impl PreparedExecution<'_> {
                     freeze_array_place(place, memory)
                 } else if contains_array_view(place) {
                     rebound_raw_address(place, memory, path)?
-                } else if let Some((object, _, _, offset)) = backed_field_destination(self, place, memory) {
+                } else if let Some((object, _, _, offset)) = backed_place_geometry(self, root, place, path, memory) {
                     SymbolicPlace::Raw { allocation: object.allocation.clone(), offset }
                 } else { place.clone() };
                 Some(vec![Value::Place(place)])
@@ -4918,13 +4928,14 @@ fn mechanical_core(
     partition.arithmetic_violation.is_empty().then_some(partition.values)
 }
 
-fn backed_field_destination(
-    evaluator: &mut PreparedExecution<'_>, place: &SymbolicPlace, memory: &Memory<Value>,
+fn backed_place_geometry(
+    evaluator: &mut PreparedExecution<'_>, root: &Root, place: &SymbolicPlace,
+    path: &PathCondition, memory: &Memory<Value>,
 ) -> Option<(Arc<BackedStorage>, SemanticType, super::super::ScalarLayout, super::RawByteAddress)> {
-    let mut fields = Vec::new();
+    let mut projections = Vec::new();
     let mut current = place;
-    while let SymbolicPlace::Field { source, owner, name } = current {
-        fields.push((owner, name));
+    while let SymbolicPlace::Field { source, .. } | SymbolicPlace::Index { source, .. } = current {
+        projections.push(current);
         current = source;
     }
     let SymbolicPlace::Cell(cell) = current else { return None; };
@@ -4933,14 +4944,29 @@ fn backed_field_destination(
         (object.ty.clone(), object.layout.clone(), object.address.clone());
     let Some(Value::RawAllocation(raw)) = initialized_cell(&object.allocation, memory) else { return None; };
     let target = raw.target_layout();
-    for (owner, name) in fields.into_iter().rev() {
-        let SemanticType::Struct { module, name: struct_name } = &ty else { return None; };
-        if &owner.module != module || &owner.name != struct_name { return None; }
-        let geometry = super::raw::prepared_record_geometry(evaluator, target, owner)?;
-        let (field, offset, field_layout) = geometry.into_iter().find(|(field, _, _)| &field.name == name)?;
-        ty = field.ty;
-        layout = field_layout;
-        address = address.translated(offset);
+    for projection in projections.into_iter().rev() {
+        match projection {
+            SymbolicPlace::Field { owner, name, .. } => {
+                let SemanticType::Struct { module, name: struct_name } = &ty else { return None; };
+                if &owner.module != module || &owner.name != struct_name { return None; }
+                let geometry = super::raw::prepared_record_geometry(evaluator, target, owner)?;
+                let (field, offset, field_layout) = geometry.into_iter().find(|(field, _, _)| &field.name == name)?;
+                ty = field.ty;
+                layout = field_layout;
+                address = address.translated(offset);
+            }
+            SymbolicPlace::Index { index, .. } => {
+                let SemanticType::Array { element, length } = ty else { return None; };
+                let inside = super::array::within_length(index, Term::constant(length));
+                if path.fact(&inside) != ConditionFact::AlwaysTrue { return None; }
+                let SemanticLookup::Found(element_layout) = evaluator.type_layout(root, &element)
+                    else { return None; };
+                address = address.index(path, &Value::Integer(index.clone()), element_layout.size)?;
+                ty = *element;
+                layout = element_layout;
+            }
+            _ => return None,
+        }
     }
     Some((Arc::clone(object), ty, layout, address))
 }
@@ -4950,7 +4976,7 @@ fn update_place(
     frame: &mut Frame, modules: &mut ModuleCells,
     memory: &mut Memory<Value>, path: &PathCondition, ids: &mut EvaluationIds,
 ) -> bool {
-    if let Some((object, ty, layout, offset)) = backed_field_destination(evaluator, &place, memory) {
+    if let Some((object, ty, layout, offset)) = backed_place_geometry(evaluator, frame.graph.root(), &place, path, memory) {
         let Some(Value::RawAllocation(data)) = initialized_cell(&object.allocation, memory) else { return false; };
         let Some((mut rows, outside)) = data.written(path, &offset, &ty, &layout, &value)
             else { return false; };
