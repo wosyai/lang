@@ -245,6 +245,19 @@ impl<'p> ProjectedRetainedFixture<'p> {
         Ok(Self { body, retained })
     }
 
+    pub(crate) fn in_overload(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), arm: usize, output: usize,
+    ) -> Result<Self, String> {
+        let caller = prepared.bind_emission_template(caller.0, caller.1, Some(arm))
+            .ok_or("missing exact prepared receiving overload")?;
+        let root = super::SemanticExecutionAddress::Callable(caller);
+        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, Some(producer), root, None, output)?;
+        let ProjectedInvocationUse::Retain(retained) = analysis.projected_invocation_use(
+            &caller, selected, output, &body.abi,
+        ).map_err(|why| format!("{why:?}"))? else { return Err("the receiving overload must retain the original backing".into()); };
+        Ok(Self { body, retained })
+    }
+
     pub(crate) fn qualified_field(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
         output: usize, shape: OwnerResultSlot,

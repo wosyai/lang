@@ -827,6 +827,7 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
 pub(super) enum ProjectedCallerDefinition {
     Callable(usize, usize),
     Specialized(usize, usize),
+    Overload(usize, usize, usize),
     Startup(usize),
 }
 
@@ -950,7 +951,14 @@ impl<'p> ProjectedProducerDefinition<'p> {
                     self.prepared.bind_emission_template(module, item, None)
                         .filter(|row| authorization.caller_instance().is_some_and(|instance| instance.template == *row))
                         .map(Scope::Callable),
-                ProjectedCallerDefinition::Callable(..) | ProjectedCallerDefinition::Specialized(..) =>
+                ProjectedCallerDefinition::Overload(module, item, arm)
+                    if !matches!(authorization, ProjectedCallUse::Relay(_)) && self.is_named() =>
+                    self.prepared.bind_emission_template(module, item, Some(arm))
+                        .filter(|row| match authorization.caller_instance() {
+                            None => row.generic_arity == 0,
+                            Some(instance) => instance.template == *row,
+                        }).map(Scope::Callable),
+                ProjectedCallerDefinition::Callable(..) | ProjectedCallerDefinition::Specialized(..) | ProjectedCallerDefinition::Overload(..) =>
                     return Err("projected caller requires an exact supported prepared template instance".into()),
                 ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_))
                     && authorization.caller_instance().is_none() => {
@@ -961,6 +969,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
             };
             if scope.as_ref() != Some(authorization.caller())
                 || (caller == ProjectedCallerDefinition::Callable(module, item)) == self.is_named()
+                || (authorization.caller() == self.scope && authorization.caller_instance() == self.instance)
             {
                 return Err("projected call must belong to the exact prepared caller".into());
             }
@@ -1079,6 +1088,13 @@ struct ReservedTransport<'p> {
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct ReservedCallers<'p> {
+    plain: Vec<ProjectedCallerCase<'p>>,
+    generic: BTreeMap<&'p crate::SemanticInstanceId, Vec<ProjectedCallerCase<'p>>>,
+}
+
+#[cfg(test)]
 pub(super) struct ProjectedPartition<'p> {
     named: HashMap<(usize, usize), &'p ProjectedProducerDefinition<'p>>,
     reserved: HashMap<(usize, usize, Option<usize>), ReservedTransport<'p>>,
@@ -1086,7 +1102,7 @@ pub(super) struct ProjectedPartition<'p> {
     declared: HashMap<(&'p crate::SemanticExecutionAddress, Option<&'p crate::SemanticInstanceId>), std::sync::Arc<str>>,
     lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
     callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
-    generic_callers: HashMap<(usize, usize), BTreeMap<&'p crate::SemanticInstanceId, Vec<ProjectedCallerCase<'p>>>>,
+    reserved_callers: HashMap<(usize, usize, Option<usize>), ReservedCallers<'p>>,
     specialized_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
     pub(super) startup: HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>>,
 }
@@ -1097,7 +1113,7 @@ impl<'p> ProjectedPartition<'p> {
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
     ) -> Result<Self, String> {
         let mut rows = Self { named: HashMap::new(), reserved: HashMap::new(), specialized: HashMap::new(),
-            declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), generic_callers: HashMap::new(),
+            declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), reserved_callers: HashMap::new(),
             specialized_callers: HashMap::new(), startup: HashMap::new() };
         let mut scopes = HashSet::new();
         for &definition in definitions {
@@ -1124,7 +1140,14 @@ impl<'p> ProjectedPartition<'p> {
                         rows.callers.entry((module, item)).or_default().push(case),
                     ProjectedCallerDefinition::Specialized(module, item) => {
                         let instance = use_site.caller_instance().ok_or("missing exact specialized caller")?;
-                        rows.generic_callers.entry((module, item)).or_default().entry(instance).or_default().push(case);
+                        rows.reserved_callers.entry((module, item, None)).or_default().generic
+                            .entry(instance).or_default().push(case);
+                    }
+                    ProjectedCallerDefinition::Overload(module, item, arm) => {
+                        let row = rows.reserved_callers.entry((module, item, Some(arm))).or_default();
+                        if let Some(instance) = use_site.caller_instance() {
+                            row.generic.entry(instance).or_default().push(case);
+                        } else { row.plain.push(case); }
                     }
                     ProjectedCallerDefinition::Startup(_) => {}
                 }
@@ -1149,11 +1172,17 @@ impl<'p> ProjectedPartition<'p> {
         &mut self, site: (usize, usize), arm: Option<usize>,
         substitutions: &BTreeMap<String, ScalarType>, emitted: &str,
     ) -> Result<Option<&'p ProjectedProducerDefinition<'p>>, String> {
-        let variants = self.reserved.get(&(site.0, site.1, arm));
-        let callers = (arm.is_none()).then(|| self.generic_callers.get_mut(&site)).flatten();
+
+        let key = (site.0, site.1, arm);
+        let variants = self.reserved.get(&key);
+        let callers = self.reserved_callers.get_mut(&key);
         let prepared = variants.and_then(|entries| entries.plain.or_else(|| entries.generic.values().next().copied()))
             .map(|plan| plan.prepared)
-            .or_else(|| callers.as_ref()?.values().find_map(|cases| cases.first().map(|case| case.definition.prepared)));
+            .or_else(|| {
+                let callers = callers.as_ref()?;
+                callers.plain.first().or_else(|| callers.generic.values().find_map(|cases| cases.first()))
+                    .map(|case| case.definition.prepared)
+            });
         let Some(prepared) = prepared else { return Ok(None); };
         let template = prepared.bind_emission_template(site.0, site.1, arm)
             .ok_or("emitted reservation has no exact Prepare body")?;
@@ -1164,10 +1193,15 @@ impl<'p> ProjectedPartition<'p> {
             Some(prepared.bind_emission_instance(site.0, site.1, arm, substitutions)
                 .ok_or("emitted substitutions do not bind to the exact Prepare template")?)
         };
-        if let Some(active) = active.as_ref() {
-            if let Some(cases) = callers.and_then(|rows| rows.remove(active)) {
+        if let Some(callers) = callers {
+            let cases = match active.as_ref() {
+                Some(active) => callers.generic.remove(active),
+                None if !callers.plain.is_empty() => Some(std::mem::take(&mut callers.plain)),
+                None => None,
+            };
+            if let Some(cases) = cases {
                 if self.specialized_callers.insert(emitted.to_owned(), cases).is_some() {
-                    return Err("duplicate emitted entry for one specialized caller".into());
+                    return Err("duplicate emitted entry for one exact caller".into());
                 }
             }
         }
@@ -1189,7 +1223,7 @@ impl<'p> ProjectedPartition<'p> {
         if self.reserved.values().map(|row| usize::from(row.plain.is_some()) + row.generic.len()).sum::<usize>() != self.declared.len() {
             return Err("required projected reservation has no authorized emitted definition".into());
         }
-        if self.generic_callers.values().any(|rows| !rows.is_empty()) {
+        if self.reserved_callers.values().any(|row| !row.plain.is_empty() || !row.generic.is_empty()) {
             return Err("projected call belongs to a specialization not emitted by Prepare".into());
         }
         for case in self.callers.values_mut().chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
