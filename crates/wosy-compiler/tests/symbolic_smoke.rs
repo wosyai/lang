@@ -3135,3 +3135,21 @@ fn parametric_caller_and_callee_observe_the_same_layout_without_guessing_its_siz
     assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn quantifier_projection_only_drops_the_local_opaque_type_origin() {
+    let ty = SemanticType::TypeParameter(0);
+    let mut ids = EvaluationIds::default();
+    let mut foreign = EvaluationIds::default();
+    let path = PathCondition::default();
+    let observations = wosy_compiler::symbolic::PlaceObservations::default();
+    let (_, prior) = ids.typed_input(&ty, &path).expect("prior opaque argument");
+    let boundary = ids.input_boundary();
+    let (_, local) = ids.typed_input(&ty, &path).expect("local opaque binder");
+    let (_, foreign) = foreign.typed_input(&ty, &path).expect("another evaluator's opaque origin");
+    assert!(observations.project_quantified_input_out(&path, &prior, &boundary).is_none());
+    assert!(observations.project_quantified_input_out(&path, &foreign, &boundary).is_none());
+    let (projected, _) = observations.project_quantified_input_out(&path, &local, &boundary)
+        .expect("opaque token adds no numeric/boolean path coordinates");
+    assert!(path.covers(&projected) && projected.covers(&path));
+}

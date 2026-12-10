@@ -5596,6 +5596,10 @@ impl PlaceObservations {
                         }
                     }
                 }
+                // An opaque type-parameter origin is not a solver variable.
+                // Remove only the local binder, not a preexisting observation;
+                // this says nothing about whether the type is inhabited.
+                Value::Parametric { origin, .. } if boundary.includes(origin) => (),
                 Value::Bool(Condition::Generated(symbol)) if boundary.includes(symbol) =>
                     projected = projected.project_input_out(value)?,
                 Value::Integer(term) | Value::OrderedScalar { rank: term, .. }
