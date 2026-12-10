@@ -790,6 +790,46 @@ mod tests {
         assert_eq!(typing.len(), 1);
         assert_eq!(typing[0].observation.site.identifier, "fixture");
         assert_eq!(typing[0].observation.result, wosy_compiler::ScalarType::I32);
+        let typed_root = snapshot.component(RootKind::ComptimeDraft).unwrap().unwrap().id().unwrap();
+        drop(snapshot);
+        use crate::comptime::{AcceptedComptime, ComptimeInputs, ExpectedInvocation, retain_draft_results};
+        let inputs = ComptimeInputs {
+            package: package.0, dependency_binding: None, identifier: "fixture".into(),
+            fragment_ir: typed_root, result_schema: typed_root, specialize: [7; 32],
+            consumed_values: typed_root, target_and_profile: typed_root, runner_and_toolchain: typed_root,
+            compile_parameters: typed_root, build_permissions: typed_root, comptime_builder: typed_root,
+            watch_rules: typed_root, matching_files: Default::default(),
+        };
+        let fragment = Identity([8; 32]);
+        let specialization = Identity(inputs.specialize);
+        let expected = || vec![ExpectedInvocation { fragment, inputs: inputs.clone(), retained: None }];
+        let result = wosy_protocol::ComptimeResult {
+            preparation: draft.wire(), fragment, specialization,
+            effective_inputs: inputs.wire_inputs().identity().unwrap(), value: vec![42],
+        };
+        let validate = |_: &ExpectedInvocation, value: &crate::comptime::ComptimeValue| {
+            if value.value == [42] { Ok(()) } else { Err(Error::Invalid("foreign fixture payload")) }
+        };
+        let foreign = wosy_protocol::ComptimeResult { preparation: source_snapshot.wire(), ..result.clone() };
+        assert!(retain_draft_results(&store, draft, expected(), vec![foreign], lease(4), 500, validate).await.is_err());
+        let accepted = retain_draft_results(&store, draft, expected(), vec![result.clone()], lease(4), 500, validate).await.unwrap();
+        assert_ne!(accepted, draft);
+        let unauthorized = LeaseGrant { principal: Retainer::from_authenticated([9; 32]), ..lease(5) };
+        assert!(retain_draft_results(&store, draft, expected(), vec![result.clone()], unauthorized, 500, validate).await.is_err());
+        assert!(retain_draft_results(&store, accepted, expected(), vec![result], lease(5), 500, validate).await.is_err());
+        store.close().await.unwrap();
+        drop(store);
+        let store = GraphStore::open(path, 1_048_576, 1_048_576).await.unwrap();
+        let snapshot = store.read_authorized(accepted.wire(), principal, 500).await.unwrap().unwrap().1;
+        assert_eq!(snapshot.component(RootKind::ComptimeDraft).unwrap().unwrap().id().unwrap(), typed_root);
+        for role in [RootKind::Preparation, RootKind::Build, RootKind::Check] {
+            assert!(snapshot.component(role).unwrap().is_none());
+        }
+        let accepted = AcceptedComptime::read(&snapshot).await.unwrap();
+        assert_eq!(accepted.get(fragment, specialization, &inputs).unwrap().value, [42]);
+        drop(snapshot);
+        store.close().await.unwrap();
+
     }
 
     #[tokio::test]
