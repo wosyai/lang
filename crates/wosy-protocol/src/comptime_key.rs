@@ -49,6 +49,12 @@ impl From<[[u8; 32]; 4]> for CommandIdentities {
     }
 }
 
+pub fn parameters_identity(canonical_json: &[u8]) -> Identity {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy effective evaluator parameter values v1");
+    hash.update(canonical_json);
+    Identity(*hash.finalize().as_bytes())
+}
+
 impl EffectiveComptimeInputs {
     pub fn for_selection(
         declaration: &ComptimeDeclaration, specialization: Identity,

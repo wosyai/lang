@@ -162,13 +162,18 @@ pub fn evaluate_admitted(
     selection: &wosy_project::compilation_selection::Selection,
     preparation: Identity,
     fragment: ComptimeFragment,
-    parameters: &BTreeMap<String, serde_json::Value>,
     max_result_bytes: usize,
     validate_value: impl Fn(&[u8]) -> io::Result<()>,
 ) -> io::Result<ComptimeResult> {
     let declaration = fragment.declaration.clone();
     let specialization = fragment.specialization;
     let compiler_inputs = fragment.compiler_inputs;
+    let parameters: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&fragment.parameter_values_json)
+        .map_err(io::Error::other)?;
+    if serde_json::to_vec(&parameters).map_err(io::Error::other)? != fragment.parameter_values_json {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "compile-time parameters are not canonical"));
+    }
+
     // Always derive the mutable watch inputs here. The canonical compiler
     // adapter supplies its selected IR/context, never the client's watches.
     let observed_inputs = |commands: &wosy_project::comptime_config::ComptimeCommands<'_>,
@@ -189,7 +194,7 @@ pub fn evaluate_admitted(
     let effective_inputs = observed_inputs(&commands, &watches)?;
     let selected = SelectedEnvironment {
         root: &selection.project.root, builder: commands.builder, runner: commands.runner,
-        permissions: &commands.permissions, mounts: &commands.mounts, parameters, max_result_bytes,
+        permissions: &commands.permissions, mounts: &commands.mounts, parameters: &parameters, max_result_bytes,
         effective_inputs: &effective_inputs,
     };
     evaluate(&selected, preparation, fragment, || {
@@ -214,6 +219,8 @@ pub fn evaluate(
     if fragment.declaration != selected.effective_inputs.declaration()
         || fragment.specialization.0 != selected.effective_inputs.specialize
         || fragment.compiler_inputs != selected.effective_inputs.compiler_inputs()
+        || wosy_protocol::comptime_key::parameters_identity(&fragment.parameter_values_json) != fragment.compiler_inputs.compile_parameters
+        || serde_json::to_vec(selected.parameters).map_err(io::Error::other)? != fragment.parameter_values_json
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             "evaluator request belongs to another package-local specialization"));
@@ -360,13 +367,14 @@ mod tests {
         let input = EffectiveComptimeInputs {
             package: [1; 32], identifier: "compiler_bundle".into(), dependency_binding: None,
             fragment_ir: leaf, result_schema: leaf, specialize: [3; 32], consumed_values: leaf,
-            target_and_profile: leaf, runner_and_toolchain: leaf, compile_parameters: leaf,
+            target_and_profile: leaf, runner_and_toolchain: leaf,
+            compile_parameters: wosy_protocol::comptime_key::parameters_identity(b"{}"),
             build_permissions: leaf, comptime_builder: leaf, watch_rules: leaf,
             matching_files: [("owner/watched.txt".into(), leaf)].into(),
         };
         let fragment = ComptimeFragment {
             declaration: input.declaration(), fragment: Identity([4; 32]), specialization: Identity(input.specialize),
-            evaluator_ir: vec![1], compiler_inputs: input.compiler_inputs(), expected_inputs: input.identity().unwrap(),
+            evaluator_ir: vec![1], compiler_inputs: input.compiler_inputs(), parameter_values_json: b"{}".to_vec(), expected_inputs: input.identity().unwrap(),
         };
         let selection = SelectedEnvironment {
             root: &project, builder: &builder, runner: &runner, permissions: &[], mounts: &[],

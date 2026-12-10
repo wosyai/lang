@@ -45,6 +45,9 @@ impl SelectedComptime {
                 return Err(Error::Invalid("comptime selection lacks client watch observations"));
             }
             row.inputs.validate_commands(&staged)?;
+            let parameters = staged.get(&row.inputs.compile_parameters)
+                .ok_or(Error::Invalid("comptime selection lacks current compile-time parameter values"))?;
+            row.inputs.parameter_values(parameters)?;
             let source_id = row.authored.node().id()?;
             let code_id = row.code.id();
             if !distinct.insert((source_id, row.inputs.specialize)) {
@@ -65,7 +68,9 @@ impl SelectedComptime {
             match cold.entry(row.inputs.key()?) {
                 std::collections::btree_map::Entry::Vacant(first) => {
                     first.insert(&row.inputs);
-                    missing.push(code[&evaluator].request(&authored[&source], &row.inputs)?);
+                    missing.push(code[&evaluator].request(
+                        &authored[&source], &row.inputs, &staged[&row.inputs.compile_parameters],
+                    )?);
                 }
                 std::collections::btree_map::Entry::Occupied(prior) if *prior.get() == &row.inputs => {}
                 std::collections::btree_map::Entry::Occupied(_) =>

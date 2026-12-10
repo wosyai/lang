@@ -277,7 +277,7 @@ impl EvaluatorCode {
     /// Produce executable wire IR from the exact graph node, never from a
     /// parallel source artifact supplied by the client.
     pub fn request(
-        &self, anchor: &FragmentAnchor, expected: &ComptimeInputs,
+        &self, anchor: &FragmentAnchor, expected: &ComptimeInputs, parameters: &Node,
     ) -> Result<wosy_protocol::ComptimeFragment, Error> {
         self.validate_selection(anchor, expected)?;
         let code = self.node.data().strip_prefix(Self::HEADER)
@@ -286,7 +286,8 @@ impl EvaluatorCode {
         Ok(wosy_protocol::ComptimeFragment {
             fragment: anchor.node.id()?.wire(), declaration: expected.declaration(),
             specialization: wosy_protocol::Identity(expected.specialize),
-            evaluator_ir: code.to_vec(), compiler_inputs: expected.wire_inputs().compiler_inputs(),
+            evaluator_ir: code.to_vec(), compiler_inputs: expected.compiler_inputs(),
+            parameter_values_json: expected.parameter_values(parameters)?.to_vec(),
             expected_inputs: expected.key()?.wire(),
         })
     }
@@ -316,6 +317,8 @@ pub struct ComptimeInputs {
     pub watch_fingerprints: Option<wosy_protocol::comptime_key::WatchIdentities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_fingerprints: Option<wosy_protocol::comptime_key::CommandIdentities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_fingerprint: Option<wosy_protocol::Identity>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -380,6 +383,35 @@ impl ComptimeInputs {
         Ok(())
     }
 
+    #[cfg(feature = "compiler-kernel")]
+    pub fn install_parameters(
+        &mut self, values: &BTreeMap<String, serde_json::Value>, reads: Vec<Edge>,
+    ) -> Result<Node, Error> {
+        let canonical = serde_json::to_vec(values)?;
+        self.parameter_fingerprint = Some(wosy_protocol::comptime_key::parameters_identity(&canonical));
+        let node = Node::new(NodeKind::TargetInput, canonical, reads)?;
+        self.compile_parameters = node.id()?;
+        Ok(node)
+    }
+
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn parameter_values<'a>(&self, selected: &'a Node) -> Result<&'a [u8], Error> {
+        if selected.kind() != NodeKind::TargetInput || selected.id()? != self.compile_parameters
+            || Some(wosy_protocol::comptime_key::parameters_identity(selected.data())) != self.parameter_fingerprint
+        {
+            return Err(Error::Invalid("comptime parameter values do not match their selected graph node"));
+        }
+        Ok(selected.data())
+    }
+
+    pub fn compiler_inputs(&self) -> wosy_protocol::comptime_key::CompilerInputs {
+        wosy_protocol::comptime_key::CompilerInputs {
+            fragment_ir: self.fragment_ir.wire(), result_schema: self.result_schema.wire(),
+            consumed_values: self.consumed_values.wire(),
+            compile_parameters: self.parameter_fingerprint.unwrap_or_else(|| self.compile_parameters.wire()),
+        }
+    }
+
     pub fn wire_inputs(&self) -> wosy_protocol::comptime_key::EffectiveComptimeInputs {
         let mut wire = wosy_protocol::comptime_key::EffectiveComptimeInputs {
             package: self.package,
@@ -391,7 +423,7 @@ impl ComptimeInputs {
             consumed_values: self.consumed_values.wire(),
             target_and_profile: self.target_and_profile.wire(),
             runner_and_toolchain: self.runner_and_toolchain.wire(),
-            compile_parameters: self.compile_parameters.wire(),
+            compile_parameters: self.parameter_fingerprint.unwrap_or_else(|| self.compile_parameters.wire()),
             build_permissions: self.build_permissions.wire(),
             comptime_builder: self.comptime_builder.wire(),
             watch_rules: self.watch_fingerprints.as_ref().map_or(self.watch_rules.wire(), |value| value.rules),
@@ -783,7 +815,7 @@ mod tests {
             build_permissions: id,
             comptime_builder: id,
             watch_rules: id,
-            matching_files: BTreeMap::new(), watch_fingerprints: None, command_fingerprints: None,
+            matching_files: BTreeMap::new(), watch_fingerprints: None, command_fingerprints: None, parameter_fingerprint: None,
         }
     }
 
@@ -951,7 +983,7 @@ mod tests {
         input.consumed_values = dep_id;
         input.target_and_profile = dep_id;
         input.runner_and_toolchain = dep_id;
-        input.compile_parameters = dep_id;
+        let parameters = input.install_parameters(&BTreeMap::new(), vec![]).unwrap();
         input.build_permissions = dep_id;
         input.comptime_builder = dep_id;
         input.watch_rules = dep_id;
@@ -967,18 +999,18 @@ mod tests {
             let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&authored).unwrap(), vec![]).unwrap();
             FragmentAnchor { node, authored }
         };
-        let first = code.request(&anchor(1), &input).unwrap();
-        let later = code.request(&anchor(9), &input).unwrap();
+        let first = code.request(&anchor(1), &input, &parameters).unwrap();
+        let later = code.request(&anchor(9), &input, &parameters).unwrap();
         assert_ne!(first.fragment, later.fragment);
         assert_eq!(first.expected_inputs, later.expected_inputs);
         assert_eq!(first.evaluator_ir, partition.to_text().into_bytes());
         let wrong = ComptimeInputs { result_schema: input.fragment_ir, ..input.clone() };
-        assert!(code.request(&anchor(1), &wrong).is_err());
+        assert!(code.request(&anchor(1), &wrong, &parameters).is_err());
         let plan = || SelectedComptime {
             invocations: [1, 9].into_iter().map(|birth| SelectedEvaluator {
                 authored: Arc::new(anchor(birth)), code: code.clone(), inputs: input.clone(),
             }).collect(),
-            evidence: vec![schema.clone(), dep.clone()],
+            evidence: vec![schema.clone(), dep.clone(), parameters.clone()],
         };
         let (expected, cold, staged) = plan().schedule(None).await.unwrap();
         assert_eq!(cold.len(), 1, "equal cold contexts transmit one evaluator payload");

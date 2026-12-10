@@ -202,6 +202,7 @@ pub struct ComptimeFragment {
     pub specialization: Identity,
     pub evaluator_ir: Vec<u8>,
     pub compiler_inputs: comptime_key::CompilerInputs,
+    pub parameter_values_json: Vec<u8>,
     pub expected_inputs: Identity,
 }
 

@@ -759,7 +759,7 @@ mod tests {
             package: [31; 32], dependency_binding: None, identifier: "compiled_table".into(),
             fragment_ir: id, result_schema: id, specialize: [9; 32], consumed_values: id,
             target_and_profile: id, runner_and_toolchain: id, compile_parameters: id,
-            build_permissions: id, comptime_builder: id, watch_rules: id, matching_files: BTreeMap::new(), watch_fingerprints: None, command_fingerprints: None,
+            build_permissions: id, comptime_builder: id, watch_rules: id, matching_files: BTreeMap::new(), watch_fingerprints: None, command_fingerprints: None, parameter_fingerprint: None,
         };
         let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
         let anchors = [leaf(NodeKind::ComptimeSource, 7), leaf(NodeKind::ComptimeSource, 8)];
@@ -821,7 +821,7 @@ mod tests {
         let mut missing: Vec<_> = expected.iter().map(|request| wosy_protocol::ComptimeFragment {
             fragment: request.fragment, declaration: request.inputs.declaration(),
             specialization: Identity(request.inputs.specialize), evaluator_ir: vec![],
-            compiler_inputs: request.inputs.wire_inputs().compiler_inputs(),
+            compiler_inputs: request.inputs.compiler_inputs(), parameter_values_json: Vec::new(),
             expected_inputs: request.inputs.key().unwrap().wire(),
         }).collect();
         crate::comptime::retain_selected_prior(&read, &mut expected, &mut missing).await.unwrap();

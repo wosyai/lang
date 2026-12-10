@@ -798,7 +798,7 @@ mod tests {
             fragment_ir: typed_root, result_schema: typed_root, specialize: [7; 32],
             consumed_values: typed_root, target_and_profile: typed_root, runner_and_toolchain: typed_root,
             compile_parameters: typed_root, build_permissions: typed_root, comptime_builder: typed_root,
-            watch_rules: typed_root, matching_files: Default::default(), watch_fingerprints: None, command_fingerprints: None,
+            watch_rules: typed_root, matching_files: Default::default(), watch_fingerprints: None, command_fingerprints: None, parameter_fingerprint: None,
         };
         let fragment = Identity([8; 32]);
         let specialization = Identity(inputs.specialize);
