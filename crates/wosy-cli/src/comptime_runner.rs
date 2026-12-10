@@ -51,7 +51,13 @@ pub fn admitted_command<'a>(
     selection: &'a wosy_project::compilation_selection::Selection,
     fragment: &ComptimeFragment,
 ) -> io::Result<(wosy_project::comptime_config::ComptimeCommands<'a>, wosy_project::comptime_watch::SelectedWatches)> {
-    let authored = &fragment.declaration;
+    admitted_declaration(selection, &fragment.declaration)
+}
+
+fn admitted_declaration<'a>(
+    selection: &'a wosy_project::compilation_selection::Selection,
+    authored: &wosy_protocol::ComptimeDeclaration,
+) -> io::Result<(wosy_project::comptime_config::ComptimeCommands<'a>, wosy_project::comptime_watch::SelectedWatches)> {
     let binding = authored.dependency_binding.as_deref();
     if !selection.comptime_package_matches(authored.package.0, binding) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime declaration is not in the admitted package resolution"));
@@ -59,6 +65,37 @@ pub fn admitted_command<'a>(
     let commands = selection.comptime_commands().map_err(io::Error::other)?;
     let watches = selection.comptime_watches(binding, &authored.identifier).map_err(io::Error::other)?;
     Ok((commands, watches))
+}
+
+/// Stock invocation uses only commands and watched paths admitted by the
+/// consuming selection. The compiler adapter supplies the graph identities
+/// for the typed evaluator IR and these freshly observed client inputs.
+pub fn evaluate_admitted(
+    selection: &wosy_project::compilation_selection::Selection,
+    preparation: Identity,
+    fragment: ComptimeFragment,
+    parameters: &BTreeMap<String, serde_json::Value>,
+    max_result_bytes: usize,
+    derive_inputs: impl Fn(
+        &wosy_project::comptime_config::ComptimeCommands<'_>,
+        &wosy_project::comptime_watch::WatchRules,
+        &wosy_project::comptime_watch::WatchObservation,
+    ) -> io::Result<EffectiveComptimeInputs>,
+    emit_llvm: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
+    validate_value: impl Fn(&[u8]) -> io::Result<()>,
+) -> io::Result<ComptimeResult> {
+    let (commands, watches) = admitted_command(selection, &fragment)?;
+    let effective_inputs = derive_inputs(&commands, watches.rules(), &watches.observe()?)?;
+    let declaration = fragment.declaration.clone();
+    let selected = SelectedEnvironment {
+        root: &selection.project.root, builder: commands.builder, runner: commands.runner,
+        permissions: &commands.permissions, mounts: &commands.mounts, parameters, max_result_bytes,
+        effective_inputs: &effective_inputs,
+    };
+    evaluate(&selected, preparation, fragment, emit_llvm, || {
+        let (commands, watches) = admitted_declaration(selection, &declaration)?;
+        derive_inputs(&commands, watches.rules(), &watches.observe()?)
+    }, validate_value)
 }
 
 /// The canonical evaluator emission and value validator supplied here belong
