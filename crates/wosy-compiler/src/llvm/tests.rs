@@ -287,6 +287,48 @@ if (value != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_startup_lexical_field_publishes_actual_backing() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8[] body; u8[] sibling; }
+u8 retired = 0;
+u8 value = if (true) {
+    *u8() make = fn {
+        Heap heap = {
+            .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+            .free = fn(address) {
+                retired = core.add_wrapping<u8>(retired, 1);
+                unsafe { core.free(address, core.global_region()); };
+            };
+        };
+        Packet packet = { $heap .body = [7, 9]; .sibling = [1, 2]; };
+        &packet.body[0]
+    };
+    *u8 item = make();
+    if (item != null) { *item } else { 0 }
+} else { 0 };
+if (value != 7 || retired != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let [row] = rows.as_slice() else { panic!("{target:?}: expected one allocated lexical producer"); };
+        assert!(matches!(row.definition, crate::scalar::PreparedProducerPosition::StartupLexical(_)));
+        assert_eq!(row.layout.projected_fields.len(), 1);
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert!(ir.contains("exported_field_descriptor"), "{target:?}: {ir}");
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("startup-allocated-lexical-field", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_startup_replacement_retires_at_the_authored_inner_scope() {
     let source = r#"%%start
 struct Packet { u8 pad; u8 value; }
