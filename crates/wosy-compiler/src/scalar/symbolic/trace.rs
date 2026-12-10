@@ -1,7 +1,7 @@
 //! Structural provenance for refinement. Concrete/symbolic values and
 //! activation IDs do not enter this key, and it is not a replay file.
 
-use super::super::{SemanticExecutionAddress, SemanticFlowEdge, SemanticInstanceId, SemanticModuleId};
+use super::super::{SemanticExecutionAddress, SemanticFlowEdge, SemanticInstanceId, SemanticModuleId, SemanticType};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12,6 +12,8 @@ pub enum TraceStep {
     Dispatch { from: SemanticModuleId, item: usize, into: SemanticModuleId },
     Branch { root: SemanticExecutionAddress, edge: SemanticFlowEdge },
     Call { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
+    LexicalCall { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticExecutionAddress,
+        type_arguments: Arc<[SemanticType]> },
     Return { caller: SemanticExecutionAddress, occurrence: usize },
 }
 

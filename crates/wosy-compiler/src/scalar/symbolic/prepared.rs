@@ -4,7 +4,7 @@
 use super::super::semantic::AnalysisContainer;
 
 use super::super::{
-    PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
+    PreparedScalarProject, SemanticCaptureFact, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticInvocation, SemanticLocalSlot, SemanticLookup, SemanticModuleId, SemanticNode, SemanticNominalId, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticTemplateId, SemanticType,
@@ -57,6 +57,22 @@ impl<'p> PreparedExecution<'p> {
     {
         only(self.reads.read(SemanticQuery::Invocation { root: root.clone(), ordinal }), |fact| match fact {
             SemanticFact::Invocation(invocation) => Some(invocation), _ => None,
+        })
+    }
+
+    pub(super) fn capture(&mut self, root: &SemanticExecutionAddress, slot: usize)
+        -> SemanticLookup<SemanticCaptureFact>
+    {
+        only(self.reads.read(SemanticQuery::Capture { root: root.clone(), slot }), |fact| match fact {
+            SemanticFact::Capture(capture) => Some(capture), _ => None,
+        })
+    }
+
+    pub(super) fn local_closure_binding(&mut self, root: &SemanticExecutionAddress, block: usize, item: usize)
+        -> SemanticLookup<(SemanticLocalSlot, SemanticType)>
+    {
+        only(self.reads.read(SemanticQuery::LocalClosureBinding { root: root.clone(), block, item }), |fact| match fact {
+            SemanticFact::LocalClosureBinding { slot, signature } => Some((slot, signature)), _ => None,
         })
     }
 

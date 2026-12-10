@@ -330,6 +330,10 @@ pub enum ActivationTarget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClosureId(GeneratedSymbol);
 
+impl EvaluationIds {
+    pub(crate) fn closure(&mut self) -> ClosureId { ClosureId(self.next()) }
+}
+
 impl From<SemanticInstanceId> for ActivationTarget {
     fn from(instance: SemanticInstanceId) -> Self { Self::Nominal(instance) }
 }

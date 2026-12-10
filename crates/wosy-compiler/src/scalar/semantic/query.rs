@@ -27,6 +27,7 @@ pub enum SemanticQuery {
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
     Capture { root: SemanticExecutionAddress, slot: usize },
+    LocalClosureBinding { root: SemanticExecutionAddress, block: usize, item: usize },
     /// Actual prepared projections, not a new traversal of the assignment.
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
@@ -90,6 +91,7 @@ pub enum SemanticFact {
     Operands(Vec<SemanticOperand>),
     Flow(SemanticFlow),
     Capture(SemanticCaptureFact),
+    LocalClosureBinding { slot: SemanticLocalSlot, signature: SemanticType },
     AssignmentGroup(SemanticAssignment),
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
@@ -315,6 +317,28 @@ impl<'a> Execution<'a> {
             }
         };
         Some(wosy_syntax::SourceSpan { source: source.clone(), range: occurrence.span })
+    }
+
+    fn local_closure_binding(&self, block: usize, item: usize) -> SemanticLookup<SemanticFact> {
+        let (structure, occurrences) = self.structure();
+        let site = SemanticClosureSite::LocalFunction { block, item };
+        if lexical::site_span(structure, occurrences, site).is_none() { return SemanticLookup::Absent; }
+        let slot = SemanticLocalSlot::Item { block, item, slot: 0 };
+        if !structure.binding_slots.values().any(|found| *found == Some(slot)) {
+            return SemanticLookup::Unavailable;
+        }
+        let (closure, binders): (_, &[ScalarGenericParameter]) = match self {
+            Self::Body(body) => (body.closure(site), &body.prepared.boundary.generics),
+            Self::Initialization(init) => (init.closure(site), &[]),
+            Self::Closure(parent) => (parent.closure(site), &parent.body.boundary.generics),
+        };
+        closure.and_then(|closure| {
+            let boundary = &closure.body.boundary;
+            let resolve = |ty| closure.symbols.resolve_bound_type(closure.project, ty, binders);
+            let parameters = boundary.parameters.iter().map(|slot| resolve(&slot.ty)).collect::<Option<Vec<_>>>()?;
+            let outputs = boundary.results.iter().map(|slot| resolve(&slot.ty)).collect::<Option<Vec<_>>>()?;
+            Some(SemanticFact::LocalClosureBinding { slot, signature: SemanticType::Callable { outputs, parameters } })
+        })
     }
 
     fn published_outputs(&self, block: usize) -> SemanticLookup<Vec<SemanticPublishedOutput>> {
@@ -706,6 +730,8 @@ fn compare_query(
             .map(|body| SemanticFact::Flow(body.flow())),
         SemanticQuery::Capture { root, slot } =>
             capture_fact(prepared, root, *slot).map(SemanticFact::Capture),
+        SemanticQuery::LocalClosureBinding { root, block, item } => execution(prepared, root)
+            .bind(|scope| scope.local_closure_binding(*block, *item)),
         SemanticQuery::AssignmentGroup { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.assignment_group(*block, *item).map(SemanticFact::AssignmentGroup)),
         SemanticQuery::BindingInstall { root, block, item } => execution(prepared, root)
