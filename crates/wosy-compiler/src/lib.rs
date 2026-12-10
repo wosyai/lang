@@ -27,7 +27,7 @@ pub use scalar::{
     ScalarItem, ScalarLayout, ScalarModule, ScalarNamespaceBinding, ScalarOutput,
     ScalarOutputReceiver, ScalarOutputSequence, ScalarPlace, ScalarPreparationInputs,
     ScalarProgram, ScalarProject, ScalarProjectPreparationRejection, ScalarProjectValidation,
-    ScalarSourceDeclarations, ScalarStruct, ScalarStructField, ScalarStructFieldId, ScalarStructId,
+    ScalarSourceDeclarations, ScalarSourceFragment, ScalarStruct, ScalarStructField, ScalarStructFieldId, ScalarStructId,
     ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
     ResolvedCallTarget, ScalarValidation, SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId,
     SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads,

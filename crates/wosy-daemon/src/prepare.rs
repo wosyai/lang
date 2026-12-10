@@ -13,13 +13,15 @@ use wosy_syntax::SourceIdentity;
 #[derive(Serialize, Deserialize)]
 struct FileAst {
     producer: [u8; 32],
-    declarations: ScalarSourceDeclarations,
+    source: SourceIdentity,
+    fragments: u32,
 }
 
-/// A typed AST graph value recovered from the canonical source projection.
+/// The actual compiler AST plus separate typed nodes not already retained.
 pub struct LoweredFile {
     value: Node,
     ast: ScalarSourceDeclarations,
+    additions: Vec<Node>,
     reused: bool,
 }
 
@@ -28,41 +30,46 @@ impl LoweredFile {
     pub fn reused(&self) -> bool { self.reused }
 }
 
-fn retained_file(
-    current: crate::graph::NodeId,
-    source: &SourceIdentity,
-    producer: [u8; 32],
-    previous: Option<&Node>,
-) -> Result<Option<LoweredFile>, Error> {
-    let dependency = Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: current };
-    let Some(cached) = previous.filter(|node| node.kind() == NodeKind::Ast && node.edges() == [dependency])
-        else { return Ok(None); };
-    let entry: FileAst = serde_json::from_slice(cached.data())?;
-    if entry.producer == producer && entry.declarations.source() == source {
-        return Ok(Some(LoweredFile { value: cached.clone(), ast: entry.declarations, reused: true }));
+fn reassemble(header: FileAst, fragments: Vec<Node>) -> Result<ScalarSourceDeclarations, Error> {
+    if fragments.len() != header.fragments as usize {
+        return Err(Error::Invalid("retained AST has an incomplete fragment set"));
     }
-    Ok(None)
+    let fragments = fragments.iter().map(|node| {
+        serde_json::from_slice::<wosy_compiler::ScalarSourceFragment<'static>>(node.data())
+    }).collect::<Result<Vec<_>, _>>()?;
+    Ok(ScalarSourceDeclarations::from_fragments(header.source, fragments))
 }
 
-/// Verify custody, revision and producer before reading a saved AST.
-/// The candidate is selected by the daemon from a prior authorized root.
+fn retained_file(
+    current: crate::graph::NodeId, source: &SourceIdentity, producer: [u8; 32],
+    previous: Option<&Node>, graph: &crate::graph::GraphRead<'_>,
+) -> Result<Option<LoweredFile>, Error> {
+    let dependency = Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: current };
+    let Some(cached) = previous.filter(|node| node.kind() == NodeKind::Ast && node.edges().contains(&dependency))
+        else { return Ok(None); };
+    let header: FileAst = serde_json::from_slice(cached.data())?;
+    if header.producer != producer || &header.source != source { return Ok(None); }
+    let ast = reassemble(header, graph.ast_fragments(cached)?)?;
+    Ok(Some(LoweredFile { value: cached.clone(), ast, additions: Vec::new(), reused: true }))
+}
+
 pub fn derive_file(
-    file: &KnownFile,
-    source: SourceIdentity,
-    producer: [u8; 32],
-    previous: Option<&Node>,
+    file: &KnownFile, source: SourceIdentity, producer: [u8; 32],
 ) -> Result<LoweredFile, Error> {
-    if let Some(cached) = retained_file(file.executable_file(), &source, producer, previous)? {
-        return Ok(cached);
+    let executable = file.canonical_cst(source.clone(), false)?;
+    let ast = derive_scalar_declarations_from_cst(&executable);
+    let mut additions = Vec::new();
+    let mut edges = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file.executable_file() }];
+    for fragment in ast.fragments() {
+        let value = Node::new(NodeKind::AstFragment, serde_json::to_vec(&fragment)?, Vec::new())?;
+        edges.push(Edge { kind: EdgeKind::Contains,
+            slot: u32::try_from(additions.len()).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?,
+            to: value.id()? });
+        additions.push(value);
     }
-    let dependency = Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file.executable_file() };
-    let executable = file.canonical_cst(source, false)?;
-    let entry = FileAst {
-        producer,
-        declarations: derive_scalar_declarations_from_cst(&executable),
-    };
-    let graph = Node::new(NodeKind::Ast, serde_json::to_vec(&entry)?, vec![dependency])?;
-    Ok(LoweredFile { value: graph, ast: entry.declarations, reused: false })
+    let fragments = u32::try_from(additions.len()).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?;
+    let graph = Node::new(NodeKind::Ast, serde_json::to_vec(&FileAst { producer, source, fragments })?, edges)?;
+    Ok(LoweredFile { value: graph, ast, additions, reused: false })
 }
 
 /// Calls the same compiler Prepare as Build and Check consume. No independent
@@ -122,11 +129,12 @@ impl PreparedRevision {
         let record = store.with_selected_asts(self.snapshot, |root, next| {
             let record: PreparationRecord = serde_json::from_slice(root.data())?;
             for (slot, (source, aliases)) in record.routing.iter().enumerate() {
-                let ast: FileAst = serde_json::from_slice(next(slot)?.data())?;
-                if ast.producer != record.producer || ast.declarations.source() != source {
+                let (node, fragments) = next(slot)?;
+                let header: FileAst = serde_json::from_slice(node.data())?;
+                if header.producer != record.producer || &header.source != source {
                     return Err(Error::Invalid("retained AST has different provenance than its Prepare"));
                 }
-                declarations.push((ast.declarations, aliases.clone()));
+                declarations.push((reassemble(header, fragments)?, aliases.clone()));
             }
             Ok(record)
         })?;
@@ -184,12 +192,12 @@ impl SourceCatalog<'_, '_> {
                     selected.package, &selected.path, selected.project_name.clone(), selected.package_name.clone(),
                     self.producer,
                 )? else { return Ok(None); };
-                let ast = if let Some(cached) = retained_file(file_id, &source, self.producer, candidate.as_ref())? {
+                let ast = if let Some(cached) = retained_file(file_id, &source, self.producer, candidate.as_ref(), self.current)? {
                     cached
                 } else {
                     let file = self.current.selected_file(selected.package, &selected.path)?
                         .ok_or(Error::Invalid("accepted source header has no complete file"))?;
-                    derive_file(&file, source, self.producer, None)?
+                    derive_file(&file, source, self.producer)?
                 };
                 open.insert(ast)
             }
@@ -270,6 +278,7 @@ impl PrepareBatch {
             });
             if entry.reused { files_reused += 1; } else { files_rederived += 1; }
             routing.push((entry.ast.source().clone(), aliases.clone()));
+            ast_nodes.extend(entry.additions);
             ast_nodes.push(entry.value);
             declarations.push((entry.ast, aliases));
         }
@@ -466,7 +475,7 @@ mod tests {
 
     fn file(path: &str, name: &str, value: u8) -> FileStructure {
         let source = SourceIdentity::new("worktree".into(), "main".into(), path.into(), String::new());
-        let parsed = wosy_syntax::parse(source, format!("%%start\ni32() {name} = fn {{ {value} }};\n%%end\n"), &[]);
+        let parsed = wosy_syntax::parse(source, format!("%%start\ni32() {name} = fn {{ {value} }};\ni32() {name}keep = fn {{ 23 }};\n%%end\n"), &[]);
         assert!(parsed.errors.is_empty());
         FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
     }
@@ -552,6 +561,22 @@ mod tests {
         }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("edited Prepare was rejected"); };
         assert_eq!((warm.files_rederived, warm.files_reused), (1, 1));
         assert!(warm.typed_is_resident());
+        {
+            use crate::graph::RootKind;
+            let current = store.read(warm.snapshot).await.unwrap().unwrap();
+            let (_, prior) = store.read_authorized(base, principal, 500).await.unwrap().unwrap();
+            let prepare = current.component(RootKind::Preparation).unwrap().unwrap();
+            let file = |node: &Node| node.edges().iter()
+                .find(|edge| edge.kind == EdgeKind::Contains && edge.slot == 1).unwrap().to.wire();
+            let new_file = current.selected_child_async(&prepare, file(&prepare)).await.unwrap().unwrap();
+            let prepare = prior.component(RootKind::Preparation).unwrap().unwrap();
+            let old_file = prior.selected_child_async(&prepare, file(&prepare)).await.unwrap().unwrap();
+            let fragment = |node: &Node, slot| node.edges().iter()
+                .find(|edge| edge.kind == EdgeKind::Contains && edge.slot == slot).unwrap().to;
+            assert_ne!(fragment(&old_file, 0), fragment(&new_file, 0));
+            assert_eq!(fragment(&old_file, 1), fragment(&new_file, 1));
+        }
+
         let PreparationResponse::Prepared(same_inputs) = prepare_revision(&store, scope(3), PreparationRequest {
             projection: wosy_protocol::Projection::Build, base: Some(warm.snapshot.wire()), revision: revision(3), deltas: vec![],
         }, ResolvedConfiguration {

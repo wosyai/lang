@@ -133,8 +133,9 @@ pub(crate) fn observe_target(
             Ok(graph) => {
                 // These are the compiler's explicitly resolved std policy
                 // inputs, not a walk of the dependency directory. They are
-                // staged for Build, but do not become user startup modules.
-                if projection == Projection::Build {
+                // staged for the shared Compile/Check source selection,
+                // but do not become user startup modules.
+                if projection != Projection::Parse {
                     use wosy_project::compilation_selection::{CHECKED_ACCESS_POLICY, INTEGER_MODES_POLICY};
                     for policy in [CHECKED_ACCESS_POLICY, INTEGER_MODES_POLICY] {
                         let policy = PackageRelativePath::source_file(policy.into()).map_err(io::Error::other)?;

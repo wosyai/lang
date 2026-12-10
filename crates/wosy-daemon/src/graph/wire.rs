@@ -15,7 +15,7 @@ const KINDS: &[NodeKind] = &[
     NodeKind::PackageSource, NodeKind::PackagePatch, NodeKind::TargetInput, NodeKind::Comptime,
     NodeKind::Build, NodeKind::Check, NodeKind::ArtifactPartition, NodeKind::ArtifactManifest,
     NodeKind::Recording, NodeKind::Provenance, NodeKind::ReadReceipt, NodeKind::PreparedFact,
-    NodeKind::ComptimeInvocation, NodeKind::ArtifactRecipe,
+    NodeKind::ComptimeInvocation, NodeKind::ArtifactRecipe, NodeKind::AstFragment,
 ];
 
 fn u32_bytes(n: usize) -> Result<[u8; 4], Error> {

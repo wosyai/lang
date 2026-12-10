@@ -2612,7 +2612,40 @@ pub struct ScalarSourceDeclarations {
     diagnostics: Vec<super::Diagnostic>,
 }
 
+/// Canonical AST components. Storage can retain each typed declaration,
+/// rather than encoding all declarations as one artifact-sized value.
+#[derive(Serialize, Deserialize)]
+pub enum ScalarSourceFragment<'a> {
+    Item(std::borrow::Cow<'a, ScalarItem>),
+    Struct(std::borrow::Cow<'a, ScalarStruct>),
+    Enum(std::borrow::Cow<'a, ScalarEnum>),
+    SyntaxDiagnostic(std::borrow::Cow<'a, super::Diagnostic>),
+}
+
 impl ScalarSourceDeclarations {
+    pub fn fragments(&self) -> impl Iterator<Item = ScalarSourceFragment<'_>> {
+        use std::borrow::Cow::Borrowed;
+        self.items.iter().map(|item| ScalarSourceFragment::Item(Borrowed(item)))
+            .chain(self.structs.iter().map(|item| ScalarSourceFragment::Struct(Borrowed(item))))
+            .chain(self.enums.iter().map(|item| ScalarSourceFragment::Enum(Borrowed(item))))
+            .chain(self.diagnostics.iter().map(|item| ScalarSourceFragment::SyntaxDiagnostic(Borrowed(item))))
+    }
+
+    pub fn from_fragments(
+        source: SourceIdentity, fragments: impl IntoIterator<Item = ScalarSourceFragment<'static>>,
+    ) -> Self {
+        let mut file = Self { source, items: Vec::new(), structs: Vec::new(), enums: Vec::new(), diagnostics: Vec::new() };
+        for fragment in fragments {
+            match fragment {
+                ScalarSourceFragment::Item(value) => file.items.push(value.into_owned()),
+                ScalarSourceFragment::Struct(value) => file.structs.push(value.into_owned()),
+                ScalarSourceFragment::Enum(value) => file.enums.push(value.into_owned()),
+                ScalarSourceFragment::SyntaxDiagnostic(value) => file.diagnostics.push(value.into_owned()),
+            }
+        }
+        file
+    }
+
     pub fn source(&self) -> &SourceIdentity {
         &self.source
     }

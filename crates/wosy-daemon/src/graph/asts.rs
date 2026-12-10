@@ -12,11 +12,9 @@ const AST: u8 = 13;
 #[derive(Deserialize)]
 struct Header {
     producer: [u8; 32],
-    declarations: Source,
+    source: SourceIdentity,
+    fragments: u32,
 }
-
-#[derive(Deserialize)]
-struct Source { source: SourceIdentity }
 
 fn key(file: NodeId, source: &SourceIdentity, producer: [u8; 32]) -> Result<Vec<u8>, Error> {
     let mut key = vec![AST];
@@ -30,11 +28,16 @@ fn key(file: NodeId, source: &SourceIdentity, producer: [u8; 32]) -> Result<Vec<
 
 fn entry(node: &Node) -> Result<Option<Vec<u8>>, Error> {
     if node.kind() != NodeKind::Ast { return Ok(None); }
-    let [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to }] = node.edges() else {
-        return Err(Error::Invalid("AST must depend on one typed file header"));
-    };
     let metadata: Header = serde_json::from_slice(node.data())?;
-    Ok(Some(key(*to, &metadata.declarations.source, metadata.producer)?))
+    let source_edges: Vec<_> = node.edges().iter().filter(|edge| edge.kind == EdgeKind::DerivedFrom).collect();
+    let [source] = &source_edges[..] else { return Err(Error::Invalid("AST must depend on one file header")); };
+    if source.slot != 0 || node.edges().len() != metadata.fragments as usize + 1
+        || !node.edges().iter().filter(|edge| edge.kind != EdgeKind::DerivedFrom).enumerate()
+            .all(|(slot, edge)| edge.kind == EdgeKind::Contains && edge.slot as usize == slot)
+    {
+        return Err(Error::Invalid("AST fragments are not partitioned canonically"));
+    }
+    Ok(Some(key(source.to, &metadata.source, metadata.producer)?))
 }
 
 pub(super) fn register(tx: &mut Transaction, id: NodeId, ast: &Node) -> Result<(), Error> {
@@ -57,7 +60,21 @@ pub(super) fn remove(tx: &mut Transaction, id: NodeId, ast: &Node) -> Result<(),
     Ok(())
 }
 
+fn fragments(tx: &Transaction, ast: &Node) -> Result<Vec<Node>, Error> {
+    if entry(ast)?.is_none() { return Err(Error::Invalid("expected file AST")); }
+    ast.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| {
+        let node = load(tx, edge.to)?;
+        if node.kind() != NodeKind::AstFragment || !node.edges().is_empty() {
+            return Err(Error::Invalid("file AST points to an invalid fragment"));
+        }
+        Ok(node)
+    }).collect()
+}
+
 impl GraphRead<'_> {
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn ast_fragments(&self, ast: &Node) -> Result<Vec<Node>, Error> { fragments(&self.tx, ast) }
+
     pub(crate) fn selected_file_ast(
         &self,
         package: Identity,
@@ -85,7 +102,7 @@ impl super::GraphStore {
     /// Never expose this lookup by arbitrary node id on the wire.
     pub(crate) fn with_selected_asts<T>(
         &self, snapshot: super::SnapshotId,
-        read: impl FnOnce(&Node, &mut dyn FnMut(usize) -> Result<Node, Error>) -> Result<T, Error>,
+        read: impl FnOnce(&Node, &mut dyn FnMut(usize) -> Result<(Node, Vec<Node>), Error>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let tx = self.tree.begin_with_mode(surrealkv::Mode::ReadOnly)?;
         let root = super::read_root(&tx, snapshot)?.ok_or(Error::Missing(snapshot.0))?;
@@ -100,7 +117,8 @@ impl super::GraphStore {
                 .ok_or(Error::Invalid("retained Prepare is missing an AST input"))?;
             let node = load(&tx, edge.to)?;
             if node.kind() != NodeKind::Ast { return Err(Error::Invalid("Prepare input is not canonical AST")); }
-            Ok(node)
+            let fragments = fragments(&tx, &node)?;
+            Ok((node, fragments))
         };
         read(&root, &mut next)
     }
