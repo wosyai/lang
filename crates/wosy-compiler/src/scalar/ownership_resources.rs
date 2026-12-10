@@ -501,7 +501,7 @@ pub(super) fn scalar_placements(
 /// Nominal protocol equality cannot establish instance identity. This
 /// witness pins both selections to one lexical allocator version. The
 /// release still separately needs an obligation for each live allocation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct AllocatorVersion {
     pub(super) binding: usize,
     pub(super) installed_at: Point,
@@ -567,7 +567,7 @@ pub(super) fn same_lexical_allocator_version(
 /// A selected region release and a candidate binding/share use the
 /// same lexical allocator version. This does not classify whether the
 /// object materialized or whether any dependent loan is still live.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum RegionSubject {
     Binding(usize),
     QualifiedField(usize),
@@ -578,6 +578,32 @@ pub(super) struct MatchingRegionOwner {
     pub(super) operation: usize,
     pub(super) subject: RegionSubject,
     pub(super) instance: AllocatorVersion,
+}
+
+/// One region owner proof must cover all matched members/operations
+/// of a lexical allocator version. Never emit one free_all per member.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct RegionDemand {
+    pub(super) members_by_discharge: BTreeMap<usize, BTreeSet<RegionSubject>>,
+    pub(super) without_individual_release: bool,
+}
+
+pub(super) fn region_demands(
+    facts: &LocalOriginFacts,
+    matched: &[MatchingRegionOwner],
+) -> BTreeMap<AllocatorVersion, RegionDemand> {
+    let mut result = BTreeMap::<AllocatorVersion, RegionDemand>::new();
+    for row in matched {
+        let allocator = match row.subject {
+            RegionSubject::Binding(index) => facts.bindings[index].allocator.as_ref(),
+            RegionSubject::QualifiedField(index) => Some(&facts.qualified_fields[index].allocator),
+        };
+        let Some(allocator) = allocator else { continue; };
+        let region = result.entry(row.instance).or_default();
+        region.members_by_discharge.entry(row.operation).or_default().insert(row.subject);
+        region.without_individual_release |= allocator.protocol.free.is_none();
+    }
+    result
 }
 
 pub(super) fn matching_region_owners(

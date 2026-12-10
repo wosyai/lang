@@ -8,7 +8,7 @@ use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginF
     ProjectedArgumentDemand, ProjectedReturnDemand, TransferTarget};
 use super::ownership_origins::Loan;
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
-use super::ownership_resources::{self, MatchingRegionOwner, PendingRoute, Placement, ScalarPlacement};
+use super::ownership_resources::{self, AllocatorVersion, PendingRoute, Placement, RegionDemand, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
@@ -20,7 +20,7 @@ pub(super) enum BodyDerivation {
         local: LocalOriginFacts,
         observed: BodyObservations,
         scalar_placements: Vec<ScalarPlacement>,
-        matching_regions: Vec<MatchingRegionOwner>,
+        regions: BTreeMap<AllocatorVersion, RegionDemand>,
         publication_transfers: Vec<PublicationTransfer>,
     },
     Open {
@@ -304,8 +304,9 @@ pub(super) fn derive(
                 });
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
+                let regions = ownership_resources::region_demands(&local, &matching_regions);
                 let publication_transfers = publication_transfers(&local, &observed);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, matching_regions, publication_transfers }
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, publication_transfers }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
