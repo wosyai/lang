@@ -1500,6 +1500,12 @@ impl ObservedCall {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RuntimePendingOrigin {
+    OuterFrame,
+    SuspendedCall(Point),
+}
+
 pub struct PendingExecution {
     pub root: Root,
     pub trace: PathTrace,
@@ -1562,6 +1568,9 @@ pub struct ExecutionPartition {
     /// Work that must be resolved before this state space is closed.
     /// Never converted to success or a fabricated witness.
     pub pending: Vec<PendingExecution>,
+    // Runtime-only: seeds for this exact outer frame, collected when the
+    // scheduler retires a pending flight. A missing projection is not dead.
+    runtime_pending_origins: Vec<Option<Point>>,
     prepared: Arc<()>,
 }
 
@@ -1581,7 +1590,7 @@ impl ExecutionIsland {
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
             purpose, selected_target_requirement,
-            terminal_paths: Vec::new(), pending: Vec::new(),
+            terminal_paths: Vec::new(), pending: Vec::new(), runtime_pending_origins: Vec::new(),
             prepared,
         };
         Self {
@@ -1801,10 +1810,9 @@ impl ExecutionPartition {
         self.resolved_parameter_defaults.values().all(Option::is_some)
     }
 
-    /// When an unfinished operation is in this same nonrecursive root,
-    /// its future is contained in the prepared CFG walk from its point.
-    /// A pending child may eventually resume an unknown caller site;
-    /// do not use its local address to prune any root edge.
+    /// The unfinished future is walked from actual points of the outer
+    /// frame. A child's local ordinal is never used as a caller point.
+    /// Recursion and unclassified suspensions still prevent exclusion.
     fn unfinished_runtime_future(&self, graph: &ExecutionGraph) -> Option<HashSet<Point>> {
         if self.purpose != EvalPurpose::RuntimeObservation || graph.root() != &self.entry_root
             || !self.represented_generators.is_empty()
@@ -1812,11 +1820,12 @@ impl ExecutionPartition {
         if self.pending.is_empty() {
             return (!self.returns.is_empty() || !self.terminal_paths.is_empty()).then(HashSet::new);
         }
-        if self.pending.iter().any(|open| open.root != self.entry_root)
+        if self.runtime_pending_origins.len() != self.pending.len()
             || self.calls.iter().any(|call| call.activation.target.root() == self.entry_root)
             || self.deferred_cycles.iter().any(|cycle| cycle.activation.target.root() == self.entry_root)
         { return None; }
-        graph.future_points(self.pending.iter().map(|open| open.point))
+        let seeds = self.runtime_pending_origins.iter().copied().collect::<Option<Vec<_>>>()?;
+        graph.future_points(seeds)
     }
 
     pub(super) fn target_policy_is_closed(&self) -> bool {
@@ -2694,6 +2703,19 @@ impl PreparedExecution<'_> {
                 continue 'islands;
             };
             let current_activation = active_activation(&state).cloned();
+            // Preserve the actual enclosing call, not a trace-inferred
+            // ordinal (the same callee can be reached at many call sites).
+            let runtime_origin = if purpose == EvalPurpose::RuntimeObservation {
+                match state.frames.as_slice() {
+                    [outer] if outer.graph.root() == &result.entry_root => Some(RuntimePendingOrigin::OuterFrame),
+                    [outer, child, ..] if outer.graph.root() == &result.entry_root => match &child.returns_to {
+                        Some(Resume::Call { occurrence, .. }) =>
+                            Some(RuntimePendingOrigin::SuspendedCall(Point::Execute(Node::Expression(*occurrence)))),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else { None };
             let before = (result.pending.len(), result.terminal_paths.len());
             let mut immediate = None;
             let mut default_request = None;
@@ -5111,6 +5133,15 @@ impl PreparedExecution<'_> {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point: last.to, path: state.path });
                     }
                 }
+            }
+            if purpose == EvalPurpose::RuntimeObservation {
+                result.runtime_pending_origins.extend(result.pending[before.0..].iter().map(|row| {
+                    match runtime_origin {
+                        Some(RuntimePendingOrigin::OuterFrame) if row.root == result.entry_root => Some(row.point),
+                        Some(RuntimePendingOrigin::SuspendedCall(outer_call)) => Some(outer_call),
+                        _ => None,
+                    }
+                }));
             }
             let attributed_to_boundary = immediate.is_some();
             let ended = work.finish(current_activation, !attributed_to_boundary && result.pending.len() != before.0,
