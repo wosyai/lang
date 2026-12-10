@@ -1996,7 +1996,7 @@ fn emit_project_llvm_inner<'a>(
         prepared_render,
         !exports.is_empty(),
         #[cfg(test)]
-        projected_definition.and_then(owner_receipt::ProjectedProducerDefinition::startup_case),
+        projected_definition.map(owner_receipt::ProjectedProducerDefinition::startup_cases).unwrap_or_default(),
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
         &startup_scalar_values,
@@ -4328,7 +4328,7 @@ fn emit_project_function<'ctx, 'module>(
 fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
-    #[cfg(test)] projected_startup: Option<owner_receipt::ProjectedCallerCase<'module>>,
+    #[cfg(test)] projected_startup: HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
@@ -4407,7 +4407,7 @@ fn emit_project_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_callers: owner_receipt::ProjectedBodyRoutes::bind(projected_startup)?,
+        projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4431,6 +4431,7 @@ fn emit_project_main<'ctx, 'module>(
         next_literal: 0,
         next_block: 0,
     };
+    let mut initialized = vec![false; modules.len()];
     initialize_project_module(
         context,
         &mut state,
@@ -4441,10 +4442,14 @@ fn emit_project_main<'ctx, 'module>(
         names,
         initializer_nodes,
         startup_entries,
-        &mut vec![false; modules.len()],
+        &mut initialized,
+        #[cfg(test)]
+        &projected_startup,
     )?;
     #[cfg(test)]
-    state.projected_callers.verify_consumed()?;
+    if projected_startup.keys().any(|source| names.positions.get(source).is_none_or(|&position| !initialized[position])) {
+        return Err("an initializer ownership plan did not execute its prepared module".into());
+    }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_external_scope(context, builder)?;
     }
@@ -4533,6 +4538,7 @@ fn initialize_project_module<'ctx, 'module>(
     initializer_nodes: Option<&'module [InitializerCallNodes<'module>]>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     initialized: &mut [bool],
+    #[cfg(test)] projected_startup: &HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
 ) -> Result<(), String> {
     let module = modules[position];
     let region = regions[position];
@@ -4542,6 +4548,9 @@ fn initialize_project_module<'ctx, 'module>(
     }
 
     aggregate_transfer::initializer_namespace_edge(state)?;
+    #[cfg(test)]
+    let previous_projected = std::mem::replace(&mut state.projected_callers,
+        owner_receipt::ProjectedBodyRoutes::bind(projected_startup.get(&module.source).into_iter().flatten().copied())?);
     let previous_aggregate = std::mem::replace(&mut state.initializer_aggregate,
         aggregates.initializer(&module.source).map(aggregate_transfer::InitializerEmitter::new));
     let previous_nodes = state.initializer_nodes;
@@ -4594,6 +4603,8 @@ fn initialize_project_module<'ctx, 'module>(
                     initializer_nodes,
                     startup_entries,
                     initialized,
+                    #[cfg(test)]
+                    projected_startup,
                 )?;
             }
             (ModuleInitializationStepKind::BindingInitialization, ScalarItem::Binding(binding)) => {
@@ -4718,6 +4729,11 @@ fn initialize_project_module<'ctx, 'module>(
     checked_release_receipts.extend(std::mem::take(&mut state.checked_release_receipts));
     state.checked_release_receipts = checked_release_receipts;
     state.checked_owner_flags = checked_owner_flags;
+    #[cfg(test)]
+    {
+        state.projected_callers.verify_consumed()?;
+        state.projected_callers = previous_projected;
+    }
     Ok(())
 }
 

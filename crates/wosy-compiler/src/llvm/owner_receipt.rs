@@ -719,7 +719,6 @@ impl<'p> ProjectedProducerDefinition<'p> {
         let mut placements = HashSet::new();
         let mut retirements = HashSet::new();
         let mut scope_retirements = HashSet::new();
-        let mut starts = 0;
         for &(caller, ref authorization) in &self.ordinary_callers {
             use crate::SemanticExecutionAddress as Scope;
             let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope)
@@ -733,8 +732,6 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 ProjectedCallerDefinition::Callable(module, item) =>
                     self.prepared.bind_emission_template(module, item, None).map(Scope::Callable),
                 ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_)) => {
-                    starts += 1;
-                    if starts > 1 { return Err("multiple initializer call plans need a module-specific emitter table".into()); }
                     self.prepared.project().modules.get(module).map(|row| Scope::ModuleInitialization((&row.source).into()))
                 }
                 ProjectedCallerDefinition::Startup(_) =>
@@ -774,9 +771,15 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 .then_some(ProjectedCallerCase { definition: self, use_site }))
     }
 
-    pub(super) fn startup_case(&'p self) -> Option<ProjectedCallerCase<'p>> {
-        self.ordinary_callers.iter().find_map(|(address, use_site)| matches!(address, ProjectedCallerDefinition::Startup(_))
-            .then_some(ProjectedCallerCase { definition: self, use_site }))
+    pub(super) fn startup_cases(&'p self) -> HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>> {
+        let mut result = HashMap::<_, Vec<_>>::new();
+        for &(address, ref use_site) in &self.ordinary_callers {
+            if let ProjectedCallerDefinition::Startup(module) = address {
+                result.entry(self.prepared.project().modules[module].source.clone())
+                    .or_default().push(ProjectedCallerCase { definition: self, use_site });
+            }
+        }
+        result
     }
 
     pub(super) fn bind_body<'ctx>(
@@ -930,7 +933,10 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
     }
 
     pub(super) fn startup(&self) -> Option<&ProjectedCaller<'ctx, 'p>> {
-        (self.calls.len() == 1).then(|| self.calls.values().next()).flatten()
+        // The initializer table belongs to one exact module; this first
+        // case only authenticates its scope. The actual execution then
+        // selects its own indexed receipt, not this first case.
+        self.calls.values().next()
     }
 
     pub(super) fn installed_at(&self, install: crate::SemanticFlowPoint) -> Option<crate::SemanticFlowPoint> {
