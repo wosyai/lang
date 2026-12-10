@@ -1147,12 +1147,17 @@ impl PreparedExecution<'_> {
                         memory: &state.memory, observations: &observations,
                         frame: state.frames.last().expect("demand lexical frame"),
                     };
+                    let boundary = ids.input_boundary();
                     let outcomes = resolver.demand(self, input, ids);
                     match outcomes {
                         Some(outcomes) if !outcomes.is_empty() => {
+                            let baseline = observation_coverage_domain(&state.path, &observations, &boundary,
+                                outcomes.iter().map(|outcome| &outcome.observations));
+                            let mut admitted = Vec::new();
                             for outcome in outcomes {
+                                let Some(path) = state.path.intersection(&outcome.path) else { continue; };
                                 let mut next = state.clone();
-                                next.path = outcome.path;
+                                next.path = path;
                                 let Some(initial_arrays) = merge_initial_arrays(
                                     &state.initial_arrays, &outcome.observations.initial_arrays,
                                 ) else {
@@ -1165,8 +1170,14 @@ impl PreparedExecution<'_> {
                                 let frame = next.frames.last_mut().expect("demand frame");
                                 Arc::make_mut(&mut frame.arguments)[position] = RegionInput::Ready(outcome.value);
                                 frame.demand_count -= 1;
+                                admitted.push(next.path.clone());
                                 work.schedule((point, next), current_activation.as_ref());
                             }
+                            let uncovered = baseline.map_or_else(|| vec![state.path.clone()],
+                                |baseline| baseline.uncovered_by(admitted.iter()));
+                            result.pending.extend(uncovered.into_iter().map(|path| PendingExecution {
+                                root: root.clone(), point, trace: state.trace.clone(), path,
+                            }));
                         }
                         _ => result.pending.push(PendingExecution {
                             root: root.clone(), trace: state.trace, point, path: state.path,
@@ -1927,6 +1938,7 @@ impl PreparedExecution<'_> {
                 let terminating = group.completion.terminating;
                 result.call_completions.push(group.completion);
                 let completion = &result.call_completions[placement];
+                let boundary = ids.input_boundary();
                 let refinements = resolver.call_completed(self, &result, completion, ids);
                 // Discard the whole request on a wrong row ID or duplicate;
                 // partial work must not remove a continuation by accident.
@@ -1943,6 +1955,9 @@ impl PreparedExecution<'_> {
                 }
                 for (row, (point, state)) in group.parked {
                     if let Some(refined) = by_row.remove(&row).filter(|partitions| !partitions.is_empty()) {
+                        let observations = PlaceObservations::capture(&state);
+                        let baseline = observation_coverage_domain(&state.path, &observations, &boundary,
+                            refined.iter().map(|facts| &facts.observations));
                         let mut successors = Vec::new();
                         let mut compatible = true;
                         for facts in refined {
@@ -1960,7 +1975,9 @@ impl PreparedExecution<'_> {
                                 successors.push(next);
                             }
                         }
-                        if compatible && !successors.is_empty() {
+                        if compatible && baseline.is_some_and(|baseline|
+                            baseline.uncovered_by(successors.iter().map(|next| &next.path)).is_empty())
+                        {
                             for next in successors {
                                 work.schedule((point, next), group.parent.as_ref());
                             }
@@ -2931,6 +2948,30 @@ pub struct PlaceObservations {
     initialized: BTreeSet<SemanticModuleId>,
     evidence: Arc<BTreeSet<RefinementEvidence>>,
     operand_receipts: Arc<BTreeSet<OperandObservationId>>,
+}
+
+/// All returned partitions are interpreted against the same ambient space.
+/// Additional lazy reads introduce a declared domain only when they are
+/// observed at a pre-existing stable location and use their exact fresh ID.
+fn observation_coverage_domain<'a>(
+    path: &PathCondition, initial: &PlaceObservations, boundary: &super::InputBoundary,
+    donors: impl IntoIterator<Item = &'a PlaceObservations>,
+) -> Option<PathCondition> {
+    let mut universe = path.clone();
+    for donor in donors {
+        for receipt in initial.independent_initial_read_additions(donor, boundary)? {
+            let fresh = match receipt.value {
+                Value::Bool(Condition::Generated(symbol)) => boundary.includes(symbol),
+                Value::Integer(term) | Value::OrderedScalar { rank: term, .. } =>
+                    term.is_binder_since(boundary),
+                _ => false,
+            };
+            if fresh {
+                universe = universe.with_typed_observed_domain(receipt.element, receipt.value)?;
+            }
+        }
+    }
+    Some(universe)
 }
 
 pub struct PlaceObservation {
