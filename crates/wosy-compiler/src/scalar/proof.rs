@@ -1,6 +1,7 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
 mod typing;
 mod region;
+mod specializations;
 pub(super) use region::{PreparedProofCaptures, PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
 pub use region::PreparedProofInput;
 
@@ -384,9 +385,8 @@ pub(super) fn resolve_headers(
         } else { None };
         let mut variants = Vec::new();
         if let Some((id, family)) = family {
-            let catalog = concrete_calls.get_or_init(|| proof_call_catalog(calls));
-            let origins = catalog.get(&(module.clone(), family.name_span)).map_or(&[][..], Vec::as_slice);
-            for (instance, signature) in family_signatures(project, symbols, &id, family, origins) {
+            let catalog = concrete_calls.get_or_init(|| specializations::collect(project, calls, symbols));
+            for (instance, signature) in catalog.family(project, symbols, &id, module, family) {
                 let ScalarType::Callable { parameters, outputs } = signature else { continue; };
                 // No invented selector for families with a different arity.
                 // The runtime cannot use another arm's plan when this one is absent.
@@ -430,61 +430,6 @@ fn header_plan(
         instance, region_base: 0, inputs, outputs, quantified: Vec::new(), terms: Vec::new(),
         uses: Vec::new(), plan: None,
     })
-}
-
-type ProofCallOrigin = (super::ConcreteCallSelection, Vec<ScalarType>);
-type ProofCallCatalog = std::collections::HashMap<(SourceIdentity, ByteSpan), Vec<ProofCallOrigin>>;
-
-fn proof_call_catalog(calls: &super::reference::ProjectCallSiteResults) -> ProofCallCatalog {
-    let mut records: ProofCallCatalog = Default::default();
-    calls.visit_proof_call_selections(|target, args| {
-        let super::ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = target else { return; };
-        if args.is_empty() && matches!(concrete, super::ConcreteCallSelection::Declaration) {
-            return;
-        }
-        let bucket = records.entry((source.clone(), *declaration_span)).or_default();
-        if !bucket.iter().any(|(selection, arguments)| selection == concrete && arguments == args) {
-            bucket.push((concrete.clone(), args.to_vec()));
-        }
-    });
-    records
-}
-
-fn family_signatures(
-    project: &ScalarProject, symbols: &super::semantic::SemanticModuleIndex,
-    id: &super::SemanticBodyId, family: &super::ScalarFunction, origins: &[ProofCallOrigin],
-) -> std::collections::BTreeMap<super::SemanticInstanceId, ScalarType> {
-    use super::ConcreteCallSelection;
-    let mut selected = std::collections::BTreeMap::new();
-    let mut add = |arm: &super::ScalarFunction, arguments: &[ScalarType]| {
-        if arm.generic_parameters.len() != arguments.len() { return; }
-        let substitutions = arm.generic_parameters.iter().zip(arguments)
-            .map(|(binder, ty)| (binder.name.clone(), ty.clone())).collect();
-        let signature = super::substitute_type(&arm.signature, &substitutions);
-        let Some(template) = symbols.template_id(project, id, arm) else { return; };
-        let Some(arguments) = arguments.iter().map(|ty| symbols.resolve_bound_type(project, ty, &[]))
-            .collect::<Option<Vec<_>>>() else { return; };
-        let Some(instance) = template.instance(arguments) else { return; };
-        selected.entry(instance).or_insert(signature);
-    };
-    for arm in &family.overload_arms {
-        if arm.generic_parameters.is_empty() { add(arm, &[]); }
-    }
-    for (concrete, explicit) in origins {
-        match concrete {
-            ConcreteCallSelection::Declaration if family.overload_arms.is_empty() => add(family, explicit),
-            ConcreteCallSelection::Overload(selection) => {
-                let Some(arm) = family.overload_arms.get(selection.arm_index) else { continue; };
-                if let Some(arguments) = arm.generic_parameters.iter().map(|parameter|
-                    selection.substitutions.get(&parameter.name).cloned()
-                ).collect::<Option<Vec<_>>>() {
-                    add(arm, &arguments);
-                }
-            }
-            _ => {}
-        }
-    }
-    selected
 }
 
 #[cfg(test)]
@@ -543,6 +488,42 @@ proof retained for identity(input) -> (out) ensures (out == input) {}
         assert!(plans.iter().any(|plan| plan.inputs == [ScalarType::U8]));
         assert!(plans.iter().any(|plan| plan.inputs == [ScalarType::U16]));
         assert_eq!(prepared.proof_binding_selector(0).unwrap().member, "identity");
+    }
+
+    #[test]
+    fn generic_proof_uses_concrete_types_transmitted_by_multiple_prepared_callers() {
+        let prepared = prepare_text(r#"%%start
+generic T;
+T(T) identity = fn(n) { n };
+generic U;
+U(U) middle = fn(n) { identity<U>(n) };
+generic V;
+V(V) wrapper = fn(n) { middle<V>(n) };
+u16 answer = wrapper<u16>(42);
+proof retained for identity(input) -> (out) ensures (out == input) {}
+%%end"#).unwrap();
+        let [plan] = prepared.proof_plans(0) else { panic!("expected one reached specialization"); };
+        assert_eq!(plan.inputs, [ScalarType::U16]);
+        assert_eq!(plan.outputs, [ScalarType::U16]);
+        let instance = plan.instance.as_ref().unwrap();
+        assert_eq!(instance.type_arguments, [crate::SemanticType::Primitive(crate::SemanticPrimitive::U16)]);
+    }
+
+    #[test]
+    fn generic_proof_transports_binders_through_an_ordinary_overload_selection() {
+        let prepared = prepare_text(r#"%%start
+generic T;
+T(T) identity = fn(n) { n };
+forward = overload {
+    generic U;
+    U(U) => fn(n) { identity<U>(n) };
+};
+u8 answer = forward(42);
+proof retained for identity(input) -> (out) ensures (out == input) {}
+%%end"#).unwrap();
+        let [plan] = prepared.proof_plans(0) else { panic!("expected inferred arm specialization"); };
+        assert_eq!(plan.inputs, [ScalarType::U8]);
+        assert_eq!(plan.outputs, [ScalarType::U8]);
     }
 
     #[test]

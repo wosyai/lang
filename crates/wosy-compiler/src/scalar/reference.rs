@@ -8443,40 +8443,46 @@ fn resolve_project_call_sites_impl(
 impl ProjectCallSiteResults {
     pub(super) fn visit_proof_call_selections(
         &self,
-        mut visit: impl FnMut(&ResolvedCallTarget, &[ScalarType]),
+        mut visit: impl FnMut(Option<(usize, usize, Option<usize>)>, &ResolvedCallTarget, &[ScalarType]),
     ) {
+        type Owner = Option<(usize, usize, Option<usize>)>;
         fn nodes(
-            body: &FunctionCallSites,
-            visit: &mut impl FnMut(&ResolvedCallTarget, &[ScalarType]),
+            owner: Owner, body: &FunctionCallSites,
+            visit: &mut impl FnMut(Owner, &ResolvedCallTarget, &[ScalarType]),
         ) {
             for call in &body.call_occurrences {
                 let Some(target) = body.call_target_at(call.ordinal) else { continue; };
                 let args = body.structure.call_type_arguments.get(&call.ordinal)
                     .map_or(&[][..], Vec::as_slice);
-                visit(target, args);
+                visit(owner, target, args);
             }
-            for body in body.arms.iter().chain(body.closure_bodies.values()) {
-                nodes(body, visit);
-            }
+            // Lexical children carry the declaring template's scoped binders.
+            for body in body.closure_bodies.values() { nodes(owner, body, visit); }
         }
-        for module in self.modules.iter().filter_map(|result| result.as_ref().ok()) {
-            for body in module.functions.values() { nodes(body, &mut visit); }
+        for (module_id, module) in self.modules.iter().enumerate() {
+            let Ok(module) = module else { continue; };
+            for (&item, body) in &module.functions {
+                nodes(Some((module_id, item, None)), body, &mut visit);
+                for (arm, body) in body.arms.iter().enumerate() {
+                    nodes(Some((module_id, item, Some(arm))), body, &mut visit);
+                }
+            }
             if let super::control::ModuleInitializationDetail::Occurrences(body) = &module.initialization.detail {
                 use super::control::ModuleInitializationCallTarget as Target;
                 for target in body.call_targets.values() {
                     match target {
-                        Target::Direct { declaration, concrete } => visit(&ResolvedCallTarget::ModuleCallable {
+                        Target::Direct { declaration, concrete } => visit(None, &ResolvedCallTarget::ModuleCallable {
                             source: declaration.source.clone(), declaration_span: declaration.range,
                             concrete: concrete.clone(),
                         }, &[]),
-                        Target::Generic { declaration, type_arguments } => visit(&ResolvedCallTarget::ModuleCallable {
+                        Target::Generic { declaration, type_arguments } => visit(None, &ResolvedCallTarget::ModuleCallable {
                             source: declaration.source.clone(), declaration_span: declaration.range,
                             concrete: ConcreteCallSelection::Declaration,
                         }, type_arguments),
                         _ => {}
                     }
                 }
-                for lexical in body.lexical_calls.values() { nodes(lexical, &mut visit); }
+                for lexical in body.lexical_calls.values() { nodes(None, lexical, &mut visit); }
             }
         }
     }
