@@ -180,6 +180,7 @@ impl<P: CompilerProducers> Session<P> {
                 };
                 let source_lease = wire_lease(scope.source);
                 let prepared_lease = wire_lease(scope.prepared);
+                let now = scope.now_unix_millis;
                 match prepare_revision(&self.store, scope, request, inputs, |catalog| self.producers.route(catalog)).await {
                     Ok(PreparationResponse::ReconcileBase) => Ok(Response::MissingBase),
                     Ok(PreparationResponse::Rejected { source_snapshot, diagnostics, .. }) => {
@@ -193,7 +194,7 @@ impl<P: CompilerProducers> Session<P> {
                         validate_selection(&expected, &missing)?;
                         if let Some(previous) = base.filter(|_| !missing.is_empty()) {
                             if let Some((_, selected)) = self.store.read_authorized(
-                                previous, self.principal, scope.now_unix_millis,
+                                previous, self.principal, now,
                             ).await? {
                                 crate::comptime::retain_selected_prior(&selected, &mut expected, &mut missing).await?;
                                 validate_selection(&expected, &missing)?;
