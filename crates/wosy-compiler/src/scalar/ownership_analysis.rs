@@ -532,6 +532,20 @@ pub(super) fn local_owner_handoff(
     anchor_owner_handoff(local, &ports, allocation, route)
 }
 
+pub(super) fn local_reference_owner_handoff(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    placement: Placement,
+    output: usize,
+) -> Result<PlannedOwnerHandoff, OpenReleaseSchedule> {
+    let mut inputs = ReleaseInputs::new(local, observed);
+    let route = ownership_resources::standard_reference_handoff(&mut inputs, placement, output)
+        .map_err(OpenReleaseSchedule::Route)?;
+    let ports = local.resource_ports();
+    let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    anchor_owner_handoff(local, &ports, allocation, route)
+}
+
 pub(super) fn formal_owner_schedule(
     local: &LocalOriginFacts,
     observed: &BodyObservations,
