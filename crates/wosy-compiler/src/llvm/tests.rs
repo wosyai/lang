@@ -651,6 +651,33 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_structural_gate_accepts_disjoint_fixed_array_writes() {
+    let source = r#"%%start
+u8() inspect = fn {
+    u8[2] cells = [1, 2];
+    *!u8 writer = &!cells[1];
+    cells[0] = 8;
+    *writer = 10;
+    cells[0] + cells[1]
+};
+if (inspect() != 18) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert!(transport.structural_diagnostics().is_empty(), "{target:?}: {:?}",
+            transport.structural_diagnostics());
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
+        run_linked_ownership_fixture("structural-disjoint-fixed-array", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_authored_null_has_no_producer_or_backing_slot() {
     let source = r#"%%start
 *u8(bool) missing = fn(flag) {
