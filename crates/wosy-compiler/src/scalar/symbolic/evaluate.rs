@@ -2825,6 +2825,18 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                 }
+                if let Point::Enter(Node::Expression(value)) = point {
+                    if self.is_qualified_array_field_value(root, value) != Some(false) {
+                        // Without a classified acquisition, the ordinary
+                        // initializer may not run at all. In particular a
+                        // literal's elements are evaluated after allocation.
+                        // An unavailable allocation cannot license a false
+                        // Check diagnostic from an invented initializer path.
+                        result.pending.push(PendingExecution { root: root.clone(),
+                            trace: state.trace, point, path: state.path });
+                        break 'step;
+                    }
+                }
                 let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
                 let checked_at = match point {
                     Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) => Some(occurrence),
@@ -4846,6 +4858,8 @@ impl PreparedExecution<'_> {
             // cannot contribute an effect to this execution.
             for point in graph.entry_points() {
                 match point {
+                    Point::Enter(Node::Expression(value)) if self.is_qualified_array_field_value(&root, value) != Some(false) =>
+                        return None,
                     Point::SelectInvocation { occurrence } => {
                         let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { return None; };
                         match call.target {
@@ -5422,6 +5436,8 @@ impl PreparedExecution<'_> {
                     _ => false,
                 }
             }
+            Point::Enter(Node::Expression(value)) if self.is_qualified_array_field_value(root, value) != Some(false) =>
+                false,
             Point::Enter(_) | Point::Leave(_) | Point::Item { .. } | Point::Terminal
             | Point::AnalysisGate { .. } | Point::AnalysisReport { .. } => true,
             Point::SelectInvocation { occurrence } => local_core(self, occurrence),

@@ -27,6 +27,7 @@ pub struct PreparedExecution<'p> {
     pub(super) graphs: HashMap<SemanticExecutionAddress, Arc<super::ExecutionGraph>>,
     pub(super) prepared: &'p PreparedScalarProject,
     pub(super) requires_checked_access_policy: bool,
+    qualified_array_field_values: HashMap<SemanticExecutionAddress, Arc<[usize]>>,
     checked_access_expression_leaves: HashMap<SemanticExecutionAddress, Arc<[usize]>>,
 }
 
@@ -44,7 +45,7 @@ fn module_of(root: &SemanticExecutionAddress) -> Option<&SemanticModuleId> {
 impl<'p> PreparedExecution<'p> {
     pub fn new(project: &'p PreparedScalarProject) -> Self {
         Self { reads: project.semantic_queries(), graphs: HashMap::new(), prepared: project,
-            requires_checked_access_policy: false, checked_access_expression_leaves: HashMap::new() }
+            requires_checked_access_policy: false, qualified_array_field_values: HashMap::new(), checked_access_expression_leaves: HashMap::new() }
     }
 
     /// Opt in only in the Check driver and its proof subregions. Runtime
@@ -53,6 +54,7 @@ impl<'p> PreparedExecution<'p> {
         if self.reads.begin_check() {
             self.graphs.clear();
             self.checked_access_expression_leaves.clear();
+            self.qualified_array_field_values.clear();
             let _previous = self.reads.drain();
         }
     }
@@ -63,6 +65,7 @@ impl<'p> PreparedExecution<'p> {
         // The next receipt session must observe its own Flow dependencies.
         self.graphs.clear();
         self.checked_access_expression_leaves.clear();
+        self.qualified_array_field_values.clear();
         self.reads.drain()
     }
 
@@ -117,6 +120,17 @@ impl<'p> PreparedExecution<'p> {
             SemanticFact::Operation { operation, ty, constant } => Some(ObservedOperation { operation, ty, constant }),
             _ => None,
         })
+    }
+
+    pub(super) fn is_qualified_array_field_value(&mut self, root: &SemanticExecutionAddress, ordinal: usize) -> Option<bool> {
+        if let Some(values) = self.qualified_array_field_values.get(root) {
+            return Some(values.binary_search(&ordinal).is_ok());
+        }
+        let SemanticLookup::Found(SemanticFact::QualifiedArrayFieldValues(values)) =
+            self.reads.read(SemanticQuery::QualifiedArrayFieldValues(root.clone())) else { return None; };
+        let result = values.binary_search(&ordinal).is_ok();
+        self.qualified_array_field_values.insert(root.clone(), values.into());
+        Some(result)
     }
 
     pub(super) fn is_checked_access_expression_leave(&mut self, root: &SemanticExecutionAddress, ordinal: usize) -> Option<bool> {

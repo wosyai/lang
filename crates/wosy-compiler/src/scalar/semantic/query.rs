@@ -50,6 +50,7 @@ pub enum SemanticQuery {
     CheckedAccessExpressionLeaves(SemanticExecutionAddress),
     AuthoredIndexedPlace { root: SemanticExecutionAddress, ordinal: usize },
     QualifiedArrayField { root: SemanticExecutionAddress, value: usize, type_arguments: Vec<SemanticType> },
+    QualifiedArrayFieldValues(SemanticExecutionAddress),
 }
 
 impl SemanticQuery {
@@ -63,7 +64,7 @@ impl SemanticQuery {
             | Q::Operands { root, .. } | Q::Flow(root) | Q::Capture { root, .. }
             | Q::LocalClosureBinding { root, .. } | Q::AssignmentGroup { root, .. } | Q::ExpressionAssignment { root, .. }
             | Q::BindingInstall { root, .. } | Q::PublishedOutputs { root, .. } | Q::AnalysisContainer { root, .. }
-            | Q::QualifiedArrayField { root, .. } | Q::AuthoredIndexedPlace { root, .. } | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
+            | Q::QualifiedArrayField { root, .. } | Q::QualifiedArrayFieldValues(root) | Q::AuthoredIndexedPlace { root, .. } | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
             Q::OrdinaryBody(body) | Q::CallableTemplates(body) => return Some(&body.module),
             Q::ModuleMember { module, .. } | Q::ModuleInitialization(module) | Q::InitializationSteps(module)
             | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
@@ -158,6 +159,7 @@ pub enum SemanticFact {
     CheckedAccessExpressionLeaves(Vec<usize>),
     AuthoredIndexedPlace(SemanticAuthoredIndexedPlace),
     QualifiedArrayField(SemanticQualifiedArrayField),
+    QualifiedArrayFieldValues(Vec<usize>),
 }
 
 /// The exact ordinary source role that traverses an indexed place.
@@ -1039,6 +1041,9 @@ fn compare_query(
     let prepared = prepared.checked_access_policy().and_then(|policy|
         query.exact_module().and_then(|module| policy.companion_for(module))).unwrap_or(prepared);
     match query {
+        SemanticQuery::QualifiedArrayFieldValues(root) => execution(prepared, root)
+            .map(|body| SemanticFact::QualifiedArrayFieldValues(super::qualified_array_fields(body.structure().0)
+                .keys().copied().collect())),
         SemanticQuery::QualifiedArrayField { root, value, type_arguments } => execution(prepared, root)
             .bind(|body| body.qualified_array_field(prepared, *value, type_arguments).map(SemanticFact::QualifiedArrayField)),
         SemanticQuery::AuthoredIndexedPlace { root, ordinal } => execution(prepared, root).bind(|body| {
