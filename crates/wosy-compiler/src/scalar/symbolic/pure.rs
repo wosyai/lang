@@ -313,8 +313,11 @@ impl PureOp {
                 })
             }
             (MulWrapping(ty), [left, right]) => {
-                let (factor, other) = exact_integer_value(path, left).map(|factor| (factor, right))
-                    .or_else(|| exact_integer_value(path, right).map(|factor| (factor, left)))?;
+                let fixed = exact_integer_value(path, left).map(|factor| (factor, right))
+                    .or_else(|| exact_integer_value(path, right).map(|factor| (factor, left)));
+                let Some((factor, other)) = fixed else {
+                    return one(Value::Integer(invariant_product_residue(ty, left, right)?));
+                };
                 if !other.is_integer() { return None; }
                 if factor == BigInt::ZERO { return one(Value::Integer(Term::constant(0))); }
                 if factor == BigInt::from(1) { return one(other.clone()); }
@@ -1199,6 +1202,28 @@ fn exact(path: &PathCondition, value: &Term) -> Option<BigInt> {
     let bounds = path.integers().bounds(value);
     let low = bounds.low?;
     (bounds.high? == low).then_some(low)
+}
+
+// For a ≡ A (mod s) and b ≡ B (mod t), the terms introduced by
+// varying either observed operand are multiples of s*B, t*A and s*t.
+fn invariant_product_residue(ty: &IntegerType, left: &Value, right: &Value) -> Option<Term> {
+    fn congruence(value: &Value) -> Option<(BigInt, BigInt)> {
+        match value {
+            Value::ScaledInteger(value) => Some((value.bias.clone(), value.scale.clone())),
+            Value::IntegerQuotient(value) => Some((value.offset().clone(), value.step().clone())),
+            Value::MachineResidue(value) => Some((value.phase().clone(), value.wrapping_step())),
+            _ => None,
+        }
+    }
+    let (a, step_a) = congruence(left)?;
+    let (b, step_b) = congruence(right)?;
+    let period = ty.high() - ty.low() + 1_u8;
+    if [&step_a * &b, &step_b * &a, step_a * step_b]
+        .into_iter().any(|term| term % &period != BigInt::ZERO)
+    {
+        return None;
+    }
+    Some(wrap_constant(ty, a * b))
 }
 
 fn wrap_constant(ty: &IntegerType, value: BigInt) -> Term {

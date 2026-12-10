@@ -1828,6 +1828,45 @@ fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payl
 }
 
 #[test]
+fn independent_wrapping_factors_keep_only_a_proved_invariant_residue() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "independent-factors.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64, u64) zero_product = fn(left, right) {
+            u64 a = core.mul_wrapping<u64>(left, 4294967296);
+            u64 b = core.mul_wrapping<u64>(right, 4294967296);
+            core.mul_wrapping<u64>(a, b) == 0
+        };
+        bool(u8, u8) nonzero_product = fn(left, right) {
+            u8 a = core.add_wrapping<u8>(core.mul_wrapping<u8>(left, 32), 8);
+            u8 b = core.add_wrapping<u8>(core.mul_wrapping<u8>(right, 32), 8);
+            core.mul_wrapping<u8>(a, b) == 64
+        };
+        bool(u8, u8) varying_product = fn(left, right) {
+            u8 a = core.add_wrapping<u8>(core.mul_wrapping<u8>(left, 32), 4);
+            u8 b = core.add_wrapping<u8>(core.mul_wrapping<u8>(right, 32), 4);
+            core.mul_wrapping<u8>(a, b) == 16
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for (name, fixed) in [("zero_product", true), ("nonzero_product", true), ("varying_product", false)] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed {name}"); };
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual {name} paths"); };
+        assert_eq!(run.pending.is_empty(), fixed, "{name}");
+        assert_eq!(!run.returns.is_empty(), fixed, "{name}");
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+}
+
+#[test]
 fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "varying-unit-quotients.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
