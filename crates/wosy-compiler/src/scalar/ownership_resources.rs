@@ -761,23 +761,27 @@ pub(super) fn scalar_placements(
         let mut candidates = Vec::new();
         for &(point, origin) in &facts.graph.uses {
             candidates.extend(solver.candidate_loans(point, origin).filter(|loan| {
-                !observed.contains(loan)
-                    && family.as_ref().map_or_else(|| physical.contains_key(loan), |family| family.contains(loan))
+                family.as_ref().map_or_else(
+                    || physical.get(loan).is_some_and(|&index| placements[index] == ScalarPlacement::ValueOnly),
+                    |family| family.contains(loan) && !observed.contains(loan),
+                )
             }));
             for loan in candidates.drain(..) {
                 use super::ownership_origins::{Candidate, OriginVerdict};
                 if solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint {
-                    observed.insert(loan);
+                    if family.is_some() {
+                        observed.insert(loan);
+                    } else if let Some(&index) = physical.get(&loan) {
+                        placements[index] = ScalarPlacement::NeedsStorageProof;
+                    }
                 }
             }
         }
-        let observed = match family {
-            Some(_) => frame::observed_ancestors(reborrow_grants, observed),
-            None => observed,
-        };
-        for loan in observed {
-            if let Some(&index) = physical.get(&loan) {
-                placements[index] = ScalarPlacement::NeedsStorageProof;
+        if family.is_some() {
+            for loan in frame::observed_ancestors(reborrow_grants, observed) {
+                if let Some(&index) = physical.get(&loan) {
+                    placements[index] = ScalarPlacement::NeedsStorageProof;
+                }
             }
         }
     }

@@ -2271,6 +2271,27 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn live_reborrow_keeps_its_original_storage_observable() {
+        use super::super::ownership_analysis::{derive, BodyDerivation};
+        use super::super::ownership_resources::ScalarPlacement;
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8 value = 7;
+    *!u8 parent = &!value;
+    *u8 reader = &(*parent);
+    if (reader == null) { 0 } else { *reader }
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context] else { panic!("typed body"); };
+        assert!(matches!(&local.bindings[0].ty, SemanticType::Primitive(_)));
+        assert!(observed.reborrow_grants.values().any(|grants| !grants.is_empty()),
+            "the graph contains the actual reborrow grant");
+        assert_eq!(observed.scalar_placements[0], ScalarPlacement::NeedsStorageProof);
+    }
+
+    #[test]
     fn confined_fixed_array_element_address_uses_a_frame_slot() {
         use super::super::ownership_analysis::{derive, BodyDerivation};
         use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, NamedDisposition, NonAllocatingPlacement};
