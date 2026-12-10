@@ -1227,14 +1227,10 @@ fn reciprocal_arithmetic(ty: &IntegerType, path: &PathCondition, value: super::R
     -> Option<PurePartition>
 {
     if wraps {
-        let shift = single_machine_wrap_shift(ty, &value.bounds(path)?)?;
-        let image = if shift == BigInt::ZERO { value } else {
-            value.affine_image(&BigInt::from(1_u8), &-shift)?
-        };
-        return Some(PurePartition {
-            values: vec![(path.clone(), Value::ReciprocalQuotient(std::sync::Arc::new(image)))],
-            arithmetic_violation: Vec::new(),
-        });
+        use super::ReciprocalQuotient;
+        return wrap_monotone_integer(ty, path, value, ReciprocalQuotient::bounds,
+            ReciprocalQuotient::translated, ReciprocalQuotient::compare_constant,
+            |_, value| Value::ReciprocalQuotient(std::sync::Arc::new(value.clone())));
     }
     let invalid = Condition::Or(
         Box::new(value.compare_constant(path, ty.low(), Relation::Lt)?),
@@ -1255,8 +1251,8 @@ fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger
     // e.g. (2^128 - 1) * x is exactly -x mod 2^128, not 2^128 bands.
     scaled.scale = centered_modulo(&scaled.scale, &cardinality);
     scaled.bias = centered_modulo(&scaled.bias, &cardinality);
-    let narrow_bands = wrap_monotone_integer(ty, path, scaled.clone(), ScaledInteger::bounds,
-        ScaledInteger::translated, ScaledInteger::compare_to, scaled_value);
+    let narrow_bands = wrap_monotone_integer(ty, path, scaled.clone(), |value, row| Some(value.bounds(row)),
+        ScaledInteger::translated, |value, _, point, relation| Some(value.compare_to(point, relation)), scaled_value);
     Some(narrow_bands.unwrap_or_else(|| PurePartition {
         values: vec![(path.clone(), Value::MachineResidue(super::MachineResidue::new(ty, scaled)))],
         arithmetic_violation: Vec::new(),
@@ -1292,8 +1288,9 @@ fn wrap_quotient(ty: &IntegerType, path: &PathCondition, quotient: super::Intege
         });
     };
     let quotient = quotient.translated(offset);
-    let narrow_bands = wrap_monotone_integer(ty, path, quotient.clone(), IntegerQuotient::bounds,
-        IntegerQuotient::translated, IntegerQuotient::against_constant, |_, value| Value::IntegerQuotient(value.clone()));
+    let narrow_bands = wrap_monotone_integer(ty, path, quotient.clone(), |value, row| Some(value.bounds(row)),
+        IntegerQuotient::translated, |value, _, point, relation| Some(value.against_constant(point, relation)),
+        |_, value| Value::IntegerQuotient(value.clone()));
     Some(narrow_bands.unwrap_or_else(|| PurePartition {
         values: vec![(path.clone(), Value::MachineResidue(super::MachineResidue::from_quotient(ty, &quotient)))],
         arithmetic_violation: Vec::new(),
@@ -1306,13 +1303,13 @@ fn wrap_monotone_integer<T>(
     ty: &IntegerType,
     path: &PathCondition,
     expression: T,
-    bounds: impl Fn(&T, &PathCondition) -> super::IntegerBounds,
+    bounds: impl Fn(&T, &PathCondition) -> Option<super::IntegerBounds>,
     translate: impl Fn(&T, BigInt) -> T,
-    compare: impl Fn(&T, &BigInt, Relation) -> Condition,
+    compare: impl Fn(&T, &PathCondition, &BigInt, Relation) -> Option<Condition>,
     observed: impl Fn(&PathCondition, &T) -> Value,
 ) -> Option<PurePartition> {
     let cardinality = ty.high() - ty.low() + 1_u8;
-    let bounds = bounds(&expression, path);
+    let bounds = bounds(&expression, path)?;
     let first = bounds.low?;
     let last = bounds.high?;
     if first == last {
@@ -1332,7 +1329,7 @@ fn wrap_monotone_integer<T>(
     // inputs. Quotients of the same actual machine type always have
     // domain width no greater than its cardinality.
     if &low_shift - high_shift != cardinality { return None; }
-    let before = compare(&low_band, ty.high(), Relation::Le);
+    let before = compare(&low_band, path, ty.high(), Relation::Le)?;
     let high_band = translate(&low_band, -cardinality);
     let mut values = Vec::new();
     for (when, value) in [(true, low_band), (false, high_band)] {

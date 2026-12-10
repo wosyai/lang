@@ -85,6 +85,10 @@ impl ReciprocalQuotient {
 
     fn is_basis(&self) -> bool { self.scale == BigInt::from(1_u8) && self.bias == BigInt::ZERO }
 
+    pub(super) fn translated(&self, shift: BigInt) -> Self {
+        Self { bias: &self.bias + shift, ..self.clone() }
+    }
+
     pub(super) fn affine_image(&self, factor: &BigInt, bias: &BigInt) -> Option<Self> {
         if factor == &BigInt::ZERO { return None; }
         Some(Self { scale: &self.scale * factor, bias: &self.bias * factor + bias, ..self.clone() })

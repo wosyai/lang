@@ -2052,7 +2052,7 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
             } else { true }
         };
         bool(i8) bitcast_band = fn(divisor) {
-            if (divisor > 0 && divisor <= 10) {
+            if (divisor > 0) {
                 i8 quotient = core.div_trunc<i8>(-100, divisor);
                 u8 bits = core.bitcast<u8>(quotient);
                 core.bitcast<i8>(bits) == quotient
