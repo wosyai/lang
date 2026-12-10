@@ -533,14 +533,14 @@ mod tests {
         let values = comptime.id().unwrap();
         let target = Node::new(NodeKind::TargetInput, b"native output fixture".to_vec(), vec![]).unwrap();
         let build_inputs = target.id().unwrap();
-        let scope = scope(6);
+        let build_scope = scope(6);
         let version = [17; 32];
-        let ready = admit_projection(&store, snapshot, scope.derive_inputs, Projection::Build,
+        let ready = admit_projection(&store, snapshot, build_scope.derive_inputs, Projection::Build,
             Some(version), after_gap.occurrence_context, values, vec![comptime]).await.unwrap();
         let claim = JobClaim { worker_event: [9; 32], expires_unix_millis: 900 };
         assert!(store.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
         let emitted = crate::canonical_build::complete(&store, &cas, &after_gap, BuildAttempt {
-            ready: &ready, grant: scope.result, claim, now_unix_millis: 520, producer: version,
+            ready: &ready, grant: build_scope.result, claim, now_unix_millis: 520, producer: version,
         }, vec![Variant {
             artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
             backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
@@ -563,6 +563,42 @@ mod tests {
             panic!("the retained real Build partition was not reused")
         };
         assert_eq!(restored.artifacts[0].partition, artifact.partition);
+
+        // The real routing adapter must derive no AST for a source that is
+        // present in the catalog but cannot be reached by the chosen target.
+        use wosy_project::{NamespacePackages, PackageRelativePath, SourceIdentity as ProjectSource};
+        let declared = |path: &str, text: &str| {
+            let source = SourceIdentity::new("worktree".into(), "main".into(), path.into(), String::new());
+            let parsed = wosy_syntax::parse(source, text.to_owned(), &[]);
+            assert!(parsed.errors.is_empty());
+            FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
+        };
+        let imports = declared("a.w", "%%start\nimported = namespace main \"b.w\";\ni32() f = fn { 42 };\n%%end");
+        let unreachable = declared("c.w", "%%start\nmissing = namespace main \"not-a-real-module.w\";\n%%end");
+        let configuration = || ResolvedConfiguration {
+            identity: ResolutionIdentity {
+                project_config: Identity([1; 32]), dependencies: Identity([2; 32]), profile: Identity([3; 32]),
+            }, dependency_roots: Vec::new(),
+        };
+        let packages = std::collections::BTreeMap::new();
+        let addresses = std::collections::BTreeMap::from([(("worktree".into(), "main".into()), package)]);
+        let route = |catalog: &mut SourceCatalog<'_, '_>| crate::project_route::resolve(
+            catalog, crate::project_route::ProjectRoute {
+                packages: NamespacePackages { root_name: "main", root_source: None, dependencies: &packages },
+                entry: ProjectSource::new("worktree".into(), "main".into(), PackageRelativePath::source_file("a.w".into()).unwrap()),
+                package_sources: &addresses,
+                target: ScalarPreparationInputs { target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64 },
+            },
+        );
+        let PreparationResponse::Prepared(reachable) = prepare_revision(&store, scope(7), PreparationRequest {
+            projection: Projection::Build, base: Some(after_gap.snapshot.wire()), revision: revision(7),
+            deltas: vec![
+                imports.delta(package, "a.w".into(), Some(&a)).unwrap(),
+                unreachable.delta(package, "c.w".into(), None).unwrap(),
+            ],
+        }, configuration(), route).await.unwrap() else { panic!("canonical namespace route rejected reachable code"); };
+        assert_eq!((reachable.files_rederived, reachable.files_reused), (1, 1));
+
 
         store.close().await.unwrap();
     }

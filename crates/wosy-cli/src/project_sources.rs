@@ -146,3 +146,59 @@ fn under(root: &Path, relative: &Path) -> io::Result<Option<std::path::PathBuf>>
     if !path.is_file() { return Ok(None); }
     Ok(Some(path))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_observer::observe_canonical_sources;
+
+    #[test]
+    fn discovery_parses_only_reachable_changed_files_and_shares_the_cst() {
+        let directory = std::env::temp_dir().join(format!("wosy-source-routing-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _temp = Temp(directory.clone());
+        let a = directory.join("a.w");
+        let b = directory.join("b.w");
+        fs::write(a, "%%start\nother = namespace app \"b.w\";\nu8 root_value = 2;\n%%end\n").unwrap();
+        fs::write(&b, "%%start\nu8 value = 7;\n%%end\n").unwrap();
+        fs::write(directory.join("not_reached.w"), "%%start\n: : :\n%%end\n").unwrap();
+
+        let package = Identity([7; 32]);
+        let plan = || SelectedProject {
+            project: ProjectContext {
+                root: directory.clone(), package: "app".into(), source_root: "a.w".into(),
+                comment_categories: vec![],
+            },
+            configuration: ProjectConfiguration {
+                default_target: "local".into(), module_source_root: None, builders: Default::default(),
+                runners: Default::default(), targets: Default::default(), dependencies: Default::default(),
+                resolved_packages: Default::default(),
+            },
+            package_sources: BTreeMap::from([((directory.to_string_lossy().into_owned(), "app".into()), package)]),
+            inputs: Inputs {
+                git: None, project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
+                grammar: Identity([3; 32]), lowering: Identity([4; 32]), profile: Identity([5; 32]),
+                statement_limit: 1000, parameter_overrides: Default::default(),
+            },
+        };
+        let mut state = ClientState::open(&directory).unwrap();
+        let cst = CstStore::open(&directory).unwrap();
+        let (inputs, selected) = observe_target(&cst, &mut state, "fixture", plan(), Projection::Build).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|file| file.parsed.is_some()));
+        let first = observe_canonical_sources(
+            &mut state, &cst, "fixture", inputs, Projection::Build, selected,
+        ).unwrap();
+        assert_eq!((first.parsed, first.reused), (2, 0));
+        fs::write(&b, "%%start\nu8 value = 8;\n%%end\n").unwrap();
+        let (inputs, selected) = observe_target(&cst, &mut state, "fixture", plan(), Projection::Build).unwrap();
+        assert_eq!(selected.iter().filter(|source| source.parsed.is_some()).count(), 1);
+        let next = observe_canonical_sources(
+            &mut state, &cst, "fixture", inputs, Projection::Build, selected,
+        ).unwrap();
+        assert_eq!((next.parsed, next.reused), (1, 1));
+        assert_ne!(first.request.local.event_id(), next.request.local.event_id());
+    }
+}
