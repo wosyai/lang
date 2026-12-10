@@ -75,6 +75,8 @@ pub enum SelectedValue {
     /// A complete certified sparse shape with exact selected lanes.
     /// The baseline is generated or fully symbolic, never a write trace.
     GeneratedArray(Vec<SelectedGeneratedArray>),
+    /// Exact selected lanes of a sparse shape whose extent is still symbolic.
+    VariableSparseArray(Vec<SelectedVariableSparseArray>),
     /// An address is not a runtime integer or a diagnostic payload. Retain
     /// the established null alternatives without publishing cell identities.
     Pointer { null: bool, address: bool },
@@ -83,6 +85,13 @@ pub enum SelectedValue {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectedGeneratedArray {
     pub length: BigInt,
+    pub basis: GeneratedArrayBasis,
+    pub overrides: Vec<(BigInt, SelectedState)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedVariableSparseArray {
+    pub length: Box<SelectedState>,
     pub basis: GeneratedArrayBasis,
     pub overrides: Vec<(BigInt, SelectedState)>,
 }
@@ -336,15 +345,20 @@ impl PreparedExecution<'_> {
     ) -> Option<SelectedState> {
         use super::cells::ArrayInitial;
         let mut alternatives = Vec::new();
+        let mut variable = Vec::new();
         let mut empty = false;
         for (path, value, observations) in values {
             let Value::SparseArray(array) = value else { return None; };
             if &array.cells.element != element { return None; }
-            let length = array.extent.singleton(path)?;
-            if length < BigInt::ZERO || expected_length.is_some_and(|fixed| length != fixed.into()) {
+            let length = array.extent.singleton(path);
+            let nonnegative = length.as_ref().is_some_and(|value| value >= &BigInt::ZERO)
+                || array.extent.bounds(path).low.as_ref().is_some_and(|value| value >= &BigInt::ZERO)
+                || array.extent.against_constant(path, &BigInt::ZERO, super::Relation::Ge)
+                    .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue);
+            if !nonnegative || expected_length.is_some_and(|fixed| length.as_ref() != Some(&fixed.into())) {
                 return None;
             }
-            if length == BigInt::ZERO {
+            if length.as_ref() == Some(&BigInt::ZERO) {
                 empty = true;
                 continue;
             }
@@ -362,17 +376,26 @@ impl PreparedExecution<'_> {
             // Only final selected cells appear in the report, not its
             // write history or other arrays from the same snapshot.
             let mut final_cells = BTreeMap::<BigInt, &Value>::new();
-            let in_view = |index: &BigInt| index >= &BigInt::ZERO && index < &length;
+            let in_view = |index: &BigInt| {
+                if index < &BigInt::ZERO { return Some(false); }
+                if let Some(length) = &length { return Some(index < length); }
+                let present = array.extent.against_constant(path, index, super::Relation::Gt)?;
+                match path.fact(&present) {
+                    ConditionFact::AlwaysTrue => Some(true),
+                    ConditionFact::AlwaysFalse => Some(false),
+                    ConditionFact::BothPossible => None,
+                }
+            };
             for (index, value) in array.cells.writes() {
                 let index = index.singleton(path)?;
-                if in_view(&index) { final_cells.entry(index).or_insert(value); }
+                if in_view(&index)? { final_cells.entry(index).or_insert(value); }
             }
             if matches!(basis, GeneratedArrayBasis::Unwritten) {
                 let mut observed = BTreeMap::<BigInt, &Value>::new();
                 for read in observations.as_ref()?.report_initial_reads(&array.cells.instance) {
                     if read.element != element { return None; }
                     let index = read.index.singleton(path)?;
-                    if !in_view(&index) || final_cells.contains_key(&index) { continue; }
+                    if !in_view(&index)? || final_cells.contains_key(&index) { continue; }
                     if let Some(before) = observed.insert(index, read.value) {
                         if !path.same_observed_value(before, read.value) { return None; }
                     }
@@ -382,12 +405,27 @@ impl PreparedExecution<'_> {
             let overrides = final_cells.into_iter().map(|(index, value)| Some((index,
                 self.select_observed_state(element, &[(path.clone(), value.clone(), *observations)])?
             ))).collect::<Option<Vec<_>>>()?;
-            let selected = SelectedGeneratedArray { length, basis, overrides };
-            if !alternatives.contains(&selected) { alternatives.push(selected); }
+            if let Some(length) = length {
+                let selected = SelectedGeneratedArray { length, basis, overrides };
+                if !alternatives.contains(&selected) { alternatives.push(selected); }
+            } else {
+                let length = Box::new(self.select_observed_state(
+                    &SemanticType::Primitive(SemanticPrimitive::U64),
+                    &[(path.clone(), array.extent.value(), *observations)],
+                )?);
+                let selected = SelectedVariableSparseArray { length, basis, overrides };
+                if !variable.contains(&selected) { variable.push(selected); }
+            }
         }
-        let value = if empty && alternatives.is_empty() { SelectedValue::Array(vec![]) }
-            else if empty { SelectedValue::ArrayChoices(vec![SelectedValue::Array(vec![]), SelectedValue::GeneratedArray(alternatives)]) }
-            else { SelectedValue::GeneratedArray(alternatives) };
+        let mut kinds = Vec::new();
+        if empty { kinds.push(SelectedValue::Array(Vec::new())); }
+        if !alternatives.is_empty() { kinds.push(SelectedValue::GeneratedArray(alternatives)); }
+        if !variable.is_empty() { kinds.push(SelectedValue::VariableSparseArray(variable)); }
+        let value = match kinds.len() {
+            0 => return None,
+            1 => kinds.pop()?,
+            _ => SelectedValue::ArrayChoices(kinds),
+        };
         Some(SelectedState { ty: ty.clone(), value })
     }
 
@@ -473,7 +511,8 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
         // No runtime address/token becomes a compile-time identity.
         // A non-singleton IEEE image is diagnostic state, not a concrete
         // compile-argument value. Singleton paths were already projected to bits.
-        SelectedValue::FloatProgressions { .. } | SelectedValue::WidenedF32 { .. } | SelectedValue::Pointer { .. } | SelectedValue::FloatRankImage { .. } => return None,
+        SelectedValue::FloatProgressions { .. } | SelectedValue::WidenedF32 { .. } | SelectedValue::Pointer { .. }
+        | SelectedValue::FloatRankImage { .. } | SelectedValue::VariableSparseArray(_) => return None,
     };
     Some(ConcreteCompileValue { ty, value })
 }

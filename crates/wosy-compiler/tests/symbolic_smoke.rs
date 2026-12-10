@@ -1806,6 +1806,41 @@ fn free_all_invokes_the_actual_allocator_field_without_an_implicit_receiver() {
 }
 
 #[test]
+fn a_selected_sparse_value_keeps_its_variable_length_instead_of_choosing_one() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "variable-sparse-report.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit(u64) report = fn(length) {
+            if (length >= 3 && length <= 1000000000000) {
+                u8[length] slots;
+                slots[0] = 19;
+                core.require(false, {.stdout = ""; .stderr = "a variable length"; .code = 1;
+                    .files = [{.path = "selected.json"; .state = {.selected = slots;};}];});
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("actual package report"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("an authored state may retain a variable shape"); };
+    let [file] = output.files.as_slice() else { panic!("one explicitly chosen file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed variable array"); };
+    let selected = &state["value"]["selected"]["value"];
+    assert_eq!(selected["kind"], "sparse_array");
+    assert_eq!(selected["length"]["type"]["kind"], "u64");
+    assert_eq!(selected["length"]["value"]["minimum"], 3);
+    assert_eq!(selected["length"]["value"]["maximum"], 1_000_000_000_000_u64);
+    let [cell] = selected["overrides"].as_array().unwrap().as_slice() else { panic!("an actual written lane"); };
+    assert_eq!(cell["index"], 0);
+    assert_eq!(cell["value"]["value"], 19);
+}
+
+#[test]
 fn an_authored_sparse_array_uses_only_the_frozen_report_memo_and_final_writes() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "sparse-report-memo.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

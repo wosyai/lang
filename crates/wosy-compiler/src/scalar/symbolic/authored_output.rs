@@ -243,6 +243,23 @@ fn type_json(ty: &SemanticType) -> Option<Json> {
     })
 }
 
+fn encode_sparse_array(
+    length: Json, basis: &super::selected_state::GeneratedArrayBasis,
+    overrides: &[(num_bigint::BigInt, SelectedState)],
+) -> Option<Json> {
+    use super::selected_state::GeneratedArrayBasis;
+    let elements = match basis {
+        GeneratedArrayBasis::Constant(value) => json!({ "kind": "constant", "element": encode(value)? }),
+        GeneratedArrayBasis::Index => json!({ "kind": "index" }),
+        GeneratedArrayBasis::IndexQuotient(divisor) => json!({ "kind": "index_quotient", "divisor": divisor.get() }),
+        GeneratedArrayBasis::Unwritten => json!({ "kind": "unwritten" }),
+    };
+    let overrides = overrides.iter().map(|(index, value)|
+        Some(json!({"index": integer_json(index)?, "value": encode(value)?}))).collect::<Option<Vec<_>>>()?;
+    let kind = if matches!(basis, GeneratedArrayBasis::Unwritten) { "sparse_array" } else { "generated_array" };
+    Some(json!({ "kind": kind, "length": length, "elements": elements, "overrides": overrides }))
+}
+
 fn encode(state: &SelectedState) -> Option<Json> {
     Some(json!({ "type": type_json(&state.ty)?, "value": encode_value(&state.value)? }))
 }
@@ -315,20 +332,10 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
         SelectedValue::ArrayAlternatives(arrays) => alternatives(arrays.iter().map(|array|
             Some(Json::Array(array.iter().map(encode).collect::<Option<Vec<_>>>()?))))?,
         SelectedValue::ArrayChoices(choices) => alternatives(choices.iter().map(encode_value))?,
-        SelectedValue::GeneratedArray(arrays) => alternatives(arrays.iter().map(|array| {
-            use super::selected_state::GeneratedArrayBasis;
-            let basis = match &array.basis {
-                GeneratedArrayBasis::Constant(value) => json!({ "kind": "constant", "element": encode(value)? }),
-                GeneratedArrayBasis::Index => json!({ "kind": "index" }),
-                GeneratedArrayBasis::IndexQuotient(divisor) => json!({ "kind": "index_quotient", "divisor": divisor.get() }),
-                GeneratedArrayBasis::Unwritten => json!({ "kind": "unwritten" }),
-            };
-            let overrides = array.overrides.iter().map(|(index, value)|
-                Some(json!({"index": integer_json(index)?, "value": encode(value)?}))).collect::<Option<Vec<_>>>()?;
-            let kind = if matches!(array.basis, GeneratedArrayBasis::Unwritten) { "sparse_array" } else { "generated_array" };
-            Some(json!({ "kind": kind, "length": integer_json(&array.length)?,
-                "elements": basis, "overrides": overrides }))
-        }))?,
+        SelectedValue::GeneratedArray(arrays) => alternatives(arrays.iter().map(|array|
+            encode_sparse_array(integer_json(&array.length)?, &array.basis, &array.overrides)))?,
+        SelectedValue::VariableSparseArray(arrays) => alternatives(arrays.iter().map(|array|
+            encode_sparse_array(encode(&array.length)?, &array.basis, &array.overrides)))?,
         SelectedValue::Pointer { null, address } => {
             let mut possibilities = Vec::new();
             if *null { possibilities.push(Some(Json::Null)); }
