@@ -3514,6 +3514,45 @@ fn ieee_negation_and_signed_bits_use_one_origin_across_the_full_finite_domain() 
 }
 
 #[test]
+fn an_ordinary_foreign_boundary_does_not_treat_opaque_raw_inputs_as_null() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "extern-null-input.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        env = extern wasm "env" { *?u8() address; u8(*?u8) examine; };
+        u8() guarded = fn {
+            *?u8 pointer = env.address();
+            if (pointer == null) { env.examine(pointer) } else { 0 }
+        };
+        u8() unfiltered = fn {
+            *?u8 pointer = env.address();
+            env.examine(pointer)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut eval = PreparedExecution::new(&prepared);
+    for (name, classified) in [("guarded", true), ("unfiltered", false)] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed foreign boundary"); };
+        let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual ordinary root"); };
+        assert_eq!(run.pending.is_empty(), classified, "{name}");
+        assert_eq!(run.calls.len(), if classified { 2 } else { 1 }, "{name}");
+        if classified {
+            let examination = &run.calls[1];
+            let [argument] = &examination.activation.arguments[..] else { panic!("one real argument"); };
+            assert!(examination.activation.entry_path.same_observed_value(argument, &Value::Null));
+            assert_eq!(run.terminal_paths.len(), 2);
+            assert!(run.returns.iter().any(|row| matches!(&row.outputs[..], [Value::Integer(value)]
+                if row.path.integers().bounds(value).high == Some(255.into()))));
+        }
+    }
+}
+
+#[test]
 fn an_ordinary_external_raw_result_keeps_null_and_nonnull_as_the_same_opaque_value() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "extern-raw-result.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

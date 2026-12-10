@@ -3559,15 +3559,17 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                     break 'step;
                                 }
-                                // Ordinary scalar inputs do not hand the
-                                // foreign function an address into this memory.
-                                // A raw result is an opaque address, not an
-                                // allocation, alias, or readable typed place.
-                                // Supplying raw inputs or selecting an unsafe
-                                // ABI needs an actual foreign memory contract.
+                                // A scalar or a proved-null raw operand does not
+                                // give this boundary access to a Wosy place. Do
+                                // not use ABI type or opaque pointer origin as
+                                // evidence that a nonnull address is isolated.
                                 let scalar = |ty: &SemanticType| matches!(ty, SemanticType::Primitive(p)
                                     if !matches!(p, SemanticPrimitive::ArtifactId | SemanticPrimitive::StorageRegion));
-                                if link.requires_unsafe || !inputs.iter().all(scalar)
+                                let no_address = |ty: &SemanticType, value: &Value| scalar(ty)
+                                    || matches!(ty, SemanticType::RawPointer(_))
+                                        && state.path.same_observed_value(value, &Value::Null);
+                                if link.requires_unsafe || inputs.len() != args.len()
+                                    || !inputs.iter().zip(&args).all(|(ty, value)| no_address(ty, value))
                                     || !outputs.iter().all(|ty| scalar(ty) || matches!(ty, SemanticType::RawPointer(_)))
                                 {
                                     result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
