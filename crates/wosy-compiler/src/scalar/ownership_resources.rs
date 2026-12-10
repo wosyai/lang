@@ -139,8 +139,10 @@ impl Topology {
     ) -> Self {
         assert!(entry.0 < points);
         let mut offsets = vec![0; points + 1];
+        let mut edge_count = 0;
         for (index, (from, to)) in edges.clone().enumerate() {
             assert!(from.0 < points && to.0 < points);
+            edge_count += 1;
             if !impossible.contains(&index) { offsets[from.0 + 1] += 1; }
         }
         for index in 1..offsets.len() {
@@ -148,7 +150,9 @@ impl Topology {
         }
         let mut cursor = offsets[..points].to_vec();
         let mut outgoing = vec![0; offsets[points]];
-        let mut destinations = Vec::with_capacity(outgoing.len());
+        // Destination indices are the original Prepare edge numbers, even
+        // when some outgoing edges are proven dead in this activation.
+        let mut destinations = Vec::with_capacity(edge_count);
         for (index, (from, destination)) in edges.enumerate() {
             if !impossible.contains(&index) {
                 outgoing[cursor[from.0]] = index;
