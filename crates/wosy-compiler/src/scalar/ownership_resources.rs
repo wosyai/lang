@@ -41,6 +41,9 @@ pub(super) enum Effect {
     ReleaseRegion(Holder),
     TransferToCaller(Holder),
     EndScope(Holder),
+    /// An arena object can leave its declaration scope while the allocator
+    /// instance still retains its obligation. This is not EndScope.
+    LeaveRegionMember(Holder),
 }
 
 /// Shared topology in the original prepared-edge order. Resource actions
@@ -209,6 +212,9 @@ fn step(
             ReleasePolicy::Region { .. } => return Err(V::UndischargedRegion),
         },
         E::EndScope(_) => state,
+        E::LeaveRegionMember(holder) if state == S::Owned(holder)
+            && !matches!(policy, ReleasePolicy::Region { .. }) => return Err(V::WrongReleasePolicy),
+        E::LeaveRegionMember(_) => state,
     };
     Ok((next, None))
 }
@@ -707,6 +713,28 @@ mod tests {
         assert_eq!(result.release, BTreeSet::from([ScopedRelease {
             edge: 2, action: 0, holder: Holder(0),
         }]));
+    }
+
+    #[test]
+    fn region_member_scope_leaves_discharge_with_the_allocator_owner() {
+        let flow = ResourceFlow {
+            points: 5,
+            entry: Point(0),
+            entry_state: State::Unmaterialized,
+            policy: ReleasePolicy::Region { transferable: false },
+            normal_exits: vec![Point(4)],
+            edges: vec![
+                edge(0, 1, vec![Effect::Materialize(Holder(0))]),
+                edge(1, 2, vec![Effect::LeaveRegionMember(Holder(0))]),
+                edge(2, 3, vec![Effect::ReleaseRegion(Holder(0))]),
+                edge(3, 4, vec![Effect::EndScope(Holder(0))]),
+            ],
+        };
+        let result = validate(&flow);
+        assert_eq!(result.at[&Point(2)], BTreeSet::from([State::Owned(Holder(0))]));
+        assert_eq!(result.at[&Point(4)], BTreeSet::from([State::Discharged]));
+        assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
+        assert!(result.release.is_empty());
     }
 
     #[test]
