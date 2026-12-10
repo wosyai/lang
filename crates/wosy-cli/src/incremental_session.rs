@@ -21,6 +21,25 @@ pub enum Attempt {
     PreparationRejected(Published),
     ReconcileBase,
     ReconcilePreparation,
+    DaemonUnavailable(io::Error),
+}
+
+pub(crate) fn transient_connection_error(error: &io::Error) -> bool {
+    matches!(error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionRefused)
+}
+
+macro_rules! daemon_response {
+    ($response:expr) => {
+        match $response.await {
+            Ok(response) => response,
+            Err(error) if transient_connection_error(&error) =>
+                return Ok(Attempt::DaemonUnavailable(error)),
+            Err(error) => return Err(error),
+        }
+    };
 }
 
 pub struct RequestedRevision {
@@ -49,9 +68,9 @@ where
         return Err(io::Error::new(io::ErrorKind::InvalidData, "wire snapshot and local observation disagree"));
     }
     if projection == Projection::Parse {
-        return match daemon.request(Request::PublishSyntax {
+        return match daemon_response!(daemon.request(Request::PublishSyntax {
             base: source.base, revision: wire, lowered: source.deltas,
-        }).await? {
+        })) {
             Response::Published { snapshot, lease, projection: Projection::Parse, outcome, diagnostics, artifacts }
                 if artifacts.is_empty() =>
             {
@@ -73,7 +92,7 @@ where
     // acknowledged source remains usable. Repeat the same observation and
     // same delta once, without forgetting its independently retained base.
     for _ in 0..2 {
-        let response = daemon.request_ref(&prepare_request).await?;
+        let response = daemon_response!(daemon.request_ref(&prepare_request));
         let (preparation, fragments) = match response {
             Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
             Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
@@ -100,7 +119,7 @@ where
             }
             comptime.push(value);
         }
-        match daemon.request(Request::Derive { preparation, comptime, projection }).await? {
+        match daemon_response!(daemon.request(Request::Derive { preparation, comptime, projection })) {
             Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts }
                 if served == projection =>
             {

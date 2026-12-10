@@ -19,3 +19,6 @@ pub mod workspace_observer;
 pub mod artifact_selection;
 
 pub mod comptime_runner;
+
+#[cfg(unix)]
+pub mod incremental_project;
