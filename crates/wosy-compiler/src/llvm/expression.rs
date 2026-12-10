@@ -414,8 +414,13 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if packed_bits::PackedField::of_place(state, place).is_some() {
                 return Err("a packed field has no independent address; borrow the backing value instead".into());
             }
-            let slot = place_pointer(context, state, place, None)?;
-            let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
+            let checked = matches!(expression, ScalarExpression::CheckedAddress { .. });
+            let slot = if checked {
+                memory::authored_indexing_place_pointer(context, state, place, None)?
+            } else {
+                place_pointer(context, state, place, None)?
+            };
+            let address = if checked
                 && (state.storage.fallible_slots.contains(&slot)
                     || state.globals.1.contains(&slot)
                     || state.project_names.is_some_and(|names|
@@ -466,7 +471,7 @@ fn emit_indexed_callable<'ctx, 'module>(
         None => memory::qualified_projected_place_type(state, place, project)?
             .ok_or("indexed call lacks the checked place type")?,
     };
-    let location = place_pointer(context, state, place, project)?;
+    let location = memory::authored_indexing_place_pointer(context, state, place, project)?;
     invoke_prepared_descriptor(context, state, expression, location, &signature, span, arguments, project)
 }
 
@@ -1034,8 +1039,14 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             if packed_bits::PackedField::of_place(state, place).is_some() {
                 return Err("a packed field has no independent address; borrow the backing value instead".into());
             }
-            let slot = place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?;
-            let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
+            let checked = matches!(expression, ScalarExpression::CheckedAddress { .. });
+            let project = Some(ProjectCallScope { module, modules });
+            let slot = if checked {
+                memory::authored_indexing_place_pointer(context, state, place, project)?
+            } else {
+                place_pointer(context, state, place, project)?
+            };
+            let address = if checked
                 && (state.storage.fallible_slots.contains(&slot)
                     || state.globals.1.contains(&slot)
                     || state.project_names.is_some_and(|names|

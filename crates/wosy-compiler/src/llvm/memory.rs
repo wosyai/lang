@@ -484,6 +484,15 @@ pub(super) fn place_pointer<'ctx, 'module>(
     place_pointer_with_fixed_policy(context, state, place, project, false)
 }
 
+pub(super) fn authored_indexing_place_pointer<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    place: &crate::ScalarPlace,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<PointerValue<'ctx>, String> {
+    place_pointer_with_fixed_policy(context, state, place, project, true)
+}
+
 fn place_pointer_with_fixed_policy<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -644,20 +653,6 @@ pub(super) fn checked_value_field_element_pointer<'ctx>(
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
     checked_fixed_element_pointer(context, state, ty, base, index, project)
-}
-
-pub(super) fn checked_fixed_assignment_element_pointer<'ctx>(
-    context: &'ctx Context,
-    state: &mut EmitState<'ctx, '_>,
-    base: &ScalarPlace,
-    index: &ScalarExpression,
-    project: Option<ProjectCallScope<'_>>,
-) -> Result<PointerValue<'ctx>, String> {
-    let Some(ty @ ScalarType::Array { .. }) = qualified_projected_place_type(state, base, project)? else {
-        return Err("checked fixed assignment requires a fixed array extent".to_owned());
-    };
-    let pointer = place_pointer_with_fixed_policy(context, state, base, project, true)?;
-    checked_fixed_element_pointer(context, state, &ty, pointer, index, project)
 }
 
 pub(super) fn checked_fixed_element_pointer<'ctx>(

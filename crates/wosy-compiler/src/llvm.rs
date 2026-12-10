@@ -6021,14 +6021,7 @@ fn retain_assignment_destination<'ctx>(
                 }
             }
         }
-        crate::ScalarPlace::Index { base, index, .. }
-            if matches!(memory::qualified_projected_place_type(state, base, project)?, Some(ScalarType::Array { .. })) =>
-        {
-            Ok(AssignmentDestination::Existing(
-                memory::checked_fixed_assignment_element_pointer(context, state, base, index, project)?,
-            ))
-        }
-        place => Ok(AssignmentDestination::Existing(place_pointer(
+        place => Ok(AssignmentDestination::Existing(memory::authored_indexing_place_pointer(
             context, state, place, project,
         )?)),
     }
