@@ -10116,9 +10116,12 @@ impl StructuralWalker<'_, '_> {
                                 .insert(producer, ConditionalOutputProjection { types }).is_none());
                         }
                         if is_sole_output {
-                            if let Some(projection) = self.structure.conditional_output_projections.get(&producer) {
+                            let arity = self.structure.conditional_output_projections.get(&producer)
+                                .map(|projection| projection.types.len())
+                                .or_else(|| self.occurrence_typing.take_tail_call_arity(expression));
+                            if let Some(arity) = arity {
                                 slot.span = expression_span(expression);
-                                self.structure.blocks[ordinal.0].project_tail_outputs(slot, projection.types.len());
+                                self.structure.blocks[ordinal.0].project_tail_outputs(slot, arity);
                             }
                         }
                         BlockItemKind::FinalOutput(slot)

@@ -997,7 +997,9 @@ impl TailConditionalTyping<'_> {
         if diagnostics.len() != diagnostics_before_call {
             return vec![ScalarType::Error; outputs.outputs.len()];
         }
-        actual_outputs.outputs.iter().map(|output| output.ty.clone()).collect()
+        let actual = actual_outputs.outputs.iter().map(|output| output.ty.clone()).collect::<Vec<_>>();
+        inference.record_tail_call_arity(expression, actual.len());
+        actual
     }
 
     pub(super) fn validate_secondary_binding_initializers(

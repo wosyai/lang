@@ -426,6 +426,30 @@ fn initializer_binding_and_invocation_anchors_match_the_prepared_execution() {
 }
 
 #[test]
+fn sole_prepared_call_publishes_all_checked_result_lanes_without_re_evaluation() {
+    let from = source("p", "tail-call-results");
+    let prepared = prepare(from.clone(),
+        "(u8, u32)() make = fn() { 3, 7 }; (u8, u32)() inspect = fn() { make() };",
+        ScalarTargetLayout::NATIVE64);
+    let inspect = SemanticBodyId { module: (&from).into(), name: "inspect".into() };
+    let SemanticLookup::Found(rows) = prepared.semantic_templates(&inspect).result else { panic!("prepared template"); };
+    let [row] = rows.as_slice() else { panic!("one selected template"); };
+    let root = SemanticExecutionAddress::Callable(row.id.clone());
+    let mut queries = prepared.semantic_queries();
+    let SemanticLookup::Found(SemanticFact::Flow(flow)) = queries.read(SemanticQuery::Flow(root.clone()))
+        else { panic!("prepared flow"); };
+    let SemanticFlowPoint::Leave(SemanticNode::Block(block)) = flow.completion
+        else { panic!("prepared exit"); };
+    let SemanticLookup::Found(SemanticFact::PublishedOutputs(outputs)) =
+        queries.read(SemanticQuery::PublishedOutputs { root, block })
+        else { panic!("prepared outputs"); };
+    let [first, second] = outputs.as_slice() else { panic!("two exact lanes: {outputs:?}"); };
+    assert_eq!((first.position, first.projection), (0, 0));
+    assert_eq!((second.position, second.projection), (1, 1));
+    assert_eq!(first.producer, second.producer);
+}
+
+#[test]
 fn retains_correspondence_across_relocation_without_merging_twins() {
     let first = source("p", "first");
     let id = SemanticBodyId { module: (&first).into(), name: "caller".into() };
