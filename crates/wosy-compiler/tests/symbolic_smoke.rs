@@ -753,6 +753,45 @@ fn a_qualified_existing_runtime_value_does_not_invent_a_second_acquisition() {
 }
 
 #[test]
+fn a_qualified_copy_keeps_its_evaluated_index_but_reads_after_allocation() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-frozen-copy-index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        struct Packet { u8[] body; }
+        bool() probe = fn {
+            u8[2][2] grid = [[7, 9], [2, 3]];
+            u64 chosen = 0;
+            Allocator heap = {
+                .alloc = fn(size, alignment) {
+                    chosen = 1;
+                    grid[0][0] = 19;
+                    unsafe { core.alloc(size, alignment, core.global_region()) }
+                };
+                .free_all = fn {};
+            };
+            Packet packet = {$heap .body = grid[chosen];};
+            packet.body[0] == 19 && packet.body[1] == 9 && chosen == 1
+        };
+        probe();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
+        run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+        target.template.function.name == "probe")).expect("actual call");
+    assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+        && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn a_qualified_widening_copies_an_exact_projected_fixed_field_after_mutation() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-member-copy.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
