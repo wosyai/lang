@@ -2096,6 +2096,10 @@ impl PreparedExecution<'_> {
             prepared: self.prepared.live_snapshot_token().clone(),
         };
         let mut checked_cycle_purity = HashMap::<SemanticTemplateId, bool>::new();
+        // Only a static recipe is memoized within this live execution.
+        // Its semantic reads use this run's ledger; permission from the
+        // proof resolver is never memoized and is checked per activation.
+        let mut generator_families = BTreeMap::<(SemanticInstanceId, SemanticType), Option<ArrayInitial>>::new();
         let mut repeated_cycle_groups = HashMap::<SemanticTemplateId, Option<Vec<SemanticTemplateId>>>::new();
         let mut repeated_parametric_groups =
             HashMap::<(SemanticTemplateId, Vec<SemanticType>), Option<Vec<SemanticTemplateId>>>::new();
@@ -2510,8 +2514,9 @@ impl PreparedExecution<'_> {
                                 if purpose == EvalPurpose::RuntimeObservation
                                     || resolver.permits_exact_generator(instance, &input.selector)
                                 {
-                                    self.exact_generator_initial(instance, &input.element)
-                                        .map(|initial| (instance.clone(), initial))
+                                    generator_families.entry((instance.clone(), input.element.clone()))
+                                        .or_insert_with(|| self.exact_generator_initial(instance, &input.element))
+                                        .as_ref().map(|initial| (instance.clone(), initial.clone()))
                                 } else { None }
                             } else { None };
                             let done = graph.successors(point).iter().find(|edge|
@@ -4279,7 +4284,9 @@ impl PreparedExecution<'_> {
         let [output] = outputs.as_slice() else { return None; };
         let Node::Expression(ordinal) = output.producer else { return None; };
         if output.position != 0 || output.projection != 0 { return None; }
-        let quotient = if expected == &index_type {
+        let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
+        if &operation.ty.substitute_arguments(&instance.type_arguments)? != expected { return None; }
+        let quotient = if expected == &index_type && operation.operation == Op::InvokeName {
             self.generator_index_quotient(&root, ordinal, &index_type)
         } else { None };
 
@@ -4313,8 +4320,6 @@ impl PreparedExecution<'_> {
             point = edge.to;
         }
         if !evaluated { return None; }
-        let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
-        if &operation.ty.substitute_arguments(&instance.type_arguments)? != expected { return None; }
         if let Some((divisor, _)) = quotient {
             if !selected_core || !evaluated_arguments.iter().all(|evaluated| *evaluated) { return None; }
             return Some(ArrayInitial::IndexQuotient(divisor));
