@@ -22,6 +22,10 @@ impl DaemonClient {
     }
 
     pub async fn request(&mut self, body: Request) -> io::Result<Response> {
+        self.request_ref(&body).await
+    }
+
+    pub async fn request_ref(&mut self, body: &Request) -> io::Result<Response> {
         let id = self.next_request;
         self.next_request = id.checked_add(1).ok_or_else(|| io::Error::other("request sequence exhausted"))?;
         let envelope = Envelope { version: PROTOCOL_VERSION, request: id, body };

@@ -152,6 +152,7 @@ pub enum Response {
         artifacts: Vec<Artifact>,
     },
     MissingBase,
+    MissingPreparation,
     Retained,
     Pins(Vec<(String, Identity)>),
     Failed { message: String },

@@ -119,7 +119,7 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 }
             }
             Request::Derive { preparation, comptime, projection } => {
-                let Some(pending) = self.pending.take() else { return Ok(Response::MissingBase); };
+                let Some(pending) = self.pending.take() else { return Ok(Response::MissingPreparation); };
                 if pending.prepared.snapshot.wire() != preparation {
                     self.pending = Some(pending);
                     return Err(Error::Invalid("derivation does not name the selected preparation"));
@@ -127,7 +127,7 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 let prepared_snapshot = {
                     let Some((_, authorized)) = self.store.read_authorized(
                         preparation, self.principal, scope.now_unix_millis,
-                    ).await? else { return Ok(Response::MissingBase); };
+                    ).await? else { return Ok(Response::MissingPreparation); };
                     authorized.selected_snapshot()?
                 };
                 let (root, mut nodes) = accept_results(preparation, pending.invocations, comptime)?;

@@ -20,6 +20,7 @@ pub enum Attempt {
     Published(Published),
     PreparationRejected(Published),
     ReconcileBase,
+    ReconcilePreparation,
 }
 
 pub struct RequestedRevision {
@@ -47,51 +48,53 @@ where
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "wire snapshot and local observation disagree"));
     }
-    let response = daemon.request(Request::Prepare { base: source.base, revision: wire, lowered: source.deltas }).await?;
-    let (preparation, fragments) = match response {
-        Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
-        Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
-            acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed)?;
-            return Ok(Attempt::PreparationRejected(Published {
-                snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics, artifacts: Vec::new(),
-            }));
-        }
-        Response::MissingBase => {
-            if let Some(base) = source.base {
-                state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+    let prepare_request = Request::Prepare { base: source.base, revision: wire, lowered: source.deltas };
+    // A reconnect can lose its transient preparation while the prior
+    // acknowledged source remains usable. Repeat the same observation and
+    // same delta once, without forgetting its independently retained base.
+    for _ in 0..2 {
+        let response = daemon.request_ref(&prepare_request).await?;
+        let (preparation, fragments) = match response {
+            Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
+            Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
+                acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed)?;
+                return Ok(Attempt::PreparationRejected(Published {
+                    snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics, artifacts: Vec::new(),
+                }));
             }
-            return Ok(Attempt::ReconcileBase);
-        }
-        Response::Failed { message } => return Err(io::Error::other(message)),
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon preparation response")),
-    };
-    let mut comptime = Vec::new();
-    for fragment in fragments {
-        let expected = (fragment.fragment, fragment.specialization, fragment.expected_inputs);
-        let value = execute_comptime(preparation, fragment).await?;
-        if (value.fragment, value.specialization, value.effective_inputs) != expected || value.preparation != preparation {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
-        }
-        comptime.push(value);
-    }
-    match daemon.request(Request::Derive { preparation, comptime, projection }).await? {
-        Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts }
-            if served == projection =>
-        {
-            // Even rejected commands can have an accepted source snapshot.
-            // Source retention is not the command's semantic verdict.
-            acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed)?;
-            Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }))
-        }
-        Response::MissingBase => {
-            if let Some(base) = source.base {
-                state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+            Response::MissingBase => {
+                if let Some(base) = source.base {
+                    state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+                }
+                return Ok(Attempt::ReconcileBase);
             }
-            Ok(Attempt::ReconcileBase)
+            Response::Failed { message } => return Err(io::Error::other(message)),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon preparation response")),
+        };
+        let mut comptime = Vec::new();
+        for fragment in fragments {
+            let expected = (fragment.fragment, fragment.specialization, fragment.expected_inputs);
+            let value = execute_comptime(preparation, fragment).await?;
+            if (value.fragment, value.specialization, value.effective_inputs) != expected || value.preparation != preparation {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
+            }
+            comptime.push(value);
         }
-        Response::Failed { message } => Err(io::Error::other(message)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not publish the requested projection")),
+        match daemon.request(Request::Derive { preparation, comptime, projection }).await? {
+            Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts }
+                if served == projection =>
+            {
+                // Even rejected commands can have an accepted source snapshot.
+                // Source retention is not the command's semantic verdict.
+                acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed)?;
+                return Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }));
+            }
+            Response::MissingPreparation => continue,
+            Response::Failed { message } => return Err(io::Error::other(message)),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not publish the requested projection")),
+        }
     }
+    Ok(Attempt::ReconcilePreparation)
 }
 
 fn acknowledge(
