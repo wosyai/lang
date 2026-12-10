@@ -112,17 +112,20 @@ impl CasStore {
 
     pub fn verify_blob(&self, id: BlobId) -> io::Result<()> { self.verify(id, false) }
 
-    pub(super) fn sweep(&self, reachable: &BTreeSet<BlobId>) -> io::Result<usize> {
+    pub(super) fn sweep(
+        &self, max_deletions: usize, mut is_referenced: impl FnMut(BlobId) -> Result<bool, Error>,
+    ) -> Result<usize, Error> {
         let uploads = self.uploads.lock().map_err(|_| io::Error::other("CAS retention lock poisoned"))?;
         let mut removed = 0;
         for entry in fs::read_dir(&self.directory)? {
+            if removed == max_deletions { break; }
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue; };
             let Ok(hash) = blake3::Hash::from_hex(name) else { continue; };
             if hash.to_hex().as_str() != name || !entry.file_type()?.is_file() { continue; }
             let id = BlobId(*hash.as_bytes());
-            if !reachable.contains(&id) && !uploads.contains_key(&id) {
+            if !uploads.contains_key(&id) && !is_referenced(id)? {
                 fs::remove_file(entry.path())?;
                 removed += 1;
             }

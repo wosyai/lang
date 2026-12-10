@@ -116,6 +116,7 @@ impl GraphStore {
                 super::packages::remove(&mut tx, id, &node)?;
                 super::artifacts::remove(&mut tx, id, &node)?;
                 super::asts::remove(&mut tx, id, &node)?;
+                for &blob in &node.blobs { tx.delete(super::blob_reference(blob, id))?; }
                 for &edge in node.edges() {
                     tx.delete(adjacency(OUT, id, edge, edge.to))?;
                     tx.delete(adjacency(IN, edge.to, edge, id))?;
@@ -126,27 +127,20 @@ impl GraphStore {
         }
         Ok(Collection::Swept { roots_evicted: unretained.len(), nodes_reclaimed: reclaimed })
     }
-    /// Call after graph collection. All still present graph nodes with blob
-    /// edges and all uploads retain their bytes. Unknown directory entries
-    /// and incomplete uploads are not candidates.
-    pub async fn collect_cas(
-        &self, cas: &CasStore, max_blob_marks: usize,
-    ) -> Result<Option<usize>, Error> {
+    /// A candidate is selected only from its exact canonical CAS filename,
+    /// outside any upload lease. Its reverse index is maintained atomically
+    /// with graph retention, so this does not scan or load compiler nodes.
+    pub async fn collect_cas(&self, cas: &CasStore, max_deletions: usize) -> Result<Option<usize>, Error> {
         let _exclusive = self.publication.write().await;
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
-        let mut it = tx.range(vec![NODE], vec![NODE + 1])?;
-        let mut reachable = BTreeSet::new();
-        it.seek_first()?;
-        while it.valid() {
-            let bytes = it.value()?;
-            let id = NodeId(it.key().user_key().get(1..).and_then(|bytes| bytes.try_into().ok())
-                .ok_or(Error::Invalid("bad node index during CAS marking"))?);
-            if super::wire::hash(&bytes) != id { return Err(Error::Invalid("CAS mark encountered corrupt graph value")); }
-            reachable.extend(super::wire::decode(&bytes)?.blobs);
-            if reachable.len() > max_blob_marks { return Ok(None); }
-            it.next()?;
-        }
-        Ok(Some(cas.sweep(&reachable)?))
+        let removed = cas.sweep(max_deletions, |id| {
+            let begin = super::blob_prefix(id);
+            let end = prefix_end(&begin);
+            let mut iter = tx.range(begin, end)?;
+            iter.seek_first()?;
+            Ok(iter.valid())
+        })?;
+        Ok(Some(removed))
     }
 
 }

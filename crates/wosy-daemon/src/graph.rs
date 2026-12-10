@@ -30,6 +30,7 @@ const INTERN: u8 = 2;
 const OUT: u8 = 3;
 const IN: u8 = 4;
 const ROOT: u8 = 5;
+const BLOB_REF: u8 = 15;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct NodeId([u8; 32]);
@@ -435,6 +436,18 @@ fn load(tx: &Transaction, id: NodeId) -> Result<Node, Error> {
     wire::decode(&stored)
 }
 
+fn blob_prefix(blob: BlobId) -> Vec<u8> {
+    let mut key = vec![BLOB_REF];
+    key.extend_from_slice(&blob.0);
+    key
+}
+
+fn blob_reference(blob: BlobId, node: NodeId) -> Vec<u8> {
+    let mut key = blob_prefix(blob);
+    key.extend_from_slice(&node.0);
+    key
+}
+
 fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result<(), Error> {
     if let Some(known) = tx.get_for_update(key(INTERN, id))? {
         if known.as_slice() != id.0 || tx.get(key(NODE, id))?.as_deref() != Some(bytes) {
@@ -447,6 +460,7 @@ fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result
     packages::register(tx, id, node)?;
     artifacts::register(tx, id, node)?;
     asts::register(tx, id, node)?;
+    for &blob in &node.blobs { tx.set(blob_reference(blob, id), Vec::new())?; }
     for &edge in &node.edges {
         tx.set(adjacency(OUT, id, edge, edge.to), Vec::new())?;
         tx.set(adjacency(IN, edge.to, edge, id), Vec::new())?;
