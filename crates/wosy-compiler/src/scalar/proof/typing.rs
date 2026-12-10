@@ -172,6 +172,20 @@ impl ProofTypedNode {
         collect(self, &mut binders).then_some(binders)
     }
 
+    /// A prepared comparison, negation, or Boolean literal is not an
+    /// existential goal. A call or unresolved logical term is different:
+    /// return false, leaving the verifier to determine its actual shape.
+    pub(in crate::scalar) fn definitely_nonexistential_goal(&self) -> bool {
+        use crate::{BinaryOperator as Bin, UnaryOperator as Un};
+        matches!(&self.transparent_goal().form,
+            ProofTypedForm::Constant(SemanticConstant::Boolean(_)) | ProofTypedForm::Apply {
+                operation: SemanticOperation::Binary(Bin::Equal | Bin::NotEqual | Bin::Less
+                    | Bin::LessEqual | Bin::Greater | Bin::GreaterEqual)
+                    | SemanticOperation::Unary(Un::LogicalNot),
+                ..
+            })
+    }
+
     /// An unadorned block with one final expression changes neither the
     /// proof goal nor its lexical inputs. Do not skip an instruction,
     /// unsafe boundary, or a non-literal branch while exposing the goal.
@@ -1160,5 +1174,27 @@ impl Checker<'_> {
             normalized.push(PreparedProofStep { span: step.span, rule });
         }
         normalized
+    }
+}
+
+#[cfg(test)]
+mod witness_shape_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_nonexistential_classification_does_not_guess_the_result_shape_of_a_call() {
+        let typed = |form| ProofTypedNode { span: ByteSpan::new(0, 0), ty: None, form };
+        let comparison = typed(ProofTypedForm::Apply {
+            operation: SemanticOperation::Binary(crate::BinaryOperator::GreaterEqual),
+            operands: Vec::new(),
+        });
+        let nonexistential = typed(ProofTypedForm::Apply {
+            operation: SemanticOperation::Unary(crate::UnaryOperator::LogicalNot),
+            operands: Vec::new(),
+        });
+        let unresolved = typed(ProofTypedForm::Structured(SemanticOperation::InvokeName));
+        assert!(comparison.definitely_nonexistential_goal());
+        assert!(nonexistential.definitely_nonexistential_goal());
+        assert!(!unresolved.definitely_nonexistential_goal());
     }
 }
