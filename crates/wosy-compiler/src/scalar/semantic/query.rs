@@ -169,6 +169,36 @@ impl<'a> SemanticQuerySession<'a> {
         Self { prepared, receipts: SemanticReads::default() }
     }
 
+    /// Render provenance against this Prepare only; never keep byte spans
+    /// in a memoized semantic answer or use them to select an occurrence.
+    #[cfg(test)]
+    pub(in crate::scalar) fn current_source_span(
+        &self, root: &SemanticExecutionAddress, node: SemanticNode,
+    ) -> SemanticLookup<SourceSpan> {
+        use SemanticExecutionAddress as Address;
+        use SemanticLexicalRoot as Owner;
+        let module = match root {
+            Address::Callable(template) | Address::Closure { root: Owner::Callable(template), .. } =>
+                &template.function.module,
+            Address::ModuleInitialization(module)
+            | Address::Closure { root: Owner::ModuleInitialization(module), .. } => module,
+        };
+        self.prepared.semantic_source(module).bind(|source| {
+            execution(self.prepared, root).bind(|scope| {
+                let (structure, occurrences) = scope.structure();
+                let span = match node {
+                    SemanticNode::Block(index) => structure.blocks.get(index).map(|row| row.span),
+                    SemanticNode::Expression(index) => occurrences.get(index)
+                        .filter(|row| row.role == reference::OccurrenceRole::Expression).map(|row| row.span),
+                    SemanticNode::Place(index) => occurrences.get(index)
+                        .filter(|row| row.role == reference::OccurrenceRole::Place).map(|row| row.span),
+                };
+                span.map_or(SemanticLookup::Absent, |span|
+                    SemanticLookup::Found(SourceSpan::new(source.clone(), span)))
+            })
+        })
+    }
+
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
         // This session owns one immutable Prepare snapshot. Never lower the
         // same graph/operation twice merely because independent local clients

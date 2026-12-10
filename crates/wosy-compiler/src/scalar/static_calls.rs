@@ -299,6 +299,11 @@ impl PreparedScalarProject {
         self.semantic_modules().namespace_target(&self.project, module, binding)
     }
 
+    #[cfg(test)]
+    pub(super) fn semantic_source(&self, module: &SemanticModuleId) -> SemanticLookup<&SourceIdentity> {
+        self.semantic_modules().module(&self.project, module).map(|module| &module.source)
+    }
+
     pub(super) fn semantic_target_layout(&self, module: &SemanticModuleId) -> SemanticLookup<ScalarTargetLayout> {
         self.semantic_modules().module(&self.project, module).map(|module| module.target_layout)
     }
