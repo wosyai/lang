@@ -357,7 +357,7 @@ impl<V> Memory<V> {
         let changed = self.journal.any_newer_than(&older.journal, |event| visible.observe(&event.cell).is_some())?;
         let retirement = !Arc::ptr_eq(&self.regions, &older.regions)
             && visible.regions.live.values().any(|row|
-                older.region_is_live(&row.lifetime) && !self.region_is_live(&row.lifetime));
+                older.region_view_is_available(&row.lifetime) && !self.region_view_is_available(&row.lifetime));
         Some(changed || retirement)
     }
 
@@ -379,7 +379,7 @@ impl<V> Memory<V> {
         Some(lifetime)
     }
 
-    pub(super) fn region_is_live(&self, lifetime: &RegionLifetime) -> bool {
+    pub(super) fn region_view_is_available(&self, lifetime: &RegionLifetime) -> bool {
         self.regions.live.get(&lifetime.origin).is_some_and(|row| row.lifetime == *lifetime && !row.closing)
     }
 
@@ -388,9 +388,15 @@ impl<V> Memory<V> {
     pub(super) fn prepare_region_close(&self, owner: Option<&RegionOrigin>) -> Option<Option<RegionLifetime>> {
         if self.regions.unanchored { return None; }
         if self.regions.live.is_empty() { return Some(None); }
-        if self.regions.live.len() != 1 { return None; }
-        let row = self.regions.live.get(owner?)?;
-        (!row.may_inline_cleanup && !row.closing).then(|| Some(row.lifetime.clone()))
+        let owner = owner?;
+        let row = self.regions.live.get(owner)?;
+        // A different slot/version may be involved in an unobserved
+        // transfer of this allocator. Equality of record contents cannot
+        // decide that relation; a future resource receipt must separate it.
+        if row.may_inline_cleanup || row.closing || self.regions.live.keys().any(|candidate| candidate != owner) {
+            return None;
+        }
+        Some(Some(row.lifetime.clone()))
     }
 
     /// Descriptor reads in the callback cannot borrow the pre-cleanup
@@ -398,7 +404,7 @@ impl<V> Memory<V> {
     /// calling FreeAll. Hide their typed authority rather than guessing
     /// a zero/null value. The raw backing still has its actual contents.
     pub(super) fn begin_region_close(&mut self, lifetime: &RegionLifetime) -> bool {
-        if !self.region_is_live(lifetime) { return false; }
+        if !self.region_view_is_available(lifetime) { return false; }
         Arc::make_mut(&mut self.regions).live.get_mut(&lifetime.origin).expect("live group").closing = true;
         true
     }
@@ -628,16 +634,16 @@ mod tests {
         assert_eq!(memory.prepare_region_close(Some(&origin)), Some(Some(first.clone())));
         assert!(!memory.finish_region_close(&first), "must actually cross the call boundary");
         assert!(memory.begin_region_close(&first));
-        assert!(!memory.region_is_live(&first));
+        assert!(!memory.region_view_is_available(&first));
         assert!(memory.prepare_region_close(Some(&origin)).is_none());
         assert!(matches!(memory.observe(&raw).map(|row| row.state), Some(CellState::Initialized(19))));
         assert!(memory.finish_region_close(&first));
-        assert!(earlier.region_is_live(&first));
+        assert!(earlier.region_view_is_available(&first));
         assert!(!memory.preserves_entry_cells(&earlier));
         let second = memory.observe_region_member(&mut ids, Some(origin), false).unwrap();
         assert_ne!(first, second);
-        assert!(!memory.region_is_live(&first));
-        assert!(memory.region_is_live(&second));
+        assert!(!memory.region_view_is_available(&first));
+        assert!(memory.region_view_is_available(&second));
         assert!(!memory.finish_region_close(&first));
     }
 
@@ -653,10 +659,18 @@ mod tests {
         assert!(memory.write(&mut ids, &old, 7));
         let overwritten = RegionOrigin { cell: old.clone(), version: memory.observe(&old).unwrap().version.clone(), backing: None };
         assert!(memory.prepare_region_close(Some(&overwritten)).is_none());
-        assert!(memory.region_is_live(&lifetime));
+        assert!(memory.region_view_is_available(&lifetime));
         let mut unknown = memory.clone();
         assert!(unknown.observe_region_member(&mut ids, None, false).is_none());
         assert!(unknown.prepare_region_close(Some(&origin)).is_none());
+        let other = memory.reserve(&mut ids);
+        assert!(memory.write(&mut ids, &other, 7));
+        let mut transfers_unknown = memory.clone();
+        let other_origin = RegionOrigin { cell: other.clone(), version: memory.observe(&other).unwrap().version.clone(),
+            backing: None };
+        assert!(transfers_unknown.observe_region_member(&mut ids, Some(other_origin.clone()), false).is_some());
+        assert!(transfers_unknown.prepare_region_close(Some(&origin)).is_none());
+        assert!(transfers_unknown.prepare_region_close(Some(&other_origin)).is_none());
         assert!(memory.observe_region_member(&mut ids, Some(origin.clone()), true).is_some());
         assert!(memory.prepare_region_close(Some(&origin)).is_none());
     }

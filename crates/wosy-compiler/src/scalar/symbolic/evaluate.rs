@@ -4544,7 +4544,7 @@ impl PreparedExecution<'_> {
                                             },
                                             _ => return None,
                                         };
-                                        if actual_element != element.as_ref() || region.as_ref().is_some_and(|region| !state.memory.region_is_live(region)) { return None; }
+                                        if actual_element != element.as_ref() || region.as_ref().is_some_and(|region| !state.memory.region_view_is_available(region)) { return None; }
                                         let Value::RawAllocation(data) = initialized_cell(allocation, &state.memory)?
                                             else { return None; };
                                         let SemanticLookup::Found(layout) = self.type_layout(root, element) else { return None; };
@@ -7578,7 +7578,7 @@ fn observe_record_version(cell: &CellId, memory: &Memory<Value>) -> Option<Obser
     let backing_version = match row.state {
         CellState::Initialized(Value::Record(_)) => None,
         CellState::Initialized(Value::BackedStorage(record))
-            if record.region.as_ref().is_none_or(|region| memory.region_is_live(region)) =>
+            if record.region.as_ref().is_none_or(|region| memory.region_view_is_available(region)) =>
         {
             let backing = memory.observe(&record.allocation)?;
             if !matches!(backing.state, CellState::Initialized(Value::RawAllocation(_))) { return None; }
@@ -7636,7 +7636,7 @@ fn observed_region_available(value: &Value, memory: &Memory<Value>) -> bool {
         Value::BackedStorage(object) => object.region.as_ref(),
         _ => None,
     };
-    lifetime.is_none_or(|region| memory.region_is_live(region))
+    lifetime.is_none_or(|region| memory.region_view_is_available(region))
 }
 
 fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m Value> {
@@ -7890,7 +7890,7 @@ impl ReboundArray {
     ) -> Option<(&'a super::RawAllocation, &'a super::RawByteAddress, &'a super::super::ScalarLayout, &'a ArrayIndex)> {
         let report = observations.report_memory.as_ref()?;
         if &self.element != element || !Arc::ptr_eq(&report.prepared, prepared.live_snapshot_token()) { return None; }
-        if self.region.as_ref().is_some_and(|region| !report.memory.region_is_live(region)) { return None; }
+        if self.region.as_ref().is_some_and(|region| !report.memory.region_view_is_available(region)) { return None; }
         let Value::RawAllocation(allocation) = initialized_cell(&self.allocation, &report.memory)? else { return None; };
         Some((allocation, &self.address, &self.layout, &self.extent))
     }
