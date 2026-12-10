@@ -544,7 +544,8 @@ mod tests {
         let emitted = crate::canonical_build::complete(&store, &cas, &after_gap, BuildAttempt {
             ready: &ready, grant: build_scope.result, claim, now_unix_millis: 520, producer: version,
         }, vec![Variant {
-            package: package.0, source: artifact_source, dependencies: artifact_dependencies, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
+            package: package.0, source: artifact_source, dependencies: artifact_dependencies,
+            target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
             backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
             builder: [7; 32], builder_arguments: vec![], root_exports: None,
             stdlib: wosy_compiler::ResolvedStdlibPolicies { checked_access: None, integer_modes: None },

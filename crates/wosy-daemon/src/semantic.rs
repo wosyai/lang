@@ -1,7 +1,7 @@
 //! Storage boundary for Prepare facts. This module consumes recorded reads
 //! from the real compiler, never reinterprets ASTs or makes proof decisions.
 
-use crate::graph::{Edge, EdgeKind, Error, Node, NodeKind};
+use crate::graph::{Edge, EdgeKind, Error, Node, NodeKind, RevisionEvent};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wosy_compiler::{
     PreparedScalarProject, SemanticFact, SemanticInstanceId, SemanticLookup, SemanticOccurrenceId, SemanticQuery,
@@ -145,17 +145,22 @@ struct Derivation<T> {
     schema: String,
     producer: [u8; 32],
     subject: Subject,
+    /// These receipts still carry snapshot-local references. A producer
+    /// must normalize all embedded references before allowing real
+    /// cross-context reuse, not merely translate each query's ordinal.
+    occurrence_context: RevisionEvent,
     value: T,
 }
 
 /// Return a producer-authored previous value only if the semantic version,
 /// current attachment site, observed inputs and explicit context edges all
 /// agree. The caller supplies only nodes from the authorized previous root.
-pub fn reusable_value<T: PersistedCompilerValue>(
+fn reusable_value<T: PersistedCompilerValue>(
     previous: &Node,
     receipt_nodes: &[(Node, Option<Node>)],
     producer: [u8; 32],
     subject: &Subject,
+    occurrence_context: RevisionEvent,
     mut current_dependencies: Vec<Edge>,
     prepared: &PreparedScalarProject,
     locate: impl FnMut(&SemanticQuery) -> Option<SemanticOccurrenceId>,
@@ -168,9 +173,12 @@ pub fn reusable_value<T: PersistedCompilerValue>(
         schema: String,
         producer: [u8; 32],
         subject: Subject,
+        occurrence_context: RevisionEvent,
     }
     let stored: Header = serde_json::from_slice(previous.data())?;
-    if stored.schema != T::SCHEMA || stored.producer != producer || &stored.subject != subject {
+    if stored.schema != T::SCHEMA || stored.producer != producer || &stored.subject != subject
+        || stored.occurrence_context != occurrence_context
+    {
         return Ok(None);
     }
     if current_dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
@@ -204,11 +212,13 @@ pub fn reuse_at<T: PersistedCompilerValue>(
     producer: [u8; 32],
     subject: &Subject,
     context: Vec<Edge>,
-    prepared: &PreparedScalarProject,
+    prepared: &crate::prepare::PreparedRevision,
     locate: impl FnMut(&SemanticQuery) -> Option<SemanticOccurrenceId>,
 ) -> Result<Option<T>, Error> {
     let Some((candidate, receipts)) = prior.selected_evidence(role, path)? else { return Ok(None); };
-    reusable_value(&candidate, &receipts, producer, subject, context, prepared, locate)
+    let typed = prepared.typed().map_err(|_| Error::Invalid("current Prepare cannot validate prior receipts"))?;
+    reusable_value(&candidate, &receipts, producer, subject, prepared.occurrence_context,
+        context, typed, locate)
 }
 
 /// A result and each of its observations become separate graph nodes, so two
@@ -217,6 +227,7 @@ pub fn reuse_at<T: PersistedCompilerValue>(
 pub fn encode_derivation<T: PersistedCompilerValue>(
     producer: [u8; 32],
     subject: &Subject,
+    prepared: &crate::prepare::PreparedRevision,
     value: &T,
     observations: &[Observation],
     mut dependencies: Vec<Edge>,
@@ -236,7 +247,8 @@ pub fn encode_derivation<T: PersistedCompilerValue>(
         nodes.extend(fact);
     }
     let data = serde_json::to_vec(&Derivation {
-        schema: T::SCHEMA.to_owned(), producer, subject: subject.clone(), value,
+        schema: T::SCHEMA.to_owned(), producer, subject: subject.clone(),
+        occurrence_context: prepared.occurrence_context, value,
     })?;
     Ok((Node::new(T::KIND, data, dependencies)?, nodes))
 }

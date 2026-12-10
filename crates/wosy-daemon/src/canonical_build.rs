@@ -19,6 +19,8 @@ pub struct Variant<'a> {
     pub package: [u8; 32],
     pub source: NodeId,
     pub dependencies: NodeId,
+    /// Profile-specific layout selected by the resolver before Prepare.
+    pub target_layout: wosy_compiler::ScalarTargetLayout,
     pub artifact: String,
     pub profile: String,
     pub target: String,
@@ -82,6 +84,9 @@ pub async fn complete(
         if variants.is_empty() { return Err(Error::Invalid("Build resolved no artifact variants")); }
         nodes.extend(contextual_nodes);
         for variant in variants {
+            if typed.project().modules.iter().any(|module| module.target_layout != variant.target_layout) {
+                return Err(Error::Invalid("artifact must use the Prepare of its own target layout"));
+            }
             let llvm = emit_scalar_build_cli_artifact_llvm(
                 &validation, typed.project().modules.len() == 1, variant.root_exports, variant.stdlib,
             ).map_err(io::Error::other)?;
