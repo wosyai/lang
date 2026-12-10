@@ -46,37 +46,27 @@ impl<'ctx> OwnerReceipt<'ctx> {
         Ok(slot)
     }
 
-    pub(super) fn write(
-        self, context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
-    ) -> Result<(), String> {
-        let mut value = receipt_type(context).const_zero();
-        for (position, field) in [
-            self.owned.into(), self.release.code.into(), self.release.environment.into(), self.release.drop_view.into(),
-        ].into_iter().enumerate() {
-            let field: BasicValueEnum<'ctx> = field;
-            value = builder.build_insert_value(value, field, position as u32, "returned_owner")
-                .map_err(builder_error)?.into_struct_value();
-        }
-        builder.build_store(slot, value).map_err(builder_error)?;
-        Ok(())
-    }
-
     pub(super) fn write_release(
         context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
         release: runtime_array::AllocatorRelease<'ctx>,
     ) -> Result<(), String> {
-        let mut receipt = Self::read(context, builder, slot)?;
-        receipt.release = release;
-        receipt.write(context, builder, slot)
+        let ty = receipt_type(context);
+        for (position, value) in [release.code, release.environment, release.drop_view].into_iter().enumerate() {
+            let field = builder.build_struct_gep(ty, slot, position as u32 + 1, "returned_release_slot")
+                .map_err(builder_error)?;
+            builder.build_store(field, value).map_err(builder_error)?;
+        }
+        Ok(())
     }
 
     pub(super) fn write_owned(
         context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
         owned: inkwell::values::IntValue<'ctx>,
     ) -> Result<(), String> {
-        let mut receipt = Self::read(context, builder, slot)?;
-        receipt.owned = owned;
-        receipt.write(context, builder, slot)
+        let field = builder.build_struct_gep(receipt_type(context), slot, 0, "returned_owned_slot")
+            .map_err(builder_error)?;
+        builder.build_store(field, owned).map_err(builder_error)?;
+        Ok(())
     }
 
     pub(super) fn read(
