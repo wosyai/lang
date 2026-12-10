@@ -4311,7 +4311,7 @@ mod ownership_environment;
 #[cfg(test)]
 mod ownership_emission;
 #[cfg(test)]
-pub(crate) use ownership_emission::{OwnerResultSlot, ProjectedOwnerSite};
+pub(crate) use ownership_emission::{OwnerResultPresence, OwnerResultSlot, ProjectedOwnerSite};
 #[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]

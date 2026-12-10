@@ -1666,6 +1666,31 @@ struct Packet { u32 first; u32 second; }
     }
 
     #[test]
+    fn shared_nullable_outputs_preserve_one_materialization_receipt() {
+        use super::super::ownership_analysis::{derive, local_reference_owner_handoff, BodyDerivation, ReleaseGuard};
+        use super::super::ownership_resources::Placement;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 payload; }
+(*Packet, *Packet)() inspect = fn {
+    Packet packet =? { .payload = 7; };
+    &packet, &packet
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context]
+            else { panic!("typed producer"); };
+        let materialization = local.bindings[0].success_edge.expect("actual materialization branch");
+        let result = local_reference_owner_handoff(local, observed, Placement { receiver: 0, materialization }, 1)
+            .expect("two aliases refer to the same fallible binding");
+        assert!(!result.owns_on_all_normal_returns);
+        assert_eq!(result.returned_alias_outputs, [0, 1]);
+        let [action] = result.returned_owner.as_slice() else { panic!("one publication"); };
+        assert!(matches!(action.guard, ReleaseGuard::MaterializedAt(_)));
+        assert_eq!(action.output, 0);
+    }
+
+    #[test]
     fn keeping_one_of_two_result_aliases_retires_the_shared_backing_once() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnerResultPlacement};

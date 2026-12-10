@@ -1993,9 +1993,10 @@ fn route_owner(
                 continue;
             }
             let sibling = prove_reference_output(output)?;
-            // One common backing can be published once. Different owners
-            // or a conditional missing alias need a partitioned route.
-            if sibling.holder != holder || optional || sibling.optional {
+            // Both optional aliases must be exact direct addresses of
+            // this same binding's materialization. A branch with a
+            // different publication condition requires its own partition.
+            if sibling.holder != holder || sibling.optional != optional {
                 return Err(PendingRoute::Escape);
             }
             returned_references.insert(output, sibling);

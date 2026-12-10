@@ -338,10 +338,15 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     /// the checked address is neither inspected nor kept for retirement.
     pub(super) fn retire_unused_projected(
         self, context: &'ctx Context, builder: &Builder<'ctx>,
+        presence: crate::scalar::OwnerResultPresence,
     ) -> Result<(), String> {
         let Self::Projected { owner, backing } = self else {
             return Err("projected retirement requires the selected backing slot".into());
         };
+        if presence == crate::scalar::OwnerResultPresence::OnEveryNormalReturn {
+            let release = OwnerReceipt::read_live_release(context, builder, owner)?;
+            return backing.retire_live(context, builder, release);
+        }
         let owns_backing = OwnerReceipt::read_owned(context, builder, owner)?;
         let function = builder.get_insert_block().and_then(|block| block.get_parent())
             .ok_or("discarded projected result outside a function")?;
@@ -588,7 +593,7 @@ mod projected_backing_tests {
         let slot = BoundOwnerResultSlot::receive(function, &mut cursor, crate::scalar::OwnerResultSlot::Projected)
             .unwrap().expect("projected output slot");
         builder.position_at_end(context.append_basic_block(function, "entry"));
-        slot.retire_unused_projected(&context, &builder).unwrap();
+        slot.retire_unused_projected(&context, &builder, crate::scalar::OwnerResultPresence::SelectedByReceipt).unwrap();
         builder.build_return(None).unwrap();
         module.verify().unwrap();
         let ir = module.print_to_string().to_string();
@@ -597,6 +602,25 @@ mod projected_backing_tests {
         assert!(guard < load);
         assert!(guard < ir.find("%selected_free_code = load").unwrap());
         assert!(!ir.contains("icmp"));
+    }
+
+    #[test]
+    fn immediate_discard_does_not_retest_an_always_published_owner() {
+        let context = Context::create();
+        let module = context.create_module("unconditional_owner_discard");
+        let builder = context.create_builder();
+        let pointer = context.ptr_type(AddressSpace::default());
+        let function = module.add_function("discard", context.void_type().fn_type(&[pointer.into(); 2], false), None);
+        let mut cursor = 0;
+        let slot = BoundOwnerResultSlot::receive(function, &mut cursor, crate::scalar::OwnerResultSlot::Projected)
+            .unwrap().expect("projected output slot");
+        builder.position_at_end(context.append_basic_block(function, "entry"));
+        slot.retire_unused_projected(&context, &builder, crate::scalar::OwnerResultPresence::OnEveryNormalReturn).unwrap();
+        builder.build_return(None).unwrap();
+        module.verify().unwrap();
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains("call void %returned_backing_drop"));
+        assert!(!ir.contains("br i1") && !ir.contains("returned_is_owned"));
     }
 
     #[test]

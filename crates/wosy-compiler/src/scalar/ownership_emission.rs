@@ -122,6 +122,12 @@ pub(crate) enum OwnerResultSlot {
     SharedAlias { owner_output: usize },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnerResultPresence {
+    OnEveryNormalReturn,
+    SelectedByReceipt,
+}
+
 impl OwnerResultAbi<'_> {
     pub(super) fn bind(
         &self, prepared: &PreparedScalarProject, callee: &Context,
@@ -130,6 +136,17 @@ impl OwnerResultAbi<'_> {
             Ok(&self.outputs)
         } else {
             Err(OpenReleaseSchedule::MissingAnchor)
+        }
+    }
+
+    pub(super) fn result_presence(
+        &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
+    ) -> Result<OwnerResultPresence, OpenReleaseSchedule> {
+        let lane = self.bind(prepared, callee)?.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if lane.owns_on_all_normal_returns {
+            Ok(OwnerResultPresence::OnEveryNormalReturn)
+        } else {
+            Ok(OwnerResultPresence::SelectedByReceipt)
         }
     }
 
@@ -142,6 +159,22 @@ impl OwnerResultAbi<'_> {
                 outputs: lane.returned_alias_outputs.clone(),
             });
         }
+        self.projected_site_from_lane(output, lane)
+    }
+
+    pub(super) fn grouped_projected_owner_site(
+        &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
+    ) -> Result<ProjectedOwnerSite<'_>, OpenReleaseSchedule> {
+        if self.grouped_output_slot(prepared, callee, output)? != OwnerResultSlot::Projected {
+            return Err(OpenReleaseSchedule::MissingAnchor);
+        }
+        let lane = self.bind(prepared, callee)?.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        self.projected_site_from_lane(output, lane)
+    }
+
+    fn projected_site_from_lane(
+        &self, output: usize, lane: &ownership_analysis::PlannedOwnerHandoff,
+    ) -> Result<ProjectedOwnerSite<'_>, OpenReleaseSchedule> {
         let Some(backing) = &lane.original_backing else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let ResourcePort::Binding { installed, receiver, .. } = &backing.resource
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
