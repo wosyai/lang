@@ -3372,6 +3372,17 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
                 widened(left) <= widened(right) && !(widened(left) > widened(right))
             } else { true }
         };
+        bool(u32) strictly_separated = fn(input) {
+            if (input >= 1024) {
+                u32 smaller = core.sub_wrapping<u32>(input, 1024);
+                widened(input) > widened(smaller) && widened(input) != widened(smaller)
+            } else { true }
+        };
+        bool(u32) exact_tie = fn(input) {
+            if (input >= 16777216 && input <= 16777217) {
+                widened(input) == widened(16777216)
+            } else { true }
+        };
         f64(u32) extended_projection = fn(input) { core.float_extend<f64>(widened(input)) };
         bool(u32) extended_cut = fn(input) {
             f64 extended = extended_projection(input);
@@ -3402,7 +3413,7 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
         body.template_id().unwrap().clone()
     };
     let mut evaluator = PreparedExecution::new(&prepared);
-    for name in ["unsigned_cut", "signed_cut", "monotone", "extended_cut", "double_rounds"] {
+    for name in ["unsigned_cut", "signed_cut", "monotone", "strictly_separated", "exact_tie", "extended_cut", "double_rounds"] {
         let SemanticLookup::Found(checked) = evaluator.partition_symbolic_callable(&extract(name.into()))
             else { panic!("actual prepared root {name}"); };
         assert!(checked.pending.is_empty(), "{name}: {:?}", checked.pending.iter().map(|row| row.point).collect::<Vec<_>>());

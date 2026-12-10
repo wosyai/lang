@@ -140,6 +140,31 @@ impl RoundedIntegerFloat {
         }
     }
 
+    /// Bound absolute conversion error on this exact source path. For
+    /// a magnitude with binary exponent e, adjacent normal values are
+    /// at most 2^(e-(p-1)) apart; nearest rounding costs at most half
+    /// that step. Integer inputs through 2^p are already exact.
+    fn error_bound(&self, path: &PathCondition) -> Option<BigInt> {
+        let bounds = super::pure::integer_bounds(path, &self.integer)?;
+        let lo = bounds.low?;
+        let hi = bounds.high?;
+        let magnitude = lo.magnitude().max(hi.magnitude());
+        match self.rounding {
+            IntegerRounding::F32 => Some(integer_rounding_error(magnitude, 24)),
+            IntegerRounding::F64 => Some(integer_rounding_error(magnitude, 53)),
+            IntegerRounding::F64ThenF32 => {
+                let first_error = integer_rounding_error(magnitude, 53);
+                let rounded = |n: &BigInt| match float_from_integer(FiniteOrder::F64, n)? {
+                    Value::Float64(bits) => Some(super::machine_scalar::trunc_integer(f64::from_bits(bits))),
+                    _ => None,
+                };
+                let lo = rounded(&lo)?;
+                let hi = rounded(&hi)?;
+                Some(first_error + integer_rounding_error(lo.magnitude().max(hi.magnitude()), 24))
+            }
+        }
+    }
+
     fn first_at(&self, path: &PathCondition, target: f64, strict: bool) -> Option<BigInt> {
         let bounds = super::pure::integer_bounds(path, &self.integer)?;
         let mut lo = bounds.low?;
@@ -157,6 +182,14 @@ impl RoundedIntegerFloat {
             else { lo = mid + 1_u8; }
         }
         Some(lo)
+    }
+}
+
+fn integer_rounding_error(magnitude: &num_bigint::BigUint, precision: u64) -> BigInt {
+    if magnitude <= &(num_bigint::BigUint::from(1_u8) << precision) {
+        BigInt::ZERO
+    } else {
+        BigInt::from(1_u8) << (magnitude.bits() - 1 - precision)
     }
 }
 
@@ -248,6 +281,23 @@ pub(super) fn compare_rounded_integer(
                 .is_some_and(|equal| path.fact(&equal) == super::ConditionFact::AlwaysTrue)
             {
                 return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+            }
+            // Errors bound the widest possible shared rounding cell.
+            // Strictness requires actual relational separation, not
+            // independently rounded minima/maxima or merely x < y.
+            if let (Some(a_error), Some(b_error), Some(delta)) = (a.error_bound(path), b.error_bound(path),
+                super::pure::integer_separation(path, &a.integer, &b.integer))
+            {
+                let error = a_error + b_error;
+                let positive = delta.low.is_some_and(|lo| lo > error);
+                let negative = delta.high.is_some_and(|hi| hi < -error);
+                if positive || negative {
+                    return Some(Condition::Constant(match relation {
+                        Relation::Eq => false, Relation::Ne => true,
+                        Relation::Lt | Relation::Le => negative,
+                        Relation::Gt | Relation::Ge => positive,
+                    }));
+                }
             }
             if !representation {
                 // Nearest-even conversion is monotone, not strictly

@@ -508,6 +508,16 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
     }
 }
 
+/// Bounds on lhs-rhs in mathematical integers, not a typed subtraction.
+pub(super) fn integer_separation(path: &PathCondition, left: &Value, right: &Value)
+    -> Option<super::IntegerBounds>
+{
+    if let Some(delta) = difference(path, left, right) {
+        return Some(path.integers().difference_bounds(&delta));
+    }
+    Some(combine_scaled(path, left, right, true)?.bounds(path))
+}
+
 pub(super) fn exact_integer_value(path: &PathCondition, value: &Value) -> Option<BigInt> {
     let bounds = integer_bounds(path, value)?;
     let low = bounds.low?;
