@@ -5837,6 +5837,30 @@ fn two_retained_wraps_follow_distinct_cuts_of_the_same_input() {
 }
 
 #[test]
+fn nested_word_masks_are_ordered_over_the_full_original_integer_domain() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
+    let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(98)).unwrap();
+    let mask = |mask| {
+        let partition = PureOp::Bitwise(BinaryOperator::BitAnd, ty.clone())
+            .transfer(&path, &[Value::Integer(input.clone()), Value::Integer(Term::constant(mask))]).unwrap();
+        let [(_, result)] = partition.values.as_slice() else { panic!("one compact wrapped rank"); };
+        result.clone()
+    };
+    let args = [mask(255_u128), mask(65535_u128)];
+    let decide = |row: &PathCondition, relation| {
+        let comparison = PureOp::CompareIntegers(relation).transfer(row, &args).unwrap();
+        let [(_, Value::Bool(test))] = comparison.values.as_slice() else { panic!("single actual comparison"); };
+        row.fact(test)
+    };
+    assert_eq!(decide(&path, Relation::Le), ConditionFact::AlwaysTrue);
+    assert_eq!(decide(&path, Relation::Gt), ConditionFact::AlwaysFalse);
+    for (value, strict) in [(1_u128, ConditionFact::AlwaysFalse), (257, ConditionFact::AlwaysTrue)] {
+        let point = path.constrain_integer(&input, value, value).unwrap();
+        assert_eq!(decide(&point, Relation::Lt), strict);
+    }
+}
+
+#[test]
 fn a_runtime_edge_backed_by_the_same_cfg_is_not_blocked_by_a_later_open_point() {
     use wosy_compiler::SemanticFlowGuard as Guard;
     use wosy_compiler::symbolic::RuntimeCorridorEvidence as Evidence;

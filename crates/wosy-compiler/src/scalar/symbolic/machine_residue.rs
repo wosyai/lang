@@ -336,6 +336,26 @@ impl MachineResidue {
         Some(result)
     }
 
+    /// If the wider period is a multiple of the smaller one, its rank
+    /// is the smaller rank plus a nonnegative multiple of that period.
+    /// Bounds obtained from this relationship remain valid over an
+    /// arbitrary number of bands, even when neither operand has a
+    /// differentiable affine view on this path.
+    fn nested_period_difference(narrower: &Self, wider: &Self) -> Option<IntegerBounds> {
+        if narrower.basis != wider.basis || narrower.modulus >= wider.modulus
+            || &wider.modulus % &narrower.modulus != BigInt::ZERO
+            || (&wider.step - &narrower.step) % &narrower.modulus != BigInt::ZERO
+            || ((&wider.phase - &wider.low) - (&narrower.phase - &narrower.low)) % &narrower.modulus != BigInt::ZERO
+        {
+            return None;
+        }
+        let anchor = &narrower.low - &wider.low;
+        Some(IntegerBounds {
+            low: Some(&anchor - (&wider.modulus - &narrower.modulus)),
+            high: Some(anchor),
+        })
+    }
+
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
         -> Option<Condition>
     {
@@ -348,6 +368,13 @@ impl MachineResidue {
                 let delta = &a.low - &b.low;
                 return Some(Condition::Constant(IntegerBounds { low: Some(delta.clone()), high: Some(delta) }
                     .decide_zero(relation)?));
+            }
+            if let Some(decided) = Self::nested_period_difference(a, b)
+                .and_then(|difference| difference.decide_zero(relation))
+                .or_else(|| Self::nested_period_difference(b, a)
+                    .and_then(|difference| difference.decide_zero(super::scalar_order::reverse_relation(relation))))
+            {
+                return Some(Condition::Constant(decided));
             }
             if matches!(relation, Eq | Ne) {
                 if let Some(equals) = a.combine(b, true)
