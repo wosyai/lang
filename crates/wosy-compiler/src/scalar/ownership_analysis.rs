@@ -6,6 +6,7 @@ use super::ownership_descriptor_summary::{self, DescriptorPort, Provider};
 use super::ownership_contexts::{self, SelectionError, StartupDispatch};
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_effects::{self, EffectSummaries};
+use super::ownership_environment::{self, LexicalOwnerPlan};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand, TransferTarget};
 use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
@@ -26,6 +27,7 @@ pub(super) enum BodyDerivation {
         scalar_placements: Vec<ScalarPlacement>,
         regions: RegionInventory,
         ownership_transfers: Vec<OwnerTransfer>,
+        environments: Vec<LexicalOwnerPlan>,
         proof_requests: Vec<ProofRequest>,
         satisfied_access_authority: Vec<SatisfiedAccessAuthority>,
     },
@@ -1136,8 +1138,9 @@ pub(super) fn derive_with_runtime_facts(
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let regions = ownership_resources::region_demands(&local, &observed);
                 let ownership_transfers = ownership_transfers(&local, &observed);
+                let environments = ownership_environment::ownership_environments(&local, &observed);
                 let (proof_requests, satisfied_access_authority) = proof_requests(&local, &observed, &regions);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, ownership_transfers, proof_requests, satisfied_access_authority }
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, ownership_transfers, environments, proof_requests, satisfied_access_authority }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
