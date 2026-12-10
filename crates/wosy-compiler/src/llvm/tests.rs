@@ -215,13 +215,13 @@ if (inspect<u8>(0) != 1 || inspect<i8>(0) != 1) { core.system_panic(); };
 fn prepared_projected_field_keeps_original_array_past_parent_cleanup() {
     let text = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
-struct Packet { u8[] body; u8 sibling; }
+struct Packet { u8[] body; u8[] sibling; }
 *u8() make = fn {
     Heap heap = {
         .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
         .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
     };
-    Packet packet = { $heap .body = [7, 9]; .sibling = 1; };
+    Packet packet = { $heap .body = [7, 9]; .sibling = [1, 2]; };
     &packet.body[0]
 };
 u8() inspect = fn {
@@ -252,6 +252,12 @@ if (inspect() != 1) { core.system_panic(); };
         assert!(ir.contains("exported_field_descriptor") && ir.contains("projected_field_array_drop"),
             "{target:?}: {ir}");
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        let symbol = project_function_name(&prepared.project().modules[0].source, "make");
+        let producer = ir.split("\ndefine ").find(|part| part.lines().next()
+            .is_some_and(|header| header.contains(&format!("@{symbol}(")))).expect("find the producer body");
+        let body = producer.split("\n}").next().expect("the emitted producer is finite");
+        assert_eq!(body.matches("call void @__wosy_internal_array_drop_").count(), 2,
+            "the producer keeps cleanup of its container (the exported field slot is already empty): {target:?}: {body}");
         run_linked_ownership_fixture("qualified-field-element", target, &ir);
     }
 }
