@@ -5,7 +5,7 @@
 
 use super::ownership_analysis::{OriginPort, ResourcePort};
 use super::ownership_closures::{CellPlacement, DescriptorDemand, EnvironmentCell};
-use super::ownership_flow::{BodyObservations, LocalOriginFacts, TransferTarget};
+use super::ownership_flow::{BodyObservations, CaptureBoundaryKind, LocalOriginFacts, TransferTarget};
 use super::ownership_origins::Loan;
 use super::ownership_subplaces::{place_path, Path};
 use super::ownership_prepare::{PlaceRoot, PreparedPlace};
@@ -40,6 +40,7 @@ pub(super) enum CaptureDependency {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CapturedBackingAtPublication {
+    pub(super) kind: CaptureBoundaryKind,
     pub(super) descriptor_at: SemanticFlowPoint,
     pub(super) published_at: SemanticFlowPoint,
     pub(super) projection: Option<Vec<super::ownership_subplaces::Segment>>,
@@ -187,6 +188,7 @@ pub(super) fn ownership_environments(
             let Some(site) = local.closures.get(row.descriptor) else { continue; };
             let dependencies = dependencies(&row.possible_loans);
             reference_dependencies.push(CapturedBackingAtPublication {
+                kind: row.kind,
                 descriptor_at: local.point_anchors[site.at.0],
                 published_at: local.point_anchors[row.point.0],
                 projection: row.projection.clone(),

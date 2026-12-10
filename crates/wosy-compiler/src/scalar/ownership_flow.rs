@@ -1032,8 +1032,15 @@ fn referent_uses(facts: &LocalOriginFacts, solver: &mut Origins<'_>) -> Vec<Refe
 
 /// This is the author's requested transition, not proof it has checked
 /// authority or that the raw backend effect meets the allocator contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CaptureBoundaryKind {
+    Published,
+    NeedsEscapeProof,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CapturedPublication {
+    pub(super) kind: CaptureBoundaryKind,
     pub(super) descriptor: usize,
     pub(super) source: SemanticCaptureFact,
     pub(super) point: Point,
@@ -1059,15 +1066,20 @@ fn captured_publications(
     let mut uses = Vec::new();
     let mut local_paths = None;
     for observed in descriptors {
-        if !matches!(observed.demand, DescriptorDemand::Publication { .. }
-            | DescriptorDemand::Store { external: true, .. }) { continue; }
+        let kind = match observed.demand {
+            DescriptorDemand::Publication { .. } | DescriptorDemand::Store { external: true, .. } =>
+                CaptureBoundaryKind::Published,
+            DescriptorDemand::Pass { .. } | DescriptorDemand::Embed { .. }
+                | DescriptorDemand::Store { external: false, .. } => CaptureBoundaryKind::NeedsEscapeProof,
+            _ => continue,
+        };
         for &descriptor in &observed.constructions {
             for cell in &facts.closures[descriptor].construction.cells {
                 if !has_open_leaves(&cell.ty) { continue; }
                 let own = cell.owner == facts.root;
                 if matches!(cell.ty, SemanticType::CheckedReference { .. }) {
                     let origin = own.then(|| facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
-                    uses.push(CapturedPublication { descriptor, source: cell.clone(), point: observed.point,
+                    uses.push(CapturedPublication { kind, descriptor, source: cell.clone(), point: observed.point,
                         projection: Some(Vec::new()), origin, possible_loans: Vec::new() });
                     continue;
                 }
@@ -1088,11 +1100,11 @@ fn captured_publications(
                         index
                     });
                     for &(path, origin) in by_storage.get(&cell.storage).into_iter().flatten() {
-                        uses.push(CapturedPublication { descriptor, source: cell.clone(), point: observed.point,
+                        uses.push(CapturedPublication { kind, descriptor, source: cell.clone(), point: observed.point,
                             projection: Some(path.to_vec()), origin: Some(origin), possible_loans: Vec::new() });
                     }
                 }
-                uses.push(CapturedPublication { descriptor, source: cell.clone(), point: observed.point,
+                uses.push(CapturedPublication { kind, descriptor, source: cell.clone(), point: observed.point,
                     projection: None, origin: None, possible_loans: Vec::new() });
             }
         }
