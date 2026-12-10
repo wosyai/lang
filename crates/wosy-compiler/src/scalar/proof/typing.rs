@@ -134,6 +134,16 @@ pub enum ProofTypedForm {
     Read(String),
     Bound(PreparedProofInput),
     Logical(ProofLogicalBinding),
+    /// A structurally filled existential goal. The original executable
+    /// context remains in the same prepared term/regions; this shape is
+    /// solely for matching goals on a subsequent rewrite.
+    FilledExistential {
+        name: String,
+        binder: ByteSpan,
+        ty: ScalarType,
+        domain: Option<Box<ProofTypedNode>>,
+        predicate: Box<ProofTypedNode>,
+    },
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
     ReadMember { receiver: String, name: String, enum_tag: Option<u32> },
     ExpressionBlock { terminated: Vec<bool>, expressions: Vec<ProofTypedNode> },

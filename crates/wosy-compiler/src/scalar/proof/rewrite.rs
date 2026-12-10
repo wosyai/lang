@@ -2,7 +2,8 @@
 //! equality as a proposition; this operation only selects its occurrence.
 
 use super::{PreparedProofInput, PreparedProofTermType, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
-use super::super::{BinaryOperator, SemanticOperation};
+use super::super::{BinaryOperator, SemanticOperation, ScalarType};
+use wosy_syntax::ByteSpan;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProofRewriteFailure {
@@ -38,8 +39,8 @@ pub fn select_prepared_rewrite(
         = &equality.form
     else { return Err(ProofRewriteFailure::NotEquality) };
     let [left, right] = operands.as_slice() else { return Err(ProofRewriteFailure::NotEquality); };
-    let filled_left = fill_one(context, left)?;
-    let filled_right = fill_one(context, right)?;
+    let filled_left = fill_one(context, left, terms)?;
+    let filled_right = fill_one(context, right, terms)?;
     match (same_shape(current, &filled_left, terms), same_shape(current, &filled_right, terms)) {
         (true, false) => Ok((filled_right, RewriteOperand::Right)),
         (false, true) => Ok((filled_left, RewriteOperand::Left)),
@@ -48,9 +49,11 @@ pub fn select_prepared_rewrite(
     }
 }
 
-fn fill_one(context: &ProofTypedNode, replacement: &ProofTypedNode) -> Result<ProofTypedNode, ProofRewriteFailure> {
+fn fill_one(
+    context: &ProofTypedNode, replacement: &ProofTypedNode, terms: &[PreparedProofTermType],
+) -> Result<ProofTypedNode, ProofRewriteFailure> {
     let mut seen = false;
-    let result = fill(context, replacement, &mut seen)?;
+    let result = fill(context, replacement, terms, &mut seen)?;
     if !seen {
         return Err(ProofRewriteFailure::MissingHole);
     }
@@ -58,7 +61,7 @@ fn fill_one(context: &ProofTypedNode, replacement: &ProofTypedNode) -> Result<Pr
 }
 
 fn fill(
-    context: &ProofTypedNode, replacement: &ProofTypedNode, seen: &mut bool,
+    context: &ProofTypedNode, replacement: &ProofTypedNode, terms: &[PreparedProofTermType], seen: &mut bool,
 ) -> Result<ProofTypedNode, ProofRewriteFailure> {
     use ProofTypedForm as F;
     let form = match &context.form {
@@ -72,68 +75,115 @@ fn fill(
         }
         F::ExpressionBlock { terminated, expressions } => F::ExpressionBlock {
             terminated: terminated.clone(),
-            expressions: expressions.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            expressions: expressions.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::StructFields { names, operands } => F::StructFields {
             names: names.clone(),
-            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::Apply { operation, operands } => F::Apply {
             operation: operation.clone(),
-            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::Core { operation, type_arguments, operands } => F::Core {
             operation: *operation,
             type_arguments: type_arguments.clone(),
-            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::Invoke { callee, operands } => F::Invoke {
             callee: callee.clone(),
-            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::IndexedInvoke { place, operands } => F::IndexedInvoke {
-            place: Box::new(fill(place, replacement, seen)?),
-            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            place: Box::new(fill(place, replacement, terms, seen)?),
+            operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::ValueField { name, receiver, indices } => F::ValueField {
-            name: name.clone(), receiver: Box::new(fill(receiver, replacement, seen)?),
-            indices: indices.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            name: name.clone(), receiver: Box::new(fill(receiver, replacement, terms, seen)?),
+            indices: indices.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::EnumConstruct { enumeration, variant, operands } => F::EnumConstruct {
             enumeration: enumeration.clone(), variant: variant.clone(),
-            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+            operands: operands.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
         },
         F::Dereference { pointer, raw_explicit } => F::Dereference {
-            pointer: Box::new(fill(pointer, replacement, seen)?),
+            pointer: Box::new(fill(pointer, replacement, terms, seen)?),
             raw_explicit: *raw_explicit,
         },
         F::Index { array, index } => F::Index {
-            array: Box::new(fill(array, replacement, seen)?),
-            index: Box::new(fill(index, replacement, seen)?),
+            array: Box::new(fill(array, replacement, terms, seen)?),
+            index: Box::new(fill(index, replacement, terms, seen)?),
         },
-        F::Logical(ProofLogicalBinding::Existential { .. }) | F::Structured(_) => {
-            // The structured transfer must give these nested expressions
-            // their typed identities before rewriting underneath them.
-            return Err(ProofRewriteFailure::UnpreparedContext);
+        F::Logical(ProofLogicalBinding::Existential { .. }) | F::FilledExistential { .. } => {
+            let bound = existential_shape(&context.form, terms).ok_or(ProofRewriteFailure::UnpreparedContext)?;
+            F::FilledExistential {
+                name: bound.name.to_owned(), binder: bound.binder, ty: bound.ty.clone(),
+                domain: bound.domain.map(|domain| fill(domain, replacement, terms, seen).map(Box::new)).transpose()?,
+                predicate: Box::new(fill(bound.predicate, replacement, terms, seen)?),
+            }
         }
+        F::Structured(_) => return Err(ProofRewriteFailure::UnpreparedContext),
         F::Logical(_) | F::Constant(_) | F::Read(_) | F::ReadMember { .. } | F::Bound(_) => context.form.clone(),
     };
     Ok(ProofTypedNode { span: context.span, ty: context.ty.clone(), form })
 }
 
+struct ExistentialShape<'a> {
+    name: &'a str,
+    binder: ByteSpan,
+    ty: &'a ScalarType,
+    domain: Option<&'a ProofTypedNode>,
+    predicate: &'a ProofTypedNode,
+}
+
+fn existential_shape<'a>(form: &'a ProofTypedForm, terms: &'a [PreparedProofTermType]) -> Option<ExistentialShape<'a>> {
+    match form {
+        ProofTypedForm::Logical(ProofLogicalBinding::Existential { name, binder, ty, domain, predicate }) => {
+            let domain = match domain { Some(index) => Some(&terms.get(*index)?.graph), None => None };
+            Some(ExistentialShape { name, binder: *binder, ty, domain, predicate: &terms.get(*predicate)?.graph })
+        }
+        ProofTypedForm::FilledExistential { name, binder, ty, domain, predicate } =>
+            Some(ExistentialShape { name, binder: *binder, ty, domain: domain.as_deref(), predicate }),
+        _ => None,
+    }
+}
+
 fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedProofTermType]) -> bool {
+    same_shape_in_scope(left, right, terms, &[])
+}
+
+fn same_shape_in_scope(
+    left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedProofTermType],
+    binders: &[(ByteSpan, ByteSpan)],
+) -> bool {
     use ProofTypedForm as F;
+    if left.ty != right.ty { return false; }
+    if let Some(left) = existential_shape(&left.form, terms) {
+        let Some(right) = existential_shape(&right.form, terms) else { return false; };
+        if left.name != right.name || left.ty != right.ty { return false; }
+        let mut scoped = binders.to_vec();
+        scoped.push((left.binder, right.binder));
+        let same_domain = match (left.domain, right.domain) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same_shape_in_scope(a, b, terms, &scoped),
+            _ => false,
+        };
+        return same_domain && same_shape_in_scope(left.predicate, right.predicate, terms, &scoped);
+    }
     let equal_operands = |lhs: &[ProofTypedNode], rhs: &[ProofTypedNode]| {
-        lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(a, b)| same_shape(a, b, terms))
+        lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(a, b)| same_shape_in_scope(a, b, terms, binders))
     };
-    left.ty == right.ty && match (&left.form, &right.form) {
+    match (&left.form, &right.form) {
         (F::Constant(a), F::Constant(b)) => a == b,
         (F::Read(a), F::Read(b)) => a == b,
+        (F::Bound(PreparedProofInput::Existential(a)), F::Bound(PreparedProofInput::Existential(b))) =>
+            binders.iter().rev().find(|(before, after)| before == a || after == b)
+                .map_or(a == b, |(before, after)| before == a && after == b),
         (F::Bound(a), F::Bound(b)) => a == b,
         (F::Logical(ProofLogicalBinding::Entry { expression: a }),
             F::Logical(ProofLogicalBinding::Entry { expression: b })) => {
             a == b || terms.get(*a).zip(terms.get(*b))
-                .is_some_and(|(a, b)| same_shape(&a.graph, &b.graph, terms))
+                .is_some_and(|(a, b)| same_shape_in_scope(&a.graph, &b.graph, terms, binders))
         }
         (F::Logical(a), F::Logical(b)) => a == b,
         (F::ReadMember { receiver: r, name: a, enum_tag: at }, F::ReadMember { receiver: s, name: b, enum_tag: bt }) =>
@@ -150,15 +200,15 @@ fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedPr
         (F::Invoke { callee: a, operands: lhs }, F::Invoke { callee: b, operands: rhs }) =>
             a == b && equal_operands(lhs, rhs),
         (F::IndexedInvoke { place: a, operands: lhs }, F::IndexedInvoke { place: b, operands: rhs }) =>
-            same_shape(a, b, terms) && equal_operands(lhs, rhs),
+            same_shape_in_scope(a, b, terms, binders) && equal_operands(lhs, rhs),
         (F::ValueField { name: a, receiver: r, indices: lhs }, F::ValueField { name: b, receiver: s, indices: rhs }) =>
-            a == b && same_shape(r, s, terms) && equal_operands(lhs, rhs),
+            a == b && same_shape_in_scope(r, s, terms, binders) && equal_operands(lhs, rhs),
         (F::EnumConstruct { enumeration: a, variant: ar, operands: lhs }, F::EnumConstruct { enumeration: b, variant: br, operands: rhs }) =>
             a == b && ar == br && equal_operands(lhs, rhs),
         (F::Dereference { pointer: a, raw_explicit: ar },
-            F::Dereference { pointer: b, raw_explicit: br }) => ar == br && same_shape(a, b, terms),
+            F::Dereference { pointer: b, raw_explicit: br }) => ar == br && same_shape_in_scope(a, b, terms, binders),
         (F::Index { array: a, index: i }, F::Index { array: b, index: j }) =>
-            same_shape(a, b, terms) && same_shape(i, j, terms),
+            same_shape_in_scope(a, b, terms, binders) && same_shape_in_scope(i, j, terms, binders),
         _ => false,
     }
 }
