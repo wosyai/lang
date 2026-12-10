@@ -4284,6 +4284,26 @@ pub(super) fn expression_type_in_module(
     ty
 }
 
+pub(super) fn match_enum_access(
+    scrutinee: &ScalarType,
+) -> Option<(&ScalarEnumId, Option<ScalarReferenceMutability>)> {
+    match scrutinee {
+        ScalarType::Enum(id) => Some((id, None)),
+        ScalarType::CheckedReference { inner, mutability } => match inner.as_ref() {
+            ScalarType::Enum(id) => Some((id, Some(*mutability))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn match_payload_type(ty: &ScalarType, access: Option<ScalarReferenceMutability>) -> ScalarType {
+    match access {
+        Some(mutability) => ScalarType::CheckedReference { mutability, inner: Box::new(ty.clone()) },
+        None => ty.clone(),
+    }
+}
+
 fn check_match_arm_sequences<'a>(
     scrutinee: ScalarType,
     enums: impl Iterator<Item = &'a ScalarEnum>,
@@ -4296,14 +4316,11 @@ fn check_match_arm_sequences<'a>(
     diagnostics: &mut Vec<Diagnostic>,
     mut evaluate: impl FnMut(&ScalarBlock, &BTreeMap<String, ScalarType>, &BTreeSet<String>, &BTreeMap<String, (String, ByteSpan)>, &mut Vec<Diagnostic>) -> Vec<ScalarType>,
 ) -> Vec<ScalarType> {
-    let (id, access) = match &scrutinee {
-        ScalarType::Error => return vec![ScalarType::Error],
-        ScalarType::Enum(id) => (id, None),
-        ScalarType::CheckedReference { inner, mutability } => match inner.as_ref() {
-            ScalarType::Enum(id) => (id, Some(*mutability)),
-            _ => { diagnostics.push(typing.diagnostic("B0003", "match expects an enum or checked reference to an enum", span)); return vec![ScalarType::Error]; }
-        },
-        _ => { diagnostics.push(typing.diagnostic("B0003", "match expects an enum or checked reference to an enum", span)); return vec![ScalarType::Error]; }
+    let Some((id, access)) = match_enum_access(&scrutinee) else {
+        if scrutinee != ScalarType::Error {
+            diagnostics.push(typing.diagnostic("B0003", "match expects an enum or checked reference to an enum", span));
+        }
+        return vec![ScalarType::Error];
     };
     let Some(declaration) = enums.into_iter().find(|item| item.id == *id) else {
         diagnostics.push(typing.diagnostic("B0003", "match enum declaration not found", span));
@@ -4344,10 +4361,7 @@ fn check_match_arm_sequences<'a>(
             if !declared {
                 continue;
             }
-            let ty = match access {
-                Some(mutability) => ScalarType::CheckedReference { mutability, inner: Box::new(ty.clone()) },
-                None => ty.clone(),
-            };
+            let ty = match_payload_type(ty, access);
             types.insert(name.clone(), ty);
         }
         let actual = evaluate(&arm.body, &types, &names, &folded_names, diagnostics);

@@ -9,11 +9,12 @@ use wosy_syntax::WosyLanguage;
 use super::*;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
-    ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue,
+    ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability,
     is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
     ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarPlace, scalar_place_target_span, span_of,
 };
 use super::super::inference::PreparationOccurrenceTyping;
+use super::super::typecheck::{match_enum_access, match_payload_type};
 use super::super::resolution::{resolve_expression_types_project, resolve_type_in_project};
 
 #[derive(Clone, Default)]
@@ -75,6 +76,7 @@ pub enum PreparedProofRule {
 pub struct PreparedProofArm {
     pub span: ByteSpan,
     pub tag: u32,
+    pub access: Option<ScalarReferenceMutability>,
     pub parameters: Vec<String>,
     pub steps: Vec<PreparedProofStep>,
 }
@@ -646,14 +648,14 @@ impl Checker<'_> {
                 ProofSyntaxOperation::Match { scrutinee, arms } => {
                     let actual = self.expression(scrutinee, scope, entry, None);
                     let scrutinee_index = self.last_term();
-                    let ScalarType::Enum(id) = actual else {
+                    let Some((id, access)) = match_enum_access(&actual) else {
                         if actual != ScalarType::Error {
-                            self.reject(scrutinee.span(), "a proof match scrutinee must be an enum");
+                            self.reject(scrutinee.span(), "a proof match scrutinee must be an enum or checked reference to an enum");
                         }
                         continue;
                     };
                     let variants = self.modules.iter().find_map(|module| {
-                        module.enums.iter().find(|decl| decl.id == id).map(|decl| decl.variants.clone())
+                        module.enums.iter().find(|decl| &decl.id == id).map(|decl| decl.variants.clone())
                     }).unwrap_or_default();
                     let mut seen = BTreeSet::new();
                     let mut normalized_arms = Vec::new();
@@ -673,11 +675,17 @@ impl Checker<'_> {
                             self.reject(arm.span, "duplicate payload binding in proof match");
                             continue;
                         }
+                        if arm.parameters.iter().any(|name| name == "_") {
+                            self.reject(arm.span, "underscore is reserved for the proof rewrite hole");
+                            continue;
+                        }
                         let mut local = scope.clone();
-                        local.extend(&arm.parameters, &variant.payload, |position| PreparedProofInput::MatchPayload { arm: arm.span, position });
+                        let payload: Vec<_> = variant.payload.iter().map(|ty| match_payload_type(ty, access)).collect();
+                        local.extend(&arm.parameters, &payload, |position| PreparedProofInput::MatchPayload { arm: arm.span, position });
                         normalized_arms.push(PreparedProofArm {
                             span: arm.span,
                             tag: variant.tag,
+                            access,
                             parameters: arm.parameters.clone(),
                             steps: self.steps(&arm.steps, &local, entry, witness_type),
                         });

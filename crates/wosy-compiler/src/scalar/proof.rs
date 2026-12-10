@@ -474,6 +474,35 @@ proof restricted for echo(input) -> (out) where (within(input))
     }
 
     #[test]
+    fn proof_match_uses_ordinary_borrowed_payload_types() {
+        let prepared = prepare_text(r#"%%start
+enum Item { ready(u8); unavailable; }
+u8(*Item) unwrap = fn(item) {
+    match (item) {
+        ready(value) { *value }
+        unavailable { 0 }
+    }
+};
+proof references for unwrap(entry) -> (out) ensures (true) {
+    match (entry) {
+        ready(value) { core.show(*value == out); }
+        unavailable { core.show(out == 0); }
+    }
+}
+%%end"#).unwrap();
+        let proof = &prepared.typed_proof_bindings()[0];
+        let [step] = &proof.plan.as_ref().unwrap().steps[..] else { panic!("expected case split") };
+        let PreparedProofRule::Match { arms, .. } = &step.rule else { panic!("expected prepared match") };
+        let ready = &arms[0];
+        assert_eq!(ready.access, Some(crate::scalar::ScalarReferenceMutability::Shared));
+        let [step] = &ready.steps[..] else { panic!("expected case step") };
+        let PreparedProofRule::Show(term) = step.rule else { panic!("expected case claim") };
+        let ProofTypedForm::Apply { operands, .. } = &proof.terms[term].graph.form else { panic!("expected equality") };
+        let ProofTypedForm::Dereference { pointer, .. } = &operands[0].form else { panic!("expected a typed borrowed payload") };
+        assert!(matches!(pointer.form, ProofTypedForm::Bound(PreparedProofInput::MatchPayload { arm, position: 0 }) if arm == ready.span));
+    }
+
+    #[test]
     fn output_names_are_not_entry_values_and_proof_use_arguments_are_typed() {
         for body in [
             "proof bad for echo(input) -> (output) ensures (core.old(output) == input) {}",
