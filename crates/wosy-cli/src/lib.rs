@@ -17,3 +17,5 @@ pub mod incremental_session;
 pub mod workspace_observer;
 
 pub mod artifact_selection;
+
+pub mod comptime_runner;

@@ -1,0 +1,176 @@
+//! The client, not the daemon, runs the consuming target's explicitly
+//! selected evaluator builder and runner. A dependency cannot supply a
+//! command through the fragment protocol.
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use wosy_project::{BuilderConfig, RunnerConfig};
+use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity};
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access { Read, ReadWrite }
+
+#[derive(Serialize)]
+pub struct Mount {
+    pub host_path: PathBuf,
+    pub guest_path: String,
+    pub access: Access,
+}
+
+pub struct SelectedEnvironment<'a> {
+    pub root: &'a Path,
+    pub builder: &'a BuilderConfig,
+    pub runner: &'a RunnerConfig,
+    pub permissions: &'a [String],
+    pub mounts: &'a [Mount],
+    pub parameters: &'a BTreeMap<String, serde_json::Value>,
+    /// Derived from selected IR, compiler config, actual watched files and
+    /// granted capabilities, independently of the daemon's expectation.
+    pub effective_inputs: Identity,
+    pub max_result_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct Manifest<'a> {
+    module: &'a Path,
+    parameters: &'a BTreeMap<String, serde_json::Value>,
+    permissions: &'a [String],
+    mounts: &'a [Mount],
+    specialization: Identity,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Stored {
+    module: Identity,
+    value: Identity,
+}
+
+/// The canonical evaluator emission and value validator supplied here belong
+/// to the real compiler producer. The transport only offers its typed IR.
+pub fn evaluate(
+    selected: &SelectedEnvironment<'_>,
+    preparation: Identity,
+    fragment: ComptimeFragment,
+    emit_llvm: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
+    validate_value: impl Fn(&[u8]) -> io::Result<()>,
+) -> io::Result<ComptimeResult> {
+    if fragment.expected_inputs != selected.effective_inputs {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "comptime inputs changed before evaluation"));
+    }
+    let key = blake3::Hash::from_bytes(selected.effective_inputs.0).to_hex().to_string();
+    let cache = selected.root.join(".wosy/comptime");
+    let destination = cache.join(key);
+    if let Some(bytes) = read_existing(&destination, selected.max_result_bytes)? {
+        validate_value(&bytes)?;
+        return Ok(value(preparation, &fragment, bytes));
+    }
+    fs::create_dir_all(&cache)?;
+    let temporary = Staging::create(&cache)?;
+    let ir = temporary.0.join("evaluator.ll");
+    let manifest_path = temporary.0.join("comptime-manifest.json");
+    let module = temporary.0.join("evaluator.wasm");
+    fs::write(&ir, emit_llvm(&fragment.evaluator_ir)?)?;
+    let manifest = Manifest {
+        module: &module, parameters: selected.parameters, permissions: selected.permissions,
+        mounts: selected.mounts, specialization: fragment.specialization,
+    };
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).map_err(io::Error::other)?)?;
+    let built = command(selected.root, &selected.builder.command, &selected.builder.args)?
+        .arg(&ir).arg(&temporary.0).arg(&manifest_path).status()?;
+    if !built.success() { return Err(io::Error::other(format!("comptime builder exited {built}"))); }
+    let module_hash = digest(fs::File::open(&module)?)?;
+    let mut runner = command(selected.root, &selected.runner.command, &selected.runner.args)?
+        .arg(&manifest_path).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    let out = runner.stdout.take().ok_or_else(|| io::Error::other("runner did not expose stdout"))?;
+    let bytes = match read_bounded(out, selected.max_result_bytes) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = runner.kill();
+            let _ = runner.wait();
+            return Err(error);
+        }
+    };
+    let status = runner.wait()?;
+    if !status.success() { return Err(io::Error::other(format!("comptime runner exited {status}"))); }
+    validate_value(&bytes)?;
+    let stored = Stored { module: module_hash, value: Identity(*blake3::hash(&bytes).as_bytes()) };
+    fs::write(temporary.0.join("value"), &bytes)?;
+    fs::write(temporary.0.join("digests.json"), serde_json::to_vec(&stored).map_err(io::Error::other)?)?;
+    fs::remove_file(ir)?;
+    fs::remove_file(manifest_path)?;
+    if let Err(error) = fs::rename(&temporary.0, &destination) {
+        if read_existing(&destination, selected.max_result_bytes)?.is_none() { return Err(error); }
+    }
+    Ok(value(preparation, &fragment, bytes))
+}
+
+fn value(preparation: Identity, fragment: &ComptimeFragment, value: Vec<u8>) -> ComptimeResult {
+    ComptimeResult { preparation, fragment: fragment.fragment, specialization: fragment.specialization,
+        effective_inputs: fragment.expected_inputs, value }
+}
+
+fn command(root: &Path, configured: &[String], arguments: &[String]) -> io::Result<Command> {
+    let (program, fixed) = configured.split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "selected command is empty"))?;
+    let path = Path::new(program);
+    let project_relative = path.is_relative() && (path.components().count() > 1
+        || matches!(path.components().next(), Some(Component::CurDir)));
+    let mut command = if project_relative { Command::new(root.join(path)) } else { Command::new(path) };
+    command.current_dir(root).args(fixed).args(arguments);
+    Ok(command)
+}
+
+fn read_existing(directory: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let metadata = match fs::read(directory.join("digests.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let stored: Stored = serde_json::from_slice(&metadata).map_err(io::Error::other)?;
+    let bytes = read_bounded(fs::File::open(directory.join("value"))?, limit)?;
+    if stored.value.0 != *blake3::hash(&bytes).as_bytes()
+        || stored.module != digest(fs::File::open(directory.join("evaluator.wasm"))?)?
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "retained evaluator or value digest mismatch"));
+    }
+    Ok(Some(bytes))
+}
+
+fn read_bounded(input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input.take(limit.saturating_add(1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit { return Err(io::Error::other("comptime value exceeds the selected byte budget")); }
+    Ok(bytes)
+}
+
+fn digest(input: impl Read) -> io::Result<Identity> {
+    let mut input = input;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut digest = blake3::Hasher::new();
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 { break; }
+        digest.update(&buffer[..count]);
+    }
+    Ok(Identity(*digest.finalize().as_bytes()))
+}
+
+struct Staging(PathBuf);
+impl Staging {
+    fn create(root: &Path) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = root.join(format!(".stage-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
