@@ -2,6 +2,8 @@
 //! one resource identity and every possible state reaching a point. Transfer
 //! and release are actions on that identity, not descriptions in backend IR.
 
+pub(super) mod previous;
+
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, OriginKey, TransferTarget};
 use super::ownership_origins::{Graph, Origins, Point};
 use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent, ValueSource};

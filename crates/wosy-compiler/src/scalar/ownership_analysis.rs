@@ -74,6 +74,7 @@ pub(super) enum ResourcePort {
     Binding { installed: SemanticFlowPoint, receiver: usize, storage: SemanticStorageFact },
     Formal { position: usize },
     ReturnedBacking { executed: SemanticFlowPoint, output: usize },
+    PreviousBacking { snapshot: SemanticFlowPoint, storage: SemanticStorageFact },
     Field { constructed: SemanticFlowPoint, field: SemanticProjection },
     Explicit { executed: SemanticFlowPoint, intent: ResourceIntent },
 }
@@ -815,6 +816,28 @@ pub(super) fn local_release_schedule(
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     local_release_schedules(local, observed, [placement])
         .remove(&placement).expect("requested placement always has a result")
+}
+
+/// Exact previous-value receipt: a release of the staged owner cannot
+/// be implemented as a release of the just-installed replacement slot.
+pub(super) fn discarded_previous_owner_schedule(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    placement: Placement,
+    discarded: &super::ownership_transport::OldValueDiscard,
+) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
+    let source = local.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let allocation = local.resource_ports().bindings.get(placement.receiver)
+        .cloned().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let saved = ResourcePort::PreviousBacking {
+        snapshot: local.point_anchors[discarded.previous.0], storage: source.storage.clone(),
+    };
+    let mut inputs = ReleaseInputs::new(local, observed);
+    let plan = ownership_resources::previous::standard_discarded_previous(&mut inputs, placement, discarded)
+        .map_err(OpenReleaseSchedule::Route)?;
+    let ports = ResourcePorts { bindings: vec![allocation.clone(), saved], formals: Vec::new(),
+        fields: Vec::new(), explicit: Vec::new() };
+    anchor_release_schedule(local, &ports, &allocation, plan)
 }
 
 pub(super) fn local_release_schedules(
