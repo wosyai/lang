@@ -543,12 +543,15 @@ pub(super) fn transfer(
         (Core::Offset, [Value::Place(SymbolicPlace::Raw { allocation, offset }), index]) => {
             let (Some(data), [element]) = (current(allocation), type_arguments) else { return Some(open()); };
             let SemanticLookup::Found(layout) = evaluator.type_layout(root, element) else { return Some(open()); };
+            let Some(live_index) = encoded_offset(path, index, layout.size, data.target_layout())
+                else { return Some(open()); };
             let Some(offset) = offset.index(path, index, layout.size) else { return Some(open()); };
             let (Some(nonnegative), Some(within_extent)) = (
                 offset.compare(&RawByteAddress::zero(), path, Relation::Ge),
                 offset.compare(&data.extent, path, Relation::Le),
             ) else { return Some(open()); };
-            let valid = Condition::And(Box::new(nonnegative), Box::new(within_extent));
+            let spatial = Condition::And(Box::new(nonnegative), Box::new(within_extent));
+            let valid = Condition::And(Box::new(live_index), Box::new(spatial));
             let pointer = Value::Place(SymbolicPlace::Raw { allocation: allocation.clone(), offset });
             RawTransfer {
                 values: path.refine(&valid, true).into_iter().map(|path| (path, pointer.clone(), memory.clone())).collect(),
@@ -558,6 +561,27 @@ pub(super) fn transfer(
         (Core::Offset, _) => open(),
         _ => return None,
     })
+}
+
+/// The current raw offset lowering is an in-bounds GEP using the selected
+/// target's native index width. Its signed count and byte product must fit
+/// before we can certify an address, even if it is inside the logical extent.
+fn encoded_offset(path: &PathCondition, count: &Value, stride: u64, target: ScalarTargetLayout)
+    -> Option<Condition>
+{
+    let layout_width = match target {
+        ScalarTargetLayout::WASM32 => 32_u32,
+        ScalarTargetLayout::NATIVE64 => 64_u32,
+        _ => return None,
+    };
+    let half = num_bigint::BigInt::from(1_u8) << (layout_width - 1);
+    // A byte displacement that fits implies that its count fits for any
+    // positive stride. Zero-sized elements still have an index operand.
+    let displacement = RawByteAddress::zero().index(path, count, stride.max(1))?;
+    Some(Condition::And(
+        Box::new(displacement.compare(&RawByteAddress::at(Term::constant(-&half)), path, Relation::Ge)?),
+        Box::new(displacement.compare(&RawByteAddress::at(Term::constant(half - 1_u8)), path, Relation::Le)?),
+    ))
 }
 
 /// Read only bytes that actually occur in the literal. An interval with one

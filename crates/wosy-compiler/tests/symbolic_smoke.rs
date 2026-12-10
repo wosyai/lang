@@ -7228,6 +7228,58 @@ fn raw_byte_extent_and_tail_keep_their_common_truncated_multiple() {
 }
 
 #[test]
+fn an_inbounds_geometry_is_not_a_proof_of_target_index_encoding() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "raw-index-width.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8() wide_count = fn {
+            unsafe {
+                *?u8 raw = core.alloc(2147483650,8,core.global_region());
+                if (raw == null) { 7 } else {
+                    *?u8 derived = core.offset<u8>(raw,2147483648);
+                    bool position = derived != null;
+                    core.free(raw,core.global_region());
+                    if (position) { 19 } else { 23 }
+                }
+            }
+        };
+        u8() wide_stride = fn {
+            unsafe {
+                *?u8 raw = core.alloc(2147483650,8,core.global_region());
+                if (raw == null) { 7 } else {
+                    *?u16 base = core.pointer_cast<*?u16>(raw);
+                    *?u16 derived = core.offset<u16>(base,1073741824);
+                    bool position = derived != null;
+                    core.free(raw,core.global_region());
+                    if (position) { 19 } else { 23 }
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for (target_layout, encoded) in [(ScalarTargetLayout::WASM32, false), (ScalarTargetLayout::NATIVE64, true)] {
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut execution = PreparedExecution::new(&prepared);
+        for case in ["wide_count", "wide_stride"] {
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+                module: (&source).into(), name: case.into(),
+            }).result else { panic!("typed offset {case}"); };
+            let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+                else { panic!("actual allocation and offset {case}"); };
+            assert_eq!(run.pending.is_empty(), encoded, "{case}");
+            assert!(run.returns.iter().any(|row| matches!(&row.outputs[..],
+                [Value::Integer(value)] if value == &Term::constant(7))));
+            assert_eq!(run.returns.iter().any(|row| matches!(&row.outputs[..],
+                [Value::Integer(value)] if value == &Term::constant(19))), encoded, "{case}");
+            assert!(!run.returns.iter().any(|row| matches!(&row.outputs[..],
+                [Value::Integer(value)] if value == &Term::constant(23))));
+        }
+    }
+}
+
+#[test]
 fn an_aligned_nonnull_allocation_must_fit_the_selected_address_space() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "allocation-address-space.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
