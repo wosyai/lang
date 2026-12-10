@@ -1,9 +1,9 @@
 //! A monotonically projected truncating quotient with fixed numerator
 //! and an actual affine divisor whose sign is known on the current path.
-use super::{Condition, IntegerBounds, IntegerType, PathCondition, Relation, ScaledInteger, Value};
+use super::{Condition, InputBoundary, IntegerBounds, IntegerType, PathCondition, Relation, ScaledInteger, Value};
 use num_bigint::BigInt;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ReciprocalQuotient {
     numerator: BigInt,
     denominator: ScaledInteger,
@@ -40,7 +40,13 @@ impl ReciprocalQuotient {
         Some(IntegerBounds { low: Some(a), high: Some(b) })
     }
 
-    pub(super) fn compare_constant(&self, point: &BigInt, relation: Relation) -> Condition {
+    pub(super) fn uses_preexisting_inputs(&self, boundary: &InputBoundary) -> bool {
+        self.denominator.term.left.uses_preexisting_inputs(boundary)
+            && self.denominator.term.right.uses_preexisting_inputs(boundary)
+    }
+
+    pub(super) fn compare_constant(&self, path: &PathCondition, point: &BigInt, relation: Relation) -> Option<Condition> {
+        if self.denominator.bounds(path).low? <= BigInt::ZERO { return None; }
         let (point, relation) = if self.negative {
             (-point, super::scalar_order::reverse_relation(relation))
         } else { (point.clone(), relation) };
@@ -51,7 +57,7 @@ impl ReciprocalQuotient {
             else { self.denominator.compare_to(&(&self.numerator / (bound + 1_u8)), Relation::Gt) };
         let at_least = |bound: &BigInt| if bound <= &BigInt::ZERO { Condition::Constant(true) }
             else { self.denominator.compare_to(&(&self.numerator / bound), Relation::Le) };
-        match relation {
+        Some(match relation {
             Relation::Le => at_most(&point),
             Relation::Lt => at_most(&(point - 1_u8)),
             Relation::Ge => at_least(&point),
@@ -60,6 +66,6 @@ impl ReciprocalQuotient {
                 let equals = Condition::And(Box::new(at_most(&point)), Box::new(at_least(&point)));
                 if relation == Relation::Eq { equals } else { Condition::Not(Box::new(equals)) }
             }
-        }
+        })
     }
 }

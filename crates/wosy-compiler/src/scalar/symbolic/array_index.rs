@@ -2,6 +2,7 @@
 //! useful for keys; alias decisions instead use the exact comparison below.
 
 use num_bigint::BigInt;
+use std::sync::Arc;
 use super::{Condition, Difference, InputBoundary, IntegerBounds, IntegerQuotient, MachineResidue, PathCondition, Relation, ScaledInteger, Term, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -11,6 +12,7 @@ pub enum ArrayIndex {
     Strided(ScaledInteger),
     Quotient(IntegerQuotient),
     Modular(MachineResidue),
+    Reciprocal(Arc<super::ReciprocalQuotient>),
 }
 
 impl From<Term> for ArrayIndex {
@@ -25,6 +27,7 @@ impl ArrayIndex {
             Value::ScaledInteger(strided) => Some(Self::Strided(strided.clone())),
             Value::IntegerQuotient(quotient) => Some(Self::Quotient(quotient.clone())),
             Value::MachineResidue(value) => Some(Self::Modular(value.clone())),
+            Value::ReciprocalQuotient(value) => Some(Self::Reciprocal(Arc::clone(value))),
             _ => None,
         }
     }
@@ -40,6 +43,7 @@ impl ArrayIndex {
             Self::Strided(strided) => Value::ScaledInteger(strided.clone()),
             Self::Quotient(quotient) => Value::IntegerQuotient(quotient.clone()),
             Self::Modular(value) => Value::MachineResidue(value.clone()),
+            Self::Reciprocal(value) => Value::ReciprocalQuotient(Arc::clone(value)),
         }
     }
 
@@ -51,11 +55,12 @@ impl ArrayIndex {
             Self::Relative(difference) => (difference.clone(), BigInt::from(bytes_per_element), BigInt::ZERO),
             Self::Strided(strided) => (strided.term.clone(), &strided.scale * bytes_per_element,
                 &strided.bias * bytes_per_element),
-            Self::Quotient(_) | Self::Modular(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
+            Self::Quotient(_) | Self::Modular(_) | Self::Reciprocal(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
             Self::Quotient(value) => return value.scaled(&BigInt::from(bytes_per_element))
                 .map(Value::IntegerQuotient),
             Self::Modular(value) => return value.affine_image(&BigInt::from(bytes_per_element), &BigInt::ZERO)
                 .map(Value::MachineResidue),
+            Self::Reciprocal(_) => return None,
         };
         Some(Value::ScaledInteger(ScaledInteger { term, scale, bias }))
     }
@@ -67,6 +72,7 @@ impl ArrayIndex {
             Self::Strided(strided) => strided.bounds(path),
             Self::Quotient(quotient) => quotient.bounds(path),
             Self::Modular(value) => value.extrema(path).unwrap_or_else(|| value.bounds(path)),
+            Self::Reciprocal(value) => value.bounds(path).unwrap_or(IntegerBounds { low: None, high: None }),
         }
     }
 
@@ -91,6 +97,7 @@ impl ArrayIndex {
             Self::Quotient(quotient) => quotient.against_constant(point, relation),
             Self::Modular(value) => return super::pure::integer_comparison(path, &Value::MachineResidue(value.clone()),
                 &Value::Integer(Term::constant(point.clone())), relation),
+            Self::Reciprocal(value) => return value.compare_constant(path, point, relation),
         })
     }
 
@@ -119,6 +126,7 @@ impl ArrayIndex {
             Self::Strided(strided) => &strided.term,
             Self::Quotient(quotient) => return quotient.uses_preexisting_inputs(boundary),
             Self::Modular(value) => return value.uses_preexisting_inputs(boundary),
+            Self::Reciprocal(value) => return value.uses_preexisting_inputs(boundary),
         };
         difference.left.uses_preexisting_inputs(boundary) &&
             difference.right.uses_preexisting_inputs(boundary)

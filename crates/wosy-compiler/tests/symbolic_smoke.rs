@@ -1974,13 +1974,22 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
                     && ((quotient == -3) == (divisor > 250 && divisor <= 333))
             } else { true }
         };
+        bool(u64) selects = fn(divisor) {
+            if (divisor >= 334) {
+                u16[3] values = [17, 19, 23];
+                u64 index = core.div_trunc<u64>(1000, divisor);
+                u16 observed = values[index];
+                if (divisor <= 500) { observed == 23 }
+                else { if (divisor <= 1000) { observed == 19 } else { observed == 17 } }
+            } else { true }
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    for name in ["unsigned", "signed"] {
+    for name in ["unsigned", "signed", "selects"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed {name}"); };

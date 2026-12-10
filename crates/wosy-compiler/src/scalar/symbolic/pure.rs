@@ -636,12 +636,12 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
         }
         if let Value::ReciprocalQuotient(quotient) = left {
             if let Some(point) = exact_integer_value(path, right) {
-                return Some(quotient.compare_constant(&point, relation));
+                return quotient.compare_constant(path, &point, relation);
             }
         }
         if let Value::ReciprocalQuotient(quotient) = right {
             if let Some(point) = exact_integer_value(path, left) {
-                return Some(quotient.compare_constant(&point, super::scalar_order::reverse_relation(relation)));
+                return quotient.compare_constant(path, &point, super::scalar_order::reverse_relation(relation));
             }
         }
         let (a, b) = (integer_bounds(path, left)?, integer_bounds(path, right)?);
