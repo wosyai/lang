@@ -419,16 +419,15 @@ if (inspect() != 7) { core.system_panic(); };
             matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
         let make = definition("make");
         let inspect = definition("inspect");
-        let kept = crate::scalar::ProjectedRetainedFixture::derive(&prepared, make, inspect, 0).unwrap();
-        let unused = crate::scalar::ProjectedDiscardFixture::derive(&prepared, make, inspect, 1).unwrap();
-        let layout = kept.body.resolved(&prepared).unwrap();
+        let fixture = crate::scalar::ProjectedSharedProducerFixture::same_call(&prepared, make, inspect).unwrap();
+        let layout = fixture.layout().unwrap();
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let caller = ProjectedCallerDefinition::Callable(inspect.0, inspect.1);
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &kept.body.scope,
+            prepared: &prepared, definition: make, scope: fixture.scope(),
             lanes: layout.lanes, sites: layout.projected_sites, ordinary_callers: vec![
-                (caller, ProjectedCallUse::Discard(unused.authorization().unwrap())),
-                (caller, ProjectedCallUse::Retain(kept.authorization())),
+                (caller, ProjectedCallUse::Discard(fixture.discard().unwrap())),
+                (caller, ProjectedCallUse::Retain(fixture.retain().unwrap())),
             ],
         };
         let ir = render_prepared_projected_case(&prepared, &plan)

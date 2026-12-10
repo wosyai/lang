@@ -396,6 +396,21 @@ impl<'p> ProjectedSharedProducerFixture<'p> {
         Ok(Self { prepared, producer, discard, retain, inventory })
     }
 
+    pub(crate) fn same_call(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
+    ) -> Result<Self, String> {
+        let (producer, callers, inventory) = selected_inventory(prepared, producer, &[caller])?;
+        let [caller] = <[_; 1]>::try_from(callers).map_err(|_| "missing prepared caller root")?;
+        let mut routes = inventory.invocations.keys();
+        let (Some(first), Some(second), None) = (routes.next(), routes.next(), routes.next()) else {
+            return Err("expected two owner groups".into());
+        };
+        if first.0 != caller || second.0 != caller || first.1 != second.1 || first.2 == second.2 {
+            return Err("the two owner groups do not belong to the same source call".into());
+        }
+        Ok(Self { prepared, producer, discard: caller.clone(), retain: caller, inventory })
+    }
+
     pub(crate) fn scope(&self) -> &super::SemanticExecutionAddress { &self.producer.scope }
 
     pub(crate) fn layout(&self) -> Result<OwnerResultTransport<'_>, String> {
