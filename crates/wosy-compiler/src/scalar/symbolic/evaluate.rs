@@ -5112,6 +5112,20 @@ impl PreparedExecution<'_> {
                     let outputs = returned.values.remove(&node).expect("successful block exit has outputs");
                     match returned.returns_to {
                         Some(Resume::Call { occurrence: ordinal, activation }) => {
+                        let ownership_operation = result.observed_call(&activation).is_some_and(|(_, call)|
+                            matches!(call.selector, SemanticInvocationTarget::Core(CoreOperationId::Free | CoreOperationId::FreeAll)));
+                        let outputs = if ownership_operation {
+                            match outputs.as_slice() {
+                                [] => vec![Value::Unit],
+                                [Value::Unit] => outputs,
+                                _ => {
+                                    let parent = state.frames.last().expect("owner callback caller");
+                                    result.pending.push(PendingExecution { root: parent.graph.root().clone(),
+                                        point: Point::Leave(Node::Expression(ordinal)), trace: state.trace, path: state.path });
+                                    break 'step;
+                                }
+                            }
+                        } else { outputs };
                         let return_row = result.call_returns.len();
                         result.call_returns.push(ReturningState {
                             activation: activation.clone(), outputs: outputs.clone(),

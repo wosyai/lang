@@ -4939,7 +4939,8 @@ fn freeing_an_allocated_field_does_not_release_its_independent_parent_fields() {
             };
             Packet item = {$heap .body = [7, 19]; .independent = 11;};
             bool before = item.body[1] == 19 && !released;
-            core.free(&item.body);
+            unit completion = core.free(&item.body);
+            completion;
             before && released && item.independent == 11
         };
     %%end"#.into(), &[]);
