@@ -4535,9 +4535,11 @@ impl PreparedExecution<'_> {
                                         let SemanticType::RuntimeArray { element } = inner.as_ref() else { return None; };
                                         let mut release = None;
                                         let mut region = None;
+                                        let mut previous_generation = None;
                                         let actual_element = match place {
                                             SymbolicPlace::ArrayView { .. } => {
                                                 let backing = observe_place(place, &state.memory)?;
+                                                previous_generation = array_generation(backing).cloned();
                                                 if let Value::ReboundArray(backing) = backing {
                                                     // Rebinding changes the address and generation, not the
                                                     // allocator owner already captured at materialization.
@@ -4548,14 +4550,12 @@ impl PreparedExecution<'_> {
                                             },
                                             // Reacquiring &binding is different from using a
                                             // stale view, even after manual invalidation.
-                                            SymbolicPlace::Cell(cell) => match state.memory.observe(cell)?.state {
-                                                CellState::Initialized(Value::InvalidatedArray(previous)) => {
-                                                    release = previous.release.clone();
-                                                    region = previous.region.clone();
-                                                    &previous.element
-                                                },
-                                                _ => return None,
-                                            },
+                                            SymbolicPlace::Cell(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Payload { .. } => {
+                                                let previous = invalidated_descriptor(place, &state.memory)?;
+                                                release = previous.release.clone();
+                                                region = previous.region.clone();
+                                                &previous.element
+                                            }
                                             _ => return None,
                                         };
                                         if actual_element != element.as_ref() || region.as_ref().is_some_and(|region| !state.memory.region_view_is_available(region)) { return None; }
@@ -4564,9 +4564,9 @@ impl PreparedExecution<'_> {
                                         let SemanticLookup::Found(layout) = self.type_layout(root, element) else { return None; };
                                         let range = data.backing_range_for_value(&state.path, offset, &length.value(), &layout)?;
                                         Some((range, place.clone(), allocation.clone(), offset.clone(), length,
-                                            element.as_ref().clone(), layout, release, region))
+                                            element.as_ref().clone(), layout, release, region, previous_generation))
                                     })();
-                                    let Some((range, place, allocation, address, extent, element, layout, release, region)) = prepared else {
+                                    let Some((range, place, allocation, address, extent, element, layout, release, region, previous_generation)) = prepared else {
                                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                         break 'step;
                                     };
@@ -4587,7 +4587,9 @@ impl PreparedExecution<'_> {
                                             SymbolicPlace::Cell(cell) => next.memory.write(ids, cell, value),
                                             _ => update_place(self, place.clone(), value, frame, &mut next.modules, &mut next.memory, &next.initial_arrays, &next.path, ids),
                                         };
-                                        if installed {
+                                        if installed && previous_generation.as_ref().is_none_or(|generation|
+                                            next.memory.retire_allocation_view(generation.clone()))
+                                        {
                                             let node = Node::Expression(ordinal);
                                             frame.values.insert(node, vec![Value::Unit]);
                                             work.schedule((Point::Leave(node), next), current_activation.as_ref());
@@ -4620,13 +4622,19 @@ impl PreparedExecution<'_> {
                                                     _ => None,
                                                 };
                                                 let region = match value { Value::ReboundArray(array) => array.region.clone(), _ => None };
-                                                Some(InvalidatedArray { element, region, release })
+                                                Some((InvalidatedArray { element, region, release }, array_generation(value)?.clone()))
                                             });
-                                            match (source.as_ref(), invalidation) {
-                                                (SymbolicPlace::Cell(cell), Some(invalidation)) =>
-                                                    state.memory.write(ids, cell, Value::InvalidatedArray(Arc::new(invalidation))),
-                                                _ => false,
-                                            }
+                                            if let Some((invalidation, generation)) = invalidation {
+                                                let value = Value::InvalidatedArray(Arc::new(invalidation));
+                                                let installed = match source.as_ref() {
+                                                    SymbolicPlace::Cell(cell) => state.memory.write(ids, cell, value),
+                                                    SymbolicPlace::Field { .. } | SymbolicPlace::Payload { .. } =>
+                                                        update_place(self, source.as_ref().clone(), value, frame,
+                                                            &mut state.modules, &mut state.memory, &state.initial_arrays, &state.path, ids),
+                                                    _ => false,
+                                                };
+                                                installed && state.memory.retire_allocation_view(generation)
+                                            } else { false }
                                         }
                                         (CoreOperationId::Free,
                                             [Value::Place(place @ SymbolicPlace::ArrayView { source, .. })])
@@ -7707,10 +7715,26 @@ fn callable_value(value: &Value, signature: &SemanticType) -> Option<SelectedCal
     }
 }
 
+fn invalidated_descriptor<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option<&'a InvalidatedArray> {
+    match place {
+        SymbolicPlace::Cell(cell) => match memory.observe(cell)?.state {
+            CellState::Initialized(Value::InvalidatedArray(value)) => Some(value),
+            _ => None,
+        },
+        SymbolicPlace::Field { .. } | SymbolicPlace::Payload { .. } => {
+            let Value::InvalidatedArray(value) = observe_place_value(place, memory)? else { return None; };
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
 fn observed_region_available(value: &Value, memory: &Memory<Value>) -> bool {
     let (generation, lifetime) = match value {
         Value::ReboundArray(array) => (&array.generation, array.region.as_ref()),
         Value::BackedStorage(object) => (&object.generation, object.region.as_ref()),
+        Value::SparseArray(array) => (&array.cells.instance, None),
+        Value::InvalidatedArray(_) => return false,
         _ => return true,
     };
     memory.allocation_view_is_available(generation)
