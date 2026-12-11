@@ -124,6 +124,7 @@ pub enum NodeKind {
     FileIncarnation,
     ComptimeLookup,
     ComptimeEvaluatorIr,
+    PackageEffectiveView,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -694,7 +695,7 @@ fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result
         }
         // Reobservation also fills the derived index for an immutable
         // overlay published before exact-overlay lookup was installed.
-        if node.kind == NodeKind::PackagePatch {
+        if matches!(node.kind, NodeKind::PackagePatch | NodeKind::PackageEffectiveView) {
             packages::register(tx, id, node)?;
         }
         return Ok(());
@@ -815,14 +816,24 @@ mod tests {
         let legacy_id = legacy.id().unwrap();
         let change = packages::patch_record(&base.identity, [5; 32]).unwrap();
         let edited = leaf(NodeKind::SourceTree, 17);
-        let patch = base.overlay(original_id, edited.id().unwrap(), change.id().unwrap()).unwrap();
+        let baseline = [14; 32];
+        let (effective, patch) = packages::verified_overlay_fixture(&base, original_id, baseline,
+            edited.id().unwrap(), change.id().unwrap()).unwrap();
+        let other_change = packages::patch_record(&base.identity, [6; 32]).unwrap();
+        let (also_effective, other_patch) = packages::verified_overlay_fixture(&base, original_id, baseline,
+            edited.id().unwrap(), other_change.id().unwrap()).unwrap();
+        assert_eq!(effective.id().unwrap(), also_effective.id().unwrap());
+        assert_ne!(patch.id().unwrap(), other_patch.id().unwrap());
+        assert_eq!(crate::graph::wire::encode(&effective).unwrap()[4], 51);
         let patch_id = patch.id().unwrap();
         let evidence = Node::new(NodeKind::Dependency, vec![0], vec![
             Edge { kind: EdgeKind::Uses, slot: 0, to: patch_id },
             Edge { kind: EdgeKind::Uses, slot: 1, to: legacy_id },
+            Edge { kind: EdgeKind::Uses, slot: 2, to: other_patch.id().unwrap() },
         ]).unwrap();
         snapshot.roots.insert(RootKind::Dependencies, evidence.id().unwrap());
-        nodes.extend([original, legacy, change, edited, patch, evidence]);
+        let other_patch_id = other_patch.id().unwrap();
+        nodes.extend([original, legacy, change, edited, effective, patch, other_change, other_patch, evidence]);
         graph.publish(&snapshot, nodes).await.unwrap();
         graph.close().await.unwrap();
         drop(graph);
@@ -830,6 +841,10 @@ mod tests {
         assert_eq!(graph.git_package_for_schema(&base.identity, base.source_schema).unwrap().unwrap().0, original_id);
         assert_eq!(graph.git_package(&base.identity).unwrap().unwrap().0, legacy_id);
         assert_eq!(graph.git_overlay(original_id, &base.identity, [5; 32]).unwrap(), Some(patch_id));
+        assert_eq!(graph.git_overlay(original_id, &base.identity, [6; 32]).unwrap(), Some(other_patch_id));
+        assert!(graph.has_effective_package_view(original_id, baseline).unwrap());
+        assert!(!graph.has_effective_package_view(legacy_id, baseline).unwrap());
+        assert!(!graph.has_effective_package_view(original_id, [15; 32]).unwrap());
         assert_eq!(graph.git_overlay(legacy_id, &base.identity, [5; 32]).unwrap(), None);
         for _ in 0..16 {
             if let Collection::Swept { roots_evicted: 0, nodes_reclaimed: 0 } =
@@ -837,6 +852,8 @@ mod tests {
             { break; }
         }
         assert_eq!(graph.git_overlay(original_id, &base.identity, [5; 32]).unwrap(), None);
+        assert!(!graph.has_effective_package_view(original_id, baseline).unwrap());
+        assert_eq!(graph.git_overlay(original_id, &base.identity, [6; 32]).unwrap(), None);
         assert!(graph.git_package_for_schema(&base.identity, base.source_schema).unwrap().is_none());
         graph.close().await.unwrap();
     }

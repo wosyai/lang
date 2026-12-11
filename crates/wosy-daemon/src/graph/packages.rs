@@ -6,6 +6,7 @@ use surrealkv::{Mode, Transaction};
 
 const GIT: u8 = 6;
 const GIT_OVERLAY: u8 = 26;
+const GIT_EFFECTIVE: u8 = 27;
 
 fn overlay_index(base: NodeId, change: NodeId) -> [u8; 65] {
     let mut result = [0; 65];
@@ -13,6 +14,54 @@ fn overlay_index(base: NodeId, change: NodeId) -> [u8; 65] {
     result[1..33].copy_from_slice(&base.0);
     result[33..].copy_from_slice(&change.0);
     result
+}
+
+fn effective_index(base: NodeId, verified_baseline: [u8; 32]) -> [u8; 65] {
+    let mut bytes = [0; 65];
+    bytes[0] = GIT_EFFECTIVE;
+    bytes[1..33].copy_from_slice(&base.0);
+    bytes[33..].copy_from_slice(&verified_baseline);
+    bytes
+}
+
+#[derive(Clone, Copy)]
+struct EffectiveSource {
+    base: NodeId,
+    baseline: [u8; 32],
+    executable: NodeId,
+    annotations: NodeId,
+}
+
+impl EffectiveSource {
+    fn node(self) -> Result<Node, Error> {
+        Node::new(NodeKind::PackageEffectiveView, self.baseline.to_vec(), vec![
+            Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: self.base },
+            Edge { kind: EdgeKind::Contains, slot: 0, to: self.executable },
+            Edge { kind: EdgeKind::Contains, slot: 1, to: self.annotations },
+        ])
+    }
+
+    fn read(node: &Node) -> Result<Option<Self>, Error> {
+        if node.kind() != NodeKind::PackageEffectiveView { return Ok(None); }
+        let (Some(base), Some(executable), Some(annotations)) = (
+            node.edge(EdgeKind::DerivedFrom, 0), node.edge(EdgeKind::Contains, 0), node.edge(EdgeKind::Contains, 1),
+        ) else { return Err(Error::Invalid("incomplete package effective source view")); };
+        let value = Self {
+            base: base.to, executable: executable.to, annotations: annotations.to,
+            baseline: node.data().try_into().map_err(|_| Error::Invalid("invalid sealed package source identity"))?,
+        };
+        if value.node()? != *node { return Err(Error::Invalid("noncanonical package effective source view")); }
+        Ok(Some(value))
+    }
+}
+
+fn overlay_from_effective(
+    row: &PackageRevision, effective: EffectiveSource, change: NodeId,
+) -> Result<Node, Error> {
+    let overlay = row.overlay_with_annotations(effective.base, effective.executable, effective.annotations, change)?;
+    let mut edges = overlay.edges().to_vec();
+    edges.push(Edge { kind: EdgeKind::Uses, slot: 0, to: effective.node()?.id()? });
+    Node::new(NodeKind::PackagePatch, overlay.data().to_vec(), edges)
 }
 
 pub(super) fn patch_record(identity: &GitPackageKey, stack: [u8; 32]) -> Result<Node, Error> {
@@ -130,6 +179,19 @@ pub(super) fn register(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<
         } else {
             tx.set(index, id.0.to_vec())?;
         }
+    } else if let Some(source) = EffectiveSource::read(node)? {
+        let base = load(tx, source.base)?;
+        let row = package(&base)?.ok_or(Error::Invalid("effective package source lacks its original"))?;
+        validate_package_roots(tx, &row)?;
+        if load(tx, source.executable)?.kind() != NodeKind::SourceTree
+            || load(tx, source.annotations)?.kind() != NodeKind::AnnotationTree
+        { return Err(Error::Invalid("effective package source has the wrong source plane type")); }
+        let index = effective_index(source.base, source.baseline);
+        match tx.get_for_update(index.as_slice())? {
+            Some(known) if known.as_slice() == id.0 => {}
+            Some(_) => return Err(Error::Invalid("sealed package bytes select two canonical source views")),
+            None => tx.set(index.as_slice(), id.0.to_vec())?,
+        }
     } else if node.kind() == NodeKind::PackagePatch {
         let (Some(base), Some(change), Some(effective)) = (
             node.edge(EdgeKind::DerivedFrom, 0), node.edge(EdgeKind::DerivedFrom, 1),
@@ -141,8 +203,15 @@ pub(super) fn register(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<
         let row = package(&base_node)?.ok_or(Error::Invalid("patch overlay does not refer to a pristine package"))?;
         validate_package_roots(tx, &row)?;
         let annotations = node.edge(EdgeKind::Contains, 1).map_or(row.annotations, |edge| edge.to);
-        if row.overlay_with_annotations(base.to, effective.to, annotations, change.to)? != *node
-            || load(tx, effective.to)?.kind() != NodeKind::SourceTree
+        let expected = if let Some(shared) = node.edge(EdgeKind::Uses, 0) {
+            let found = load(tx, shared.to)?;
+            let source = EffectiveSource::read(&found)?.ok_or(Error::Invalid("overlay has no selected effective source"))?;
+            if (source.base, source.executable, source.annotations) != (base.to, effective.to, annotations) {
+                return Err(Error::Invalid("overlay and selected effective source disagree"));
+            }
+            overlay_from_effective(&row, source, change.to)?
+        } else { row.overlay_with_annotations(base.to, effective.to, annotations, change.to)? };
+        if expected != *node || load(tx, effective.to)?.kind() != NodeKind::SourceTree
             || load(tx, annotations)?.kind() != NodeKind::AnnotationTree
         {
             return Err(Error::Invalid("patch overlay disagrees with its exact pristine source or graph type"));
@@ -163,6 +232,11 @@ pub(super) fn remove(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
         if tx.get_for_update(&index)?.is_some_and(|current| current.as_slice() == id.0) {
             tx.delete(index)?;
         }
+    } else if let Some(source) = EffectiveSource::read(node)? {
+        let index = effective_index(source.base, source.baseline);
+        if tx.get_for_update(index.as_slice())?.is_some_and(|known| known.as_slice() == id.0) {
+            tx.delete(index.as_slice())?;
+        }
     } else if node.kind() == NodeKind::PackagePatch {
         let (Some(base), Some(change)) = (node.edge(EdgeKind::DerivedFrom, 0), node.edge(EdgeKind::DerivedFrom, 1))
             else { return Err(Error::Invalid("retired package overlay lacks its original index key")); };
@@ -171,6 +245,8 @@ pub(super) fn remove(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
     }
     Ok(())
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 
 impl GraphStore {
     /// Resolve an exact previously accepted overlay only after selecting
@@ -193,6 +269,22 @@ impl GraphStore {
         Ok(Some(id))
     }
 
+    fn git_effective_source(&self, base: NodeId, baseline: [u8; 32]) -> Result<Option<EffectiveSource>, Error> {
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        let Some(bytes) = tx.get(effective_index(base, baseline).as_slice())? else { return Ok(None); };
+        let id = NodeId(bytes.try_into().map_err(|_| Error::Invalid("invalid effective package index identity"))?);
+        let node = load(&tx, id)?;
+        let source = EffectiveSource::read(&node)?.ok_or(Error::Invalid("package index does not select effective source"))?;
+        if (source.base, source.baseline) != (base, baseline) {
+            return Err(Error::Invalid("package effective index disagrees with its selected inputs"));
+        }
+        Ok(Some(source))
+    }
+
+    pub(crate) fn has_effective_package_view(&self, base: NodeId, baseline: [u8; 32]) -> Result<bool, Error> {
+        Ok(self.git_effective_source(base, baseline)?.is_some())
+    }
+
     /// Internal dependency lookup after the resolver authorized the exact
     /// origin, revision and tree. Not a public graph capability.
     pub fn git_package(&self, identity: &GitPackageKey) -> Result<Option<(NodeId, PackageRevision)>, Error> {
@@ -213,4 +305,13 @@ impl GraphStore {
         validate_package_roots(&tx, &row)?;
         Ok(Some((id, row)))
     }
+}
+
+
+#[cfg(test)]
+pub(super) fn verified_overlay_fixture(
+    row: &PackageRevision, base: NodeId, baseline: [u8; 32], executable: NodeId, patch: NodeId,
+) -> Result<(Node, Node), Error> {
+    let source = EffectiveSource { base, baseline, executable, annotations: row.annotations };
+    Ok((source.node()?, overlay_from_effective(row, source, patch)?))
 }

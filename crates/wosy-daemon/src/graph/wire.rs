@@ -5,6 +5,9 @@ use super::{BlobId, Edge, EdgeKind, Error, Node, NodeId, NodeKind, FORMAT};
 const HEADER: usize = 17;
 const EDGE: usize = 37;
 const BLOB: usize = 32;
+// Keep the canonical graph tag used by the compiler composition. Tags 49
+// and 50 belong to comptime node kinds not in this substrate branch.
+const EFFECTIVE_PACKAGE_VIEW_TAG: u8 = 51;
 
 const KINDS: &[NodeKind] = &[
     NodeKind::Snapshot, NodeKind::ProjectConfig, NodeKind::SourceTree, NodeKind::AnnotationTree,
@@ -35,8 +38,12 @@ pub(super) fn hash(bytes: &[u8]) -> NodeId {
 
 pub(super) fn encode(node: &Node) -> Result<Vec<u8>, Error> {
     if node.format != FORMAT { return Err(Error::Invalid("unknown graph node format")); }
-    let kind = KINDS.iter().position(|kind| *kind == node.kind)
-        .ok_or(Error::Invalid("missing node type tag"))? as u8;
+    let kind = if node.kind == NodeKind::PackageEffectiveView {
+        EFFECTIVE_PACKAGE_VIEW_TAG
+    } else {
+        KINDS.iter().position(|kind| *kind == node.kind)
+            .ok_or(Error::Invalid("missing node type tag"))? as u8
+    };
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&FORMAT.to_be_bytes());
     bytes.push(kind);
@@ -84,7 +91,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Node, Error> {
     if bytes.len() < HEADER || u32::from_be_bytes(at(bytes, 0)?) != FORMAT {
         return Err(Error::Invalid("unknown graph node format"));
     }
-    let kind = *KINDS.get(bytes[4] as usize).ok_or(Error::Invalid("unknown graph node type"))?;
+    let kind = if bytes[4] == EFFECTIVE_PACKAGE_VIEW_TAG {
+        NodeKind::PackageEffectiveView
+    } else {
+        *KINDS.get(bytes[4] as usize).ok_or(Error::Invalid("unknown graph node type"))?
+    };
     let data_end = extent(HEADER, field(bytes, 5)?, 1)?;
     let edges_end = extent(data_end, field(bytes, 9)?, EDGE)?;
     let end = extent(edges_end, field(bytes, 13)?, BLOB)?;
