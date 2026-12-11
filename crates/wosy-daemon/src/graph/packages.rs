@@ -246,8 +246,6 @@ pub(super) fn remove(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-
 impl GraphStore {
     /// Resolve an exact previously accepted overlay only after selecting
     /// its pristine base by the authorized origin, tree, and producer
