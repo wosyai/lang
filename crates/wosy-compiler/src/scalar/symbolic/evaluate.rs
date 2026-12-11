@@ -4262,6 +4262,11 @@ impl PreparedExecution<'_> {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         };
+                        let projected_release = if !purpose.observes_snapshot()
+                            && matches!(&selected, Selected::Core { operation: CoreOperationId::Free, .. })
+                        {
+                            self.direct_backed_field_release(root, ordinal, frame, &state.path, &state.memory, &args)
+                        } else { None };
                         let mut callback_allocator = None;
                         let (callee, selector, output_types) = match selected {
                             Selected::Concrete { callee, selector, outputs } => (callee, selector, outputs),
@@ -4348,9 +4353,9 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             }
                             Selected::Core { operation: CoreOperationId::Free, .. }
-                                if !purpose.observes_snapshot() && has_owned_backing(&args, &state.memory) =>
+                                if !purpose.observes_snapshot() && (projected_release.is_some() || has_owned_backing(&args, &state.memory)) =>
                             {
-                                let Some((release, raw, descriptor)) = owned_backing_release(&args, &state.memory) else {
+                                let Some((release, raw, descriptor)) = projected_release.or_else(|| owned_backing_release(&args, &state.memory)) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
@@ -5906,6 +5911,32 @@ impl PreparedExecution<'_> {
         let Some(Value::RawAllocation(raw)) = initialized_cell(&object.allocation, memory) else { return None; };
         let inside = raw.span(path, &address, &layout)?;
         (path.fact(&inside) == ConditionFact::AlwaysTrue).then(|| Value::Integer(Term::constant(length)))
+    }
+
+    /// Direct checked address of an owned field in an allocation-backed
+    /// record. This is not authority to release any raw projection or to
+    /// retarget a previously stored checked reference to the new field.
+    fn direct_backed_field_release(
+        &mut self, root: &Root, occurrence: usize, frame: &Frame, path: &PathCondition,
+        memory: &Memory<Value>, arguments: &[Value],
+    ) -> Option<(SelectedCallee, SymbolicPlace, ReleasedDescriptor)> {
+        let [Value::Place(place @ SymbolicPlace::Field { .. })] = arguments else { return None; };
+        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
+        let Node::Expression(operand) = operands.iter().find(|row| row.role == Role::CallArgument(0))?.child else { return None; };
+        let SemanticLookup::Found(operation) = self.operation(root, operand) else { return None; };
+        if !matches!(operation.operation, Op::CheckedAddress(_)) { return None; }
+        let (owner, ty @ SemanticType::RuntimeArray { .. }, layout, address) =
+            backed_place_geometry(self, root, place, path, memory)? else { return None; };
+        let Value::RawAllocation(raw) = initialized_cell(&owner.allocation, memory)? else { return None; };
+        let (mut candidates, outside) = raw.read_in_context(self, path, &address, &ty, &layout)?;
+        if candidates.len() != 1 || !outside.is_empty() { return None; }
+        let (covered, value @ Value::ReboundArray(_)) = candidates.pop()? else { return None; };
+        if !covered.covers(path) || !observed_region_available(&value, memory) { return None; }
+        let Value::ReboundArray(array) = value else { unreachable!(); };
+        if !matches!(initialized_cell(&array.allocation, memory), Some(Value::RawAllocation(_))) { return None; }
+        let release = array.release.as_ref()?.clone();
+        let raw = SymbolicPlace::Raw { allocation: array.allocation.clone(), offset: array.address.clone() };
+        Some((release, raw, ReleasedDescriptor::Subplace { generation: array.generation.clone() }))
     }
 
     fn prepare_checked_access_call(

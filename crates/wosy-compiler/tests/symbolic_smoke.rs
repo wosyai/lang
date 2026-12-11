@@ -4964,6 +4964,51 @@ fn freeing_an_allocated_field_does_not_release_its_independent_parent_fields() {
 }
 
 #[test]
+fn freeing_the_direct_field_of_an_already_backed_parent_keeps_that_parent_live() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "owned-field-in-backed-parent-release.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit(*?u8) free; }
+        struct Packet { u8[] body; u8 independent; }
+        bool() trial = fn {
+            u8 released = 0;
+            Allocator heap = {
+                .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+                .free = fn(pointer) {
+                    released = core.add_wrapping<u8>(released, 1);
+                    unsafe { core.free(pointer, core.global_region()); };
+                },
+            };
+            $heap Packet item =? {$heap .body = [7, 19]; .independent = 11;};
+            if (&item == null) { released == 0 } else {
+                bool before = item.body[1] == 19 && released == 0;
+                core.free(&item.body);
+                bool independent = released == 1 && item.independent == 11;
+                core.free(&item);
+                before && independent && released == 2
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed allocator fixture"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual trial"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert_eq!(run.terminal_paths.len(), 1);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(known)] if row.path.fact(known) == ConditionFact::AlwaysTrue)));
+    assert_eq!(run.calls.iter().filter(|call| matches!(call.selector,
+        wosy_compiler::SemanticInvocationTarget::Core(wosy_compiler::CoreOperationId::Free))).count(), 2);
+}
+
+#[test]
 fn named_callable_fields_load_from_the_live_backing_version() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "callable-raw-record-field.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
