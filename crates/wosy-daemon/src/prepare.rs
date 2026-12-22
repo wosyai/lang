@@ -1015,7 +1015,28 @@ mod tests {
         }, |_| panic!("same accepted inputs must not reroute or deserialize ASTs")).await.unwrap() else { panic!("unchanged Prepare lost its root"); };
         assert_eq!((same_inputs.files_rederived, same_inputs.files_reused), (0, 2));
         assert!(!same_inputs.typed_is_resident());
-        assert_eq!(same_inputs.typed(&store).unwrap().project().modules.len(), 2);
+        let replayed = same_inputs.typed(&store).unwrap();
+        let original = warm.typed(&store).unwrap();
+        assert_eq!(replayed.project().modules.len(), 2);
+        assert!(replayed.project().modules.iter().map(|module| &module.source)
+            .eq(original.project().modules.iter().map(|module| &module.source)),
+            "lazy reconstruction must preserve the exact ordered module revisions");
+        for module in &original.project().modules {
+            let module = SemanticModuleId::from(&module.source);
+            for name in ["f", "g", "not_declared"] {
+                let slot = SemanticQuery::ModuleMember { module: module.clone(), name: name.into() };
+                let mut fresh = original.semantic_queries();
+                let mut retained = replayed.semantic_queries();
+                let fresh = fresh.read(slot.clone());
+                let retained = retained.read(slot);
+                match (fresh, retained) {
+                    (SemanticLookup::Found(SemanticFact::MemberType(a)),
+                     SemanticLookup::Found(SemanticFact::MemberType(b))) => assert_eq!(a, b),
+                    (SemanticLookup::Absent, SemanticLookup::Absent) => {}
+                    other => panic!("unexpected replayed member observations: {other:?}"),
+                }
+            }
+        }
         assert!(same_inputs.typed_is_resident());
         assert_eq!(same_inputs.occurrence_context, warm.occurrence_context);
         let PreparationResponse::Prepared(after_gap) = prepare_fixture(&store, scope(5), PreparationRequest {
