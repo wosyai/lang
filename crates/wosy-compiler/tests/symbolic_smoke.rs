@@ -5329,6 +5329,37 @@ fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
     assert_eq!(run.returns.len(), 2);
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+
+    use wosy_compiler::symbolic::{CellState, MemoryChangeKind, ObservedCallSite, SymbolicPlace};
+
+    let allocation = run.calls.iter().find(|call| matches!(call.site, ObservedCallSite::Allocation { .. }))
+        .expect("actual allocator callback");
+    let mut allocated = run.call_returns.iter()
+        .filter(|row| &row.activation == allocation.activation.id())
+        .filter_map(|row| match row.outputs.as_slice() {
+            [Value::Place(SymbolicPlace::Raw { allocation, .. })] => Some((row, allocation)),
+            _ => None,
+        });
+    let (successful_return, backing) = allocated.next().expect("actual non-null allocator return");
+    assert!(allocated.next().is_none());
+    assert!(matches!(successful_return.memory.observe(backing).unwrap().state,
+        CellState::Initialized(Value::RawAllocation(_))));
+
+    let free = run.calls.iter().find(|call| {
+        matches!(&call.activation.arguments[..],
+            [Value::Place(SymbolicPlace::Raw { allocation, .. })] if allocation == backing)
+            && call.selector == wosy_compiler::SemanticInvocationTarget::Core(wosy_compiler::CoreOperationId::Free)
+    }).expect("the retained callback frees the very allocation returned earlier");
+    let release_return = run.call_returns.iter().find(|row| &row.activation == free.activation.id())
+        .expect("physical free returned");
+    let releases = release_return.memory.changes_since(free.activation.entry_memory())
+        .expect("same activation's memory lineage")
+        .filter(|change| &change.cell == backing && change.kind == MemoryChangeKind::Release)
+        .count();
+    assert_eq!(releases, 1);
+    assert_eq!(run.returns.iter().filter(|row| row.memory.observe(backing)
+        .is_some_and(|cell| matches!(&cell.state, CellState::Released))).count(), 1,
+        "only the successful allocation's caller exit has the actual released cell");
 }
 
 #[test]
