@@ -1993,7 +1993,7 @@ fn ordinary_snapshot_assignment_sites(
         let AssignmentReplacement::Resolved(ty @ ScalarType::Struct(_)) = &slot.replacement else {
             continue;
         };
-        if !group.projected_outputs().as_slice().is_empty() {
+        if group.projected_outputs().next().is_some() {
             continue;
         }
         if let Some((left, right)) = ordinary_snapshot_pair(sites, rhs.expression, ty) {

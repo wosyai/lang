@@ -20,12 +20,12 @@ pub use flow::{SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticF
 pub use invocation::{SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget};
 pub use lexical::{SemanticCapture, SemanticClosure, SemanticClosureSite};
 pub use nominal::{
-    SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind,
+    SemanticAllocatorProtocol, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind,
     SemanticVariant,
 };
 pub use projection::SemanticProjection;
 pub use query::{
-    SemanticCaptureFact, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
+    SemanticAuthoredIndexedPlace, SemanticAuthoredIndexUse, SemanticQualifiedArrayField, SemanticCaptureFact, SemanticPublishedOutput, SemanticCheckedAccessPolicy, SemanticCheckedAccessSite, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
     SemanticReceipt, SemanticStorageFact, SemanticExecutionAddress, SemanticLexicalRoot, SEMANTIC_QUERY_CONTRACT,
 };
 pub use roots::{SemanticClosureSnapshot, SemanticInitializationSnapshot};
@@ -70,6 +70,57 @@ pub enum SemanticType {
     Array { element: Box<Self>, length: u64 },
     RuntimeArray { element: Box<Self> },
     TypeParameter(usize),
+}
+
+impl SemanticType {
+    pub fn has_type_parameters(&self) -> bool {
+        match self {
+            Self::TypeParameter(_) => true,
+            Self::RawPointer(inner) | Self::CheckedReference { inner, .. }
+            | Self::Array { element: inner, .. } | Self::RuntimeArray { element: inner } =>
+                inner.has_type_parameters(),
+            Self::Callable { outputs, parameters } =>
+                outputs.iter().chain(parameters).any(Self::has_type_parameters),
+            _ => false,
+        }
+    }
+
+    /// A fixed array has its element's alignment, and exactly one
+    /// element also has its size. These identities are independent of
+    /// the element layout; they do not normalize other size requests.
+    pub(in crate::scalar) fn layout_measure_operand(&self, measure: CoreOperationId) -> &Self {
+        let mut ty = self;
+        while let Self::Array { element, length } = ty {
+            if matches!(measure, CoreOperationId::AlignOf)
+                || (matches!(measure, CoreOperationId::SizeOf) && *length == 1)
+            {
+                ty = element;
+            } else {
+                break;
+            }
+        }
+        ty
+    }
+
+    /// Substitute the scoped binders recorded by Prepare; no inference or
+    /// name lookup takes place when a prepared template is instantiated.
+    pub fn substitute_arguments(&self, arguments: &[Self]) -> Option<Self> {
+        let recurse = |ty: &Self| ty.substitute_arguments(arguments);
+        Some(match self {
+            Self::TypeParameter(slot) => arguments.get(*slot)?.clone(),
+            Self::RawPointer(inner) => Self::RawPointer(Box::new(recurse(inner)?)),
+            Self::CheckedReference { mutability, inner } =>
+                Self::CheckedReference { mutability: *mutability, inner: Box::new(recurse(inner)?) },
+            Self::Array { element, length } =>
+                Self::Array { element: Box::new(recurse(element)?), length: *length },
+            Self::RuntimeArray { element } => Self::RuntimeArray { element: Box::new(recurse(element)?) },
+            Self::Callable { outputs, parameters } => Self::Callable {
+                outputs: outputs.iter().map(recurse).collect::<Option<Vec<_>>>()?,
+                parameters: parameters.iter().map(recurse).collect::<Option<Vec<_>>>()?,
+            },
+            ty => ty.clone(),
+        })
+    }
 }
 
 /// A resolved nominal declaration, without its spelling location or revision.
@@ -167,18 +218,7 @@ impl SemanticTemplateId {
     /// Identity of a concrete specialization. A symbolic parameter anywhere
     /// inside an argument makes it a template, not a concrete instance.
     pub fn instance(&self, type_arguments: Vec<SemanticType>) -> Option<SemanticInstanceId> {
-        fn concrete(ty: &SemanticType) -> bool {
-            match ty {
-                SemanticType::TypeParameter(_) => false,
-                SemanticType::RawPointer(inner) | SemanticType::CheckedReference { inner, .. }
-                | SemanticType::Array { element: inner, .. } | SemanticType::RuntimeArray { element: inner } =>
-                    concrete(inner),
-                SemanticType::Callable { outputs, parameters } =>
-                    outputs.iter().chain(parameters).all(concrete),
-                _ => true,
-            }
-        }
-        (type_arguments.len() == self.generic_arity && type_arguments.iter().all(concrete))
+        (type_arguments.len() == self.generic_arity && !type_arguments.iter().any(SemanticType::has_type_parameters))
             .then(|| SemanticInstanceId { template: self.clone(), type_arguments })
     }
 }
@@ -197,6 +237,14 @@ pub struct SemanticTemplate<'a> {
 pub enum SemanticOccurrenceRole {
     Expression,
     Place,
+}
+
+/// A prepared check-only container. Its children carry the types of
+/// their authored values; the container has no runtime representation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AnalysisContainer {
+    Record(Vec<String>),
+    List,
 }
 
 /// Operation tags come from the same traversal that interns typed
@@ -302,6 +350,12 @@ pub struct SemanticOperand {
 #[derive(Debug, Default)]
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
+    qualified_array_context: std::sync::OnceLock<BTreeMap<usize, Option<usize>>>,
+    qualified_array_fields: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
+    authored_indexed_places: std::sync::OnceLock<BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>>>,
+    binding_allocator_sites: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
+    match_scrutinees: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
+    value_field_indices: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize)>>>,
 }
 
 impl Clone for SemanticOperandCache {
@@ -339,6 +393,162 @@ fn operand_index(
         }
         for row in index.values_mut() {
             row.sort_unstable();
+        }
+        index
+    })
+}
+
+fn qualified_array_fields(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<(usize, usize, usize)>> {
+    use reference::{OccurrenceNode as N, OccurrenceParent as P};
+    use SemanticOperandRole as Role;
+    structure.semantic_operands.qualified_array_fields.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            if let (P::Expression(literal), Role::AggregateFieldAllocator(position), N::Expression(allocator)) =
+                (parent, role, child)
+            {
+                if let Some(N::Expression(value)) = structure.edges.get(&(*parent, Role::AggregateField(*position))) {
+                    index.entry(value.0).and_modify(|entry| *entry = None)
+                        .or_insert(Some((literal.0, *position, allocator.0)));
+                }
+            }
+        }
+        index
+    })
+}
+
+/// Trace contextual storage only through the lanes that the selected
+/// block actually publishes, never through a condition or an earlier item.
+fn qualified_array_context<'a>(
+    structure: &'a reference::OccurrenceStructure, occurrences: &[reference::OccurrenceMetadata],
+) -> &'a BTreeMap<usize, Option<usize>> {
+    use SemanticOperandRole as Role;
+    use SemanticOperation as Op;
+    structure.semantic_operands.qualified_array_context.get_or_init(|| {
+        let mut context = BTreeMap::new();
+        let mut pending = qualified_array_fields(structure).keys().map(|value| (*value, *value)).collect::<Vec<_>>();
+        let mut visited = HashSet::new();
+        while let Some((producer, authored)) = pending.pop() {
+            if !visited.insert((producer, authored)) { continue; }
+            context.entry(producer).and_modify(|existing| {
+                if *existing != Some(authored) { *existing = None; }
+            }).or_insert(Some(authored));
+            let Some(operation) = occurrences.get(producer) else { continue; };
+            let blocks = operand_row(structure, SemanticNode::Expression(producer));
+            for block in blocks {
+                let selected = match operation.operation {
+                    Op::SelectValue => matches!(block.role, Role::ThenBranch | Role::ElseBranch),
+                    Op::Block => block.role == Role::BlockBody,
+                    Op::Match => matches!(block.role, Role::MatchArm(_)),
+                    _ => false,
+                };
+                let SemanticNode::Block(ordinal) = block.child else { continue; };
+                if !selected { continue; }
+                let Some(region) = structure.blocks.get(ordinal) else { continue; };
+                let mut outputs = region.final_outputs();
+                if let Some(output) = outputs.next().filter(|output| output.output == 0) {
+                    if outputs.next().is_none() { pending.push((output.expression.0, authored)); }
+                }
+            }
+        }
+        context
+    })
+}
+
+/// Subset of ordinary contextual widening that has a checked fixed
+/// source shape before emission. A call is only a candidate here; its
+/// typed materialization query must validate the complete result ABI.
+fn qualified_fixed_widening(
+    structure: &reference::OccurrenceStructure, occurrences: &[reference::OccurrenceMetadata], value: usize,
+) -> Option<u64> {
+    use SemanticOperation as Op;
+    if !matches!(occurrences.get(value)?.operation,
+        Op::ReadName | Op::ReadMember | Op::LoadPlace | Op::LoadIndexedPlace | Op::ProjectField | Op::InvokeName)
+        || !qualified_array_context(structure, occurrences).contains_key(&value)
+    { return None; }
+    let ScalarType::Array { length, .. } =
+        structure.checked_types.expressions.get(&reference::OccurrenceOrdinal(value))? else { return None; };
+    Some(*length)
+}
+
+fn authored_indexed_places<'a>(
+    structure: &'a reference::OccurrenceStructure, occurrences: &[reference::OccurrenceMetadata],
+) -> &'a BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>> {
+    use reference::{OccurrenceNode as N, OccurrenceParent as P};
+    use SemanticOperandRole as Role;
+    use SemanticOperation as Op;
+    structure.semantic_operands.authored_indexed_places.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            let N::Place(outer) = child else { continue; };
+            let origin = match (parent, role) {
+                (P::Block(block), Role::AssignmentDestination { item, destination }) =>
+                    SemanticAuthoredIndexUse::BlockAssignment { block: block.0, item: *item, destination: *destination },
+                (P::Expression(expression), Role::AssignmentExpressionDestination(destination)) =>
+                    SemanticAuthoredIndexUse::ExpressionAssignment { expression: expression.0, destination: *destination },
+                (P::Expression(expression), Role::IndexedCallablePlace)
+                    if occurrences.get(expression.0).is_some_and(|row| row.operation == Op::InvokePlace) =>
+                    SemanticAuthoredIndexUse::IndexedCall { expression: expression.0 },
+                (P::Expression(expression), Role::ExpressionPlace) =>
+                    match occurrences.get(expression.0).map(|row| row.operation) {
+                        Some(Op::LoadIndexedPlace) => SemanticAuthoredIndexUse::IndexedRead { expression: expression.0 },
+                        Some(Op::CheckedAddress(_)) => SemanticAuthoredIndexUse::CheckedAddress { expression: expression.0 },
+                        _ => continue,
+                    },
+                _ => continue,
+            };
+            // The emitter's place path descends into PlaceBase only.
+            // DereferencePointer/PlaceIndex expressions are independent
+            // authored evaluations, never places on this path.
+            let mut cursor = *outer;
+            loop {
+                if occurrences.get(cursor.0).is_some_and(|row| row.operation == Op::IndexedPlace) {
+                    let use_site = SemanticAuthoredIndexedPlace { outer_place: outer.0, origin };
+                    index.entry(cursor.0).and_modify(|existing| *existing = None).or_insert(Some(use_site));
+                }
+                let Some(N::Place(base)) = structure.edges.get(&(P::Place(cursor), Role::PlaceBase)) else { break; };
+                cursor = *base;
+            }
+        }
+        index
+    })
+}
+
+/// Inverse of each canonical binding allocator operand, not an estimate
+/// of where the backend might elide physical storage.
+fn binding_allocator_sites(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<(usize, usize, usize)>> {
+    structure.semantic_operands.binding_allocator_sites.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            if let (reference::OccurrenceParent::Block(block), SemanticOperandRole::BindingAllocator { item, position },
+                reference::OccurrenceNode::Expression(operand)) = (parent, role, child)
+            {
+                index.entry(operand.0).and_modify(|entry| *entry = None)
+                    .or_insert(Some((block.0, *item, *position)));
+            }
+        }
+        index
+    })
+}
+
+fn match_scrutinees(structure: &reference::OccurrenceStructure) -> &std::collections::BTreeSet<usize> {
+    structure.semantic_operands.match_scrutinees.get_or_init(|| {
+        structure.edges.iter().filter_map(|((_, role), child)| match (role, child) {
+            (SemanticOperandRole::MatchScrutinee, reference::OccurrenceNode::Expression(ordinal)) => Some(ordinal.0),
+            _ => None,
+        }).collect()
+    })
+}
+
+fn value_field_indices(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<(usize, usize)>> {
+    structure.semantic_operands.value_field_indices.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            if let (reference::OccurrenceParent::Expression(parent), SemanticOperandRole::ValueFieldIndex(position),
+                reference::OccurrenceNode::Expression(child)) = (parent, role, child)
+            {
+                index.entry(child.0).and_modify(|row| *row = None).or_insert(Some((parent.0, *position)));
+            }
         }
         index
     })
@@ -406,7 +616,7 @@ impl SemanticOccurrence<'_> {
                 | C::FloatToSintTrunc | C::FloatToUintTrunc | C::FloatTrunc | C::FloatExtend
                 | C::Bitcast | C::Offset | C::PointerCast | C::AddWrapping | C::SubWrapping
                 | C::MulWrapping | C::DivTrunc | C::Rem | C::FloatFloor | C::FloatCeil
-                | C::FloatRoundNearest => None,
+                | C::FloatRoundNearest | C::Require | C::Narrow | C::Source | C::CompParam => None,
             };
         }
         if self.storage == Some(SemanticStorage::Null) {
@@ -740,27 +950,130 @@ fn checked_occurrence_type(
 
 /// Explicit assignment stages from the Prepare topology. Output projection
 /// may refer to the same producer more than once; it is not reevaluation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticAssignment {
+    pub compound: Option<BinaryOperator>,
     pub evaluations: Vec<usize>,
     pub outputs: Vec<(usize, usize)>,
+    pub discarded_outputs: Vec<(usize, usize)>,
+    pub unresolved_producer_arities: Vec<usize>,
     pub destinations: Vec<usize>,
     pub resume: (usize, usize),
 }
 
+impl SemanticAssignment {
+    fn from_group(assignment: &control::AssignmentGroup) -> Self {
+        let continuation = assignment.continuation();
+        Self {
+            compound: assignment.compound,
+            evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
+            outputs: assignment.selected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            discarded_outputs: assignment.discarded_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            unresolved_producer_arities: assignment.rhs_evaluations()
+                .filter(|row| row.exact_output_count.is_none()).map(|row| row.expression.0).collect(),
+            destinations: assignment.destinations().map(|row| row.destination.0).collect(),
+            resume: (continuation.block.0, continuation.item),
+        }
+    }
+}
+
+/// Prepared expression assignment, publishing the previous value lanes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticExpressionAssignment {
+    pub compound: Option<BinaryOperator>,
+    pub outputs: Vec<(usize, usize)>,
+    pub discarded_outputs: Vec<(usize, usize)>,
+    pub unresolved_producer_arities: Vec<usize>,
+    pub destinations: Vec<usize>,
+}
+
+impl SemanticExpressionAssignment {
+    pub(super) fn from_prepared(
+        compound: Option<BinaryOperator>,
+        evaluations: Vec<control::AssignmentEvaluation>,
+        destinations: Vec<reference::OccurrenceOrdinal>,
+    ) -> Self {
+        Self {
+            compound,
+            outputs: evaluations.iter().flat_map(|producer|
+                (0..producer.output_count).map(move |lane| (producer.expression.0, lane))).collect(),
+            discarded_outputs: evaluations.iter().flat_map(|producer|
+                (producer.output_count..producer.exact_output_count.unwrap_or(0))
+                    .map(move |lane| (producer.expression.0, lane))).collect(),
+            unresolved_producer_arities: evaluations.iter().filter(|row| row.exact_output_count.is_none())
+                .map(|row| row.expression.0).collect(),
+            destinations: destinations.into_iter().map(|destination| destination.0).collect(),
+        }
+    }
+}
+
 /// Structural initialization steps. These describe evaluation rather than
 /// deciding ownership, aliasing or whether a particular branch is reachable.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SemanticBindingStep {
     Uninitialized,
     Values { primary: usize, secondary: Vec<SemanticBindingValue> },
     AllocationExtent(Vec<(usize, usize)>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SemanticBindingValue {
     Evaluate { position: usize, occurrence: usize },
     Project { output: usize },
+}
+
+impl SemanticBindingStep {
+    fn from_prepared(initialization: &control::BindingInitialization) -> Self {
+        match initialization {
+            control::BindingInitialization::UninitializedRaw => Self::Uninitialized,
+            control::BindingInitialization::Outputs(values) =>
+                Self::Values {
+                    primary: values.primary.0,
+                    secondary: values.secondary.iter().map(|value| match value {
+                        control::BindingOutput::Evaluate { position, expression } =>
+                            SemanticBindingValue::Evaluate { position: *position, occurrence: expression.0 },
+                        control::BindingOutput::ProjectPrimary { output } =>
+                            SemanticBindingValue::Project { output: *output },
+                    }).collect(),
+                },
+            control::BindingInitialization::Allocation { lengths } =>
+                Self::AllocationExtent(lengths.iter().map(|length| (length.position, length.expression.0)).collect()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticMaterialization {
+    Infallible,
+    BeforeInitializer,
+    GeneratedArray,
+}
+
+impl SemanticMaterialization {
+    fn from_prepared(value: control::BindingMaterialization) -> Self {
+        match value {
+            control::BindingMaterialization::Infallible => Self::Infallible,
+            control::BindingMaterialization::BeforeInitializer => Self::BeforeInitializer,
+            control::BindingMaterialization::GeneratedArray => Self::GeneratedArray,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticBindingReceiver {
+    pub position: usize,
+    pub storage: SemanticStorageFact,
+    pub ty: SemanticType,
+    pub allocator: Option<SemanticNode>,
+}
+
+/// Structural binding facts with exactly prepared receivers and operands.
+/// This fact does not decide allocation placement, lifetimes or moves.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticBindingInstall {
+    pub receivers: Vec<SemanticBindingReceiver>,
+    pub initialization: SemanticBindingStep,
+    pub materialization: SemanticMaterialization,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -904,27 +1217,7 @@ impl<'a> SemanticBody<'a> {
             steps.push(match &row.kind {
                 ClosureConstruction { .. } => S::ConstructCallable { item },
                 Binding(binding) => {
-                    let initialization = match &binding.initialization {
-                        control::BindingInitialization::UninitializedRaw =>
-                            SemanticBindingStep::Uninitialized,
-                        control::BindingInitialization::Outputs(values) =>
-                            SemanticBindingStep::Values {
-                                primary: values.primary.0,
-                                secondary: values.secondary.iter().map(|value| match value {
-                                    control::BindingOutput::Evaluate { position, expression } =>
-                                        SemanticBindingValue::Evaluate {
-                                            position: *position,
-                                            occurrence: expression.0,
-                                        },
-                                    control::BindingOutput::ProjectPrimary { output } =>
-                                        SemanticBindingValue::Project { output: *output },
-                                }).collect(),
-                            },
-                        control::BindingInitialization::Allocation { lengths } =>
-                            SemanticBindingStep::AllocationExtent(
-                                lengths.iter().map(|length| (length.position, length.expression.0)).collect(),
-                            ),
-                    };
+                    let initialization = SemanticBindingStep::from_prepared(&binding.initialization);
                     S::Bind {
                         item,
                         receivers: binding.receivers().iter().map(|receiver| receiver.name.clone()).collect(),
@@ -947,14 +1240,7 @@ impl<'a> SemanticBody<'a> {
     }
 
     fn assignment(&self, block: reference::BlockOrdinal, item: usize) -> Option<SemanticAssignment> {
-        let assignment = self.prepared.assignments.get(&(block, item))?;
-        let continuation = assignment.continuation();
-        Some(SemanticAssignment {
-            evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
-            outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
-            destinations: assignment.destinations().map(|row| row.destination.0).collect(),
-            resume: (continuation.block.0, continuation.item),
-        })
+        self.prepared.assignments.get(&(block, item)).map(SemanticAssignment::from_group)
     }
 
     /// Observe the ordered evaluation/projection/destination groups in one

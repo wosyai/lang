@@ -168,6 +168,45 @@ impl SemanticModuleIndex {
         }
     }
 
+    /// Callable storage roots are not module exports. Use the exact
+    /// symbols of declared receivers and inferred initializer storage,
+    /// including private names and secondary output receivers.
+    pub(in crate::scalar) fn package_callable_bindings(
+        &self, project: &ScalarProject, project_id: &str, package_id: &str,
+    ) -> SemanticLookup<Vec<(SemanticSymbolId, SemanticType)>> {
+        let mut selected = BTreeMap::new();
+        for module in project.modules.iter().filter(|module|
+            module.source.project == project_id && module.source.package == package_id)
+        {
+            if self.exact_source(project, &module.source).is_none() { return SemanticLookup::AmbiguousModule; }
+            let mut record = |span: ByteSpan, ty: &ScalarType| {
+                if !matches!(ty, ScalarType::Callable { .. }) { return Some(()); }
+                let symbol = self.symbol(&module.source, span)?;
+                let ty = self.resolved_type(project, ty)?;
+                if symbol.kind != SemanticSymbolKind::Value || !matches!(ty, SemanticType::Callable { .. }) {
+                    return None;
+                }
+                selected.insert(symbol.clone(), ty).is_none().then_some(())
+            };
+            for item in &module.items {
+                let ScalarItem::Binding(binding) = item else { continue; };
+                if binding.receivers.is_empty() {
+                    if record(binding.name_span, &binding.declared_type).is_none() {
+                        return SemanticLookup::Unavailable;
+                    }
+                } else {
+                    for receiver in &binding.receivers {
+                        if record(receiver.name_span, &receiver.ty).is_none() { return SemanticLookup::Unavailable; }
+                    }
+                }
+            }
+            for (span, ty) in module.inferred_storage.values() {
+                if record(*span, ty).is_none() { return SemanticLookup::Unavailable; }
+            }
+        }
+        SemanticLookup::Found(selected.into_iter().collect())
+    }
+
     pub(in crate::scalar) fn body<'a>(
         &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
         id: &SemanticBodyId,

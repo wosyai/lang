@@ -2,6 +2,7 @@ use inkwell::values::BasicValue;
 use super::memory::{load_place_value, pointer_integer_type, resolved_field_pointer};
 use super::*;
 use crate::scalar::control::{BoundInitializerMember, InitializationMember, InitializationStorage};
+use crate::scalar::integer_mode_policy::binary_policy;
 
 fn prepared_initializer_member<'a>(
     state: &EmitState<'_, 'a>,
@@ -273,8 +274,8 @@ pub(super) fn emit_expression<'ctx, 'module>(
             right,
             ..
         } => {
-            if let BinaryOperator::IntegerMode(kind, mode) = operator {
-                return emit_checked_integer_mode(context, state, expression, (*kind, *mode), [left, right], ExpressionPath::Single);
+            if let Some(mode) = resolved_binary_policy(state, expression, *operator)? {
+                return emit_checked_integer_mode(context, state, expression, mode, [left, right], ExpressionPath::Single);
             }
             emit_binary(context, state, operator, left, right)
         },
@@ -286,6 +287,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             arguments,
             ..
         } => {
+            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "require" | "narrow") {
+                return Ok(EmitValue::Unit);
+            }
             if let Some(value) =
                 aggregate_transfer::emit_call(context, state, expression, arguments, None)?
             {
@@ -745,6 +749,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             arguments,
             ..
         } => {
+            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "require" | "narrow") {
+                return Ok(EmitValue::Unit);
+            }
             if let Some(value) = aggregate_transfer::emit_call(
                 context,
                 state,
@@ -985,8 +992,8 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             ..
         } => {
             let path = ExpressionPath::Project { module, modules };
-            if let BinaryOperator::IntegerMode(kind, mode) = operator {
-                return emit_checked_integer_mode(context, state, expression, (*kind, *mode), [left, right], path);
+            if let Some(mode) = resolved_binary_policy(state, expression, *operator)? {
+                return emit_checked_integer_mode(context, state, expression, mode, [left, right], path);
             }
             emit_binary_expression(context, state, operator, left, right, path)
         }
@@ -1052,6 +1059,10 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Invalidate => "invalidate",
         Rebind => "rebind",
         SystemPanic => "system_panic",
+        Require => "require",
+        Narrow => "narrow",
+        Source => "source",
+        CompParam => "comp_param",
         ThisArtifactId => "this_artifact_id",
         DeclareArtifact => "declare_artifact",
         IntTrunc => "int_trunc",
@@ -3306,6 +3317,25 @@ fn checked_float_type<'a>(
         })
 }
 
+fn resolved_binary_policy(
+    state: &EmitState<'_, '_>, expression: &ScalarExpression, operator: BinaryOperator,
+) -> Result<Option<(IntegerArithmeticKind, IntegerArithmeticMode)>, String> {
+    let Some(policy) = binary_policy(operator) else { return Ok(None); };
+    if state.mechanical_shift_body && matches!(operator, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) {
+        return Ok(None);
+    }
+    if matches!(operator, BinaryOperator::IntegerMode(..)) {
+        return Ok(Some(policy));
+    }
+    if state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()).is_none() {
+        return Ok(None); // Standalone mechanical emission, with no selected std namespace.
+    }
+    let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
+        .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_integer_mode_type(expression)))
+        .ok_or("a selected regular operator is missing its checked type")?;
+    Ok(integer_modes::ModeHelper::new(ty, policy.0, policy.1).is_ok().then_some(policy))
+}
+
 fn emit_checked_integer_mode<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -3332,15 +3362,36 @@ fn emit_integer_mode<'ctx>(
 ) -> Result<EmitValue<'ctx>, String> {
     let left = take_basic(emit_contextual_numeric(context, state, left, ty, path)?)?;
     let right = take_basic(emit_contextual_numeric(context, state, right, ty, path)?)?;
+    emit_integer_mode_values(context, state, ty, (kind, mode), [left, right])
+}
+
+pub(super) fn emit_integer_mode_values<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    ty: &ScalarType,
+    (kind, mode): (IntegerArithmeticKind, IntegerArithmeticMode),
+    [left, right]: [BasicValueEnum<'ctx>; 2],
+) -> Result<EmitValue<'ctx>, String> {
     let spec = integer_modes::ModeHelper::new(ty, kind, mode)?;
     let symbol = spec.symbol();
     let ty = integer_type(context, ty)?;
     let signature = ty.fn_type(&[ty.into(), ty.into()], false);
-    let function = state.module.get_function(&symbol)
-        .unwrap_or_else(|| state.module.add_function(&symbol, signature, None));
-    if function.get_type() != signature || function.count_basic_blocks() != 0 {
-        return Err(format!("reserved arithmetic mode helper collision: {symbol}"));
-    }
+    let function = if let Some(bindings) = state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()) {
+        let resolved = bindings.get(&symbol).ok_or_else(|| format!("integer mode was not prepared: {symbol}"))?;
+        let function = state.functions.get(resolved).copied()
+            .ok_or_else(|| format!("prepared integer mode has no declaration: {symbol}"))?;
+        if function.get_type() != signature {
+            return Err(format!("prepared integer mode has the wrong signature: {symbol}"));
+        }
+        function
+    } else {
+        let function = state.module.get_function(&symbol)
+            .unwrap_or_else(|| state.module.add_function(&symbol, signature, None));
+        if function.get_type() != signature || function.count_basic_blocks() != 0 {
+            return Err(format!("reserved arithmetic mode helper collision: {symbol}"));
+        }
+        function
+    };
     let call = state.builder.build_call(function, &[left.into(), right.into()], "std_mode")
         .map_err(builder_error)?;
     call.try_as_basic_value().basic()
@@ -3376,10 +3427,19 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
             let operand = take_basic(emit_contextual_numeric(context, state, operand, expected, path)?)?;
             emit_unary_value(state, operator, operand)
         }
-        ScalarExpression::Binary { operator: BinaryOperator::IntegerMode(kind, mode), left, right, .. }
-            if integer =>
+        ScalarExpression::Binary { operator, left, right, .. }
+            if integer && matches!(operator, BinaryOperator::IntegerMode(..)) =>
         {
-            emit_integer_mode(context, state, expected, (*kind, *mode), [left, right], path)
+            let mode = binary_policy(*operator).expect("typed explicit arithmetic mode");
+            emit_integer_mode(context, state, expected, mode, [left, right], path)
+        }
+        ScalarExpression::Binary { operator, left, right, .. }
+            if integer && state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()).is_some()
+                && binary_policy(*operator).is_some()
+                && !(state.mechanical_shift_body && matches!(operator, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight)) =>
+        {
+            let mode = binary_policy(*operator).expect("typed regular integer policy");
+            emit_integer_mode(context, state, expected, mode, [left, right], path)
         }
         ScalarExpression::Binary { operator, left, right, .. }
             if (float || integer) && matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract

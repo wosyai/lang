@@ -11,7 +11,7 @@ use super::control::{
     ModuleInitializationTopology, ShortCircuitRegion, SyntheticOccurrence,
 };
 use super::control::{
-    AssignmentEvaluation, AssignmentGroup, AssignmentProjection, AssignmentReplacement,
+    AssignmentEvaluation, AssignmentGroup, AssignmentReplacement,
     AssignmentSlot, BindingDefinition, CallablePointFacts, FrozenInstall, ScalarDescriptorCandidates, ScalarDescriptorInstall,
 };
 use super::inference::CheckedMember;
@@ -1980,6 +1980,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::Call { arguments, .. } => {
                 let target = self.call_target(expression, ordinal)?;
+                if matches!(target, ResolvedCallTarget::Core(CoreOperationId::Require | CoreOperationId::Narrow)) {
+                    // The typed Check graph owns these arguments. Build has
+                    // no evaluation, capture, move or loan for them.
+                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                    return Ok(ReferenceValue::Other);
+                }
                 let selected = if matches!(&target,
                     ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. })
                 {
@@ -4699,15 +4705,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             .and_then(|outputs| outputs.first()).copied()
                             .unwrap_or_else(|| self.cursor.expect("evaluated assignment output"));
                         self.move_value(value, scope, evaluation.expression)?;
-                        let produces_values = self.call_sites.checked_call_signatures.get(&evaluation.expression)
-                            .is_none_or(|signature| !signature.outputs.outputs.is_empty());
-                        if produces_values && values.len() < assignment.targets.len() {
+                        if evaluation.output_count != 0 && values.len() < assignment.targets.len() {
                             values.push((result, rhs_point));
                         }
-                        for projection in group.projected_outputs().filter(|projection| projection.producer == *evaluation) {
+                        for lane in 1..evaluation.output_count {
                             let projected = match self.projected_expression_outputs.get(&evaluation.expression) {
-                                Some(outputs) => outputs[projection.output],
-                                None => self.project_call_output(rhs_point, projection.output),
+                                Some(outputs) => outputs[lane],
+                                None => self.project_call_output(rhs_point, lane),
                             };
                             values.push((ReferenceValue::Uncomputed, projected));
                         }
@@ -7792,6 +7796,8 @@ pub(super) struct OccurrenceStructure {
     pub(super) semantic_operands: super::semantic::SemanticOperandCache,
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
+    pub(super) analysis_contracts: HashSet<OccurrenceOrdinal>,
+    pub(super) analysis_containers: HashMap<OccurrenceOrdinal, super::semantic::AnalysisContainer>,
     pub(super) call_type_arguments: HashMap<OccurrenceOrdinal, Vec<ScalarType>>,
     pub(super) match_arms: HashMap<OccurrenceOrdinal, Vec<Option<u32>>>,
     pub(super) binding_slots: HashMap<(ByteSpan, ByteSpan), Option<SemanticLocalSlot>>,
@@ -7817,6 +7823,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) resolved_namespace_places: HashMap<OccurrenceOrdinal, SourceIdentity>,
     pub(super) folded_expressions: HashMap<OccurrenceOrdinal, FoldedOccurrence>,
     pub(super) synthetic_expressions: HashMap<OccurrenceOrdinal, SyntheticOccurrence>,
+    pub(super) expression_assignments: HashMap<OccurrenceOrdinal, super::semantic::SemanticExpressionAssignment>,
     pub(super) conditional_output_projections:
         HashMap<OccurrenceOrdinal, ConditionalOutputProjection>,
 }
@@ -7836,6 +7843,8 @@ impl OccurrenceStructure {
             semantic_operands: super::semantic::SemanticOperandCache::default(),
             checked_types: CheckedOccurrenceTypes::default(),
             constants: HashMap::new(),
+            analysis_contracts: HashSet::new(),
+            analysis_containers: HashMap::new(),
             call_type_arguments: HashMap::new(),
             match_arms: HashMap::new(),
             binding_slots: HashMap::new(),
@@ -7857,6 +7866,7 @@ impl OccurrenceStructure {
             resolved_namespace_places: HashMap::new(),
             folded_expressions: HashMap::new(),
             synthetic_expressions: HashMap::new(),
+            expression_assignments: HashMap::new(),
             conditional_output_projections: HashMap::new(),
         }
     }
@@ -8353,6 +8363,138 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
+    /// Concrete std integer policy requests at real prepared occurrences.
+    /// Compounds use the receiving place's typed value, not the spelling
+    /// or an independently inferred type of the RHS.
+    pub(super) fn integer_mode_requests(&self)
+        -> Result<Vec<super::integer_mode_policy::ModeHelper>, String>
+    {
+        use super::{BinaryOperator, SemanticOperation};
+        use super::control::ModuleInitializationDetail;
+        use super::integer_mode_policy::{binary_policy, ModeHelper};
+        fn collect(
+            structure: &OccurrenceStructure,
+            occurrences: &[OccurrenceMetadata],
+            assignments: &HashMap<(BlockOrdinal, usize), AssignmentGroup>,
+            modes: &mut BTreeMap<String, ModeHelper>,
+        ) -> Result<(), String> {
+            // These authored operands enter the canonical Check CFG only.
+            // Their helpers may not leak into the executable module inventory.
+            let mut erased = HashSet::new();
+            if !structure.analysis_contracts.is_empty() {
+                let mut children = HashMap::<OccurrenceParent, Vec<OccurrenceParent>>::new();
+                let mut work = Vec::new();
+                for (&(parent, role), child) in &structure.edges {
+                    let child = match *child {
+                        OccurrenceNode::Expression(ordinal) => OccurrenceParent::Expression(ordinal),
+                        OccurrenceNode::Place(ordinal) => OccurrenceParent::Place(ordinal),
+                        OccurrenceNode::Block(ordinal) => OccurrenceParent::Block(ordinal),
+                    };
+                    if matches!((parent, role), (OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(_))
+                        if structure.analysis_contracts.contains(&call))
+                    {
+                        work.push(child);
+                    }
+                    children.entry(parent).or_default().push(child);
+                }
+                while let Some(node) = work.pop() {
+                    if !erased.insert(node) { continue; }
+                    if let Some(edges) = children.get(&node) { work.extend(edges.iter().copied()); }
+                }
+            }
+            let mut record = |operation, ty: Option<&ScalarType>| {
+                if let Some((kind, mode)) = binary_policy(operation) {
+                    let explicit = matches!(operation, BinaryOperator::IntegerMode(..));
+                    let Some(ty) = ty else {
+                        if explicit { return Err("a prepared integer mode has no typed operand".to_owned()); }
+                        // An ordinary token does not select an integer
+                        // overload until Prepare supplies its operand type.
+                        return Ok(());
+                    };
+                    let selected = match ModeHelper::new(ty, kind, mode) {
+                        Ok(selected) => selected,
+                        Err(error) if explicit => return Err(error),
+                        // Raw and float additions are distinct operators.
+                        Err(_) => return Ok(()),
+                    };
+                    modes.entry(selected.symbol()).or_insert(selected);
+                }
+                Ok::<_, String>(())
+            };
+            for (ordinal, occurrence) in occurrences.iter().enumerate() {
+                if erased.contains(&OccurrenceParent::Expression(OccurrenceOrdinal(ordinal))) { continue; }
+                if let SemanticOperation::Binary(operation) = occurrence.operation {
+                    record(operation, structure.checked_types.expressions.get(&OccurrenceOrdinal(ordinal)))?;
+                }
+            }
+            for ((block, _), assignment) in assignments {
+                if erased.contains(&OccurrenceParent::Block(*block)) { continue; }
+                if let Some(operation) = assignment.compound {
+                    for slot in assignment.destinations() {
+                        record(operation, structure.checked_types.places.get(&slot.destination))?;
+                    }
+                }
+            }
+            for (ordinal, assignment) in &structure.expression_assignments {
+                if erased.contains(&OccurrenceParent::Expression(*ordinal)) { continue; }
+                if let Some(operation) = assignment.compound {
+                    for destination in &assignment.destinations {
+                        record(operation, structure.checked_types.places.get(&OccurrenceOrdinal(*destination)))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut modes = BTreeMap::new();
+        for module in &self.modules {
+            let module = module.as_ref().map_err(|_| "no accepted typed module for integer policy selection")?;
+            let mut work = module.functions.values().collect::<Vec<_>>();
+            if let ModuleInitializationDetail::Occurrences(init) = &module.initialization.detail {
+                collect(&init.structure, &init.occurrences, &init.assignments, &mut modes)?;
+                work.extend(init.lexical_calls.values());
+            }
+            while let Some(body) = work.pop() {
+                collect(&body.structure, &body.occurrences, &body.assignments, &mut modes)?;
+                work.extend(&body.arms);
+                work.extend(body.closure_bodies.values());
+            }
+        }
+        Ok(modes.into_values().collect())
+    }
+
+    /// Attach accepted closed policy modules. Source/occurrence identities
+    /// remain unchanged; only the local module index in an overload receipt
+    /// needs adjustment.
+    pub(super) fn append_closed_policy(&mut self, mut other: Self) -> Result<(), String> {
+        use super::control::ModuleInitializationDetail;
+        let offset = self.modules.len();
+        let limit = other.modules.len();
+        let rebase = |signatures: &mut HashMap<OccurrenceOrdinal, CheckedCallSignature>| {
+            for signature in signatures.values_mut() {
+                if let Some((module, _)) = &mut signature.overload_origin {
+                    if *module >= limit { return Err("a prepared policy overload points outside its own accepted module set"); }
+                    *module = offset.checked_add(*module).ok_or("prepared module index overflow")?;
+                }
+            }
+            Ok::<_, &'static str>(())
+        };
+        for module in &mut other.modules {
+            let module = module.as_mut().map_err(|_| "a policy module was not accepted")?;
+            let mut work = module.functions.values_mut().collect::<Vec<_>>();
+            if let ModuleInitializationDetail::Occurrences(init) = &mut module.initialization.detail {
+                rebase(&mut init.checked_call_signatures)?;
+                work.extend(init.lexical_calls.values_mut());
+            }
+            while let Some(body) = work.pop() {
+                rebase(&mut body.checked_call_signatures)?;
+                work.extend(&mut body.arms);
+                work.extend(body.closure_bodies.values_mut());
+            }
+        }
+        self.modules.append(&mut other.modules);
+        Ok(())
+    }
+
     pub(super) fn lookup_errors(&self) -> impl Iterator<Item = &ReferenceAnalysisError> {
         self.modules
             .iter()
@@ -8980,7 +9122,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             parent,
             edge,
         );
-        if let Some(value) = SemanticConstant::from_expression(expression) {
+        let constant = SemanticConstant::from_expression(expression).or_else(|| {
+            // Prepare already typechecks the signed literal as one value,
+            // even when its unsigned magnitude represents the signed minimum.
+            // Do not fold an arithmetic negation of a nonliteral.
+            let ScalarExpression::Unary { operator: super::UnaryOperator::Negate, operand, .. } = expression else { return None; };
+            let ScalarExpression::Integer { value, .. } = operand.as_ref() else { return None; };
+            Some(SemanticConstant::Integer(-value))
+        });
+        if let Some(value) = constant {
             self.structure.constants.insert(ordinal, value);
         }
         if matches!(expression, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
@@ -9257,6 +9407,13 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 self.structure.enum_constructors.insert(ordinal, (enumeration, tag));
             }
         }
+        if matches!(expression, ScalarExpression::Call { receiver: Some(receiver), name, .. }
+            if receiver == "core" && matches!(name.as_str(), "require" | "narrow")) {
+            self.structure.analysis_contracts.insert(ordinal);
+        }
+        if let Some(container) = self.occurrence_typing.take_analysis_container(expression) {
+            self.structure.analysis_containers.insert(ordinal, container);
+        }
         self.expression_children(expression, names, types, ordinal, initializer_statement)?;
         Ok(ordinal)
     }
@@ -9526,6 +9683,37 @@ fn initialization_call_target(
 }
 
 impl StructuralWalker<'_, '_> {
+    fn prepare_assignment_lanes(
+        &self,
+        assignment: &ScalarAssignment,
+        evaluations: &mut [AssignmentEvaluation],
+    ) {
+        let mut remaining = assignment.targets.len();
+        for (producer, expression) in evaluations.iter_mut().zip(&assignment.values) {
+            let exact = match expression {
+                ScalarExpression::Assignment(previous) => Some(previous.targets.len()),
+                // An ordinary empty block may still be a unit value in
+                // a value position. Zero physical size is not zero lanes.
+                ScalarExpression::Block(block) => Some(block.final_output_values.len().max(1)),
+                ScalarExpression::UnitIf { .. } => Some(0),
+                ScalarExpression::Match { .. } | ScalarExpression::If { .. } =>
+                    self.structure.conditional_output_projections.get(&producer.expression).map(|row| row.types.len())
+                        .or_else(|| self.structure.checked_types.expressions.get(&producer.expression)
+                            .map(|_| 1)),
+                ScalarExpression::Call { .. } | ScalarExpression::IndexedCall { .. } =>
+                    self.checked_call_signatures.get(&producer.expression)
+                        .map(|signature| signature.outputs.outputs.len()),
+                _ => Some(1),
+            };
+            let selected = exact.unwrap_or_else(|| {
+                if assignment.values.len() == 1 { assignment.rhs().projected_outputs().len() + 1 } else { 1 }
+            }).min(remaining);
+            producer.exact_output_count = exact;
+            producer.output_count = selected;
+            remaining -= selected;
+        }
+    }
+
     fn expression_children(
         &mut self,
         expression: &ScalarExpression,
@@ -9579,14 +9767,22 @@ impl StructuralWalker<'_, '_> {
                 }
             }
             ScalarExpression::Assignment(assignment) => {
+                let mut evaluations = Vec::new();
                 for (output, value) in assignment.rhs().evaluations() {
-                    self.expression_at(value, names, types,
+                    let expression = self.expression_at(value, names, types,
                         OccurrenceParent::Expression(ordinal), OccurrenceEdge::AssignmentExpressionRhs(output))?;
+                    evaluations.push(AssignmentEvaluation { position: output, expression, output_count: 0, exact_output_count: None });
                 }
+                self.prepare_assignment_lanes(assignment, &mut evaluations);
+                let mut destinations = Vec::new();
                 for (position, target) in assignment.targets.iter().enumerate() {
-                    self.place_at(&target.place, names, types, OccurrenceParent::Expression(ordinal),
-                        OccurrenceEdge::AssignmentExpressionDestination(position), ModuleStorageRole::Replace)?;
+                    destinations.push(self.place_at(&target.place, names, types, OccurrenceParent::Expression(ordinal),
+                        OccurrenceEdge::AssignmentExpressionDestination(position), ModuleStorageRole::Replace)?);
                 }
+                self.structure.expression_assignments.insert(ordinal,
+                    super::semantic::SemanticExpressionAssignment::from_prepared(
+                        assignment.compound.as_ref().map(|operator| operator.operator), evaluations, destinations));
+
             }
 
             ScalarExpression::Call { arguments, type_arguments, .. } => {
@@ -10115,11 +10311,13 @@ impl StructuralWalker<'_, '_> {
                         position: receiver,
                     },
                 )?;
-                Ok(BindingAllocationLengthSlot {
-                    position: receiver,
-                    expression,
-                    ty: ScalarType::U64,
-                })
+                let slot = BindingAllocationLengthSlot { position: receiver, expression, ty: ScalarType::U64 };
+                // Binding validation checks every allocation length as U64.
+                // Some structural-only literal walks omit expression typing;
+                // publish the already checked slot type for the true runtime
+                // occurrence, rather than dropping its Execute point.
+                self.structure.checked_types.expressions.entry(expression).or_insert_with(|| slot.ty.clone());
+                Ok(slot)
             })
             .collect::<Result<Vec<_>, _>>();
         if let Some(callable) = callable {
@@ -10316,9 +10514,12 @@ impl StructuralWalker<'_, '_> {
                                 .insert(producer, ConditionalOutputProjection { types }).is_none());
                         }
                         if is_sole_output {
-                            if let Some(projection) = self.structure.conditional_output_projections.get(&producer) {
+                            let arity = self.structure.conditional_output_projections.get(&producer)
+                                .map(|projection| projection.types.len())
+                                .or_else(|| self.occurrence_typing.take_tail_call_arity(expression));
+                            if let Some(arity) = arity {
                                 slot.span = expression_span(expression);
-                                self.structure.blocks[ordinal.0].project_tail_outputs(slot, projection.types.len());
+                                self.structure.blocks[ordinal.0].project_tail_outputs(slot, arity);
                             }
                         }
                         BlockItemKind::FinalOutput(slot)
@@ -10344,27 +10545,11 @@ impl StructuralWalker<'_, '_> {
                     evaluations.push(AssignmentEvaluation {
                         position: output,
                         expression,
+                        output_count: 0,
+                        exact_output_count: None,
                     });
                 }
-                let mut remaining = assignment.targets.len();
-                let mut projections = Vec::new();
-                for (producer, expression) in evaluations.iter().zip(&assignment.values) {
-                    let lanes = match expression {
-                        ScalarExpression::Assignment(previous) => previous.targets.len(),
-                        ScalarExpression::Match { .. } | ScalarExpression::If { .. } => self.structure.conditional_output_projections
-                            .get(&producer.expression).map_or(1, |row| row.types.len()),
-                        ScalarExpression::Call { .. } => self.checked_call_signatures.get(&producer.expression)
-                            .map(|signature| signature.outputs.outputs.len())
-                            .unwrap_or_else(|| {
-                                if assignment.values.len() == 1 {
-                                    assignment.rhs().projected_outputs().len() + 1
-                                } else { 1 }
-                            }),
-                        _ => 1,
-                    }.min(remaining);
-                    projections.extend((1..lanes).map(|output| AssignmentProjection { producer: *producer, output }));
-                    remaining -= lanes;
-                }
+                self.prepare_assignment_lanes(assignment, &mut evaluations);
                 let mut module_outputs = match &mut self.mode {
                     WalkMode::ModuleInitialization { .. } => {
                         self.occurrence_typing.take_assignment(assignment)
@@ -10505,8 +10690,8 @@ impl StructuralWalker<'_, '_> {
                         (ordinal, item_index),
                         AssignmentGroup::new(
                             assignment.span,
+                            assignment.compound.as_ref().map(|compound| compound.operator),
                             evaluations,
-                            projections,
                             slots,
                             BlockPosition {
                                 block: ordinal,

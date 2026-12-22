@@ -36,6 +36,15 @@ pub enum SemanticLayout {
     Enum { target: ScalarTargetLayout, layout: ScalarLayout, payload_offset: u64, fields: Vec<Vec<u64>> },
 }
 
+/// Exact checked allocator fields. A type can support both release forms;
+/// choosing one of them at a particular ownership endpoint is a later plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticAllocatorProtocol {
+    pub allocate: SemanticProjection,
+    pub free: Option<SemanticProjection>,
+    pub free_all: Option<SemanticProjection>,
+}
+
 struct Nominal<'a> {
     module: &'a ScalarModule,
     declaration: Declaration<'a>,
@@ -119,4 +128,26 @@ pub(in crate::scalar) fn layout(
             })
         }
     })
+}
+
+pub(in crate::scalar) fn allocator(
+    index: &SemanticModuleIndex, project: &ScalarProject, id: &SemanticNominalId,
+) -> SemanticLookup<SemanticAllocatorProtocol> {
+    let entry = match find(index, project, id) {
+        SemanticLookup::Found(entry) => entry,
+        SemanticLookup::Absent => return SemanticLookup::Absent,
+        SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+    };
+    let Declaration::Struct(row) = entry.declaration else { return SemanticLookup::Absent; };
+    let field = |name| allocator_protocol_field(row, name).map(|field| SemanticProjection::Field {
+        owner: id.clone(), name: field.name.clone(), bits: field.packed_bits, raw_receiver: false,
+    });
+    let Some(allocate) = field("alloc") else { return SemanticLookup::Absent; };
+    let free = field("free");
+    let free_all = field("free_all");
+    if free.is_none() && free_all.is_none() {
+        return SemanticLookup::Absent;
+    }
+    SemanticLookup::Found(SemanticAllocatorProtocol { allocate, free, free_all })
 }

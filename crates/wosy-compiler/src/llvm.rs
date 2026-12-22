@@ -28,7 +28,8 @@ use crate::scalar::{
     ScalarBindingOutputOrigin, ScalarFieldReference, ScalarOverloadSelection, ScalarReferenceCfg,
 };
 use crate::{
-    BinaryOperator, ScalarAssignment, ScalarBlock, ScalarBlockItem, ScalarBuildValidation,
+    BinaryOperator, ResolvedStdlibPolicies, StdlibPolicySource,
+    ScalarAssignment, ScalarBlock, ScalarBlockItem, ScalarBuildValidation,
     ScalarExpression, ScalarFunction, ScalarItem, ScalarModule, ScalarPlace, ScalarProject,
     ScalarProjectValidation, ScalarStruct, ScalarTargetLayout, ScalarType, ScalarValidation,
 };
@@ -137,6 +138,8 @@ struct MemberName<'module> {
 struct ProjectNames<'ctx, 'module> {
     scopes: Vec<ModuleNames<'ctx, 'module>>,
     positions: HashMap<&'module wosy_syntax::SourceIdentity, usize>,
+    prepared_integer_modes: Option<BTreeMap<String, String>>,
+    shift_implementation_module: Option<wosy_syntax::SourceIdentity>,
 }
 
 impl<'ctx, 'module> ProjectNames<'ctx, 'module> {
@@ -293,6 +296,7 @@ impl<'ctx> StorageBindings<'ctx> {
 
 struct EmitState<'ctx, 'module> {
     prepared_render: bool,
+    mechanical_shift_body: bool,
     generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
     aggregate: Option<aggregate_transfer::AggregateEmitter<'ctx, 'module>>,
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
@@ -499,20 +503,6 @@ fn declare_core_runtime<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
     }
 }
 
-/// Source and identity of a policy module from the project's resolved `std`.
-pub struct StdlibPolicySource {
-    pub identity: wosy_syntax::SourceIdentity,
-    pub text: String,
-    pub comment_categories: Vec<String>,
-    pub used: std::sync::atomic::AtomicBool,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct ResolvedStdlibPolicies<'a> {
-    pub checked_access: Option<&'a StdlibPolicySource>,
-    pub integer_modes: Option<&'a StdlibPolicySource>,
-}
-
 #[derive(Clone, Copy)]
 enum PartitionMetadata<'a> {
     Full,
@@ -663,7 +653,7 @@ pub fn emit_scalar_build_cli_artifact_llvm(
     let metadata = PartitionMetadata::CliExternsOnly(stdlib);
     if let Some((root, requested)) = root_exports {
         emit_scalar_build_wasm_root_exports_with_metadata(validation, root, requested, metadata)
-    } else if singleton {
+    } else if singleton && validation.prepared().project().modules.len() == 1 {
         emit_scalar_build_single_module_with_metadata(validation, metadata, &[])
     } else {
         emit_scalar_build_project_with_policy(validation, EmissionPolicy::Prepared, metadata, &[])
@@ -794,6 +784,9 @@ fn emit_scalar_build_single_module_with_metadata(
         return Err("cannot emit LLVM for an invalid scalar program".into());
     }
     let prepared = validation.prepared();
+    if prepared.prepared_integer_modes().is_some() {
+        return emit_scalar_build_project_with_policy(validation, EmissionPolicy::Prepared, metadata, exports);
+    }
     let modules = &prepared.project().modules;
     let [module] = modules.as_slice() else {
         return Err(format!(
@@ -1787,9 +1780,25 @@ fn emit_project_llvm<'a>(
         let first_position = *module_positions.entry(&module.source).or_insert(position);
         ordered_positions[ordinal] = first_position;
     }
+    let prepared_integer_modes = project_build.and_then(|validation| validation.prepared().prepared_integer_modes())
+        .map(|bindings| {
+            bindings.iter().map(|(request, binding)| {
+                let symbol = definitions.iter().find_map(|(_, module, function, _, symbol, _, arm)| {
+                    (module.source == binding.generated && function.name == binding.instance.template.function.name
+                        && arm.is_none()).then_some(symbol.clone())
+                }).ok_or_else(|| format!("{}: a prepared integer policy has no compiled definition: {request}",
+                    binding.authored.source.path))?;
+                Ok((request.clone(), symbol))
+            }).collect::<Result<BTreeMap<_, _>, String>>()
+        }).transpose()?;
+    let shift_implementation_module = project_build
+        .and_then(|validation| validation.prepared().prepared_integer_modes())
+        .and_then(|bindings| bindings.values().next().map(|binding| binding.generated.clone()));
     let names = ProjectNames {
         scopes,
         positions: module_positions,
+        prepared_integer_modes,
+        shift_implementation_module,
     };
     for (ordinal, source_module, function, cfg, name, item, arm, original) in definitions
         .iter()
@@ -3605,6 +3614,7 @@ fn emit_function<'ctx, 'module>(
         all_globals: globals,
         module_nominal_lifetimes: Vec::new(),
         unit_values: &names.unit_values,
+        mechanical_shift_body: false,
         project_names: None,
         structs,
         layouts,
@@ -3836,6 +3846,7 @@ fn emit_main<'ctx, 'module>(
         all_globals: globals,
         module_nominal_lifetimes: Vec::new(),
         unit_values: &names.unit_values,
+        mechanical_shift_body: false,
         project_names: None,
         structs,
         layouts,
@@ -4042,6 +4053,7 @@ fn emit_project_function<'ctx, 'module>(
         all_globals: globals,
         module_nominal_lifetimes: Vec::new(),
         unit_values: &names.unit_values,
+        mechanical_shift_body: project_names.shift_implementation_module.as_ref() == Some(&source_module.source),
         project_names: Some(project_names),
         structs,
         layouts,
@@ -4300,6 +4312,7 @@ fn emit_project_main<'ctx, 'module>(
         all_globals: globals,
         module_nominal_lifetimes: Vec::new(),
         unit_values: &empty_unit_values,
+        mechanical_shift_body: false,
         project_names: Some(names),
         structs,
         layouts,
@@ -5885,7 +5898,19 @@ fn emit_compound_assignment<'ctx, 'module>(
     };
     let old = memory::take_basic(previous)?;
     let unsigned = matches!(ty, ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::U128);
-    let new = expression::emit_binary_values(state, operator, EmitValue::Basic(old), right, unsigned)?;
+    let mode = crate::scalar::integer_mode_policy::binary_policy(*operator).filter(|_| {
+        if state.mechanical_shift_body && matches!(operator, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) {
+            return false;
+        }
+        matches!(operator, crate::scalar::BinaryOperator::IntegerMode(..))
+            || (integer_width(&ty).is_some()
+                && state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()).is_some())
+    });
+    let new = if let Some(mode) = mode {
+        expression::emit_integer_mode_values(context, state, &ty, mode, [old, memory::take_basic(right)?])?
+    } else {
+        expression::emit_binary_values(state, operator, EmitValue::Basic(old), right, unsigned)?
+    };
     if let Some(field) = packed {
         field.store(context, state, address, new)?;
     } else {

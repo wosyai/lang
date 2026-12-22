@@ -181,9 +181,13 @@ pub struct PreparedScalarProject {
     proof_selectors: Vec<proof::PreparedProofSelector>,
     proof_regions: proof::PreparedProofRegions,
     proof_instances: Option<Box<proof::ProofInstantiations>>,
+    live_snapshot: std::sync::Arc<()>,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
+    integer_mode_bindings: Option<BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>>,
+    check_integer_policies: Option<super::integer_mode_policy::CheckIntegerPolicies>,
+    checked_access_policy: Option<super::checked_access_policy::CheckedAccessPolicy>,
 }
 
 /// Rejected preparation with read-only `project` and `diagnostics` inspection.
@@ -324,7 +328,8 @@ impl PreparedScalarProject {
             Box::new(proof::ProofInstantiations::new(declarations, overloads)));
         Ok(Self {
             project, calls, proof_declarations, typed_proof_bindings, proof_plans, proof_selectors, proof_regions,
-            proof_instances, semantic_modules,
+            proof_instances, semantic_modules, live_snapshot: std::sync::Arc::new(()),
+            integer_mode_bindings: None, check_integer_policies: None, checked_access_policy: None,
         })
     }
 
@@ -429,9 +434,121 @@ impl PreparedScalarProject {
         }
     }
 
+    pub(super) fn install_integer_mode_bindings(
+        &mut self, bindings: BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>,
+    ) {
+        self.integer_mode_bindings = Some(bindings);
+    }
+
+    pub(super) fn integer_mode_binding(&self, mode: &super::integer_mode_policy::ModeHelper)
+        -> Option<&super::integer_mode_policy::PreparedIntegerMode>
+    {
+        self.integer_mode_bindings.as_ref()?.get(&mode.symbol())
+    }
+
+    pub(super) fn has_integer_mode_bindings(&self) -> bool { self.integer_mode_bindings.is_some() }
+
+    /// Bind the checked-access bodies from the already selected std input.
+    /// This neither changes a user module's callable inventory nor makes
+    /// a check verdict part of Build preparation.
+    pub fn with_effective_checked_access_policy(mut self, source: &crate::StdlibPolicySource) -> Result<Self, String> {
+        if self.checked_access_policy.is_some() {
+            return Err("effective checked-access policy already selected for this Prepare".into());
+        }
+        self.checked_access_policy = Some(super::checked_access_policy::CheckedAccessPolicy::bind(&self, source)?);
+        self.live_snapshot = std::sync::Arc::new(());
+        Ok(self)
+    }
+
+    pub fn effective_checked_access_policy_source(&self) -> Option<&SourceIdentity> {
+        self.checked_access_policy().map(|policy| &policy.selected().source)
+    }
+
+    pub(super) fn checked_access_policy(&self) -> Option<&super::checked_access_policy::CheckedAccessPolicy> {
+        self.checked_access_policy.as_ref()
+    }
+
+    /// Bind the project's already-resolved std source using the mode
+    /// requests in this exact accepted Prepare. The caller isn't typed again.
+    pub fn with_effective_integer_policy(mut self, source: &crate::StdlibPolicySource) -> Result<Self, String> {
+        use super::integer_mode_policy::{AuthoredIntegerPolicies, generated_policy_source};
+        if self.integer_mode_bindings.is_some() {
+            return Err("effective integer policy already selected for this Prepare".into());
+        }
+        let target = self.project.modules.first().ok_or("no prepared program target")?.target_layout;
+        if self.project.modules.iter().any(|module| module.target_layout != target) {
+            return Err("one prepared policy must use the program's exact target layout".into());
+        }
+        self.check_integer_policies = Some(super::integer_mode_policy::CheckIntegerPolicies::new(source, target));
+        let modes = self.calls.integer_mode_requests()?;
+        if modes.is_empty() {
+            self.install_integer_mode_bindings(BTreeMap::new());
+            self.live_snapshot = std::sync::Arc::new(());
+            return Ok(self);
+        }
+        let selected = SemanticModuleId::from(&generated_policy_source(&source.identity));
+        if self.project.modules.iter().any(|module| SemanticModuleId::from(&module.source) == selected) {
+            return Err(format!("{}: the compiler-generated policy identity already exists in this preparation", source.identity.path));
+        }
+        let policy = AuthoredIntegerPolicies::parse(source.identity.clone(), source.text.clone(), &source.comment_categories)?
+            .prepare(&modes, target)?;
+        let bindings = modes.iter().map(|mode| Ok((mode.symbol(), policy.binding(mode)?)))
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let PreparedScalarProject { project: policy_project, calls: policy_calls, .. } = policy.prepared;
+        self.calls.append_closed_policy(policy_calls)?;
+        self.project.modules.extend(policy_project.modules);
+        self.project.initialization_order.extend(policy_project.initialization_order);
+        self.semantic_modules.take();
+        self.live_snapshot = std::sync::Arc::new(());
+        self.install_integer_mode_bindings(bindings);
+        // Retention by the host must include the actual selected source.
+        source.used.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(self)
+    }
+
+    /// Translates only CST-backed policy occurrences. The ABI adapters have
+    /// no authored node, so their generated positions must not leak to users.
+    pub(super) fn authored_occurrence_location(
+        &self, source: &SourceIdentity, range: wosy_syntax::ByteSpan,
+    ) -> Option<wosy_syntax::SourceSpan> {
+        let mut origins = self.integer_mode_bindings.as_ref().into_iter().flat_map(|modes| modes.values())
+            .filter(|mode| mode.generated == *source);
+        let Some(first) = origins.next() else {
+            return Some(wosy_syntax::SourceSpan::new(source.clone(), range));
+        };
+        std::iter::once(first).chain(origins).find_map(|mode| mode.occurrence(range))
+    }
+
+    pub(super) fn is_runtime_policy_companion(&self, source: &SourceIdentity) -> bool {
+        self.integer_mode_bindings.as_ref().is_some_and(|bindings| {
+            // Every ordinary mode in this accepted Prepare uses the same
+            // generated module; proof-only capsules are never in the project.
+            bindings.values().next().is_some_and(|binding| &binding.generated == source)
+        })
+    }
+
+    pub(super) fn is_runtime_policy_module(&self, module: &semantic::SemanticModuleId) -> bool {
+        self.integer_mode_bindings.as_ref().and_then(|modes| modes.values().next())
+            .is_some_and(|binding| &binding.instance.template.function.module == module)
+    }
+
+    pub(super) fn check_integer_policies(&self) -> Option<&super::integer_mode_policy::CheckIntegerPolicies> {
+        self.check_integer_policies.as_ref()
+    }
+
+    pub(crate) fn prepared_integer_modes(&self)
+        -> Option<&BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>>
+    {
+        self.integer_mode_bindings.as_ref()
+    }
+
+
     pub(super) fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
         self.semantic_modules.get_or_init(|| semantic::SemanticModuleIndex::new(&self.project))
     }
+
+    /// Live in-process identity, never a serializable dependency key.
+    pub(crate) fn live_snapshot_token(&self) -> &std::sync::Arc<()> { &self.live_snapshot }
 
     /// Start independent semantic reads scoped to exactly this snapshot.
     pub fn semantic_queries(&self) -> SemanticQuerySession<'_> {
@@ -446,6 +563,12 @@ impl PreparedScalarProject {
 
     pub(super) fn semantic_target_layout(&self, module: &SemanticModuleId) -> SemanticLookup<ScalarTargetLayout> {
         self.semantic_modules().module(&self.project, module).map(|module| module.target_layout)
+    }
+
+    pub(super) fn semantic_allocator_protocol(
+        &self, id: &SemanticNominalId,
+    ) -> SemanticLookup<SemanticAllocatorProtocol> {
+        semantic::nominal::allocator(self.semantic_modules(), &self.project, id)
     }
 
     pub fn semantic_definition(&self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
@@ -464,6 +587,12 @@ impl PreparedScalarProject {
         name: &str,
     ) -> SemanticRead<SemanticType> {
         self.semantic_modules().member(&self.project, module, name)
+    }
+
+    pub(super) fn semantic_package_callable_bindings(
+        &self, project: &str, package: &str,
+    ) -> SemanticLookup<Vec<(super::SemanticSymbolId, super::SemanticType)>> {
+        self.semantic_modules().package_callable_bindings(&self.project, project, package)
     }
 
     /// Observe a uniquely named ordinary body together with its resolved

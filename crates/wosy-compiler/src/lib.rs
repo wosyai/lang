@@ -7,6 +7,12 @@ use wosy_syntax::{
 
 mod scalar;
 pub use scalar::proof_kernel;
+mod stdlib_policy;
+pub use stdlib_policy::{ResolvedStdlibPolicies, StdlibPolicySource};
+pub use scalar::symbolic;
+pub use scalar::integer_mode_policy::{
+    prepare_scalar_project_with_integer_policies, IntegerModeRequest, ProjectWithIntegerPoliciesError,
+};
 pub use llvm::{
     emit_scalar_build_cli_artifact_llvm,
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_project_llvm,
@@ -14,13 +20,13 @@ pub use llvm::{
     emit_scalar_build_single_module_artifact_llvm,
     emit_scalar_build_single_module_llvm, emit_scalar_build_single_module_llvm_text,
     emit_scalar_build_wasm_root_exports_artifact_llvm, emit_scalar_build_wasm_root_exports_llvm_text, emit_scalar_llvm, emit_scalar_llvm_text, emit_scalar_project_llvm, LlvmFunction, LlvmPartition,
-    LlvmValueType, ResolvedStdlibPolicies, StdlibPolicySource,
+    LlvmValueType,
 };
 pub use scalar::{
     analyze_scalar_build, derive_scalar_declarations_from_cst, derive_scalar_diagnostics_from_cst,
     derive_scalar_program, derive_scalar_program_from_cst,
     derive_scalar_program_from_cst_with_layout, derive_scalar_program_with_layout,
-    prepare_scalar_project, validate_scalar_project, PreparedProofInput, PreparedProofInstance, PreparedProofInstantiationError, PreparedProofSelector, RefutedProofObligation, proof_obligation_diagnostic, ProofRewriteFailure, rewrite_prepared_goal, RewriteOperand, select_prepared_rewrite, ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain, ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning, PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermEvaluation, PreparedProofTermType, PreparedProofUse, ProofDeclaration, ProofForBinding, SemanticProofAttachment, ProofQuantifierAttachment, ProofSyntaxAtom, ProofFormattedNode, ProofInvocationShape, ProofLogicalBinding, ProofQuantifier, ProofSyntaxArm, ProofSyntaxOperation, ProofSyntaxStep, ProofTypedForm, ProofTypedNode, TypedProofForBinding, BinaryOperator, IntegerArithmeticKind, IntegerArithmeticMode, PreparedScalarProject,
+    prepare_scalar_project, validate_scalar_project, PreparedProofInput, PreparedProofInstance, PreparedProofInstantiationError, PreparedProofSelector, RefutedProofObligation, proof_obligation_diagnostic, ProofRewriteFailure, rewrite_prepared_goal, RewriteOperand, select_prepared_rewrite, ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain, ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning, PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermEvaluation, PreparedProofTermType, PreparedProofUse, ProofDeclaration, ProofForBinding, SemanticProofAttachment, ProofQuantifierAttachment, ProofSyntaxAtom, ProofFormattedNode, ProofInvocationShape, ProofLogicalBinding, ProofQuantifier, ProofSyntaxArm, ProofSyntaxOperation, ProofSyntaxStep, ProofTypedForm, ProofTypedNode, TypedProofForBinding, BinaryOperator, CoreOperationId, IntegerArithmeticKind, IntegerArithmeticMode, PreparedScalarProject,
     ResolvedAssignmentOutputId, ScalarAllocationIdentity, ScalarAssignment, ScalarAssignmentCompound, ScalarAssignmentTyping,
     ScalarAutomaticReturnResult, ScalarAutomaticReturnResultState, ScalarBinding, ScalarBlock,
     ScalarBlockItem, ScalarBuildValidation, ScalarEnum, ScalarEnumId, ScalarEnumVariant,
@@ -29,9 +35,9 @@ pub use scalar::{
     ScalarOutputReceiver, ScalarOutputSequence, ScalarPlace, ScalarPreparationInputs,
     ScalarProgram, ScalarProject, ScalarProjectPreparationRejection, ScalarProjectValidation,
     ScalarSourceDeclarations, ScalarStruct, ScalarStructField, ScalarStructFieldId, ScalarStructId,
-    ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
-    ResolvedCallTarget, ScalarValidation, SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId,
-    SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads,
+    ScalarStructLiteral, ScalarStructLiteralField, ScalarByteOrder, ScalarTargetLayout, ScalarType,
+    ResolvedCallTarget, ScalarValidation, SemanticAssignment, SemanticAuthoredIndexedPlace, SemanticAuthoredIndexUse, SemanticQualifiedArrayField, SemanticExpressionAssignment, SemanticBindingInstall, SemanticPublishedOutput, SemanticCheckedAccessPolicy, SemanticCheckedAccessSite, SemanticBindingReceiver, SemanticMaterialization, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId,
+    SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticAllocatorProtocol, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads,
     SemanticModuleId, SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticProjection, SemanticQuery,
     SemanticRead, SemanticRevision, SemanticReceipt, SEMANTIC_QUERY_CONTRACT, SemanticInstanceId, SemanticSymbolId, SemanticSymbolKind, SemanticTemplate, SemanticTemplateId, SemanticTemplateRead, SemanticType, UnaryOperator,
 };

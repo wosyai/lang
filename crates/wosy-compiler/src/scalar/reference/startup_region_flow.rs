@@ -88,6 +88,9 @@ impl<'a> StartupRegionLowering<'a> {
     }
 
     fn expression(&mut self, point: OccurrenceOrdinal) -> OrderedRegionFlow {
+        if self.topology.structure.analysis_contracts.contains(&point) {
+            return OrderedRegionFlow::Sequence(Vec::new());
+        }
         let mut ordered = Vec::new();
         if let Some(region) = self.topology.conditionals.get(&point).cloned() {
             let (condition, then_block, else_block) = match region {
