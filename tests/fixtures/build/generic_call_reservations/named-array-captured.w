@@ -19,8 +19,12 @@ u8[](u32) make = fn(seed) {
     result[1] = 5;
     result
 };
+u8[](u32) relay = fn(seed) {
+    u8[] forwarded = make(seed);
+    forwarded
+};
 unit(u32, u32) observe = fn(seed, prior_releases) {
-    u8[] values = make(seed);
+    u8[] values = relay(seed);
     if (values[1] != 5 || released != prior_releases) { core.system_panic(); };
 };
 observe(12, 0);
