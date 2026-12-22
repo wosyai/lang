@@ -2,18 +2,18 @@
 
 This branch starts at Provas `f6fe892d033f1c7f321a8df7d997104c667d5995`.
 The second input is Symbolic `5679c86af6d72d47273212e6c32bed02d22a8b5a`.
-The history in the local mirror identifies their common base as
+After completing the ancestry in this checkout, plain git merge-base identifies their common base as
 `a2f9f2d6965174c49dd1d69d54ed7431f3fccea4`. Both source trees and the base
 tree were available in the isolated checkout. With those objects present,
 the conflict inventory is reproduced by:
 
 ```sh
-git merge-tree --write-tree --merge-base=a2f9f2d6965174c49dd1d69d54ed7431f3fccea4 \
-  f6fe892d033f1c7f321a8df7d997104c667d5995 \
-  5679c86af6d72d47273212e6c32bed02d22a8b5a
+git merge-base 5679c86 f6fe892
+git merge-tree --write-tree 5679c86 f6fe892
 ```
 
-The command returns conflicts in five compiler files:
+The merge-tree command exits with conflicts and identifies tree
+`d6726610cc32d77fe3c4973eec8dd880da153203`. It reports five conflicted compiler files:
 
 - `lib.rs` and `scalar.rs`: retain both proof exports and Symbolic/integer
   policy modules; neither side is a replacement for the other.
