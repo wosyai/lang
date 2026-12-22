@@ -228,21 +228,20 @@ impl PreparedRevision {
     }
 
     fn load_kernel(&self, store: &crate::graph::GraphStore) -> Result<KernelInputs, Error> {
-        let mut declarations = Vec::new();
-        let record = store.with_selected_asts(self.snapshot, |root, next| {
+        store.with_selected_asts(self.snapshot, |root, next| {
             let record: PreparationRecord = serde_json::from_slice(root.data())?;
-            for (slot, (source, aliases)) in record.routing.iter().enumerate() {
+            let mut declarations = Vec::with_capacity(record.routing.len());
+            for (slot, (source, aliases)) in record.routing.into_iter().enumerate() {
                 let (node, fragments) = next(slot)?;
                 let header: FileAst = serde_json::from_slice(node.data())?;
-                if header.producer != record.producer || &header.source != source {
+                if header.producer != record.producer || header.source != source {
                     return Err(Error::Invalid("retained AST has different provenance than its Prepare"));
                 }
-                declarations.push((reassemble(header, &fragments)?, aliases.clone()));
+                declarations.push((reassemble(header, &fragments)?, aliases));
             }
-            Ok(record)
-        })?;
-        let options = ScalarPreparationInputs { target_layout: record.layout };
-        Ok((declarations, record.order, options))
+            let options = ScalarPreparationInputs { target_layout: record.layout };
+            Ok((declarations, record.order, options))
+        })
     }
 
     /// Borrow an already typed kernel while an older graph read is open.
