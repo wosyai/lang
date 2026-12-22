@@ -911,6 +911,30 @@ impl<'a> ProjectedExtents<'a> {
         Some(binding.clone())
     }
 
+    // Endpoint receipts are deliberately distinct: a bind creates a lexical
+    // destination; a root output leaves the callable and does not.
+    fn exact_record_call_bind(
+        &self, call: CfgPointId,
+    ) -> Option<(&ReferenceBindingId, CfgPointId, OccurrenceOrdinal, &ScalarStructId)> {
+        let mut candidates = self.facts.owning_record_call_receivers.iter()
+            .filter(|(_, (point, _, _, _))| *point == call);
+        let (owner, (_, bind, ordinal, structure)) = candidates.next()?;
+        if candidates.next().is_some()
+            || self.initialized.get(bind).copied().flatten() != Some(call)
+            || self.predecessors.get(bind.0)?.as_slice() != [call]
+            || self.facts.evaluations.get(ordinal) != Some(&call)
+        { return None; }
+        Some((owner, *bind, *ordinal, structure))
+    }
+
+    fn exact_unchecked_root_output(&self, output: CfgPointId, value: CfgPointId) -> Option<()> {
+        let endpoint = self.cfg.points.get(output.0)?;
+        (endpoint.scope == crate::scalar::ReferenceScopeId(0)
+            && matches!(endpoint.kind, CfgPointKind::ReturnOutput {
+                output: 0, value_point, checked: false,
+            } if value_point == value)).then_some(())
+    }
+
     // Callee half only: identify the unique whole-value move of the formal
     // into the result. A matching caller-side move and descriptor ABI are
     // still required before admitting any call.
@@ -928,10 +952,8 @@ impl<'a> ProjectedExtents<'a> {
                 (ScalarType::Struct(actual), ScalarType::Struct(expected)) => actual == expected,
                 _ => false,
             }
-            || !matches!(self.cfg.points.get(output.0)?.kind, K::ReturnOutput {
-                output: 0, value_point, checked: false,
-            } if value_point == read)
         { return None; }
+        self.exact_unchecked_root_output(*output, read)?;
         self.cfg.points.iter().all(|point| match point.kind {
             K::Entry | K::ScopeEnter | K::ScopeExit | K::Return => true,
             K::Read { .. } => point.id == read,
@@ -995,18 +1017,11 @@ impl<'a> ProjectedExtents<'a> {
         mut self, call: CfgPointId, returned: &ClosedProjectedOwner,
     ) -> Option<Self> {
         let proof = returned.returning_record.as_ref()?;
-        let mut candidates = self.facts.owning_record_call_receivers.iter()
-            .filter(|(_, (point, _, _, _))| *point == call);
-        let (owner, (_, bind, ordinal, structure)) = candidates.next()?;
-        if candidates.next().is_some()
-            || self.initialized.get(bind).copied().flatten() != Some(call)
-            || self.predecessors.get(bind.0)?.as_slice() != [call]
-            || self.facts.evaluations.get(ordinal) != Some(&call)
-        { return None; }
+        let (owner, bind, ordinal, structure) = self.exact_record_call_bind(call)?;
         let fields = proof.fields.iter().map(|field| {
             (&field.structure == structure).then_some((field.clone(), returned.elements.get(field)?.clone()))
         }).collect::<Option<BTreeMap<_, _>>>()?;
-        if fields.is_empty() || self.record_inputs.insert(*bind, (owner.clone(), call, *ordinal, fields)).is_some() {
+        if fields.is_empty() || self.record_inputs.insert(bind, (owner.clone(), call, ordinal, fields)).is_some() {
             return None;
         }
         Some(self)
@@ -1065,9 +1080,7 @@ impl<'a> ProjectedExtents<'a> {
             let (movement, output) = make_move(root, ordinal, None)?;
             (vec![movement], output)
         };
-        if !matches!(self.cfg.points.get(output.0)?.kind,
-            K::ReturnOutput { output: 0, value_point, checked: false } if value_point == root)
-        { return None; }
+        self.exact_unchecked_root_output(output, root)?;
         self.closed_owners_with_return(lanes, HashMap::new(), None, None, None, None,
             Some(EmittableProjectedRecordReturn { ordinal: ordinal.0, fields, movements, output }), &BTreeSet::new())
     }
