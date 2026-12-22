@@ -5342,6 +5342,13 @@ fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
         });
     let (successful_return, backing) = allocated.next().expect("actual non-null allocator return");
     assert!(allocated.next().is_none());
+    let [declined_return] = run.call_returns.iter()
+        .filter(|row| &row.activation == allocation.activation.id()
+            && matches!(row.outputs.as_slice(), [Value::Null]))
+        .collect::<Vec<_>>()[..]
+    else { panic!("the same allocator activation has one explicit null return"); };
+    assert!(declined_return.memory.observe(backing).is_none(),
+        "a null callback result does not create the successful return's backing cell");
     assert!(matches!(successful_return.memory.observe(backing).unwrap().state,
         CellState::Initialized(Value::RawAllocation(_))));
 
