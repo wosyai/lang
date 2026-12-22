@@ -883,6 +883,18 @@ impl<'a> ProjectedExtents<'a> {
         }), None, None, None, None, &BTreeSet::new())
     }
 
+    // Both call edges must transfer the same whole binding read by the
+    // argument/result expression. Field reads are not formal-owner moves.
+    fn whole_formal_move(
+        &self, read: CfgPointId,
+    ) -> Option<(&ReferenceBindingId, CfgPointId, &ScalarType, &[CfgPointId])> {
+        use CfgPointKind as K;
+        let K::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
+        let moved = self.cfg.points.get(point_of_exact_move(self.cfg, read)?.0)?;
+        let K::Move { ty, .. } = &moved.kind else { return None; };
+        Some((binding, moved.id, ty, &moved.successors))
+    }
+
     pub(in crate::scalar) fn direct_owned_array_argument(
         &self, call: CfgPointId, element: &ScalarType,
     ) -> Option<ReferenceBindingId> {
@@ -891,10 +903,9 @@ impl<'a> ProjectedExtents<'a> {
             concrete: super::super::ConcreteCallSelection::Declaration, .. }, .. }
             = &self.cfg.points.get(call.0)?.kind else { return None; };
         let [read] = argument_points.as_slice() else { return None; };
-        let K::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
-        let moved = self.cfg.points.get(point_of_exact_move(self.cfg, *read)?.0)?;
-        if moved.successors.as_slice() != [call]
-            || !matches!(&moved.kind, K::Move { ty: ScalarType::RuntimeArray { element: actual, .. }, .. }
+        let (binding, _, ty, successors) = self.whole_formal_move(*read)?;
+        if successors != [call]
+            || !matches!(ty, ScalarType::RuntimeArray { element: actual, .. }
                 if actual.as_ref() == element)
         { return None; }
         Some(binding.clone())
@@ -908,18 +919,15 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<()> {
         use CfgPointKind as K;
         let &read = self.facts.evaluations.get(&occurrence)?;
-        let K::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
-        let moved = self.cfg.points.get(point_of_exact_move(self.cfg, read)?.0)?;
-        let [output] = moved.successors.as_slice() else { return None; };
+        let (binding, moved, ty, successors) = self.whole_formal_move(read)?;
+        let [output] = successors else { return None; };
         if binding.declaration_span != parameter
-            || !matches!(&moved.kind, K::Move { owner, place, ty }
-                if owner == binding && &place.binding == binding && place.projections.is_empty()
-                    && match (ty, input) {
-                        (ScalarType::RuntimeArray { element: actual, .. },
-                         ScalarType::RuntimeArray { element: expected, .. }) => actual == expected,
-                        (ScalarType::Struct(actual), ScalarType::Struct(expected)) => actual == expected,
-                        _ => false,
-                    })
+            || !match (ty, input) {
+                (ScalarType::RuntimeArray { element: actual, .. },
+                 ScalarType::RuntimeArray { element: expected, .. }) => actual == expected,
+                (ScalarType::Struct(actual), ScalarType::Struct(expected)) => actual == expected,
+                _ => false,
+            }
             || !matches!(self.cfg.points.get(output.0)?.kind, K::ReturnOutput {
                 output: 0, value_point, checked: false,
             } if value_point == read)
@@ -927,7 +935,7 @@ impl<'a> ProjectedExtents<'a> {
         self.cfg.points.iter().all(|point| match point.kind {
             K::Entry | K::ScopeEnter | K::ScopeExit | K::Return => true,
             K::Read { .. } => point.id == read,
-            K::Move { .. } => point.id == moved.id,
+            K::Move { .. } => point.id == moved,
             K::ReturnOutput { .. } => point.id == *output,
             _ => false,
         }).then_some(())
