@@ -1643,8 +1643,19 @@ fn write_record_return_sidecar<'ctx>(
         || !matches!(state.storage.get(name), Some((base, ScalarType::Struct(actual))) if actual == structure
             && matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == base))
     { return Err("owning record return changed its exact moved declaration".into()); }
+    let packed = take_record_descriptors(context, state, frame, owner, fields)?;
+    state.builder.build_store(sidecar, packed).map_err(builder_error)?;
+    Ok(())
+}
+
+// Consume existing descriptors; a nominal record does not create new backing.
+// The caller must already have authenticated the exact whole-owner move.
+fn take_record_descriptors<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, frame: &mut ProjectedOwnerEmitter<'ctx>,
+    owner: &ReferenceBindingId, fields: &BTreeSet<ScalarStructFieldId>,
+) -> Result<StructValue<'ctx>, String> {
     let descriptor = super::aggregate_transfer::array_descriptor_type(context);
-    let mut sidecar_value = record_return_sidecar_type(context, fields).get_undef();
+    let mut packed = record_return_sidecar_type(context, fields).get_undef();
     for (index, field) in fields.iter().enumerate() {
         let key = (owner.clone(), field.clone());
         if frame.vacant.contains(&key) || frame.plan.indexed_carrier_roots.contains_key(&key) {
@@ -1661,11 +1672,10 @@ fn write_record_return_sidecar<'ctx>(
         let value = state.builder.build_insert_value(value, pair.extent(), 1, "record_return_extent")
             .map_err(builder_error)?.into_struct_value();
         let index = u32::try_from(index).map_err(|_| "owning record sidecar index nonrepresentable")?;
-        sidecar_value = state.builder.build_insert_value(sidecar_value, value, index, "record_return_lane")
+        packed = state.builder.build_insert_value(packed, value, index, "record_return_lane")
             .map_err(builder_error)?.into_struct_value();
     }
-    state.builder.build_store(sidecar, sidecar_value).map_err(builder_error)?;
-    Ok(())
+    Ok(packed)
 }
 
 pub(super) fn reserve_record_input<'ctx>(
