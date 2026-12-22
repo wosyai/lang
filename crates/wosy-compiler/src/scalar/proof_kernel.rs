@@ -1009,6 +1009,31 @@ mod authority_tests {
     }
 
     #[test]
+    fn lexicographic_authority_checks_identity_before_reading_measures() {
+        let mut authority = ProofAuthority::default();
+        authority.verify(key("self", 5), |active| {
+            let check = |declaration, observe| {
+                active.induct_lexicographic(
+                    declaration, "hypothesis", (), observe,
+                    |_, _, _: &u8, _| panic!("invalid measure must not compare"),
+                    |_, _: &bool, _| panic!("invalid measure must not refine"),
+                )
+            };
+            type Observation = Result<(Vec<u8>, Vec<u8>), &'static str>;
+            let unavailable: fn(&ProofContext<&str, u8>) -> Observation = |_| Err("missing entry observation");
+            let malformed: fn(&ProofContext<&str, u8>) -> Observation = |_| Ok((vec![3], vec![5, 7]));
+            let not_called: fn(&ProofContext<&str, u8>) -> Observation = |_| panic!("wrong proof identity");
+            assert!(matches!(check(&"other", not_called),
+                Err(ProofAuthorityError::NotVerifyingCurrentProof)));
+            assert!(matches!(check(&"self", unavailable),
+                Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation("missing entry observation")))));
+            assert!(matches!(check(&"self", malformed),
+                Err(ProofAuthorityError::Derivation(InductionMeasureFailure::InvalidShape(MeasureError::ShapeMismatch)))));
+            Ok::<_, ()>(None)
+        }).unwrap();
+    }
+
+    #[test]
     fn mutual_cycle_is_rejected_at_the_active_declaration_not_only_at_equal_arguments() {
         let mut authority = ProofAuthority::default();
         authority.verify(key("first", 1), |first| first.verify(key("second", 2), |second| {
