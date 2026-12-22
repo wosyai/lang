@@ -919,7 +919,12 @@ impl<'a> ProjectedExtents<'a> {
         let mut candidates = self.facts.owning_record_call_receivers.iter()
             .filter(|(_, (point, _, _, _))| *point == call);
         let (owner, (_, bind, ordinal, structure)) = candidates.next()?;
+        let caller = self.cfg.points.get(call.0)?;
         if candidates.next().is_some()
+            || !matches!(caller.kind, CfgPointKind::Call { output: 0, .. })
+            || caller.successors.as_slice() != [*bind]
+            || !matches!(&self.cfg.points.get(bind.0)?.kind,
+                CfgPointKind::Bind { binding } if binding == owner)
             || self.initialized.get(bind).copied().flatten() != Some(call)
             || self.predecessors.get(bind.0)?.as_slice() != [call]
             || self.facts.evaluations.get(ordinal) != Some(&call)
