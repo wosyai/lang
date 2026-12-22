@@ -1194,20 +1194,24 @@ mod measure_tests {
 
     #[test]
     fn unresolved_paths_do_not_hide_an_exact_counterexample_in_an_equal_prefix() {
-        // Keep three possible inputs in a tiny solver fixture. The first
-        // coordinate is equal on a subset; only that subset queries slot 1.
-        let result = partition_lexicographic_descent(
+        // Slot 0 decides one input, leaves one open, and admits one into
+        // the equal prefix. An open sibling must not mask the slot 1 witness.
+        let certify = |suffix_less| partition_lexicographic_descent(
             &[0, 1], &[0, 0], 0b111u8, |path, comparison, slot, _| {
-                match (*slot, comparison) {
-                    (0, MeasureComparison::Less) => Some(0b001),
-                    (0, MeasureComparison::Equal) => Some(0b110),
-                    (1, MeasureComparison::Less) if *path == 0b110 => Some(0b010),
+                match (*path, *slot, comparison) {
+                    (0b111, 0, MeasureComparison::Less) => Some(0b001),
+                    (0b100, 0, MeasureComparison::Equal) => Some(0b100),
+                    (0b100, 1, MeasureComparison::Less) => Some(suffix_less),
                     _ => None,
                 }
             }, |path, mask, sense| {
+                if (*path, *mask, sense) == (0b111, 0b001, false) {
+                    return vec![0b010, 0b100];
+                }
                 let surviving = *path & if sense { *mask } else { !*mask };
                 (surviving != 0).then_some(surviving).into_iter().collect()
             });
-        assert_eq!(result, Ok(DescentPartition::Nondecreasing(0b100)));
+        assert_eq!(certify(0b000), Ok(DescentPartition::Nondecreasing(0b100)));
+        assert_eq!(certify(0b100), Ok(DescentPartition::Open));
     }
 }
