@@ -873,6 +873,32 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
             Ok::<_, std::convert::Infallible>(establish_strict_descent(context)))
     }
 
+    /// Apply a typed self-use using measures observed by the Check engine.
+    /// The active observation determines the current measure; comparisons
+    /// and refinements stay in the existing symbolic engine.
+    pub fn induct_lexicographic<G, V, S, Q, E>(
+        &self,
+        declaration: &P,
+        conclusion: G,
+        incoming: S,
+        measures: impl FnOnce(&ProofContext<P, C>) -> Result<(Vec<V>, Vec<V>), E>,
+        compare: impl FnMut(&S, MeasureComparison, &V, &V) -> Option<Q>,
+        refine: impl FnMut(&S, &Q, bool) -> Vec<S>,
+    ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<InductionMeasureFailure<S, E>>> {
+        self.induct_checked(declaration, conclusion, |context| {
+            let (next, current) = measures(context).map_err(InductionMeasureFailure::Observation)?;
+            match partition_lexicographic_descent(&next, &current, incoming, compare, refine)
+                .map_err(InductionMeasureFailure::InvalidShape)?
+            {
+                DescentPartition::Descending => Ok(true),
+                DescentPartition::Nondecreasing(witness) => {
+                    Err(InductionMeasureFailure::Nondecreasing(witness))
+                }
+                DescentPartition::Open => Err(InductionMeasureFailure::Open),
+            }
+        })
+    }
+
     /// A pending symbolic comparison is not a counterexample or an
     /// unsuccessful induction; the engine must propagate it as work.
     pub fn induct_checked<G, E>(
@@ -951,6 +977,35 @@ mod authority_tests {
             Ok::<_, ()>(None)
         }).unwrap();
         assert!(authority.verified(&key("left", 2)).unwrap().is_none());
+    }
+
+    #[test]
+    fn lexicographic_authority_keeps_refutation_distinct_from_open_work() {
+        let mut authority = ProofAuthority::default();
+        authority.verify(key("self", 5), |active| {
+            let try_measure = |declaration, next, available: bool| {
+                active.induct_lexicographic(
+                    declaration,
+                    "hypothesis",
+                    (),
+                    |current| Ok::<_, ()>((vec![next], vec![current.observation])),
+                    |_, op, next, current| available.then(|| match op {
+                        MeasureComparison::Less => next < current,
+                        MeasureComparison::Equal => next == current,
+                    }),
+                    |_, result, sense| (*result == sense).then_some(()).into_iter().collect(),
+                )
+            };
+            assert!(matches!(try_measure(&"self", 4, true), Ok(ProofUse::Induction(_))));
+            assert!(matches!(try_measure(&"self", 5, true),
+                Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Nondecreasing(())))));
+            assert!(matches!(try_measure(&"self", 4, false),
+                Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Open))));
+            assert!(matches!(try_measure(&"other", 4, true),
+                Err(ProofAuthorityError::NotVerifyingCurrentProof)));
+            Ok::<_, ()>(None)
+        }).unwrap();
+        assert!(authority.verified(&key("self", 5)).unwrap().is_none());
     }
 
     #[test]
@@ -1085,6 +1140,15 @@ mod authority_tests {
 pub enum MeasureError {
     Empty,
     ShapeMismatch,
+}
+
+/// Internal Check evidence; an open symbolic partition is not a refutation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum InductionMeasureFailure<S, E> {
+    Observation(E),
+    InvalidShape(MeasureError),
+    Nondecreasing(S),
+    Open,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
