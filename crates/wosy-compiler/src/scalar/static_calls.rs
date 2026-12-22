@@ -1287,7 +1287,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else { return None; };
         if function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() { return None; }
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return None; };
-        let ([ScalarType::RuntimeArray { element: input, .. }], [output]) = (parameters.as_slice(), outputs.outputs.as_slice())
+        let ([formal @ ScalarType::RuntimeArray { element: input, .. }], [output]) = (parameters.as_slice(), outputs.outputs.as_slice())
             else { return None; };
         if !matches!(&output.ty, ScalarType::RuntimeArray { element, .. } if input == element) { return None; }
         let sites = self.prepared.calls.function_body(module, item, None)?;
@@ -1296,7 +1296,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let value = values.next()?;
         if value.output != 0 || values.next().is_some() { return None; }
         self.results.projected_array_extents(module, item, None)?
-            .direct_array_formal_return(value.expression, parameter.span, input)?;
+            .direct_owned_formal_return(value.expression, parameter.span, formal)?;
         Some(input.as_ref().clone())
     }
 

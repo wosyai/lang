@@ -900,8 +900,11 @@ impl<'a> ProjectedExtents<'a> {
         Some(binding.clone())
     }
 
-    pub(in crate::scalar) fn direct_array_formal_return(
-        &self, occurrence: OccurrenceOrdinal, parameter: crate::ByteSpan, element: &ScalarType,
+    // Callee half only: identify the unique whole-value move of the formal
+    // into the result. A matching caller-side move and descriptor ABI are
+    // still required before admitting any call.
+    pub(in crate::scalar) fn direct_owned_formal_return(
+        &self, occurrence: OccurrenceOrdinal, parameter: crate::ByteSpan, input: &ScalarType,
     ) -> Option<()> {
         use CfgPointKind as K;
         let &read = self.facts.evaluations.get(&occurrence)?;
@@ -909,8 +912,14 @@ impl<'a> ProjectedExtents<'a> {
         let moved = self.cfg.points.get(point_of_exact_move(self.cfg, read)?.0)?;
         let [output] = moved.successors.as_slice() else { return None; };
         if binding.declaration_span != parameter
-            || !matches!(&moved.kind, K::Move { ty: ScalarType::RuntimeArray { element: actual, .. }, .. }
-                if actual.as_ref() == element)
+            || !matches!(&moved.kind, K::Move { owner, place, ty }
+                if owner == binding && &place.binding == binding && place.projections.is_empty()
+                    && match (ty, input) {
+                        (ScalarType::RuntimeArray { element: actual, .. },
+                         ScalarType::RuntimeArray { element: expected, .. }) => actual == expected,
+                        (ScalarType::Struct(actual), ScalarType::Struct(expected)) => actual == expected,
+                        _ => false,
+                    })
             || !matches!(self.cfg.points.get(output.0)?.kind, K::ReturnOutput {
                 output: 0, value_point, checked: false,
             } if value_point == read)
