@@ -182,14 +182,7 @@ impl FloatProjection {
         // Decimal normalization scales an already rounded value. Keep the
         // previous map on its original coordinate; combining factors would
         // incorrectly round only once.
-        let (source, source_rank, operand_order, prior) = match input {
-            Value::FloatProjection(image) =>
-                (image.source, Arc::clone(&image.source_rank), image.result, Some(Arc::new(image.clone()))),
-            other => {
-                let (order, rank) = FiniteOrder::rank_expression(other)?;
-                (order, Arc::new(rank), order, None)
-            }
-        };
+        let (source, source_rank, operand_order, prior) = Self::operand_axis(input)?;
         let factor = match (operand_order, factor) {
             (FiniteOrder::F32, Value::Float32(bits))
                 if f32::from_bits(*bits).is_finite() && f32::from_bits(*bits) > 0.0 => u64::from(*bits),
@@ -213,21 +206,34 @@ impl FloatProjection {
             BinaryOperator::Subtract => true,
             _ => return None,
         };
-        let (source, source_rank) = FiniteOrder::rank_expression(input)?;
-        let constant = match (source, constant) {
+        let (source, source_rank, operand_order, prior) = Self::operand_axis(input)?;
+        let constant = match (operand_order, constant) {
             (FiniteOrder::F32, Value::Float32(bits))
                 if f32::from_bits(*bits).is_finite() && f32::from_bits(*bits) != 0.0 => u64::from(*bits),
             (FiniteOrder::F64, Value::Float64(bits))
                 if f64::from_bits(*bits).is_finite() && f64::from_bits(*bits) != 0.0 => *bits,
             _ => return None,
         };
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source, prior: None,
+        let image = Self { source_rank, source, result: operand_order, prior,
             mapping: FloatMapping::RoundedTranslation { constant, subtract, mirrored: false }, lifted_f32: false };
         image.rank_bounds(path)?;
         Some(image)
     }
 
     pub(super) fn order(&self) -> FiniteOrder { self.result }
+
+    // Compose on the original lattice, but evaluate each prepared
+    // operator at the width of its operand, including after widening.
+    fn operand_axis(input: &Value) -> Option<(FiniteOrder, Arc<Value>, FiniteOrder, Option<Arc<Self>>)> {
+        match input {
+            Value::FloatProjection(image) => Some((image.source, Arc::clone(&image.source_rank),
+                image.result, Some(Arc::new(image.clone())))),
+            other => {
+                let (order, rank) = FiniteOrder::rank_expression(other)?;
+                Some((order, Arc::new(rank), order, None))
+            }
+        }
+    }
     fn rounds_to_integral(&self) -> bool {
         matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatFloor | CoreOperationId::FloatCeil
             | CoreOperationId::FloatRoundNearest))
@@ -322,7 +328,7 @@ impl FloatProjection {
             FloatMapping::Direct(op) => point(op, format, &input),
             FloatMapping::RoundedTranslation { constant, subtract, mirrored } => {
                 let empty = PathCondition::default();
-                let constant = match self.source {
+                let constant = match format {
                     FiniteOrder::F32 => Value::Float32(u32::try_from(constant).ok()?),
                     FiniteOrder::F64 => Value::Float64(constant),
                     FiniteOrder::Char => return None,
