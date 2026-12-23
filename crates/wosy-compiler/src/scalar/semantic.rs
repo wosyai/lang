@@ -245,20 +245,33 @@ mod contextual_parameter_tests {
 
     fn preparation(source: &SourceIdentity, expression: &str, inputs: Option<&dyn I32ParameterSource>)
         -> Result<(PreparedScalarProject, String), ScalarProjectPreparationRejection> {
-        let text = format!("%%start\nstd = namespace std \"src/bootstrap.w\";\ni32 limit = {expression};\ni32() read_limit = fn {{ {expression} }};\n%%end");
+        preparation_with_namespaces(source, expression, inputs, &[("std", "std", STD_DECLARATIONS)])
+    }
+
+    const STD_DECLARATIONS: &str = include_str!("../../../../tests/fixtures/build/conditional_utf8_return_native/project/stdlib/src/bootstrap.w");
+
+    fn preparation_with_namespaces(source: &SourceIdentity, expression: &str, inputs: Option<&dyn I32ParameterSource>,
+        imports: &[(&str, &str, &str)]) -> Result<(PreparedScalarProject, String), ScalarProjectPreparationRejection> {
+        let imports_text = imports.iter().map(|(alias, package, _)| format!("{alias} = namespace {package} \"src/bootstrap.w\";\n")).collect::<String>();
+        let text = format!("%%start\n{imports_text}i32 limit = {expression};\ni32() read_limit = fn {{ {expression} }};\n%%end");
         let declarations = |id: &SourceIdentity, text: &str| {
             let parsed = crate::parse_source(id.clone(), text.to_owned(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
             derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
         };
         let app = declarations(source, &text);
-        let std = SourceIdentity::new("project".into(), "std".into(), "src/bootstrap.w".into(), "std-1".into());
-        let lib = declarations(&std, include_str!("../../../../tests/fixtures/build/conditional_utf8_return_native/project/stdlib/src/bootstrap.w"));
-        let ScalarItem::Namespace(ns) = &app.items[0] else { panic!("namespace"); };
-        let binding = ScalarNamespaceBinding { binding: ns.binding.clone(), target: std.clone(), span: ns.span };
-        let sources = vec![(app, vec![binding]), (lib, vec![])];
+        let mut order = vec![source.clone()];
+        let mut bindings = Vec::new();
+        let mut sources = Vec::new();
+        for (index, &(_, package, declarations_text)) in imports.iter().enumerate() {
+            let target = SourceIdentity::new("project".into(), package.into(), "src/bootstrap.w".into(), format!("{package}-1"));
+            let ScalarItem::Namespace(ns) = &app.items[index] else { panic!("namespace"); };
+            bindings.push(ScalarNamespaceBinding { binding: ns.binding.clone(), target: target.clone(), span: ns.span });
+            sources.push((declarations(&target, declarations_text), vec![]));
+            order.push(target);
+        }
+        sources.insert(0, (app, bindings));
         let layout = ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 };
-        let order = vec![source.clone(), std];
         let prepared = match inputs {
             Some(inputs) => prepare_scalar_project_with_parameters(sources, order, layout, inputs),
             None => prepare_scalar_project(sources, order, layout),
@@ -285,6 +298,29 @@ mod contextual_parameter_tests {
                 assert_eq!(row.provenance, ByteSpan::new(start as u32, (start+expression.len()) as u32));
                 assert_eq!(row.constant, Some(&SemanticConstant::Integer(expected.into())));
                 assert_eq!(row.resolved_type, Some(&ScalarType::I32));
+            }
+        }
+    }
+
+    #[test]
+    fn parameter_name_uses_the_standard_struct_in_both_import_orders() {
+        let source = SourceIdentity::new("project".into(), "app".into(), "main.w".into(), "app-7".into());
+        let std = SourceIdentity::new("project".into(), "std".into(), "src/bootstrap.w".into(), "std-1".into());
+        let standard = ("text", "std", STD_DECLARATIONS);
+        let other = ("decoy", "other", "%%start\nstruct utf8 {\n    i32 code;\n}\n%%end");
+        let input = Inputs { source: &source, value: I32ParameterInput::Integer(7) };
+        for namespaces in [[other, standard], [standard, other]] {
+            let (project, text) = preparation_with_namespaces(&source, "core.comp_param(\"quota\")", Some(&input), &namespaces)
+                .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            let module = SemanticModuleId::from(&source);
+            let SemanticLookup::Found(init) = project.semantic_initialization(&module).result else { panic!("initializer"); };
+            let SemanticLookup::Found(body) = project.semantic_ordinary_body(&SemanticBodyId { module, name: "read_limit".into() }).result else { panic!("body"); };
+            let literal = "\"quota\"";
+            let span = |offset: usize| ByteSpan::new(offset as u32, (offset + literal.len()) as u32);
+            let init_key = init.occurrences().find(|row| row.provenance == span(text.find(literal).unwrap())).expect("initializer key");
+            let body_key = body.occurrences().find(|row| row.provenance == span(text.rfind(literal).unwrap())).expect("callable key");
+            for key in [init_key, body_key] {
+                assert_eq!(key.resolved_type, Some(&ScalarType::Struct(ScalarStructId { source: std.clone(), index: 0 })));
             }
         }
     }

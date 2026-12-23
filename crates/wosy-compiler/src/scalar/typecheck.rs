@@ -4309,13 +4309,20 @@ fn type_contextual_parameter(
         };
         let key = std::str::from_utf8(key).map_err(|error| error.to_string())?;
         let source = match typing { TailConditionalTyping::Program(p) => p.source, TailConditionalTyping::Module { module, .. } => module.source };
-        let key_type = match typing {
-            TailConditionalTyping::Program(p) => ScalarType::Struct(p.local_utf8_id().ok_or("std.utf8 is unavailable")?.clone()),
-            TailConditionalTyping::Module { module, modules } => utf8_type_from_namespace_target(module, modules, *span, diagnostics),
-        };
-        if !matches!(&key_type, ScalarType::Struct(id) if id.source.package == "std") {
-            return Err("parameter name requires the standard std.utf8 type".into());
-        }
+        // The key is implicitly constructed as the ordinary standard utf8;
+        // an unrelated imported struct of the same name is not its identity.
+        let key_id = match typing {
+            TailConditionalTyping::Program(p) => p.local_utf8_id(),
+            TailConditionalTyping::Module { module, modules } => module.namespace_bindings.iter()
+                .filter(|binding| binding.target.package == "std")
+                .find_map(|binding| {
+                    let target = modules.iter().find(|target| target.source == &binding.target)?;
+                    target.structs.iter()
+                        .find(|s| s.name == "utf8" && s.id.source == binding.target)
+                        .map(|s| &s.id)
+                }),
+        }.ok_or("parameter name requires the standard std.utf8 type")?;
+        let key_type = ScalarType::Struct(key_id.clone());
         let mut signature = vec![key_type.clone()];
         inference.record_expression_type(&arguments[0], &key_type, true);
         if let Some(default) = arguments.get(1) {
