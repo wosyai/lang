@@ -8599,6 +8599,57 @@ proof contradictory for identity(input) -> (out) ensures (input != out) {}
     }
 
     #[test]
+    fn prove_measure_reads_actual_caller_and_child_entries_without_rerunning_either() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "measure.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
+        let parsed = parse_source(source.clone(), r#"%%start
+generic T;
+u8(T, u8) walk = fn(value, level) {
+    if (level == 0) { 7 } else { walk<T>(value, 0) }
+};
+proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (level) {}
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare failed: {:?}", error.diagnostics));
+        let SemanticLookup::Found(crate::SemanticFact::CallableTemplates(templates)) =
+            prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id))
+            else { panic!("missing callable"); };
+        let [template] = templates.as_slice() else { panic!("one template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let owner = prepared.materialize_proof_instance(0, &instance).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let arguments = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1))];
+        let SemanticLookup::Found(run) = evaluator.evaluate_core(
+            EvalPurpose::Check, &Root::Callable(template.clone()), PathCondition::default(),
+            ready_inputs(&arguments), &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None,
+        ) else { panic!("missing executable root"); };
+        let parent = run.root_call.as_ref().unwrap().activation.id();
+        let (index, call) = run.observed_children(parent).next().expect("observed direct child");
+        let ObservedCallSite::Expression(occurrence) = call.site else { panic!("authored call"); };
+        let child = call.activation.id();
+        let SemanticLookup::Found((current, next)) = evaluator.partition_observed_root_decrease(
+            &run, &owner, parent, child, index, occurrence, 0, &mut ids,
+        ) else { panic!("missing measure partitions"); };
+        for (partition, expected) in [(current, 1), (next, 0)] {
+            assert!(partition.calls.is_empty() && partition.pending.is_empty());
+            let [row] = partition.returns.as_slice() else { panic!("one measured row"); };
+            assert!(matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(expected)));
+        }
+        assert!(matches!(evaluator.partition_observed_root_decrease(
+            &run, &owner, parent, child, index, occurrence + 1, 0, &mut ids,
+        ), SemanticLookup::Unavailable));
+        assert!(matches!(evaluator.partition_observed_root_decrease(
+            &run, &owner, parent, child, index + 1, occurrence, 0, &mut ids,
+        ), SemanticLookup::Unavailable));
+    }
+
+    #[test]
     fn closure_demands_the_same_captured_value_only_at_first_actual_read() {
         #[derive(Default)]
         struct DeferredReads(usize);
