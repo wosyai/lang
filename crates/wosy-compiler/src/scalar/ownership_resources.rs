@@ -694,6 +694,7 @@ pub(super) fn scalar_placements(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
     reborrow_grants: &BTreeMap<Loan, Vec<Loan>>,
+    direct_reads: &mut super::ownership_direct_receipt::DirectReads,
 ) -> Vec<ScalarPlacement> {
     let mut placements = facts.bindings.iter().map(|binding| {
         if (matches!(binding.ty, super::SemanticType::Primitive(_)) || super::ownership_prepare::fixed_scalar_array(&binding.ty))
@@ -775,6 +776,20 @@ pub(super) fn scalar_placements(
             }));
             for loan in candidates.drain(..) {
                 use super::ownership_origins::{Candidate, OriginVerdict};
+                // candidate_loans above already demands a live use. A direct
+                // grant at exactly that operand proves observation of its
+                // own slot; it can require backing, never eliminate backing.
+                if family.is_none() && direct_reads.read_for_placement(point, origin) == Some(loan) {
+                    if let (Some(site), Some(&index)) = (facts.sites.get(loan.0), physical.get(&loan)) {
+                        if site.loan == loan && site.place.owner == facts.root
+                            && matches!(&site.place.root, PlaceRoot::Storage(slot) if slot == &facts.bindings[index].storage)
+                            && !solver.can_reissue(point) && !solver.can_reissue(site.creation)
+                        {
+                            placements[index] = ScalarPlacement::NeedsStorageProof;
+                            continue;
+                        }
+                    }
+                }
                 if solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint {
                     if family.is_some() {
                         observed.insert(loan);

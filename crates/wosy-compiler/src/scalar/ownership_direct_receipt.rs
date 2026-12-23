@@ -24,11 +24,18 @@ pub(super) struct Work {
     pub(super) assignment_rows: usize,
     pub(super) issuance_rows: usize,
     pub(super) checked_reads: usize,
+    pub(super) placement_lookups: usize,
 }
 
 impl DirectReads {
     pub(super) fn at(&self, point: Point, origin: Origin) -> Option<Loan> {
         self.rows.get(&(point, origin)).copied()
+    }
+
+    pub(super) fn read_for_placement(&mut self, point: Point, origin: Origin) -> Option<Loan> {
+        #[cfg(test)]
+        { self.work.placement_lookups += 1; }
+        self.at(point, origin)
     }
 
     pub(super) fn observe<'a>(facts: &'a LocalOriginFacts) -> (Origins<'a>, Self) {

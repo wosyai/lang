@@ -1382,7 +1382,7 @@ fn observe_body_from_origins(
     descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     mut compare_indexes: impl FnMut(IndexComparison<Point>) -> IndexRelation,
     mut solver: Origins<'_>,
-    direct_reads: super::ownership_direct_receipt::DirectReads,
+    mut direct_reads: super::ownership_direct_receipt::DirectReads,
 ) -> BodyObservations {
     let captured_call_values = captured_call_values(facts, &descriptors, &mut solver);
     let captured_publications = captured_publications(facts, &descriptors, &mut solver);
@@ -1447,7 +1447,7 @@ fn observe_body_from_origins(
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     let assignment_concerns = super::ownership_conflicts::frozen_assignment_concerns(
         facts, &mut solver, &mut compare_indexes);
-    let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver, &reborrow_grants);
+    let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver, &reborrow_grants, &mut direct_reads);
     BodyObservations { call_ports, grant_ports, resources, borrow_candidates, access_candidates, assignment_concerns, descriptors,
         #[cfg(test)]
         direct_read_work: direct_reads.work,
@@ -3418,14 +3418,16 @@ u8() inspect = fn {
 "#);
         let full = observe_body_from_origins(&facts, super::super::ownership_closures::observe_descriptors(&facts),
             |_| IndexRelation::Unknown, Origins::new(&facts.graph), Default::default());
-        let BodyObservations { borrow_candidates: candidates, access_candidates, stats, direct_read_work, .. } =
+        let BodyObservations { borrow_candidates: candidates, access_candidates, stats, direct_read_work, scalar_placements, .. } =
             observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert_eq!(scalar_placements, full.scalar_placements);
+        assert_eq!(scalar_placements, [super::super::ownership_resources::ScalarPlacement::NeedsStorageProof; 4]);
         assert_eq!(access_candidates, full.access_candidates);
         assert_eq!(candidates, full.borrow_candidates);
         eprintln!("direct reads: baseline {:?}, receipt {:?}, construction {:?}", full.stats, stats, direct_read_work);
         let new_states = stats.point_origins_examined + stats.joint_point_origins_examined
             + direct_read_work.preparation_rows + direct_read_work.visited_points + direct_read_work.assignment_rows
-            + direct_read_work.issuance_rows + direct_read_work.checked_reads;
+            + direct_read_work.issuance_rows + direct_read_work.checked_reads + direct_read_work.placement_lookups;
         assert!(new_states < full.stats.point_origins_examined + full.stats.joint_point_origins_examined,
             "no aggregate state-visit improvement");
         assert!(candidates.is_empty());
@@ -3434,7 +3436,9 @@ u8() inspect = fn {
 
     #[test]
     fn direct_read_receipts_preserve_candidates_outside_single_owned_origin() {
+        let unobserved = "u8() inspect = fn { u8 x = 2; *u8 unused = &x; u8 y = 3; *u8 r = &y; *r };";
         for (source, read_count) in [
+            (unobserved, 1),
             ("u8() inspect = fn { u8 x = 2; *!u8 a = &!x; *!u8 b = &!x; *a + *b };", 2),
             ("u8() inspect = fn { u8 x = 2; *u8 a = &x; *u8 b = &x; *a + *b };", 2),
             ("u8() inspect = fn { u8 x = 2; *!u8 a = &!x; *u8 b = &(*a); *b };", 0),
@@ -3460,6 +3464,11 @@ u8() inspect = fn {
             let fast = observe_body_from_origins(&facts, descriptors(), |_| IndexRelation::Unknown, solver, receipts);
             assert_eq!(fast.borrow_candidates, full.borrow_candidates, "{source}");
             assert_eq!(fast.access_candidates, full.access_candidates, "{source}");
+            assert_eq!(fast.scalar_placements, full.scalar_placements, "{source}");
+            if source == unobserved {
+                use super::super::ownership_resources::ScalarPlacement::{NeedsStorageProof, ValueOnly};
+                assert_eq!(fast.scalar_placements, [ValueOnly, NeedsStorageProof, NeedsStorageProof, NeedsStorageProof]);
+            }
         }
     }
 
