@@ -34,6 +34,9 @@ builder = "llvm"
 run_runner = "native"
 [targets.tool.profiles.dev]
 main_artifact = "binary"
+[targets.tool.profiles.dev.params]
+quota = 7
+"library.quota" = 19
 "#;
 const LIBRARY: &str = "[package]\nname = \"library\"\nsource_root = \"src\"\n";
 
@@ -96,11 +99,11 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     let lease = |id| LeaseGrant {
         principal: Retainer::from_authenticated([7; 32]), lease: LeaseId([id; 32]), expires_unix_millis: 1000,
     };
-    let scope = PreparationScope {
-        source: lease(1), prepared: lease(2), derive_inputs: lease(3), result: lease(4),
+    let scope = |first| PreparationScope {
+        source: lease(first), prepared: lease(first + 1), derive_inputs: lease(first + 2), result: lease(first + 3),
         now_unix_millis: 500, schema, prepare_producer: [12; 32],
     };
-    let response = prepare_revision(&store, scope, current, config, |catalog| plan.route(catalog)).await.unwrap();
+    let response = prepare_revision(&store, scope(1), current, config, |catalog| plan.route(catalog)).await.unwrap();
     let PreparationResponse::Prepared(prepared) = response else { panic!("manifest route was not prepared"); };
     let entry_module = SemanticModuleId { project: entry.project, package: entry.package, path: "sources/tool.w".into() };
     let typed = prepared.typed(&store).unwrap();
@@ -109,15 +112,62 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
         SemanticLookup::Found(SemanticFact::MemberType(_))));
     assert!(!store.snapshot(prepared.snapshot).unwrap().unwrap().roots.contains_key(&RootKind::Build));
 
+    // Read through the actual configured-input port, not through a fabricated
+    // comp_param occurrence. No configured value is embedded by this fixture.
+    use wosy_project::compile_parameters::ConfiguredValue::{Integer, Override};
+    let rows = async |plan: &CommandPlan, p: &crate::prepare::PreparedRevision| {
+        let (_, read) = store.read_authorized(p.snapshot.wire(), lease(1).principal, 500)
+            .await.unwrap().unwrap();
+        let typed = p.typed(&store).unwrap();
+        let source = |owner: &str| &typed.project().modules.iter()
+            .find(|module| module.source.package == owner).unwrap().source;
+        let get = |owner: &str, name: &str, pkg: Identity| {
+            let found = plan.configured_parameter(&read, source(owner), name).unwrap();
+            assert_eq!(found.dependency.kind(), crate::graph::NodeKind::TargetInput);
+            let (_schema, owner_key, target, profile, key, _value):
+                (String, Identity, String, String, String, serde_json::Value) =
+                serde_json::from_slice(found.dependency.data()).unwrap();
+            assert_eq!(owner_key, pkg);
+            assert_eq!((target.as_str(), profile.as_str(), key.as_str()), ("tool", "dev", name));
+            (found.value.cloned(), found.dependency.id().unwrap())
+        };
+        [
+            get("app", "quota", package), get("library", "quota", library_package),
+            get("app", "library.quota", package), get("app", "later", package),
+        ]
+    };
+    let before = rows(&plan, &prepared).await;
+    assert_eq!(before[0].0, Some(Integer(7)));
+    assert_eq!(before[1].0, Some(Integer(19)));
+    assert_ne!(before[0].1, before[1].1);
+    assert_eq!(before[2].0, None); // sibling namespace cannot be read as a root-owned key
+    assert_eq!(before[3].0, None);
+
     let mut changed_profile = request();
     changed_profile.revision.parameter_overrides.insert("amount".into(), "02".into());
+    changed_profile.revision.parameter_overrides.insert("quota".into(), "01".into());
+    changed_profile.revision.parameter_overrides.insert("later".into(), "11".into());
     let other = select(&changed_profile.revision.parameter_overrides);
     assert_eq!(other.project_configuration, selected.project_configuration);
     assert_eq!(other.dependency_inputs, selected.dependency_inputs);
     assert_ne!(other.profile_inputs, selected.profile_inputs);
     assert!(matches!(CommandPlan::load(&root, &changed_profile), Err(Error::ObservationChanged)));
     changed_profile.revision.profile = Identity(other.profile_inputs);
-    CommandPlan::load(&root, &changed_profile).unwrap();
+    changed_profile.base = Some(prepared.snapshot.wire());
+    changed_profile.revision.previous_observation = Some(changed_profile.revision.event);
+    changed_profile.revision.event = Identity([2; 32]);
+    let revised_plan = CommandPlan::load(&root, &changed_profile).unwrap();
+    let response = prepare_revision(&store, scope(5), changed_profile, revised_plan.configuration().unwrap(),
+        |catalog| revised_plan.route(catalog)).await.unwrap();
+    let PreparationResponse::Prepared(revised) = response else { panic!("changed configuration was not prepared"); };
+    assert_ne!(revised.snapshot, prepared.snapshot);
+    let after = rows(&revised_plan, &revised).await;
+    assert_eq!(after[0].0, Some(Override("01".into())));
+    assert_ne!(after[0].1, before[0].1);
+    assert_eq!(after[1], before[1]);
+    assert_eq!(after[2], before[2]);
+    assert_eq!(after[3].0, Some(Override("11".into())));
+    assert_ne!(after[3].1, before[3].1);
 
     // Only the installed package's comment-category declaration changes.
     // The target, consuming manifest and selection of source bytes stay put.
