@@ -3346,7 +3346,7 @@ u8(bool) inspect = fn(choose) {
 
     #[test]
     fn direct_write_with_live_reborrow_uses_the_replaced_parent_at_the_join() {
-        use super::super::ownership_analysis::{derive, BodyDerivation};
+        use super::super::ownership_analysis::{derive, BodyDerivation, StructuralOwnershipProblem};
         let (prepared, root) = prepare(r#"
 u8(bool) inspect = fn(choose) {
     u8 old = 4;
@@ -3379,8 +3379,8 @@ u8(bool) inspect = fn(choose) {
         let findings = analysis.structural_findings()
             .filter(|(actual, _)| *actual == &context)
             .map(|(_, finding)| (finding.issue, finding.kind)).collect::<Vec<_>>();
-        assert!(findings.iter().any(|(point, _)| *point == current_write),
-            "the control write to the live referent must remain unqualified: {findings:?}");
+        assert!(findings.contains(&(current_write, StructuralOwnershipProblem::OverlappingLiveLoan)),
+            "the write to the current referent must report a live overlap, not just uncertainty: {findings:?}");
         assert!(findings.iter().all(|(point, _)| *point != old_write),
             "the replaced, disjoint storage must not retain a conflict: {findings:?}");
     }
