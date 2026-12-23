@@ -324,3 +324,16 @@ exit = 1
 source = "project/src/empty_contact_global_before_startup_invalid.w"
 command = ["wosy", "run", "app"]
 exit = 1
+
+[[assert]]
+source = "project/src/reset_counted_module.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/reset_module_before_startup_invalid.w"
+command = ["wosy", "run", "app"]
+exit = 1

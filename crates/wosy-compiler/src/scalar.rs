@@ -4420,6 +4420,15 @@ pub(crate) fn empty_runtime_global(binding: &ScalarBinding) -> bool {
         && matches!(&binding.value, ScalarExpression::ArrayLiteral { elements, .. } if elements.is_empty())
 }
 
+pub(crate) fn module_empty_reset_syntax(assignment: &ScalarAssignment) -> Option<(&ScalarPlace, &ScalarExpression)> {
+    let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else { return None; };
+    if assignment.receiver.is_some() || target.receiver.is_some()
+        || !matches!(&target.place, ScalarPlace::Name { .. })
+        || !matches!(rhs, ScalarExpression::ArrayLiteral { elements, .. } if elements.is_empty())
+    { return None; }
+    Some((&target.place, rhs))
+}
+
 pub(crate) fn widened_local_literal(binding: &ScalarBinding) -> Option<(&ScalarType, &[ScalarExpression], ByteSpan)> {
     let ScalarType::RuntimeArray { element, .. } = &binding.declared_type else { return None };
     let ScalarExpression::ArrayLiteral { elements, span } = &binding.value else { return None };

@@ -16575,6 +16575,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     module_array_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
+    empty_module_reset_candidates: HashSet<OccurrenceOrdinal>,
     exposed_module_callables: HashSet<SourceSpan>,
     pub(super) module_callable_writes: HashMap<SourceSpan, Vec<OccurrenceOrdinal>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
@@ -16651,6 +16652,7 @@ impl OccurrenceStructure {
             value_fields: HashMap::new(),
             module_storage_uses: HashMap::new(),
             module_array_uses: HashMap::new(),
+            empty_module_reset_candidates: HashSet::new(),
             exposed_module_callables: HashSet::new(),
             module_callable_writes: HashMap::new(),
             module_storage_installs: BTreeMap::new(),
@@ -17284,6 +17286,35 @@ fn module_callable_rebind_places(sites: &FunctionCallSites, call: OccurrenceOrdi
         .then_some([address, raw])
 }
 
+impl FunctionCallSites {
+    pub(super) fn module_empty_reset(
+        &self,
+        group: &AssignmentGroup,
+        source: &SourceIdentity,
+    ) -> Option<(OccurrenceOrdinal, OccurrenceOrdinal, &SourceSpan)> {
+        let slots = group.destinations().as_slice();
+        let values = group.rhs_evaluations().as_slice();
+        let ([slot], [value]) = (slots, values) else { return None; };
+        if slot.position != 0 || value.position != 0 || group.projected_outputs().len() != 0
+            || !self.structure.empty_module_reset_candidates.contains(&value.expression)
+        { return None; }
+        let DirectDestinationIdentity::Module(owner) =
+            self.prepared_direct_destination(slot.destination)? else { return None; };
+        if &owner.source != source
+            || self.structure.resolved_namespace_places.contains_key(&slot.destination)
+            || !self.structure.module_array_uses.get(owner)?.contains(&(slot.destination, ModuleStorageRole::Replace))
+        { return None; }
+        let ty = self.structure.checked_types.places.get(&slot.destination)?;
+        let AssignmentReplacement::Resolved(assigned) = &slot.replacement else { return None; };
+        let value_type = self.structure.checked_types.expressions.get(&value.expression)?;
+        if !matches!(ty, ScalarType::RuntimeArray { .. })
+            || !aggregate::same_runtime_array_type(ty, assigned)
+            || !aggregate::same_runtime_array_type(ty, value_type)
+        { return None; }
+        Some((slot.destination, value.expression, owner))
+    }
+}
+
 pub(super) fn module_callable_replacement_places(
     sites: &FunctionCallSites, source: &SourceIdentity,
 ) -> HashMap<OccurrenceOrdinal, OccurrenceOrdinal> {
@@ -17618,6 +17649,12 @@ impl ProjectCallSiteResults {
                 let mut rebind_uses: HashSet<_> = body.call_occurrences.iter().filter_map(|call|
                     module_callable_rebind_places(body, call.ordinal, source)).flatten().collect();
                 rebind_uses.extend(module_callable_replacement_places(body, source).into_values());
+                for (destination, _, owner) in body.assignments.values()
+                    .filter_map(|group| body.module_empty_reset(group, source))
+                {
+                    rebind_uses.insert(destination);
+                    lifecycle_owners.insert(owner.clone());
+                }
                 lifecycle_owners.extend(rebind_uses.iter().filter_map(|&place|
                     body.structure.module_address_declaration(place).cloned()));
                 record(&body.structure, body.call_occurrences.iter().filter_map(|call|
@@ -19795,6 +19832,11 @@ impl StructuralWalker<'_, '_> {
                         position: output,
                         expression,
                     });
+                }
+                if matches!(role, ScalarBlockItemRole::Ordinary) && super::module_empty_reset_syntax(assignment).is_some() {
+                    if let [value] = evaluations.as_slice() {
+                        self.structure.empty_module_reset_candidates.insert(value.expression);
+                    }
                 }
                 let projections = assignment
                     .rhs()

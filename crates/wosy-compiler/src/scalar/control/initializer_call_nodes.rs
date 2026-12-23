@@ -591,6 +591,7 @@ struct CallableProofNodes<'a> {
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
     callable_array_statements: std::collections::HashSet<*const ScalarAssignment>,
+    module_empty_resets: HashMap<*const ScalarAssignment, &'a SourceSpan>,
     indexed_callable_roots: std::collections::HashSet<*const ScalarPlace>,
 }
 
@@ -1096,6 +1097,10 @@ impl<'a> CallableBodyCallNodes<'a> {
 
     pub(crate) fn is_callable_array_statement(&self, statement: &ScalarAssignment) -> bool {
         self.proof_nodes.callable_array_statements.contains(&std::ptr::from_ref(statement))
+    }
+
+    pub(crate) fn module_empty_reset(&self, statement: &ScalarAssignment) -> Option<&'a SourceSpan> {
+        self.proof_nodes.module_empty_resets.get(&std::ptr::from_ref(statement)).copied()
     }
 
     pub(crate) fn module_place_declaration(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
@@ -1828,6 +1833,22 @@ impl<'a> Binder<'a, '_> {
             let ordinary = matches!(role, ScalarBlockItemRole::Ordinary);
             self.item(parent, index, item, role)?;
             let ScalarBlockItem::Assignment(statement) = item else { continue; };
+            if ordinary && block.terminated_items.get(index) == Some(&true) {
+                if let (Some(nodes), Parent::Block(ordinal)) = (&mut self.proof_nodes, parent) {
+                    let reset = (|| {
+                        let (place, value) = super::super::module_empty_reset_syntax(statement)?;
+                        let calls = nodes.calls?;
+                        let group = calls.assignments.get(&(ordinal, index))?;
+                        let (destination, rhs, owner) = calls.module_empty_reset(group, self.source)?;
+                        (nodes.places.get(&std::ptr::from_ref(place)) == Some(&destination)
+                            && nodes.expressions.get(&std::ptr::from_ref(value)) == Some(&rhs))
+                            .then_some(owner)
+                    })();
+                    if let Some(owner) = reset {
+                        nodes.module_empty_resets.insert(std::ptr::from_ref(statement), owner);
+                    }
+                }
+            }
             let ([destination], [rhs]) = (statement.targets.as_slice(), statement.values.as_slice()) else { continue; };
             let ScalarPlace::Index { base, .. } = &destination.place else { continue; };
             if !matches!(base.as_ref(), ScalarPlace::Name { .. })

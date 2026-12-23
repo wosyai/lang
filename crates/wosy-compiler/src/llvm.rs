@@ -5956,12 +5956,56 @@ fn emit_widened_rebind<'ctx>(
     Ok(true)
 }
 
+fn emit_module_empty_reset<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, assignment: &ScalarAssignment,
+) -> Result<bool, String> {
+    let Some((place @ crate::ScalarPlace::Name { name, .. }, _)) =
+        crate::scalar::module_empty_reset_syntax(assignment) else { return Ok(false); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some(owner) = nodes.module_empty_reset(assignment) else { return Ok(false); };
+    if nodes.module_direct_destination(place) != Some(owner) || state.storage.contains_key(name) {
+        return Err("module reset lost its exact prepared destination".into());
+    }
+    let Some((global, ScalarType::RuntimeArray { .. })) = state.globals.get(name) else {
+        return Err("module reset lost its nominal array storage".into());
+    };
+    let count = state.globals.runtime_extent(*global)
+        .ok_or("module reset requires its paired backing and extent")?;
+    let slot = global.as_pointer_value();
+    let ptr = context.ptr_type(AddressSpace::default());
+    let marker = context.i64_type().const_int(EMPTY_MODULE_ARRAY_EXTENT, false);
+    let old_backing = state.builder.build_load(ptr, slot, "module_reset_previous_backing")
+        .map_err(builder_error)?.into_pointer_value();
+    let old_count = state.builder.build_load(context.i64_type(), count.as_pointer_value(), "module_reset_previous_extent")
+        .map_err(builder_error)?.into_int_value();
+    let null = state.builder.build_is_null(old_backing, "module_reset_null").map_err(builder_error)?;
+    let unmarked = state.builder.build_int_compare(IntPredicate::NE, old_count, marker, "module_reset_unmarked")
+        .map_err(builder_error)?;
+    let unavailable = state.builder.build_and(null, unmarked, "module_reset_unavailable").map_err(builder_error)?;
+    emit_checked_place_guard(context, state, unavailable, "module_reset_panic", "module_reset_available")?;
+
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("module reset requires an enclosing function")?;
+    let release = context.append_basic_block(function, "module_reset_release");
+    let install = context.append_basic_block(function, "module_reset_install");
+    state.builder.build_conditional_branch(null, install, release).map_err(builder_error)?;
+    state.builder.position_at_end(release);
+    let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing core free for module reset")?;
+    state.builder.build_call(free, &[old_backing.into()], "").map_err(builder_error)?;
+    state.builder.build_unconditional_branch(install).map_err(builder_error)?;
+    state.builder.position_at_end(install);
+    state.builder.build_store(count.as_pointer_value(), marker).map_err(builder_error)?;
+    state.builder.build_store(slot, ptr.const_null()).map_err(builder_error)?;
+    Ok(true)
+}
+
 fn emit_assignment<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     assignment: &ScalarAssignment,
 ) -> Result<EmitValue<'ctx>, String> {
-    if expression::emit_module_array_alias_assignment(state, assignment)? {
+    if emit_module_empty_reset(context, state, assignment)?
+        || expression::emit_module_array_alias_assignment(state, assignment)? {
         return Ok(EmitValue::Unit);
     }
     if ownership::replace_guarded_runtime_owner(context, state, assignment)? {
@@ -6067,7 +6111,8 @@ fn emit_project_assignment<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
-    if expression::emit_module_array_alias_assignment(state, assignment)? {
+    if emit_module_empty_reset(context, state, assignment)?
+        || expression::emit_module_array_alias_assignment(state, assignment)? {
         return Ok(EmitValue::Unit);
     }
     if ownership::replace_guarded_runtime_owner(context, state, assignment)? {

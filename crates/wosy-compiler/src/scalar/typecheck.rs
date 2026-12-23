@@ -1392,11 +1392,23 @@ fn assignment_type_in_module(
         })
         .collect::<Vec<_>>();
     validate_assignment_target_distinctness_in_module(assignment, scope, module, diagnostics);
+    // Nominate only a one-slot bare module-name reset. Prepared occurrence
+    // identity must later prove that a same-named lexical is not the target.
+    let empty_runtime = super::module_empty_reset_syntax(assignment)
+        .and_then(|(place, _)| match (place, expected.as_slice()) {
+            (ScalarPlace::Name { name, .. }, [Some(ty @ ScalarType::RuntimeArray { .. })])
+                if !inference.in_module_initialization() && module.members.get(name) == Some(ty) => Some(ty),
+            _ => None,
+        });
     let outputs = assignment
         .values
         .iter()
         .enumerate()
         .map(|(position, value)| {
+            if let Some(ty) = empty_runtime {
+                inference.record_expression_type(value, ty, true);
+                return Some(vec![ScalarOutput { ty: ty.clone(), span: expression_span(value) }]);
+            }
             let actual = expression_type_in_module_expected(
                 value,
                 expected.get(position).and_then(Option::as_ref),
