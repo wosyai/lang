@@ -1510,6 +1510,9 @@ pub(super) fn publish_record_return<'ctx>(
         || returned.fields.is_empty() || returned.fields.iter().any(|field| &field.structure != structure)
     { return Err("owning record return changed its exact output".into()); }
     if let [movement] = returned.movements.as_slice() {
+        if movement.formal_call.is_some() {
+            return Err("owning record formal return lacks an authorized descriptor emission".into());
+        }
         if movement.scope_exit.is_some() || !frame.record_return_arms.is_empty() {
             return Err("direct record return changed its exact scope".into());
         }

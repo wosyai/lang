@@ -189,6 +189,9 @@ pub(crate) struct EmittableProjectedRecordMove {
     preexisting: bool,
     read: CfgPointId,
     moved: CfgPointId,
+    // A direct output discharges at ReturnOutput; a formal relay first
+    // rekeys the same staged lanes at its exact call, never births lanes.
+    pub(crate) formal_call: Option<CfgPointId>,
 }
 
 #[derive(Clone, Debug)]
@@ -1155,7 +1158,7 @@ impl<'a> ProjectedExtents<'a> {
                 !ends_here
             } else { false };
             Some((EmittableProjectedRecordMove {
-                owner: binding.clone(), ordinal: expression.0, scope_exit: end, preexisting, read: value, moved,
+                owner: binding.clone(), ordinal: expression.0, scope_exit: end, preexisting, read: value, moved, formal_call: None,
             }, *next))
         };
         let (movements, output) = if let Some(&arms) = self.facts.conditional_record_arms.get(&root) {
@@ -2804,6 +2807,9 @@ impl<'a> ProjectedExtents<'a> {
             scalar_members.insert(point);
         }
         let mut typed_effects = scalar_calls.clone();
+        if let Some(record) = &returning_record {
+            typed_effects.extend(record.movements.iter().filter_map(|movement| movement.formal_call));
+        }
         typed_effects.extend(self.record_inputs.values().map(|receipt| receipt.caller));
         for point in &self.cfg.points {
             // The intrinsic has no arguments, exposes no owner or loan,
@@ -3858,16 +3864,34 @@ impl<'a> ProjectedExtents<'a> {
                     live.transferred_result = true;
                 }
             }
-            if let Some(record) = returning_record.filter(|record| record.output == point.id) {
+            if let Some(record) = returning_record {
                 if let [movement] = record.movements.as_slice() {
-                    self.exact_unchecked_root_output(record.output, movement.read)?;
-                    if live.transferred_result || live.pending.len() != record.fields.len() {
-                        return None;
+                    if movement.formal_call == Some(point.id) {
+                        // Successful transport changes the pending key, not
+                        // the number of obligations or their typed lanes.
+                        let (source, moved, _) = self.exact_direct_formal_argument(point.id)?;
+                        if source != &movement.owner || moved != movement.moved
+                            || point.successors.as_slice() != [record.output]
+                            || live.transferred_result || live.pending.len() != record.fields.len()
+                        { return None; }
+                        for field in &record.fields {
+                            if !live.pending.remove(&(movement.moved, Some(field)))
+                                || !live.pending.insert((point.id, Some(field)))
+                            { return None; }
+                        }
                     }
-                    for field in &record.fields {
-                        if !live.pending.remove(&(movement.moved, Some(field))) { return None; }
+                    if record.output == point.id {
+                        let value = movement.formal_call.unwrap_or(movement.read);
+                        let custody = movement.formal_call.unwrap_or(movement.moved);
+                        self.exact_unchecked_root_output(record.output, value)?;
+                        if live.transferred_result || live.pending.len() != record.fields.len() {
+                            return None;
+                        }
+                        for field in &record.fields {
+                            if !live.pending.remove(&(custody, Some(field))) { return None; }
+                        }
+                        live.transferred_result = true;
                     }
-                    live.transferred_result = true;
                 }
             }
             if let Some(result) = returning.filter(|result| result.moved == point.id) {
