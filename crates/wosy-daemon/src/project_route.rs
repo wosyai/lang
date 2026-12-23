@@ -194,6 +194,9 @@ impl CommandPlan {
     pub fn configured_parameter<'plan>(
         &'plan self, selected: &crate::graph::GraphRead<'_>, source: &CompilerSource, name: &str,
     ) -> Result<ConfiguredParameter<'plan>, Error> {
+        if !crate::source_revision::matches_resolution(selected, &self.identities())? {
+            return Err(Error::ObservationChanged);
+        }
         let package = self.package_sources.get(&(source.project.clone(), source.package.clone()))
             .copied().ok_or(Error::Invalid("parameter source belongs to an unselected package"))?;
         let (_, current) = selected.selected_file_provenance(

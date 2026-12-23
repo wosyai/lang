@@ -181,6 +181,21 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert_eq!(after[4].2, Err(wosy_compiler::I32ParameterError::InvalidInteger));
     assert_eq!(after[5].2, Err(wosy_compiler::I32ParameterError::OutOfRange));
 
+    // Both reads are authorized, and the file did not change: it is the
+    // effective configuration, not a new source identity, that invalidates
+    // using either plan against the other's snapshot.
+    let app_source = |p: &crate::prepare::PreparedRevision| p.typed(&store).unwrap().project().modules.iter()
+        .find(|m| m.source.package == "app").unwrap().source.clone();
+    let authored = app_source(&prepared);
+    assert_eq!(authored, app_source(&revised));
+    for (wrong_plan, snapshot) in [(&plan, revised.snapshot), (&revised_plan, prepared.snapshot)] {
+        let (_, read) = store.read_authorized(snapshot.wire(), lease(1).principal, 500)
+            .await.unwrap().unwrap();
+        for key in ["quota", "later"] {
+            assert!(matches!(wrong_plan.configured_parameter(&read, &authored, key), Err(Error::ObservationChanged)));
+        }
+    }
+
     // Only the installed package's comment-category declaration changes.
     // The target, consuming manifest and selection of source bytes stay put.
     fs::write(library_manifest, format!("{LIBRARY}[comments]\ncategories = [\"review\"]\n")).unwrap();
