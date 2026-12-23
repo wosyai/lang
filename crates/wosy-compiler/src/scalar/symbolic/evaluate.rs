@@ -2388,7 +2388,7 @@ impl PreparedExecution<'_> {
         activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
-        use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation, ProofReadPhase};
+        use crate::ProofReadPhase;
 
         if !self.closed_root_proof_rows(execution, owner, activation).is_some_and(|rows| rows.contains(&row)) {
             return SemanticLookup::Unavailable;
@@ -2403,7 +2403,81 @@ impl PreparedExecution<'_> {
             ProofReadPhase::CallReturn if plan.applicability != Some(term) && !plan.decreases.contains(&term) => false,
             _ => return SemanticLookup::Unavailable,
         };
-        if !binding.terms.get(term).is_some_and(|typed| typed.evaluation == PreparedProofTermEvaluation::Value) {
+        let Some(returned) = execution.root_return(row) else { return SemanticLookup::Unavailable; };
+        let (memory, observations, outputs) = if entry {
+            // Share immutable initial observations without substituting
+            // the return's module bindings for the captured entry's.
+            let Some(observations) = call.entry_observations_at_return(&returned)
+                else { return SemanticLookup::Unavailable; };
+            (call.activation.entry_memory(), observations, None)
+        } else {
+            (&returned.memory, returned.observations, Some(returned.outputs.as_slice()))
+        };
+        // The proof term sees the original return path even when it reads
+        // the entry snapshot. Its domain cannot change the program path.
+        self.partition_bound_proof_region(owner, term, &call.activation.arguments, outputs,
+            returned.path, memory, observations, returned.trace, ids)
+    }
+
+    /// Observe a measure coordinate at the two real call entries. This
+    /// does not assert descent, closed returns, or the right to use induction.
+    /// A deferred cycle which has no observed call receipt is not accepted
+    /// through this entry.
+    pub(crate) fn partition_observed_root_decrease(
+        &mut self, execution: &ExecutionPartition, owner: &crate::PreparedProofInstance,
+        parent: &ActivationId, child: &ActivationId, observation: usize, occurrence: usize,
+        coordinate: usize, ids: &mut EvaluationIds,
+    ) -> SemanticLookup<(ExecutionPartition, ExecutionPartition)> {
+        if execution.purpose != EvalPurpose::Check || !execution.matches_prepared(self.prepared)
+            || !owner.matches_prepared(self.prepared) || parent == child
+        {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(root) = execution.root_call.as_ref().filter(|root| root.activation.id() == parent)
+            else { return SemanticLookup::Unavailable; };
+        let binding = owner.binding();
+        let Some(instance) = root.activation.target.nominal().filter(|target| binding.instance.as_ref() == Some(*target))
+            else { return SemanticLookup::Unavailable; };
+        if execution.entry_root != Root::Callable(instance.template.clone()) {
+            return SemanticLookup::Unavailable;
+        }
+        let Some((index, call)) = execution.observed_call(child) else { return SemanticLookup::Unavailable; };
+        if index != observation || call.parent_activation.as_ref() != Some(parent)
+            || call.caller != execution.entry_root || call.site != ObservedCallSite::Expression(occurrence)
+            || call.activation.target.nominal() != Some(instance)
+        {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(term) = binding.plan.as_ref().and_then(|plan| plan.decreases.get(coordinate)).copied()
+            else { return SemanticLookup::Unavailable; };
+        let Some(parent_observations) = root.observations.merge_initial_observations(&call.observations)
+            else { return SemanticLookup::Unavailable; };
+        // The child's entry path is the actual corridor where this call was
+        // observed. Its memory and the parent's entry memory remain distinct.
+        let path = &call.activation.entry_path;
+        let current = self.partition_bound_proof_region(owner, term, &root.activation.arguments, None,
+            path.clone(), root.activation.entry_memory(), parent_observations, call.trace.clone(), ids);
+        let current = match current {
+            SemanticLookup::Found(current) => current,
+            SemanticLookup::Absent => return SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+            SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        };
+        self.partition_bound_proof_region(owner, term, &call.activation.arguments, None,
+            path.clone(), call.activation.entry_memory(), call.observations.clone(), call.trace.clone(), ids)
+            .map(|next| (current, next))
+    }
+
+    fn partition_bound_proof_region(
+        &mut self, owner: &crate::PreparedProofInstance, term: usize, inputs: &[Value], outputs: Option<&[Value]>,
+        path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
+        ids: &mut EvaluationIds,
+    ) -> SemanticLookup<ExecutionPartition> {
+        use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation};
+        let binding = owner.binding();
+        if !owner.matches_prepared(self.prepared)
+            || !binding.terms.get(term).is_some_and(|typed| typed.evaluation == PreparedProofTermEvaluation::Value)
+        {
             return SemanticLookup::Unavailable;
         }
         let ordinal = binding.region_ordinal(term);
@@ -2412,28 +2486,15 @@ impl PreparedExecution<'_> {
         let Some(region) = owner.regions.get(ordinal).and_then(Option::as_ref)
             .filter(|region| region.captures.is_none())
             else { return SemanticLookup::Unavailable; };
-        let Some(returned) = execution.root_return(row) else { return SemanticLookup::Unavailable; };
         let Some(arguments) = region.parameters.iter().map(|slot| match slot {
-            Input::CallInput(position) => call.activation.arguments.get(*position).cloned(),
-            Input::CallOutput(position) if !entry => returned.outputs.get(*position).cloned(),
+            Input::CallInput(position) => inputs.get(*position).cloned(),
+            Input::CallOutput(position) => outputs?.get(*position).cloned(),
             _ => None,
         }).collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
-        let (memory, observations) = if entry {
-            // Share immutable initial observations without substituting
-            // the return's module bindings for the captured entry's.
-            let Some(observations) = call.entry_observations_at_return(&returned)
-                else { return SemanticLookup::Unavailable; };
-            (call.activation.entry_memory(), observations)
-        } else {
-            (&returned.memory, returned.observations)
-        };
-        // The proof term sees the original return path even when it reads
-        // the entry snapshot. Its domain cannot change the program path.
-        // A lookup is a partition, including unresolved or terminal rows,
-        // never a Bool assertion or permission to reuse ordinary returns.
-        self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, returned.path, ready_inputs(&arguments),
-            ids, memory.clone(), observations, &mut NoDemands, None, None, Arc::from([]), None,
-            returned.trace, None)
+        // This is an analysis partition, including unresolved or terminal
+        // rows, never permission to reuse ordinary returns.
+        self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, path, ready_inputs(&arguments),
+            ids, memory.clone(), observations, &mut NoDemands, None, None, Arc::from([]), None, trace, None)
     }
 
     /// Observe an independently resolved concrete callable using the
