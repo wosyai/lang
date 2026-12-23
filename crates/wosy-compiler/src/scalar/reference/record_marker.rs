@@ -2,6 +2,9 @@
 //! preserve custody and are not authority to access any array.
 use super::*;
 
+#[cfg(test)]
+mod lexical_observation_facts;
+
 #[derive(Debug)]
 pub(in crate::scalar) struct MarkerEffect {
     pub(in crate::scalar) callee: SourceSpan,
