@@ -1098,9 +1098,14 @@ fn joined_child_crosses_grounded_forward_reader_chain() {
     assert_ne!(live, program);
     check(&live, Expected::LiveConflict);
 
-    let ungrounded = program.replace("{ *value };", "{ *value + *value };");
-    assert_ne!(ungrounded, program);
-    check(&ungrounded, Expected::NullParent);
+    let doubled = program.replace("{ *value };", "{ *value + *value };")
+        .replace("observed == seen", "observed == seen + seen")
+        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 14 || inspect(false) != 18");
+    check(&doubled, Expected::Valid);
+    let doubled_live = doubled.replace("u8 observed = pointer(child); first = 3;",
+        "first = 3; u8 observed = pointer(child);");
+    assert_ne!(doubled_live, doubled);
+    check(&doubled_live, Expected::LiveConflict);
 
     let cycle = program.replace("{ *value };", "{ pointer(value) };");
     assert_ne!(cycle, program);
@@ -1189,9 +1194,20 @@ fn joined_child_stays_live_until_checked_scalar_arithmetic_reads_it() {
 }
 
 #[test]
-fn joined_child_declines_a_callee_without_a_prepared_read_effect() {
+fn joined_child_reads_the_same_shared_scalar_twice() {
     let program = joined_with_pointer_read(
-        "u8 through_call = pointer(child); through_call;", "*value + *value",
+        "u8 through_call = pointer(child);", "*value + *value",
+    ).replace("    seen\n", "    if (through_call == seen + seen) { through_call } else { 0 }\n")
+        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 14 || inspect(false) != 18");
+    check(&program, Expected::Valid);
+}
+
+#[test]
+fn joined_child_declines_a_callee_without_a_prepared_read_effect() {
+    // A local initializer followed by a different result expression is
+    // outside this certificate, not a prohibition on local arithmetic.
+    let program = joined_with_pointer_read(
+        "u8 through_call = pointer(child); through_call;", "u8 local = *value; local + 2",
     );
     check(&program, Expected::NullParent);
 }
@@ -1333,6 +1349,17 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
             && d.labels.first().is_some_and(|label| label.span.range.start == write)
             && d.labels.iter().skip(1).any(|label| label.span.range.start == reborrow)),
             "{target}/double: {:?}", build.diagnostics());
+
+        // Only the decoy now has a certified body. Its identical declaration
+        // name and signature must not ground the call to the actual terminal.
+        let outside = certified.replace("{ *view }", "{ u8 local = *view; local + 2 }");
+        let prepared = prepare(&program, &outside);
+        let build = analyze_scalar_build(&prepared);
+        let reborrow = program.find("&(*parent)").unwrap() as u32;
+        assert!(build.diagnostics().iter().any(|d| d.code == "B0003"
+            && d.message == "missing required dereference origin"
+            && d.labels.first().is_some_and(|label| label.span.range.start == reborrow)),
+            "{target}/decoy: {:?}", build.diagnostics());
     }
 }
 
