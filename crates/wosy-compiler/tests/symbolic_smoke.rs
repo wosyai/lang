@@ -8616,6 +8616,43 @@ fn a_signed_quotient_keeps_identity_across_bitcast_and_modular_full_word_reflect
 }
 
 #[test]
+fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input() {
+    let std = include_str!("../../../stdlib/src/bootstrap.w");
+    let declaration = "(f64, i32)(f64, i32, u64) _format_normalize_float_down = ";
+    let start = std.find(declaration).expect("standard decimal normalization");
+    let end = std[start..].find("\n};").expect("complete ordinary declaration") + 3;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "decimal-normalization.w".into(), "r1".into());
+    let script = format!(r#"%%start
+        {}
+        bool(f64) normalize = fn(input) {{
+            if (input >= 100.0 && input < 1000.0) {{
+                u64 budget = 2;
+                i32 start = 0;
+                f64 scaled, i32 exponent = _format_normalize_float_down(input, start, budget);
+                u64 first = 4641240890982006786;
+                u64 cut = 4611686018427387906;
+                exponent == 2 && ((scaled >= core.bitcast<f64>(cut)) == (input >= core.bitcast<f64>(first)))
+            }} else {{ true }}
+        }};
+    %%end"#, &std[start..start + end]);
+    let parsed = parse_source(source.clone(), script, &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "normalize".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("ordinary body"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared numeric body"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.terminal_paths.is_empty() && !run.returns.is_empty());
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+        if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
