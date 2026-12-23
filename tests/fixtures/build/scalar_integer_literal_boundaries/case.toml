@@ -21,3 +21,23 @@ exit = 0
 source = "project/src/mixed_difference_condition.w"
 command = ["wosy", "build", "app"]
 exit = 1
+
+[[assert]]
+source = "project/src/named_i64_packed_guard.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "project/src/named_i64_packed_guard.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[assert]]
+source = "project/src/mixed_packed_guard.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "project/src/overflow_packed_guard.w"
+command = ["wosy", "build", "app"]
+exit = 1

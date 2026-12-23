@@ -3301,6 +3301,21 @@ fn is_integer_literal_operand(expression: &ScalarExpression) -> bool {
     }
 }
 
+// In a nested `begin + 1`, the enclosing comparison has no arithmetic
+// result type to pass down. The already-typed binding supplies the literal's
+// unique integer width; this is not a conversion of a typed RHS.
+fn named_integer_add_context<'a>(
+    operator: &BinaryOperator,
+    left: &ScalarExpression,
+    right: &ScalarExpression,
+    left_ty: &'a ScalarType,
+) -> Option<&'a ScalarType> {
+    (*operator == BinaryOperator::Add
+        && matches!(left, ScalarExpression::Name { .. })
+        && matches!(right, ScalarExpression::Integer { .. })
+        && is_integer_type(left_ty)).then_some(left_ty)
+}
+
 fn infer_bitwise_operands(
     left: &ScalarExpression,
     right: &ScalarExpression,
@@ -3892,7 +3907,7 @@ fn check_expression_type_in_module(
                     | BinaryOperator::LessEqual
                     | BinaryOperator::Greater
                     | BinaryOperator::GreaterEqual
-            ) {
+            ) || named_integer_add_context(operator, left, right, &left_type).is_some() {
                 expression_type_in_module_expected(
                     right,
                     Some(&left_type),
@@ -5161,7 +5176,7 @@ fn check_expression_type_in_module_expected(
                 } else if comparison {
                     Some(&left_type)
                 } else {
-                    arithmetic_context
+                    arithmetic_context.or_else(|| named_integer_add_context(operator, left, right, &left_type))
                 },
                 scope,
                 visible_names,
@@ -9184,7 +9199,7 @@ fn check_expression_type(
                     overloads,
                     inference,
                 );
-                let right_type = if comparison {
+                let right_type = if comparison || named_integer_add_context(operator, left, right, &left_type).is_some() {
                     expression_type_expected(
                         right,
                         &left_type,
