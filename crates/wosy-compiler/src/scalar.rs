@@ -2659,16 +2659,25 @@ impl ScalarSourceDeclarations {
     pub fn from_fragments(
         source: SourceIdentity, fragments: impl IntoIterator<Item = ScalarSourceFragment<'static>>,
     ) -> Self {
+        Self::try_from_fragments(source, fragments.into_iter().map(Ok::<_, std::convert::Infallible>))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// Reassemble directly into the declaration collections. A reader error
+    /// stops the stream; an incomplete file is never returned.
+    pub fn try_from_fragments<E>(
+        source: SourceIdentity, fragments: impl IntoIterator<Item = Result<ScalarSourceFragment<'static>, E>>,
+    ) -> Result<Self, E> {
         let mut file = Self { source, items: Vec::new(), structs: Vec::new(), enums: Vec::new(), diagnostics: Vec::new() };
         for fragment in fragments {
-            match fragment {
+            match fragment? {
                 ScalarSourceFragment::Item(value) => file.items.push(value.into_owned()),
                 ScalarSourceFragment::Struct(value) => file.structs.push(value.into_owned()),
                 ScalarSourceFragment::Enum(value) => file.enums.push(value.into_owned()),
                 ScalarSourceFragment::SyntaxDiagnostic(value) => file.diagnostics.push(value.into_owned()),
             }
         }
-        file
+        Ok(file)
     }
 
     pub fn source(&self) -> &SourceIdentity {

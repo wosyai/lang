@@ -60,8 +60,8 @@ fn reassemble(header: FileAst, fragments: &[Node]) -> Result<ScalarSourceDeclara
                     .ok_or(Error::Invalid("relative AST item cannot be placed in its selected source")),
             _ => Err(Error::Invalid("AST item coordinate mode does not match its selected placement")),
         }
-    }).collect::<Result<Vec<_>, Error>>()?;
-    Ok(ScalarSourceDeclarations::from_fragments(header.source, fragments))
+    });
+    ScalarSourceDeclarations::try_from_fragments(header.source, fragments)
 }
 
 fn retained_file(
@@ -801,6 +801,29 @@ mod tests {
     use super::*;
     use crate::{graph::{GraphStore, LeaseGrant, LeaseId, Retainer}, source_revision::ProducerSchema};
     use wosy_protocol::{source::FileStructure, Identity, WorkspaceRevision};
+
+    #[test]
+    fn reassembles_mixed_declaration_fragments_in_compiler_order() {
+        let source = SourceIdentity::new("example".into(), "main".into(), "mixed.w".into(), "r1".into());
+        let parsed = wosy_syntax::parse(source.clone(), concat!("%%start\n", "struct Empty {}\n",
+            "i32() first = fn { 7 };\n", "enum Status { open; closed; }\n",
+            "i32() second = fn { 1 };\n", "%%end").into(), &[]);
+        assert!(parsed.is_valid(), "{:?}", parsed.errors);
+        let expected = wosy_compiler::derive_scalar_declarations_from_cst(&parsed.canonical_cst());
+        let mut kinds = [0_usize; 4];
+        let fragments: Vec<_> = expected.fragments().map(|value| {
+            use wosy_compiler::ScalarSourceFragment::*;
+            kinds[match &value { Item(_) => 0, Struct(_) => 1, Enum(_) => 2, SyntaxDiagnostic(_) => 3 }] += 1;
+            Node::new(NodeKind::AstFragment, serde_json::to_vec(&StoredFragment {
+                item: None, relative: false, value,
+            }).unwrap(), vec![]).unwrap()
+        }).collect();
+        assert_eq!(kinds, [2, 1, 1, 0]);
+        let header = FileAst { source, producer: [12; 32], fragments: fragments.len().try_into().unwrap(),
+            item_offsets: BTreeMap::new() };
+        let actual = reassemble(header, &fragments).unwrap();
+        assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
+    }
 
     fn file(path: &str, name: &str, value: u8) -> FileStructure {
         let source = SourceIdentity::new("worktree".into(), "main".into(), path.into(), String::new());
