@@ -16574,6 +16574,15 @@ pub(super) struct ModuleStorageInstall {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) struct ModuleCopyFieldRead {
+    pub(super) declaration: SourceSpan,
+    pub(super) root: OccurrenceOrdinal,
+    pub(super) prefix: OccurrenceOrdinal,
+    pub(super) selector: OccurrenceOrdinal,
+    pub(super) field: ScalarStructFieldId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct OccurrenceStructure {
     pub(super) root: BlockOrdinal,
     pub(super) blocks: Vec<BlockRegion>,
@@ -16586,6 +16595,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     copy_struct_literals: HashSet<OccurrenceOrdinal>,
     pub(super) module_copy_index_writes: HashMap<OccurrenceOrdinal, SourceSpan>,
+    pub(super) module_copy_field_reads: HashMap<OccurrenceOrdinal, ModuleCopyFieldRead>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     module_array_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
@@ -16664,6 +16674,7 @@ impl OccurrenceStructure {
             literal_fields: HashMap::new(),
             copy_struct_literals: HashSet::new(),
             module_copy_index_writes: HashMap::new(),
+            module_copy_field_reads: HashMap::new(),
             value_fields: HashMap::new(),
             module_storage_uses: HashMap::new(),
             module_array_uses: HashMap::new(),
@@ -19363,7 +19374,12 @@ impl StructuralWalker<'_, '_> {
                 } else {
                     ModuleStorageRole::Project
                 };
-                self.place_at(place, names, types, parent, OccurrenceEdge::ExpressionPlace, role)?;
+                let leaf = self.place_at(place, names, types, parent, OccurrenceEdge::ExpressionPlace, role)?;
+                if matches!(expression, ScalarExpression::IndexedRead { .. }) {
+                    if let Some(read) = self.module_copy_field_read(place, leaf) {
+                        self.structure.module_copy_field_reads.insert(leaf, read);
+                    }
+                }
             }
             ScalarExpression::ValueField { receiver, .. } => {
                 self.expression(receiver, names, types, parent, OccurrenceEdge::ValueFieldReceiver)?;
@@ -19406,6 +19422,45 @@ impl StructuralWalker<'_, '_> {
             _ => {}
         }
         Ok(())
+    }
+
+    // A read of a passive scalar field, not a mutable destination or
+    // an address. The prefix, field and selector all belong to this one
+    // resolved occurrence and the root must be a module declaration.
+    fn module_copy_field_read(&self, place: &ScalarPlace, leaf: OccurrenceOrdinal) -> Option<ModuleCopyFieldRead> {
+        let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place else { return None };
+        let ScalarPlace::Index { base: owner, index, .. } = base.as_ref() else { return None };
+        let ScalarPlace::Name { name, .. } = owner.as_ref() else { return None };
+        if !matches!(index.as_ref(), ScalarExpression::Name { .. } | ScalarExpression::Integer { .. }) { return None; }
+        let child = |parent, edge| self.structure.edges.get(&(OccurrenceParent::Place(parent), edge)).copied();
+        let Some(OccurrenceNode::Place(prefix)) = child(leaf, OccurrenceEdge::PlaceBase) else { return None };
+        let Some(OccurrenceNode::Place(root)) = child(prefix, OccurrenceEdge::PlaceBase) else { return None };
+        let Some(OccurrenceNode::Expression(selector)) = child(prefix, OccurrenceEdge::PlaceIndex) else { return None };
+        let (declarations, source, declaration) = match &self.mode {
+            WalkMode::ModuleInitialization { source, declarations } => {
+                let InitializationStorage::Module(span) = self.initialization_identities.roots.get(&root)? else { return None };
+                (*declarations, *source, SourceSpan::new((*source).clone(), *span))
+            }
+            WalkMode::Callable(callable) if callable.prepared => {
+                let NamedPlaceRootFacts::Prepared(roots) = &self.named_place_roots else { return None };
+                let NamedPlaceRootIdentity::ModuleValue(declaration) = roots.get(&root)? else { return None };
+                (callable.target_resolver.declarations, callable.target_resolver.source, declaration.clone())
+            }
+            _ => return None,
+        };
+        let (span, declared) = declarations.binding(source, name)?;
+        let ScalarType::RuntimeArray { element, .. } = declared else { return None };
+        let ScalarType::Struct(row) = element.as_ref() else { return None };
+        let member = declarations.structs.get(row)?.fields.get(field.index)?;
+        let types = &self.structure.checked_types;
+        if declaration != SourceSpan::new(source.clone(), span) || field.structure != *row || &member.id != field
+            || types.places.get(&root) != Some(declared) || types.places.get(&prefix) != Some(element.as_ref())
+            || types.expressions.get(&selector) != Some(&ScalarType::U64) || types.places.get(&leaf) != Some(&member.ty)
+            || !self.structure.module_array_uses.get(&declaration)?.contains(&(root, ModuleStorageRole::Project))
+            || !aggregate::ordinary_value(&member.ty)
+            || !aggregate::ordinary_snapshot_copy(element, &|id| declarations.structs.get(id).copied(), &mut HashMap::new())
+        { return None; }
+        Some(ModuleCopyFieldRead { declaration, root, prefix, selector, field: field.clone() })
     }
 
     fn place_at(

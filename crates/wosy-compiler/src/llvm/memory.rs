@@ -786,6 +786,28 @@ fn require_runtime_field_extent(
     if !state.require_release_checked_access { return Ok(()); }
     let ScalarPlace::Index { base: owner, index, .. } = base else { return Ok(()); };
     let nodes = state.body_call_nodes;
+    let module_read = match (nodes, state.initializer_nodes) {
+        (Some(nodes), None) => nodes.module_copy_field_read(leaf),
+        (None, Some(nodes)) => nodes.module_copy_field_read(leaf),
+        _ => None,
+    };
+    if let Some((declaration, expected_field)) = module_read {
+        let ScalarPlace::Name { name, .. } = owner.as_ref() else {
+            return Err("module field read changed its checked index root".into());
+        };
+        let Some((global, ty @ ScalarType::RuntimeArray { element, .. })) = state.globals.get(name) else {
+            return Err("module field read lacks its runtime backing".into());
+        };
+        if field != expected_field || !matches!(element.as_ref(), ScalarType::Struct(id) if id == &field.structure)
+            || state.globals.runtime_extent(*global).is_none()
+            || state.storage.get(name).is_some_and(|(slot, actual)| *slot != global.as_pointer_value() || actual != ty)
+            || nodes.is_some_and(|nodes| nodes.module_place_declaration(owner) != Some(declaration))
+        { return Err("module field read lost its real backing or nominal field".into()); }
+        // The caller traverses this exact prefix once. place_pointer pairs
+        // the loaded module backing with its count and invokes the stdlib
+        // bounds helper before computing the indexed address.
+        return require_runtime_copy_field_geometry(state, field);
+    }
     if let Some(result) = state.projected_owner.as_ref()
         .and_then(|frame| frame.indexed_result(nodes?.place_ordinal(base)?))
     {

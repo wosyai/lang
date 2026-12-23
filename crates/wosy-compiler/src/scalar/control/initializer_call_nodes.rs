@@ -28,6 +28,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     module_addresses: HashMap<*const ScalarExpression, &'a SourceSpan>,
     module_callable_values: HashMap<*const ScalarExpression, SourceSpan>,
     module_destinations: HashMap<*const ScalarPlace, SourceSpan>,
+    module_field_reads: BoundModuleFieldReads<'a>,
     items: PhantomData<&'a [ScalarItem]>,
 }
 
@@ -113,6 +114,7 @@ impl<'a> InitializerCallNodes<'a> {
             module_addresses: HashMap::new(),
             module_callable_values: HashMap::new(),
             module_destinations: HashMap::new(),
+            module_field_reads: HashMap::new(),
             items: PhantomData,
         };
         let mut bind_call = |ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression| {
@@ -234,7 +236,8 @@ impl<'a> InitializerCallNodes<'a> {
                 }
             }
         };
-        let mut initializer_places = (record_initializer_places || !topology.structure.module_callable_writes.is_empty())
+        let mut initializer_places = (record_initializer_places || !topology.structure.module_callable_writes.is_empty()
+            || !topology.structure.module_copy_field_reads.is_empty())
             .then(|| CallableProofNodes { initializer_bindings: true, ..Default::default() });
         Binder {
             structure: &topology.structure,
@@ -246,7 +249,8 @@ impl<'a> InitializerCallNodes<'a> {
             proof_nodes: initializer_places.as_mut(),
         }
         .initializer_items(region, items)?;
-        if let Some(initializer_places) = initializer_places {
+        if let Some(mut initializer_places) = initializer_places {
+            nodes.module_field_reads = std::mem::take(&mut initializer_places.module_field_reads);
             nodes.module_destinations.extend(initializer_places.places.iter().filter_map(|(&place, ordinal)| {
                 let InitializationDestination::Existing(InitializationStorage::Module(declaration)) =
                     topology.identities.destinations.get(ordinal)? else { return None; };
@@ -503,6 +507,10 @@ impl<'a> InitializerCallNodes<'a> {
         self.module_destinations.get(&std::ptr::from_ref(place))
     }
 
+    pub(crate) fn module_copy_field_read(&self, place: &ScalarPlace) -> Option<(&'a SourceSpan, &'a ScalarStructFieldId)> {
+        self.module_field_reads.get(&std::ptr::from_ref(place)).copied()
+    }
+
     pub(crate) fn checked_local_index(&self, projection: &ScalarPlace, base: &ScalarPlace) -> Option<ByteSpan> {
         let &(expected, declaration) = self.checked_local_indexes.get(&std::ptr::from_ref(projection))?;
         (expected == std::ptr::from_ref(base)).then_some(declaration)
@@ -579,6 +587,8 @@ pub(crate) struct CallableBodyCallNodes<'a> {
     body: PhantomData<&'a ScalarBlock>,
 }
 
+type BoundModuleFieldReads<'a> = HashMap<*const ScalarPlace, (&'a SourceSpan, &'a ScalarStructFieldId)>;
+
 #[derive(Default)]
 struct CallableProofNodes<'a> {
     calls: Option<&'a FunctionCallSites>,
@@ -593,6 +603,7 @@ struct CallableProofNodes<'a> {
     callable_array_statements: std::collections::HashSet<*const ScalarAssignment>,
     module_empty_resets: HashMap<*const ScalarAssignment, &'a SourceSpan>,
     module_field_install_candidates: HashMap<*const ScalarAssignment, &'a SourceSpan>,
+    module_field_reads: BoundModuleFieldReads<'a>,
     indexed_callable_roots: std::collections::HashSet<*const ScalarPlace>,
 }
 
@@ -1116,6 +1127,10 @@ impl<'a> CallableBodyCallNodes<'a> {
     pub(crate) fn module_copy_index_owner(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
         let ordinal = self.proof_nodes.places.get(&std::ptr::from_ref(place))?;
         self.proof_nodes.calls?.structure.module_copy_index_writes.get(ordinal)
+    }
+
+    pub(crate) fn module_copy_field_read(&self, place: &ScalarPlace) -> Option<(&'a SourceSpan, &'a ScalarStructFieldId)> {
+        self.proof_nodes.module_field_reads.get(&std::ptr::from_ref(place)).copied()
     }
 
     pub(crate) fn module_direct_destination(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
@@ -1808,6 +1823,15 @@ impl<'a> Binder<'a, '_> {
         };
         if let Some(nodes) = &mut self.proof_nodes {
             nodes.places.insert(std::ptr::from_ref(place), ordinal);
+            if let Some(read) = self.structure.module_copy_field_reads.get(&ordinal) {
+                let edges = &self.structure.edges;
+                if !matches!(place, ScalarPlace::Field { field: super::super::ScalarFieldReference::Resolved(field), .. } if field == &read.field)
+                    || edges.get(&(Parent::Place(ordinal), Edge::PlaceBase)) != Some(&Node::Place(read.prefix))
+                    || edges.get(&(Parent::Place(read.prefix), Edge::PlaceBase)) != Some(&Node::Place(read.root))
+                    || edges.get(&(Parent::Place(read.prefix), Edge::PlaceIndex)) != Some(&Node::Expression(read.selector))
+                { return Err("module field read lost its checked index or field".into()); }
+                nodes.module_field_reads.insert(std::ptr::from_ref(place), (&read.declaration, &read.field));
+            }
         }
         let parent = Parent::Place(ordinal);
         match place {
