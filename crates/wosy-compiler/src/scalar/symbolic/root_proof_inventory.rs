@@ -99,7 +99,8 @@ mod tests {
         let parsed = parse_source(source.clone(), r#"%%start
             enum Item { left(bool, bool); right(bool, bool); }
             Item(bool) select = fn(flag) {
-                if (flag) { Item.left(true, false) } else { Item.right(false, true) }
+                if (flag) { Item x = Item.left(true, false); x }
+                else { Item x = Item.right(false, true); x }
             };
             proof keep for select(flag) -> (out) ensures (true) {
                 match (out) {
