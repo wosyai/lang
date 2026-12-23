@@ -8809,6 +8809,76 @@ ensures (exists (u8 w) { true }) {
     }
 
     #[test]
+    fn signed_witness_checks_both_distinct_executable_returns() {
+        use super::super::proof_root::RootProofReadFailure;
+        use crate::proof_kernel::ProofFailureKind;
+        let source = SourceIdentity::new("project".into(), "p".into(), "two_returns.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "choose".into() };
+        let parsed = parse_source(source.clone(), r#"%%start
+generic T;
+i8(T, bool, i8, i8) choose = fn(_, flag, neg, pos) {
+    if (flag) { neg } else { pos }
+};
+proof perReturn for choose(tag, flag, neg, pos) -> (out)
+ensures (exists (i8 w where w == out) { (w < 0) == flag }) { core.witness(out); }
+proof onlyNegative for choose(tag, flag, neg, pos) -> (out)
+ensures (exists (i8 w where w == out) { (w < 0) == flag }) { core.witness(neg); }
+proof onlyPositive for choose(tag, flag, neg, pos) -> (out)
+ensures (exists (i8 w where w == out) { (w < 0) == flag }) { core.witness(pos); }
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
+        let SemanticLookup::Found(crate::SemanticFact::CallableTemplates(templates)) =
+            prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id)) else { panic!("choose"); };
+        let [template] = templates.as_slice() else { panic!("one template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let flag = Value::input_bool(BooleanInput(83));
+        let args = [Value::Integer(Term::constant(17)), flag.clone(),
+            Value::Integer(Term::constant(-1)), Value::Integer(Term::constant(1))];
+        let incoming = PathCondition::default();
+        let SemanticLookup::Found(run) = evaluator.evaluate_core(
+            EvalPurpose::Check, &Root::Callable(template.clone()), incoming.clone(), ready_inputs(&args),
+            &mut ids, Memory::default(), PlaceObservations::default(), &mut NoDemands, Some(&instance),
+            None, Arc::from([]), None,
+        ) else { panic!("missing executable partition"); };
+        assert!(run.pending.is_empty() && run.deferred_cycles.is_empty() && run.conditional_returns.is_empty());
+        assert_eq!(run.returns.len(), 2);
+        assert!(incoming.uncovered_by(run.returns.iter().map(|row| &row.path)).is_empty());
+        let activation = run.root_call.as_ref().unwrap().activation.id();
+        let mut signs = Vec::new();
+        for index in 0..run.returns.len() {
+            let row = run.root_return(index).unwrap();
+            assert_eq!(&row.activation, activation);
+            let expected = match row.path.fact(flag.as_bool().unwrap()) {
+                ConditionFact::AlwaysTrue => -1,
+                ConditionFact::AlwaysFalse => 1,
+                _ => panic!("the return path did not decide its selector"),
+            };
+            assert!(matches!(row.outputs.as_slice(), [Value::Integer(term)] if term == &Term::constant(expected)));
+            signs.push(expected);
+        }
+        signs.sort_unstable();
+        assert_eq!(signs, [-1, 1]);
+        let mut verify = |ordinal| {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids)
+        };
+        let correct = verify(0);
+        assert!(matches!(correct, Ok(Some(_))), "{correct:?}");
+        for wrong in [1, 2] {
+            let result = verify(wrong);
+            assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(step))
+                if step.reason == ProofFailureKind::Goal(RootProofReadFailure::WitnessDomainNotEstablished)),
+                "witness {wrong}: {result:?}");
+        }
+    }
+
+    #[test]
     fn prove_measure_reads_actual_caller_and_child_entries_without_rerunning_either() {
         let source = SourceIdentity::new("project".into(), "p".into(), "measure.w".into(), "r1".into());
         let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
