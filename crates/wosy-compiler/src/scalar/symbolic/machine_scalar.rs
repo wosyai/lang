@@ -506,10 +506,17 @@ pub(super) fn finite_float_partition(
         Value::Float32(0x8000_0000) | Value::Float64(0x8000_0000_0000_0000) => Some(true),
         _ => None,
     };
+    let reflected;
     let zero_to_positive = match operation {
         Add if exact_zero(&exact_left) == Some(false) => Some(right),
         Add if exact_zero(&exact_right) == Some(false) => Some(left),
         Subtract if exact_zero(&exact_right) == Some(true) => Some(left),
+        // +0 - x is +0 + (-x). Normalize the reflected -0 just as
+        // for addition; a plain sign flip would make +0 - +0 negative.
+        Subtract if exact_zero(&exact_left) == Some(false) => {
+            reflected = FiniteOrder::reflect(path, right)?;
+            Some(&reflected)
+        }
         _ => None,
     };
     let partition = |values| Some(super::PurePartition { values, arithmetic_violation: vec![] });
