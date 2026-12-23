@@ -85,11 +85,14 @@ impl Observation {
         if !matches!(&lane.ty,ScalarType::RuntimeArray{..}) || m.layouts.aggregate(id)?.layout.as_ref()?.size!=0
             || f.body.unsafe_context || !f.generic_parameters.is_empty() || !f.overload_arms.is_empty()
             || !s.sites.is_empty() || !s.callable_escapes.is_empty() || !s.declared_unsafe_calls.is_empty()
-            || f.body.terminated_items.as_slice()!=[true,false]
+            // The semicolon is inside LocalBinding, not a BlockItem token.
+            || f.body.terminated_items.as_slice()!=[false,false]
             || !matches!(&f.signature,ScalarType::Callable{parameters,outputs}
                 if parameters.as_slice()==[formal.ty.clone()] && matches!(outputs.outputs.as_slice(),[v] if v.ty==ScalarType::Bool))
         {return None}
         let [ScalarBlockItem::LocalBinding(child),ScalarBlockItem::Expression(compare)]=f.body.items.as_slice() else {return None};
+        let [returned]=f.body.final_output_values.as_slice() else {return None};
+        if returned.position!=0 || returned.ty!=ScalarType::Bool || returned.span!=span_of(compare) {return None}
         if child.is_allocation || child.fallible_assignment.is_some() || child.receivers.len()!=1
             || !matches!(&child.declared_type,ScalarType::CheckedReference{mutability:ScalarReferenceMutability::Shared,inner:ty} if ty==inner)
         {return None}
@@ -110,6 +113,10 @@ impl Observation {
         let birth=cfg.points.get(birth.0)?;
         let K::Borrow{loan,place}=&birth.kind else {return None};
         let after=read(*child_use,child.name_span)?;
+        let [bind]=birth.successors.as_slice() else {return None};
+        let bind=cfg.points.get(bind.0)?;
+        if !matches!((&bind.kind,&after.kind),(K::Bind{binding:a},K::Read{binding:b}) if a==b)
+            || bind.successors.as_slice()!=[after.id] || one(bind)?!=one(birth)? {return None}
         if parent.mode!=ScalarReferenceMutability::Mutable || parent.parent.is_some()
             || !parent.origin_place.projections.is_empty()
             || !matches!(&before.kind,K::Read{binding} if binding==&parent.origin_place.binding)
@@ -264,6 +271,7 @@ fn nominal_observation_requires_a_nonescaping_shared_child_and_only_its_null_com
             ("*Buffer child=&(*parent); child!=null",true),
             ("*Buffer child=&(*parent); if(child==null){core.system_panic();}; child!=null",false),
             ("parent!=null",false),
+            ("*Buffer child=&(*parent); child==null",false),
         ] {
             let text=format!("%%start\nstruct Buffer {{ i32[] entries; }}\nbool(*!Buffer) present=fn(parent){{ {body} }};\n%%end");
             let parsed=crate::parse_source(source.clone(),text,&[]);
