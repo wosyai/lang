@@ -187,7 +187,8 @@ fn prepared_multi_module_postjoin_matches_the_shared_native_corpus() {
         let prepared = prepare_scalar_project(vec![
             (declarations, bindings),
             (derive_scalar_declarations_from_cst(helper.result.canonical_cst()), vec![]),
-        ], vec![file.clone(), root.clone()], ScalarPreparationInputs { target_layout: target })
+        // SourceGraph records the selected entry before following its namespace edges.
+        ], vec![root.clone(), file.clone()], ScalarPreparationInputs { target_layout: target })
             .unwrap_or_else(|failure| panic!("multi-module Prepare: {:?}", failure.diagnostics));
         let result = crate::scalar::PreparedOwnerBuild::derive(&prepared);
         if rejects {
@@ -216,9 +217,56 @@ fn prepared_multi_module_postjoin_matches_the_shared_native_corpus() {
             let ir = super::emit_admitted_owner_build(admitted, super::ResolvedStdlibPolicies {
                 checked_access: Some(access), integer_modes: Some(integers),
             }, None).expect("emit admitted multi-module Native partition");
-            run_linked_ownership_fixture("multi-module-postjoin", target, &ir.into_text());
+            let ir = ir.into_text();
+            assert_postjoin_entry_checks(&ir, &root, &file);
+            run_linked_ownership_fixture("multi-module-postjoin", target, &ir);
         }
     }
+}
+
+fn assert_postjoin_entry_checks(ir: &str, root: &SourceIdentity, helper: &SourceIdentity) {
+    use inkwell::values::{CallSiteValue, InstructionOpcode, InstructionValue};
+    use inkwell::IntPredicate;
+
+    let context = Context::create();
+    let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "postjoin");
+    let module = context.create_module_from_ir(buffer).expect("parse emitted Native partition");
+    module.verify().expect("valid Native partition");
+    assert_eq!(module.get_source_file_name().to_bytes(), root.path.as_bytes());
+    let inspect = module.get_function(&project_function_name(helper, "inspect")).expect("helper implementation");
+    let panic = module.get_function(super::CORE_SYSTEM_PANIC_SYMBOL).expect("panic implementation or declaration");
+    // LLVM conditional br stores operands as (condition, false edge, true edge).
+    let checked_continuation = |cmp: InstructionValue<'_>| {
+        assert_eq!(cmp.get_icmp_predicate(), Some(IntPredicate::NE));
+        let br = cmp.get_parent().unwrap().get_terminator().unwrap();
+        assert_eq!(br.get_opcode(), InstructionOpcode::Br);
+        assert_eq!(br.get_num_operands(), 3);
+        assert_eq!(br.get_operand(0).unwrap().value().unwrap().into_int_value().as_instruction(), Some(cmp));
+        let mismatch = br.get_operand(2).unwrap().block().unwrap();
+        assert!(mismatch.get_instructions().any(|i| i.get_opcode() == InstructionOpcode::Call &&
+            CallSiteValue::try_from(i).unwrap().get_called_fn_value() == Some(panic)));
+    };
+    assert!(inspect.get_basic_blocks().iter().flat_map(|block| block.get_instructions()).any(|cmp| {
+        if cmp.get_opcode() != InstructionOpcode::ICmp ||
+            cmp.get_operand(1).unwrap().value().unwrap().into_int_value().get_zero_extended_constant() != Some(7) {
+            return false;
+        }
+        checked_continuation(cmp);
+        true
+    }), "helper no longer guards old == 7");
+    let mut block = module.get_function("main").unwrap().get_first_basic_block().unwrap();
+    for choose in [1, 0] {
+        let call = block.get_instructions().find(|i| i.get_opcode() == InstructionOpcode::Call &&
+            CallSiteValue::try_from(*i).unwrap().get_called_fn_value() == Some(inspect)).expect("reachable call to helper.inspect");
+        assert_eq!(call.get_operand(0).unwrap().value().unwrap().into_int_value().get_zero_extended_constant(), Some(choose));
+        let br = block.get_terminator().unwrap();
+        let cmp = br.get_operand(0).unwrap().value().unwrap().into_int_value().as_instruction().unwrap();
+        assert_eq!(cmp.get_operand(0).unwrap().value().unwrap().into_int_value().as_instruction(), Some(call));
+        assert_eq!(cmp.get_operand(1).unwrap().value().unwrap().into_int_value().get_zero_extended_constant(), Some(6));
+        checked_continuation(cmp);
+        block = br.get_operand(1).unwrap().block().unwrap();
+    }
+    assert_eq!(block.get_terminator().unwrap().get_opcode(), InstructionOpcode::Return);
 }
 
 #[test]
