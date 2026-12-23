@@ -12,13 +12,15 @@ import subprocess
 import sys
 import tempfile
 
-if len(sys.argv) != 3:
-    raise SystemExit('usage: ownership-native-backing.py WOSY_CLI EXISTING_ARTIFACT_DIR')
-cli, artifacts = (Path(p).resolve(strict=True) for p in sys.argv[1:])
+if len(sys.argv) != 4:
+    raise SystemExit('usage: ownership-native-backing.py WOSY_CLI EXPECTED_CLI_SHA256 EXISTING_ARTIFACT_DIR')
+cli = Path(sys.argv[1]).resolve(strict=True)
+expected_cli_sha = sys.argv[2]
+artifacts = Path(sys.argv[3]).resolve(strict=True)
 repo = Path(__file__).resolve().parents[1]
 observer = Path(__file__).with_name('ownership-native-backing-observer.c')
 base = repo / 'tests/fixtures/build/generic_call_reservations'
-source = (base / 'named-array-captured.w').read_text()
+source = (base / 'named-array-captured.w').read_bytes()
 
 def replace_once(value, old, new):
     if value.count(old) != 1:
@@ -28,25 +30,29 @@ def replace_once(value, old, new):
 def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 
-a = replace_once(source, '$heap u8[2] result;', '$heap u8[32768] result;')
-a = replace_once(a, '            captured += 1;', '''            if (address == null) { core.system_panic(); };
-            captured += 1;''')
-start = 'observe(12, 0);\n'
-prefix, suffix = a.split(start)
-ending = 'if (released != 1535) { core.system_panic(); };\n%%end\n'
-extra = '''if (released != 1535 || sentinel[1] != 17 || sentinel[32767] != 91) { core.system_panic(); };
+cli_id = digest(cli)
+if cli_id != expected_cli_sha:
+    raise ValueError(f'CLI SHA-256 mismatch: expected {expected_cli_sha}, got {cli_id}')
+
+# Exact fixture bytes: never infer a callback or an exercise boundary from syntax.
+a = replace_once(source, b'    $heap u8[2] result;\n', b'    $heap u8[32768] result;\n')
+capture = b'            captured += 1;\n'
+a = replace_once(a, capture, b'            if (address == null) { core.system_panic(); };\n' + capture)
+start = b'observe(12, 0);\n'
+a = replace_once(a, start, b'''unit() exercise = fn {
+u8[] sentinel = relay(2);
+sentinel[1] = 17;
+sentinel[32767] = 91;
+''' + start)
+ending = b'if (released != 1535) { core.system_panic(); };\n%%end\n'
+a = replace_once(a, ending, b'''if (released != 1535 || sentinel[1] != 17 || sentinel[32767] != 91) { core.system_panic(); };
 };
 exercise();
 if (released != 153505) { core.system_panic(); };
 %%end
-'''
-a = prefix + '''unit() exercise = fn {
-u8[] sentinel = relay(2);
-sentinel[1] = 17;
-sentinel[32767] = 91;
-''' + start + replace_once(suffix, ending, extra)
-free = next(line for line in a.splitlines(keepends=True) if 'core.free(address,' in line)
-b = replace_once(a, free, '')
+''')
+free = b'            unsafe { core.free(address, core.global_region()); }\n'
+b = replace_once(a, free, b'')
 out = Path(tempfile.mkdtemp(prefix='ownership-native-ab-', dir=artifacts))
 print(out, flush=True)
 with (out / 'receipt.log').open('w') as receipt:
@@ -54,7 +60,7 @@ with (out / 'receipt.log').open('w') as receipt:
         print(s, file=receipt, flush=True)
         print(s, flush=True)
     record('checkout=' + subprocess.check_output(['git','-C',repo,'rev-parse','HEAD'], text=True).strip())
-    cli_id = digest(cli)
+    record('expected_cli_sha256=' + expected_cli_sha)
     record('cli_sha256=' + cli_id + ' observer_sha256=' + digest(observer))
     common_runtime = None
     for tag, text, expect in [('A',a,'backings=3;free_order=1,2,0;live=000'),
@@ -63,7 +69,7 @@ with (out / 'receipt.log').open('w') as receipt:
         shutil.copytree(base / 'generic_call_reservations_native/project', p)
         (p / 'stdlib').symlink_to(repo / 'stdlib', target_is_directory=True)
         main = p / 'src/main.w'
-        main.write_text(text)
+        main.write_bytes(text)
         for verb in ['parse','build','run']:
             with (p / (verb+'.stdout')).open('wb') as so, (p / (verb+'.stderr')).open('wb') as se:
                 subprocess.run([cli,verb,'app'],cwd=p,stdout=so,stderr=se,timeout=120,check=True)
