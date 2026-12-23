@@ -8625,6 +8625,11 @@ fn completed_decimal_normalizer_steps_keep_each_separately_rounded_result() {
     assert_decimal_normalization_cut("steps");
 }
 
+#[test]
+fn widened_f32_decimal_normalizer_steps_divide_at_the_f64_width() {
+    assert_decimal_normalization_cut("widened_steps");
+}
+
 fn assert_decimal_normalization_cut(root: &str) {
     let std = include_str!("../../../stdlib/src/bootstrap.w");
     let declaration = "(f64, i32)(f64, i32, u64) _format_normalize_float_down = ";
@@ -8654,6 +8659,18 @@ fn assert_decimal_normalization_cut(root: &str) {
                 u64 first = 4641240890982006786;
                 u64 cut = 4611686018427387906;
                 exponent == 2 && ((scaled >= core.bitcast<f64>(cut)) == (input >= core.bitcast<f64>(first)))
+            }} else {{ true }}
+        }};
+        bool(f32) widened_steps = fn(input) {{
+            if (input >= 100.0 && input < 1000.0) {{
+                u64 one = 1;
+                i32 start = 0;
+                f64 wide = core.float_extend<f64>(input);
+                f64 left, i32 first_exponent = _format_normalize_float_down(wide, start, one);
+                f64 scaled, i32 exponent = _format_normalize_float_down(left, first_exponent, one);
+                u32 first = 1128792066;
+                u64 cut = 4611686018770985288;
+                exponent == 2 && ((scaled > core.bitcast<f64>(cut)) == (input >= core.bitcast<f32>(first)))
             }} else {{ true }}
         }};
     %%end"#, &std[start..start + end]);
