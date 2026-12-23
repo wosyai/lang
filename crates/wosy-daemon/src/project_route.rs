@@ -1,5 +1,8 @@
 //! The daemon uses the existing WOSY namespace rules and DFS. Its source
 //! provider is the accepted compiler graph, never a walk of the client disk.
+#[cfg(test)]
+mod tests;
+
 use crate::{
     graph::Error,
     prepare::{ResolvedRouting, RoutingError, SelectedSource, SourceCatalog},
