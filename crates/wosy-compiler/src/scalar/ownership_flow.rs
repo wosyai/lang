@@ -3068,6 +3068,7 @@ u8() inspect = fn {{
     u8 y = 5;
     Pair before = {{.reader = &x, .writer = &!y}};
     Pair after = carry(before);
+    x = 6;
     *after.{selected}
 }};
 "#);
@@ -3081,9 +3082,17 @@ u8() inspect = fn {{
             assert!(matches!(result.projection.as_deref(),
                 Some([super::super::ownership_subplaces::Segment::Field { name, .. }]) if name == selected));
             let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+            // Even the shared port is not evidence that a write is safe:
+            // the backing is not established by the field declaration.
+            assert!(observed.access_candidates.iter().any(|candidate|
+                candidate.active == result.loan && facts.places[candidate.observation].intent == AccessIntent::Write));
             let still_requires_refinement = observed.access_candidates.iter().any(|candidate|
                 candidate.active == result.loan && candidate.observation == *read);
             assert_eq!(still_requires_refinement, !shared, "checking *after.{selected}");
+            for candidate in observed.access_candidates.iter().filter(|candidate| candidate.active == result.loan) {
+                assert!(candidate.checked.as_ref().is_none_or(|row| row.direct_authority.is_none()
+                    && row.reborrow_authority.is_none()), "a result mode is not a grant");
+            }
         }
     }
 
