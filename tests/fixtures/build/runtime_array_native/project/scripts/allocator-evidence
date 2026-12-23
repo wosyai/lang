@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import subprocess
 import sys
+from pathlib import Path
 
 runtime = ".wosy/artifacts/app/dev/main/runtime.ll"
 evidence = """declare ptr @__wosy_core_alloc(i64, i64)
@@ -43,9 +44,9 @@ complete:
 with open("allocator-evidence.ll", "w", encoding="utf-8") as file:
     file.write(evidence)
 subprocess.run(["clang", "-x", "ir", "allocator-evidence.ll", runtime, "-o", "allocator-evidence.exe"], check=True)
-subprocess.run(["allocator-evidence.exe"], check=True)
+subprocess.run([Path("allocator-evidence.exe").resolve()], check=True)
 with open("allocator-panic.ll", "w", encoding="utf-8") as file:
     file.write("declare void @__wosy_core_system_panic()\ndefine i32 @main() { entry: call void @__wosy_core_system_panic() unreachable }\n")
 subprocess.run(["clang", "-x", "ir", "allocator-panic.ll", runtime, "-o", "allocator-panic.exe"], check=True)
-panic = subprocess.run(["allocator-panic.exe"])
+panic = subprocess.run([Path("allocator-panic.exe").resolve()])
 sys.exit(0 if panic.returncode == 1 else 1)
