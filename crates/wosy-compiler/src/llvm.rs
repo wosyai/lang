@@ -3814,6 +3814,9 @@ fn emit_function<'ctx, 'module>(
         && aggregate_plan.is_some_and(|plan| plan.array_descriptor_identity) {
         return aggregate_transfer::emit_array_descriptor_identity(context, builder, value);
     }
+    if let Some(stamp) = aggregate_plan.and_then(|plan| plan.projected_record_identity.as_ref()) {
+        return aggregate_transfer::emit_projected_record_identity(context, builder, value, layouts, target_layout, stamp);
+    }
     if let Some(slot) = aggregate_plan.and_then(|plan| plan.identity_relay) {
         return aggregate_transfer::emit_identity_relay(builder, value, slot);
     }
@@ -4242,6 +4245,9 @@ fn emit_project_function<'ctx, 'module>(
     if array_descriptor_forward.is_none() && array_descriptor_observer.is_none()
         && aggregate_plan.is_some_and(|plan| plan.array_descriptor_identity) {
         return aggregate_transfer::emit_array_descriptor_identity(context, builder, value);
+    }
+    if let Some(stamp) = aggregate_plan.and_then(|plan| plan.projected_record_identity.as_ref()) {
+        return aggregate_transfer::emit_projected_record_identity(context, builder, value, layouts, target_layout, stamp);
     }
     if let Some(slot) = aggregate_plan.and_then(|plan| plan.identity_relay) {
         return aggregate_transfer::emit_identity_relay(builder, value, slot);

@@ -2085,14 +2085,21 @@ pub(super) fn copy_fixed_aggregate<'ctx>(
     source: PointerValue<'ctx>,
     ty: &ScalarType,
 ) -> Result<(), String> {
-    let (size, _) = allocation_layout(ty, state.layouts, state.target_layout)?;
+    copy_fixed_aggregate_in_layout(context, &state.builder, state.layouts, state.target_layout, destination, source, ty)
+}
+
+pub(super) fn copy_fixed_aggregate_in_layout<'ctx>(
+    context: &'ctx Context, builder: &inkwell::builder::Builder<'ctx>,
+    layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>, target: ScalarTargetLayout,
+    destination: PointerValue<'ctx>, source: PointerValue<'ctx>, ty: &ScalarType,
+) -> Result<(), String> {
+    let (size, _) = allocation_layout(ty, layouts, target)?;
     if size == 0 {
         return Ok(());
     }
-    if state.target_layout == ScalarTargetLayout::WASM32 {
+    if target == ScalarTargetLayout::WASM32 {
         u32::try_from(size).map_err(|_| "fixed aggregate copy exceeds Wasm32 address space")?;
-        let function = state
-            .builder
+        let function = builder
             .get_insert_block()
             .and_then(|block| block.get_parent())
             .ok_or_else(|| "missing function for fixed aggregate copy".to_owned())?;
@@ -2106,9 +2113,8 @@ pub(super) fn copy_fixed_aggregate<'ctx>(
             );
         }
     }
-    let size = pointer_integer_type(context, state.target_layout).const_int(size, false);
-    state
-        .builder
+    let size = pointer_integer_type(context, target).const_int(size, false);
+    builder
         .build_memmove(destination, 1, source, 1, size)
         .map_err(builder_error)
         .map(|_| ())

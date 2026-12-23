@@ -1005,6 +1005,21 @@ pub(super) fn definition_type<'ctx>(
     layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
     plan: Option<&ClosedBody>,
 ) -> Result<FunctionType<'ctx>, String> {
+    if let Some(stamp) = plan.and_then(|body| body.projected_record_identity.as_ref()) {
+        let ScalarType::Callable { parameters, outputs } = &function.signature else {
+            return Err("owning identity must have a callable signature".into());
+        };
+        let nominal = ScalarType::Struct(stamp.nominal.clone());
+        if parameters.as_slice() != [nominal.clone()]
+            || !matches!(outputs.outputs.as_slice(), [output] if output.ty == nominal)
+            || !dynamic_return_outputs(function.span, cfg).is_empty()
+        { return Err("owning identity changed its single formal/result".into()); }
+        let pair = projected_record_identity_abi(context, layout, stamp)?;
+        let pointer = context.ptr_type(AddressSpace::default());
+        return Ok(context.void_type().fn_type(&[
+            pointer.into(), pointer.into(), pointer.into(), pair.into(),
+        ], false));
+    }
     if plan.is_some_and(|body| body.fallible_allocation_leaf || body.fallible_allocation_relay) {
         let payload = plan.and_then(|body| body.fallible_allocation_payload.as_ref())
             .ok_or("missing sealed fallible allocation payload type")?;
@@ -2073,6 +2088,38 @@ pub(super) fn emit_array_descriptor_identity<'ctx>(
         return Err("invalid checked array identity parameter".into());
     }
     builder.build_return(Some(&parameter)).map_err(builder_error)?;
+    Ok(())
+}
+
+fn projected_record_identity_abi<'ctx>(
+    context: &'ctx Context, target: ScalarTargetLayout,
+    stamp: &crate::scalar::control::projected_extents::RecordDescriptorStamp,
+) -> Result<inkwell::types::StructType<'ctx>, String> {
+    if target != stamp.target || stamp.lanes.is_empty()
+        || stamp.lanes.keys().any(|field| field.structure != stamp.nominal)
+    { return Err("owning identity changed its target or nominal lane stamp".into()); }
+    Ok(super::projected_owner::record_return_sidecar_type(context, &stamp.lanes.keys().cloned().collect()))
+}
+
+pub(super) fn emit_projected_record_identity<'ctx>(
+    context: &'ctx Context, builder: &inkwell::builder::Builder<'ctx>,
+    definition: FunctionValue<'ctx>, layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
+    target: ScalarTargetLayout, stamp: &crate::scalar::control::projected_extents::RecordDescriptorStamp,
+) -> Result<(), String> {
+    let pair = projected_record_identity_abi(context, target, stamp)?;
+    let params: Vec<_> = definition.get_param_iter().collect();
+    let [BasicValueEnum::PointerValue(source), BasicValueEnum::PointerValue(destination),
+        BasicValueEnum::PointerValue(output), BasicValueEnum::StructValue(input)] = params.as_slice()
+    else { return Err("owning identity changed its descriptor ABI".into()); };
+    if input.get_type() != pair || definition.get_type().get_return_type().is_some()
+        || definition.get_linkage() != Linkage::Internal
+    { return Err("owning identity changed its by-value descriptor".into()); }
+    let nominal = ScalarType::Struct(stamp.nominal.clone());
+    // Pure identity forwards the same pointer/extent pairs via a by-value
+    // aggregate. Only the nominal representation is copied; no backing moves.
+    super::memory::copy_fixed_aggregate_in_layout(context, builder, layouts, target, *destination, *source, &nominal)?;
+    builder.build_store(*output, *input).map_err(builder_error)?;
+    builder.build_return(None).map_err(builder_error)?;
     Ok(())
 }
 

@@ -3591,6 +3591,7 @@ pub(crate) struct ClosedBody {
     pub(crate) direct_array_descriptor_arguments: BTreeMap<usize, (ByteSpan, ScalarType)>,
     pub(crate) direct_local_array_moves: BTreeMap<(usize, usize), (usize, ByteSpan, ByteSpan)>,
     pub(crate) direct_local_array_roots: HashSet<ByteSpan>,
+    pub(crate) projected_record_identity: Option<crate::scalar::control::projected_extents::RecordDescriptorStamp>,
     pub(crate) projected_record_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_record_receiver: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
