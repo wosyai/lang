@@ -146,6 +146,104 @@ mod tests {
     }
 
     #[test]
+    fn package_root_and_startup_call_have_distinct_live_proof_authorities() {
+        use super::super::{CallCompletion, ReturnRefinement};
+        use crate::SemanticInvocationTarget;
+        struct PackageObserver {
+            helper: SemanticInstanceId,
+            extra: SemanticInstanceId,
+            startup_calls: Vec<(usize, ActivationId, SemanticInvocationTarget, Vec<usize>)>,
+            additional: Vec<DirectRootEvidence>,
+        }
+        impl RegionInputs for PackageObserver {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+            fn call_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                done: &CallCompletion, ids: &mut EvaluationIds) -> Vec<ReturnRefinement>
+            {
+                let (index, call) = part.observed_call(&done.activation).expect("real observed call");
+                if call.activation.target.nominal() == Some(&self.helper) {
+                    assert_eq!(index, done.observation);
+                    assert!(ids.owns_activation(&done.activation));
+                    assert!(call.parent_activation.is_none() && part.root_call.is_none());
+                    assert!(!done.open && done.terminating == 0 && done.return_rows.len() == 1);
+                    for &row in &done.return_rows { assert_eq!(part.call_returns[row].activation, done.activation); }
+                    let rows = found(eval.proof_attachment_facts(&self.helper.template.function)).expect("helper attachments");
+                    assert_eq!(rows.len(), 1);
+                    assert!(matches!(eval.direct_root_evidence(part, ids), Err(InventoryUnknown::UnsupportedRoot)));
+                    self.startup_calls.push((index, done.activation.clone(), call.selector.clone(), done.return_rows.clone()));
+                }
+                vec![]
+            }
+            fn root_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                root: &RootCall, ids: &mut EvaluationIds)
+            {
+                if root.activation.target.nominal() == Some(&self.extra) && root.selector.is_none() {
+                    self.additional.push(eval.direct_root_evidence(part, ids).expect("additional nominal root"));
+                }
+            }
+        }
+        let source = SourceIdentity::new("p".into(), "fixture".into(), "package-inventory.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool() helper = fn { true };
+            proof helperLaw for helper() -> (out) ensures (out) {}
+            bool initialized = helper();
+            bool() entry = fn { initialized };
+            bool() extra = fn { true };
+            proof extraLaw for extra() -> (out) ensures (out) {}
+            unit(bool) policy = fn(outcome) {
+                core.require(outcome, {.stdout = ""; .stderr = "failed"; .code = 1; .files = [];});
+            };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let module = SemanticModuleId::from(&source);
+        let select = |name: &str| {
+            let id = SemanticBodyId { module: module.clone(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+            body.template_id().unwrap().instance(vec![]).unwrap()
+        };
+        let (entry, policy) = (select("entry"), select("policy"));
+        let mut observer = PackageObserver { helper: select("helper"), extra: select("extra"),
+            startup_calls: vec![], additional: vec![] };
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = eval.flow(&SemanticExecutionAddress::Callable(policy.template.clone()))
+            else { panic!("policy flow"); };
+        let require_ordinal = flow.edges.iter().find_map(|edge| match edge.from {
+            SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
+        }).expect("authored final require");
+        let SemanticLookup::Found(run) = eval.run_selected_check(&module, RootCoverage::Package, "Fixture",
+            TargetMainSelection::Lowered { entry: &entry, final_policy: Some(TargetFinalPolicy {
+                instance: &policy, require_ordinal,
+            }) }, &mut observer).expect("check") else { panic!("selected package"); };
+        let SemanticLookup::Found(startup) = &run.roots.main else { panic!("startup"); };
+        let [(index, activation, selector, rows)] = observer.startup_calls.as_slice() else { panic!("one startup helper"); };
+        let completion = startup.completed_call(*index, activation).expect("same startup observation");
+        assert_eq!((&startup.calls[*index].selector, &completion.return_rows), (selector, rows));
+        assert!(run.roots.additional.iter().all(|candidate| candidate.template != observer.helper.template));
+        let additional = run.roots.additional.iter().find(|candidate| candidate.template == observer.extra.template)
+            .expect("unused callable must be analyzed independently");
+        let [ctx] = additional.contexts.as_slice() else { panic!("one extra context"); };
+        assert!(ctx.startup_outcome.is_some_and(|row| startup.returns.get(row).is_some()));
+        let SemanticLookup::Found(part) = &ctx.execution else { panic!("extra ran"); };
+        let [local] = observer.additional.as_slice() else { panic!("one extra receipt"); };
+        assert_eq!(&local.activation, part.root_call.as_ref().unwrap().activation.id());
+        assert_ne!(&local.activation, activation);
+        let [law] = local.declarations.as_slice() else { panic!("exact extra proof"); };
+        assert_eq!((&local.instance, &law.source, law.name.as_str()), (&observer.extra, &source, "extraLaw"));
+        assert!(matches!(&law.outcome, LocalObligation::Verified(_)));
+        for name in ["helper", "extra"] {
+            let key = SemanticQuery::ProofAttachments { module: module.clone(), member: name.into() };
+            assert!(run.reads.reads().any(|(query, fact)| *query == key &&
+                matches!(fact, SemanticLookup::Found(SemanticFact::ProofAttachments(rows)) if rows.len() == 1)));
+        }
+        assert!(run.verdict.is_none() && observer.check_diagnostics().is_empty());
+    }
+
+    #[test]
     fn selected_root_inventory_tracks_both_real_members_and_preserves_local_obligations() {
         let source = SourceIdentity::new("p".into(), "fixture".into(), "inventory.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
