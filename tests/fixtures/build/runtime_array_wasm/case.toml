@@ -418,3 +418,17 @@ source = "project/src/owning_formal_return_arm_moved_invalid.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
+
+[[assert]]
+source = "project/src/joined_reader_copy.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/joined_reader_copy_invalid.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w:10:5"]

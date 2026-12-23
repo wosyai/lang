@@ -16329,19 +16329,42 @@ impl SharedScalarReadEffect {
         }
         let [result] = calls.boundary.results.as_slice() else { return None };
         let descriptor = matches!(inner.as_ref(), ScalarType::Struct(_));
-        let [ScalarBlockItem::Expression(expression)] = function.body.items.as_slice() else {
-            return None;
-        };
         let structure = &calls.structure;
-        let OccurrenceNode::Expression(output) = *structure.edges.get(&(
-            OccurrenceParent::Block(structure.root),
-            OccurrenceEdge::FinalOutput { item: 0, output: result.ordinal },
-        ))? else { return None };
         let formal_name = |occurrence, span| {
             matches!(calls.prepared_plain_name(occurrence), Some(PlainNameIdentity::Lexical(binding))
                 if binding.source == *source && binding.function_span == function.span
                     && binding.block_span == function.body.span && binding.declaration_span == span
                     && binding.kind == ReferenceBindingKind::Declared)
+        };
+        let (expression, output) = match function.body.items.as_slice() {
+            [ScalarBlockItem::Expression(expression)] => {
+                let OccurrenceNode::Expression(output) = *structure.edges.get(&(
+                    OccurrenceParent::Block(structure.root),
+                    OccurrenceEdge::FinalOutput { item: 0, output: result.ordinal },
+                ))? else { return None };
+                (expression, output)
+            }
+            [ScalarBlockItem::LocalBinding(local), ScalarBlockItem::Expression(ScalarExpression::Name { .. })]
+                if scalar.is_none() && aggregate::ordinary_value(inner) && &result.ty == inner.as_ref()
+                    && calls.call_occurrences.is_empty() && !local.is_allocation
+                    && local.fallible_assignment.is_none() && local.output_origin == ScalarBindingOutputOrigin::SingleExpression
+                    && matches!(local.value, ScalarExpression::Dereference { .. }) =>
+            {
+                // The returned scalar is a copy, never the loan. Prove that
+                // the final read resolves to this exact initialized local,
+                // then certify its initializer using the usual parameter read.
+                let [bound, returned] = structure.blocks.get(structure.root.0)?.items.as_slice() else { return None };
+                let (BlockItemKind::Binding(binding), BlockItemKind::FinalOutput(final_value)) =
+                    (&bound.kind, &returned.kind) else { return None };
+                let [receiver] = binding.receivers() else { return None };
+                let BindingInitialization::Outputs(values) = &binding.initialization else { return None };
+                if !values.secondary.is_empty() || receiver.ty != result.ty || receiver.position != 0
+                    || final_value.output != result.ordinal || !formal_name(final_value.expression, receiver.span)
+                    || structure.checked_types.expressions.get(&final_value.expression) != Some(&result.ty)
+                { return None; }
+                (&local.value, values.primary)
+            }
+            _ => return None,
         };
         if scalar.is_none() && result.ty == parameter.ty && aggregate::ordinary_value(inner)
             && calls.call_occurrences.is_empty() && matches!(expression, ScalarExpression::Name { .. })

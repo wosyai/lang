@@ -1223,7 +1223,7 @@ fn joined_child_uses_only_the_certified_imported_reader() {
     let imported = SourceIdentity::new("project".into(), "package".into(), "src/reader.w".into(), "r1".into());
     let decoy = SourceIdentity::new("project".into(), "package".into(), "src/decoy.w".into(), "r1".into());
     let certified = "%%start\nu8(*u8) read = fn(view) { *view };\n%%end";
-    let uncertified = certified.replace("{ *view }", "{ u8 observed = *view; observed }");
+    let copy = certified.replace("{ *view }", "{ u8 observed = *view; observed }");
     let program = joined("parent = &!second;", true, "",
         "u8 observed = reader.read(child); first = 3;")
         .replace("%%start", "%%start\nreader = namespace package \"src/reader.w\";")
@@ -1246,27 +1246,25 @@ fn joined_child_uses_only_the_certified_imported_reader() {
                 (declarations(&imported, reader), vec![]), (declarations(&decoy, certified), vec![])],
                 vec![app.clone(), imported.clone(), decoy.clone()], ScalarPreparationInputs { target_layout }).unwrap()
         };
-        let prepared = prepare(&program, certified);
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
-        let ir = emit_scalar_build_project_llvm(&build).expect("imported joined read LLVM").to_text();
-        if let Some(out) = std::env::var_os("WOSY_JOINED_IMPORTED_READ_IR_DIR") {
-            let path = std::path::PathBuf::from(out).join(format!("{target}-project.ll"));
-            std::fs::write(path, ir).unwrap();
+        for (reader, suffix) in [(certified, ""), (copy.as_str(), "-copy")] {
+            let prepared = prepare(&program, reader);
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target}{suffix}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).expect("imported joined read LLVM").to_text();
+            if let Some(out) = std::env::var_os("WOSY_JOINED_IMPORTED_READ_IR_DIR") {
+                let path = std::path::PathBuf::from(out).join(format!("{target}-project{suffix}.ll"));
+                std::fs::write(path, ir).unwrap();
+            }
+            let prepared = prepare(&live, reader);
+            let build = analyze_scalar_build(&prepared);
+            let write = live.find("first = 3").unwrap() as u32;
+            let reborrow = live.find("&(*parent)").unwrap() as u32;
+            assert!(build.diagnostics().iter().any(|d| d.code == "B0003"
+                && d.message == "read or move of unavailable place"
+                && d.labels.first().is_some_and(|label| label.span.range.start == write)
+                && d.labels.iter().skip(1).any(|label| label.span.range.start == reborrow)),
+                "{target}{suffix}: {:?}", build.diagnostics());
         }
-        let prepared = prepare(&program, &uncertified);
-        let build = analyze_scalar_build(&prepared);
-        let reborrow = program.find("&(*parent)").unwrap() as u32;
-        assert!(build.diagnostics().iter().any(|d| d.code == "B0003" && d.labels.first()
-            .is_some_and(|label| label.span.range.start == reborrow)), "{target}: {:?}", build.diagnostics());
-
-        let prepared = prepare(&live, certified);
-        let build = analyze_scalar_build(&prepared);
-        let write = live.find("first = 3").unwrap() as u32;
-        assert!(build.diagnostics().iter().any(|d| d.code == "B0003"
-            && d.labels.first().is_some_and(|label| label.span.range.start == write)
-            && d.labels.iter().skip(1).any(|label| label.span.range.start == reborrow)),
-            "{target}: {:?}", build.diagnostics());
     }
 }
 
