@@ -1074,6 +1074,54 @@ mod tests {
     }
 
     #[test]
+    fn a_shadowed_disagreeing_donor_lane_does_not_hide_the_final_typed_view() {
+        use super::super::{InitializedArray, Variable};
+        let i = Term::variable(Variable(0));
+        let path = PathCondition::default().constrain_integer(&i, 0, 1).unwrap();
+        let at = RawByteAddress::zero();
+        let element = SemanticType::Primitive(SemanticPrimitive::U32);
+        let ty = |length| SemanticType::Array { element: Box::new(element.clone()), length };
+        let layout = |size| ScalarLayout { size, alignment: 4 };
+        let n = |x: u32| Value::Integer(Term::constant(x));
+        let image = |values: &[u32]| InitializedArray::from_values(values.iter().copied().map(n).collect());
+        let root = RawAllocation::allocate(at.translated(16), 4, ScalarTargetLayout::NATIVE64);
+        let store = |base: &RawAllocation, offset, ty: &SemanticType, size, value| {
+            let (mut rows, outside) = base.written(&path, &at.translated(offset), ty, &layout(size), &value).unwrap();
+            assert!(outside.is_empty() && rows.len() == 1);
+            rows.pop().unwrap().1
+        };
+        let whole = |base: &RawAllocation, arrival: &PathCondition|
+            base.complete_typed_array_view(arrival, &at, &Term::constant(4).into(), &element, &layout(4));
+        let expect = |value: &Value, arrival: &PathCondition, expected: [u32; 4]| {
+            let Value::Array(view) = value else { panic!("expected the prepared four-element image") };
+            assert_eq!(view.authored_length(), expected.len());
+            for (j, expected) in expected.into_iter().enumerate() {
+                let lanes = view.project(arrival, &Term::constant(j));
+                assert!(lanes.outside.is_empty() && lanes.unresolved.is_empty());
+                assert!(arrival.uncovered_by(lanes.values.iter().map(|(p, _)| p)).is_empty());
+                assert!(lanes.values.iter().all(|(_, v)| matches!(v, Value::Integer(t) if t == &Term::constant(expected))));
+            }
+        };
+
+        let base = store(&root, 0, &ty(4), 16, Value::Array(image(&[17, 23, 29, 31])));
+        let donor = image(&[41, 99]).written(i.clone(), n(99));
+        let changed = store(&base, 4, &ty(2), 8, Value::Array(donor));
+        let undecided = whole(&changed, &path);
+        for (index, first) in [(0, 99), (1, 41)] {
+            let lane = path.clone().constrain_integer(&i, index, index).unwrap();
+            let expected = [17, first, 99, 31];
+            expect(&whole(&changed, &lane).unwrap(), &lane, expected);
+            // A precise symbolic view is allowed, but cannot reuse the
+            // older 23 or silently select one of the two donor values.
+            if let Some(view) = &undecided { expect(view, &lane, expected); }
+        }
+        let final_store = store(&changed, 4, &element, 4, n(53));
+        expect(&whole(&final_store, &path).expect("the only disagreeing lane was overwritten"),
+            &path, [17, 53, 99, 31]);
+        expect(&whole(&base, &path).unwrap(), &path, [17, 23, 29, 31]);
+    }
+
+    #[test]
     fn raw_allocation_partitions_legal_alignments_without_address_guessing() {
         let path = PathCondition::default();
         let size = Term::constant(u32::MAX);
