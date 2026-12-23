@@ -519,23 +519,31 @@ impl Serialize for SerializableCstChildren<'_> {
 }
 
 fn snapshot_node(node: &CstNode) -> CanonicalCstSnapshotNode {
-    let children = node
-        .children_with_tokens()
+    // Owned snapshots carry text on every node. Reconstruct the selected
+    // root once; copying a child's required text need not walk its tokens.
+    let text = node.text().to_string();
+    let children = snapshot_children(node, &text, node.text_range().start().into());
+    CanonicalCstSnapshotNode { kind: node.kind(), text, children }
+}
+
+fn snapshot_children(node: &CstNode, text: &str, origin: usize) -> Vec<CanonicalCstSnapshotElement> {
+    node.children_with_tokens()
         .map(|element| match element {
             rowan::NodeOrToken::Node(child) => {
-                CanonicalCstSnapshotElement::Node(snapshot_node(&child))
+                let range = child.text_range();
+                let start = usize::from(range.start()) - origin;
+                let end = usize::from(range.end()) - origin;
+                CanonicalCstSnapshotElement::Node(CanonicalCstSnapshotNode {
+                    kind: child.kind(), text: text[start..end].to_owned(),
+                    children: snapshot_children(&child, text, origin),
+                })
             }
             rowan::NodeOrToken::Token(token) => CanonicalCstSnapshotElement::Token {
                 kind: token.kind(),
                 text: token.text().to_owned(),
             },
         })
-        .collect();
-    CanonicalCstSnapshotNode {
-        kind: node.kind(),
-        text: node.text().to_string(),
-        children,
-    }
+        .collect()
 }
 
 fn build_snapshot_node(builder: &mut GreenNodeBuilder<'_>, node: &CanonicalCstSnapshotNode) {
@@ -1244,6 +1252,34 @@ mod tests {
         assert!(result.is_valid());
         assert_eq!(result.reconstruct(), BASE);
         assert_eq!(result.range(), ByteSpan::new(0, BASE.len() as u32));
+    }
+    #[test]
+    fn owned_snapshot_text_matches_rowan_at_every_depth_after_restore() {
+        fn compare(node: &CstNode, owned: &CanonicalCstSnapshotNode) {
+            assert_eq!(owned.kind, node.kind());
+            assert_eq!(owned.text, node.text().to_string());
+            assert_eq!(owned.children.len(), node.children_with_tokens().count());
+            for (actual, saved) in node.children_with_tokens().zip(&owned.children) {
+                match (actual, saved) {
+                    (rowan::NodeOrToken::Node(child), CanonicalCstSnapshotElement::Node(saved)) =>
+                        compare(&child, saved),
+                    (rowan::NodeOrToken::Token(token), CanonicalCstSnapshotElement::Token { kind, text }) => {
+                        assert_eq!(*kind, token.kind());
+                        assert_eq!(text, token.text());
+                    }
+                    _ => panic!("snapshot changed the kind of an element"),
+                }
+            }
+        }
+        let text = "%%start\r\n#WHY: 日本語\r\nstr label = \"Olá\";\r\ni32 sum = (1 + (2 + 3));\r\n%%end";
+        let result = parse(identity(), text.into(), &["WHY".into()]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        let tree = result.canonical_cst().freeze().restore();
+        compare(&tree.root, &tree.snapshot().root);
+        let nested = tree.root.descendants().find(|n| n.kind() == SyntaxKind::Parenthesized).unwrap();
+        assert!(usize::from(nested.text_range().start()) > "日本語".len());
+        let subtree = CanonicalCstRoot::new(tree.source, nested);
+        compare(&subtree.root, &subtree.snapshot().root);
     }
     #[test]
     fn fixed_array_types_and_literals_are_structural_and_lossless() {
