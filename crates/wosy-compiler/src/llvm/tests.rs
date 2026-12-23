@@ -44,6 +44,25 @@ fn prepare_initializer_test(
 }
 
 #[test]
+fn typed_module_field_transfer_selects_owner_preparation_without_indexing() {
+    let positive = include_str!("../../../../tests/fixtures/build/runtime_array_native/project/src/install_lexical_field_in_module.w");
+    let local = positive.replace("slots = next.rows;", "Slot[size] local; local = next.rows;");
+    let reset_only = include_str!("../../../../tests/fixtures/build/runtime_array_native/project/src/reset_counted_module.w");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (source, required) in [(positive, true), (local.as_str(), false), (reset_only, false)] {
+            let project = prepare_initializer_test(source, layout);
+            let release = crate::PreparedScalarProject::new_with_linked_access(project.project().clone()).unwrap();
+            assert_eq!(release.checked_access_source().is_some(), required, "{layout:?}: {source}");
+            if required {
+                let build = analyze_scalar_build(&release);
+                assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+                emit_scalar_build_project_llvm(&build).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn ordinary_borrowed_call_records_the_selected_formal_without_changing_abi() {
     let text = "%%start
 *u8(bool, *u8) relay = fn(select, input) { if (select) { input } else { input } };

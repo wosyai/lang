@@ -1441,6 +1441,9 @@ fn assignment_type_in_module(
             span: assignment.span,
         });
     if let Some(outputs) = outputs {
+        if !unsafe_context {
+            inference.nominate_module_field_install(assignment, scope);
+        }
         inference.record_assignment_outputs(&module.source, assignment, &outputs);
         if assignment.targets.len() > outputs.outputs.len() {
             diagnostics.push(module_diagnostic(

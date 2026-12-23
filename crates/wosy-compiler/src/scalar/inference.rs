@@ -17,11 +17,16 @@ struct ScalarAssignmentOwner {
 
 pub(super) struct ScalarAssignmentOwners {
     spans: Vec<ScalarAssignmentOwner>,
+    module_bindings: HashSet<String>,
 }
 
 impl ScalarAssignmentOwners {
     pub(super) fn new(items: &[ScalarItem]) -> Self {
         Self {
+            module_bindings: items.iter().filter_map(|item| match item {
+                ScalarItem::Binding(binding) => Some(binding),
+                _ => None,
+            }).flat_map(|binding| binding.receivers.iter().map(|receiver| receiver.name.clone())).collect(),
             spans: items
                 .iter()
                 .filter_map(|item| match item {
@@ -221,7 +226,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     float_literal_shapes: HashMap<*const ScalarExpression, bool>,
     in_module_initialization: bool,
     private_runtime_write_formal: Option<String>,
-    nominate_local_runtime_write: bool,
+    plain_function: bool,
     nominate_private_mutable_projection: bool,
     nominate_generic_copy_row_write: bool,
     suppress_checked_occurrences: bool,
@@ -237,7 +242,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             float_literal_shapes: HashMap::new(),
             in_module_initialization: false,
             private_runtime_write_formal: None,
-            nominate_local_runtime_write: false,
+            plain_function: false,
             nominate_private_mutable_projection: false,
             nominate_generic_copy_row_write: false,
             suppress_checked_occurrences: true,
@@ -566,7 +571,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
         self.nominate_private_mutable_projection = !self.suppress_checked_occurrences
             && matches!(item, ScalarItem::Function(function)
                 if super::reference::aggregate::private_mutable_projected_return_candidate(function));
-        self.nominate_local_runtime_write = !self.suppress_checked_occurrences
+        self.plain_function = !self.suppress_checked_occurrences
             && matches!(item, ScalarItem::Function(function)
                 if function.overload_arms.is_empty() && function.generic_parameters.is_empty());
         // A generic Copy-row site may be typed provisionally here,
@@ -608,7 +613,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
         &self, base: &ScalarPlace, index: &ScalarExpression, index_ty: &ScalarType,
         element: &ScalarType, copy_row: bool, scope: &BTreeMap<String, ScalarType>,
     ) -> bool {
-        if !(self.nominate_local_runtime_write || (copy_row && self.nominate_generic_copy_row_write))
+        if !(self.plain_function || (copy_row && self.nominate_generic_copy_row_write))
             || self.suppress_checked_occurrences
             || *index_ty != ScalarType::U64
             || !(copy_row && matches!(element, ScalarType::Struct(_)) || super::reference::aggregate::ordinary_value(element))
@@ -623,6 +628,35 @@ impl<'a> ScalarInferenceBuilder<'a> {
                 ScalarExpression::Name { name, .. } => scope.get(name) == Some(&ScalarType::U64),
                 _ => false,
             }
+    }
+
+    // A descriptor transferred out of a lexical record needs the projected
+    // owner machinery even when this program never indexes the array. This
+    // nominates the release component only; the CFG move/install and closed
+    // holder evidence still authorize the actual transfer.
+    pub(super) fn nominate_module_field_install(
+        &mut self, assignment: &ScalarAssignment, scope: &BTreeMap<String, ScalarType>,
+    ) {
+        if self.occurrences.needs_checked_access || !self.plain_function || self.suppress_checked_occurrences {
+            return;
+        }
+        let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else { return; };
+        let (ScalarPlace::Name { name, .. }, ScalarExpression::Member { receiver, .. }) = (&target.place, rhs)
+            else { return; };
+        if !self.owners.module_bindings.contains(name) || self.owners.module_bindings.contains(receiver) {
+            return;
+        }
+        let Some(CheckedMember::DirectField(field)) = self.occurrences.members.get(&std::ptr::from_ref(rhs))
+            else { return; };
+        let Some(ScalarType::RuntimeArray { element: target_element, .. }) =
+            self.occurrences.places.get(&std::ptr::from_ref(&target.place)) else { return; };
+        let Some(CheckedExpressionType { ty: ScalarType::RuntimeArray { element: field_element, .. }, .. }) =
+            self.occurrences.expressions.get(&std::ptr::from_ref(rhs)) else { return; };
+        if matches!(scope.get(receiver), Some(ScalarType::Struct(id)) if id == &field.structure)
+            && scalar_type_identity(target_element) == scalar_type_identity(field_element)
+        {
+            self.occurrences.needs_checked_access = true;
+        }
     }
 
     pub(super) fn record_assignment_outputs(
@@ -984,6 +1018,7 @@ u8 indirect = unsafe { read(&?seed) };
             ],
         };
         let owners = ScalarAssignmentOwners {
+            module_bindings: HashSet::new(),
             spans: vec![
                 ScalarAssignmentOwner {
                     body_span: ByteSpan::new(20, 40),
