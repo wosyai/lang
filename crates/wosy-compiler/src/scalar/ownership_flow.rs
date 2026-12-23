@@ -1080,9 +1080,18 @@ fn captured_call_values(
                 // Only reuse its all-path null fact with those writers absent.
                 let local = cells.iter().find(|cell| cell.cell == value.source &&
                     cell.placement == super::ownership_closures::CellPlacement::Local);
-                let isolated = local.is_some_and(|cell| !descriptors.iter().any(|row|
-                    matches!(row.demand, DescriptorDemand::Invocation { index } if index != value.invocation)
-                        && row.constructions.iter().any(|id| cell.descriptors.contains(id))));
+                let isolated_at_call = || local.is_some_and(|cell| !descriptors.iter().any(|row| {
+                    let DescriptorDemand::Invocation { index } = row.demand else { return false; };
+                    if index == value.invocation || !row.constructions.iter().any(|id| cell.descriptors.contains(id)) {
+                        return false;
+                    }
+                    // A sibling can invalidate the slot only if its execution can
+                    // precede this observation in the same nonescaping activation.
+                    // Do not rely on authored occurrence order or assume a write
+                    // was restored; retain the blocker on any incoming path.
+                    let sibling = facts.calls[index].point;
+                    sibling == value.point || solver.reaches_after_without_edge(sibling, value.point, |_, _| false)
+                }));
                 let exposed = || facts.places.iter().any(|row|
                     matches!(row.intent, AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress)
                     && matches!(&row.place.root, PlaceRoot::Storage(storage) if *storage == value.source.storage));
@@ -1091,8 +1100,9 @@ fn captured_call_values(
                         && row.constructions.as_slice() == [value.construction]
                         && !row.includes_unresolved && row.invocation_outputs.is_empty()
                         && row.formal_providers.is_empty());
-                value.authored_null = selected_here && isolated && !exposed()
-                    && solver.always_resolved_by(value.point, origin, &HashSet::new(), Some(&facts.authored_null_values));
+                value.authored_null = selected_here && !exposed()
+                    && solver.always_resolved_by(value.point, origin, &HashSet::new(), Some(&facts.authored_null_values))
+                    && isolated_at_call();
             }
         }
     }
@@ -1712,6 +1722,30 @@ struct Packet { u8 value; }
             else { panic!("expected caller"); };
         assert!(observed.captured_call_values.iter().any(|capture| capture.possible_loans.is_empty()));
         assert!(observed.captured_call_values.iter().all(|capture| !capture.authored_null));
+        assert!(!closed.analysis.returns[&(caller, 0)].is_empty());
+    }
+
+    #[test]
+    fn a_sibling_that_can_write_on_one_incoming_path_keeps_the_capture_open() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+*u8(*u8, bool) inspect = fn(input, choose) {
+    *u8 current = input;
+    *u8() read = fn { current };
+    unit() replace = fn { current = input; };
+    current = null;
+    if (choose) { replace(); };
+    read()
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("conditional writer and unconditional reader");
+        let BodyDerivation::Observed { observed, .. } = &closed.analysis.bodies[&caller]
+            else { panic!("expected caller"); };
+        assert!(!observed.captured_call_values.is_empty());
+        assert!(observed.captured_call_values.iter().filter(|capture| capture.possible_loans.is_empty())
+            .any(|capture| !capture.authored_null));
         assert!(!closed.analysis.returns[&(caller, 0)].is_empty());
     }
 
