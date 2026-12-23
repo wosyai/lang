@@ -3411,6 +3411,10 @@ fn typecheck_scalar_project_with_occurrences_for(
                         }
                         continue;
                     }
+                    if empty_runtime_global(binding) {
+                        inference.record_expression_type(&binding.value, &binding.declared_type, true);
+                        continue;
+                    }
                     let actual = expression_type_in_module_expected(
                         &binding.value,
                         Some(&binding.declared_type),
@@ -4402,6 +4406,18 @@ pub(crate) fn fallible_total_unary_bound(ty: &ScalarType, op: &UnaryOperator) ->
 pub(crate) fn fallible_composite_expression(expression: &ScalarExpression) -> bool {
     matches!(expression, ScalarExpression::Binary { .. } | ScalarExpression::If { .. }
         | ScalarExpression::Unary { operator: UnaryOperator::LogicalNot | UnaryOperator::BitwiseNot, .. })
+}
+
+// An ordinary empty initializer has a known zero extent and no backing to
+// allocate or transfer. Only the global initializer path consumes this form.
+pub(crate) fn empty_runtime_global(binding: &ScalarBinding) -> bool {
+    let [receiver] = binding.receivers.as_slice() else { return false };
+    !binding.is_allocation
+        && binding.fallible_assignment.is_none()
+        && binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
+        && receiver.ty == binding.declared_type
+        && matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
+        && matches!(&binding.value, ScalarExpression::ArrayLiteral { elements, .. } if elements.is_empty())
 }
 
 pub(crate) fn widened_local_literal(binding: &ScalarBinding) -> Option<(&ScalarType, &[ScalarExpression], ByteSpan)> {

@@ -17018,6 +17018,7 @@ struct ModuleArrayMove {
 #[derive(Clone)]
 pub(crate) enum ModuleArrayExtentSource {
     Allocation,
+    EmptyLiteral,
     Argument(usize),
     Returned(std::sync::Arc<[(SourceSpan, ModuleArrayReturnSite)]>),
     Alias {
@@ -17631,7 +17632,9 @@ impl ProjectCallSiteResults {
             let ScalarItem::Binding(binding) = item else { return None; };
             let [receiver] = binding.receivers.as_slice() else { return None; };
             if !matches!(&receiver.ty, ScalarType::RuntimeArray { .. }) { return None; }
-            let argument = if binding.is_allocation && receiver.allocation_length.is_some() {
+            let argument = if super::empty_runtime_global(binding) {
+                ModuleArrayExtentSource::EmptyLiteral
+            } else if binding.is_allocation && receiver.allocation_length.is_some() {
                 ModuleArrayExtentSource::Allocation
             } else {
                 self.module_initializer_call_extent(prepared, module_index, binding, escaped, aliases)?

@@ -1123,7 +1123,7 @@ fn emit_single_module_llvm<'a>(
                 )) {
                     let count = declare_module_runtime_extent(&context, &module, &format!("{name}.runtime_extent"));
                     module_runtime_extents.insert(global.as_pointer_value(), count);
-                    if !matches!(argument, crate::scalar::ModuleArrayExtentSource::Allocation) {
+                    if !matches!(argument, crate::scalar::ModuleArrayExtentSource::Allocation | crate::scalar::ModuleArrayExtentSource::EmptyLiteral) {
                         module_call_extents.insert(global.as_pointer_value(), argument.clone());
                     }
                 }
@@ -1665,7 +1665,7 @@ fn emit_project_llvm<'a>(
                             if observed {
                                 module_runtime_extents.insert(global.as_pointer_value(), count);
                             }
-                            if let Some(argument) = extent.filter(|origin| !matches!(origin, crate::scalar::ModuleArrayExtentSource::Allocation)) {
+                            if let Some(argument) = extent.filter(|origin| !matches!(origin, crate::scalar::ModuleArrayExtentSource::Allocation | crate::scalar::ModuleArrayExtentSource::EmptyLiteral)) {
                                 module_call_extents.insert(global.as_pointer_value(), argument.clone());
                             }
                         }
@@ -4148,6 +4148,10 @@ fn emit_main<'ctx, 'module>(
                 if aggregate_transfer::emit_initializer_binding(context, &mut state, binding, None)? {
                     continue;
                 }
+                if crate::scalar::empty_runtime_global(binding) {
+                    initialize_empty_runtime_array_global(context, &mut state, binding)?;
+                    continue;
+                }
                 if binding.is_allocation {
                     initialize_runtime_array_global(context, &mut state, binding, None, |state, length| {
                         emit_typed_expression(context, state, length, &ScalarType::U64)
@@ -4596,6 +4600,28 @@ fn emit_project_main<'ctx, 'module>(
     Ok(())
 }
 
+fn initialize_empty_runtime_array_global<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    binding: &crate::ScalarBinding,
+) -> Result<(), String> {
+    let (global, ty) = state.globals.get(&binding.name)
+        .ok_or_else(|| format!("unknown LLVM global {}", binding.name))?;
+    if ty != &binding.declared_type || !crate::scalar::empty_runtime_global(binding) {
+        return Err("empty runtime array initializer lost its exact global type".into());
+    }
+
+    // An empty backing uses the same cleared pointer as a moved-out slot;
+    // any paired extent is initialized to zero by declare_module_runtime_extent.
+    // No allocator or user callback is invoked to produce this value.
+    let slot = global.as_pointer_value();
+    state.builder.build_store(slot, context.ptr_type(AddressSpace::default()).const_null())
+        .map_err(builder_error)?;
+    state.storage.insert(binding.name.clone(), (slot, ty.clone()));
+    install_runtime_array_binding_owner(state, &binding.name, true, false, None);
+    Ok(())
+}
+
 fn initialize_runtime_array_global<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -4708,6 +4734,10 @@ fn initialize_project_module<'ctx, 'module>(
             }
             (ModuleInitializationStepKind::BindingInitialization, ScalarItem::Binding(binding)) => {
                 if aggregate_transfer::emit_initializer_binding(context, state, binding, Some((module, modules)))? {
+                    continue;
+                }
+                if crate::scalar::empty_runtime_global(binding) {
+                    initialize_empty_runtime_array_global(context, state, binding)?;
                     continue;
                 }
                 if binding.is_allocation {

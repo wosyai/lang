@@ -7689,6 +7689,10 @@ pub(super) fn validate(
                     }
                     continue;
                 }
+                if super::empty_runtime_global(binding) {
+                    inference.record_expression_type(&binding.value, &binding.declared_type, true);
+                    continue;
+                }
                 let actual = expression_type_expected(
                     &binding.value,
                     &binding.declared_type,
