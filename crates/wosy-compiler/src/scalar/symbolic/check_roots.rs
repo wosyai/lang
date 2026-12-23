@@ -745,8 +745,29 @@ mod selected_target_tests {
                 let [declaration] = attached.as_ref() else { panic!("one exact attachment"); };
                 let proof = &eval.prepared.proof_declarations()[*declaration];
                 assert_eq!(proof.name, "entry_law");
-                assert!(matches!(eval.prepared.materialize_proof_instance(*declaration, self.selected),
-                    Err(PreparedProofInstantiationError::AlreadyPrepared)));
+                let prepared_bindings: Vec<_> = eval.prepared.proof_plans(*declaration).iter().map(|binding| {
+                    let address = binding.plan.as_ref().map(|plan| SemanticExecutionAddress::ProofTerm {
+                        module: (&proof.source).into(), proof: proof.name.clone(),
+                        ordinal: binding.region_ordinal(plan.conclusion),
+                    });
+                    let flow_found = address.as_ref().map(|root| matches!(eval.flow(root), SemanticLookup::Found(_)));
+                    (binding.instance.clone(), address, flow_found)
+                }).collect();
+                let actual = eval.prepared.materialize_proof_instance(*declaration, self.selected);
+                let observed = match &actual {
+                    Err(error) => format!("Err({error:?})"),
+                    Ok(owner) => {
+                        let binding = owner.binding();
+                        let address = binding.plan.as_ref().and_then(|plan|
+                            owner.address(binding.region_ordinal(plan.conclusion)));
+                        let flow_found = address.as_ref().map(|root| matches!(eval.flow(root), SemanticLookup::Found(_)));
+                        format!("Ok(instance={:?}, address={address:?}, flow_found={flow_found:?}, same_snapshot={})",
+                            binding.instance, owner.matches_prepared(eval.prepared))
+                    }
+                };
+                assert!(matches!(actual, Err(PreparedProofInstantiationError::AlreadyPrepared)),
+                    "actual={observed}; selected={:?}; declaration={declaration}; source={:?}; proof={}; eager={prepared_bindings:?}",
+                    self.selected, proof.source, proof.name);
                 let [binding] = eval.prepared.proof_plans(*declaration) else { panic!("ordinary binding"); };
                 assert_eq!(binding.instance.as_ref(), Some(self.selected));
                 let conclusion = binding.plan.as_ref().expect("typed plan").conclusion;
