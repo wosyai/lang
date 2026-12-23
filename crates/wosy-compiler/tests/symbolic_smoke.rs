@@ -8622,6 +8622,8 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
     let start = std.find(declaration).expect("standard decimal normalization");
     let end = std[start..].find("\n};").expect("complete ordinary declaration") + 3;
     let source = SourceIdentity::new("project".into(), "fixture".into(), "decimal-normalization.w".into(), "r1".into());
+    // At `first`, two rounded divisions yield `cut`. A single division
+    // by 100 yields the immediately preceding double instead.
     let script = format!(r#"%%start
         {}
         bool(f64) normalize = fn(input) {{
@@ -8629,8 +8631,6 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
                 u64 budget = 2;
                 i32 start = 0;
                 f64 scaled, i32 exponent = _format_normalize_float_down(input, start, budget);
-                // At first, two rounded divisions yield cut. A single
-                // division by 100 yields the immediately preceding double.
                 u64 first = 4641240890982006786;
                 u64 cut = 4611686018427387906;
                 exponent == 2 && ((scaled >= core.bitcast<f64>(cut)) == (input >= core.bitcast<f64>(first)))
