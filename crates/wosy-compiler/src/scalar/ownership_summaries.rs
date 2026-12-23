@@ -234,8 +234,11 @@ pub(super) fn summary_topology(
     // No nested execution or potential write/address exposure. An unavailable
     // body cannot qualify. This does not certify a returned value or grant.
     use super::ownership_prepare::AccessIntent;
-    let read_only_leaves = bodies.iter().filter(|(_, (facts, _))|
-        facts.calls.is_empty() && facts.closures.is_empty() && facts.places.iter().all(|row|
+    let read_only_leaves = bodies.iter().filter(|(_, (facts, observed))|
+        facts.calls.is_empty() && facts.closures.is_empty()
+        && facts.resource_observations.is_empty() && facts.region_releases.is_empty()
+        && observed.moved_storage.is_empty() && observed.unresolved_transfers.is_empty()
+        && facts.places.iter().all(|row|
             matches!(row.intent, AccessIntent::Observe | AccessIntent::Snapshot)))
         .map(|(body, _)| body.clone()).collect();
     SummaryTopology { size, base, targets, read_only_leaves }
