@@ -931,6 +931,20 @@ impl<'a> ProjectedExtents<'a> {
             if actual.as_ref() == element).then(|| binding.clone())
     }
 
+    pub(in crate::scalar) fn censused_record_call(
+        &self, ordinal: OccurrenceOrdinal, declaration: &wosy_syntax::SourceSpan,
+    ) -> Option<CfgPointId> {
+        let call = self.cfg.primary_call_point(ordinal)?;
+        if self.facts.evaluations.get(&ordinal) != Some(&call)
+            || !matches!(&self.cfg.points.get(call.0)?.kind, CfgPointKind::Call {
+                output: 0, target: ResolvedCallTarget::ModuleCallable {
+                    source, declaration_span, concrete: super::super::ConcreteCallSelection::Declaration,
+                }, ..
+            } if source == &declaration.source && declaration_span == &declaration.range)
+        { return None; }
+        Some(call)
+    }
+
     // Endpoint receipts are deliberately distinct: a bind creates a lexical
     // destination; a root output leaves the callable and does not.
     fn exact_record_call_bind(

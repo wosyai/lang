@@ -721,11 +721,10 @@ impl<'a> ScalarBuildValidation<'a> {
                     .map(|plan| ((module, item, arm), plan))).flatten()).collect();
             result.install_projected_record_returns(&self.prepared.project, &self.prepared.calls, reservations, &producers,
                 |(module, item, arm), receipts| {
-                    let cfg = self.results.reference_cfg(module, item, arm)?;
                     let mut query = self.results.projected_array_extents(module, item, arm)?;
                     let mut lanes = BTreeMap::new();
-                    for (ordinal, producer) in receipts {
-                        let point = cfg.primary_call_point(*ordinal)?;
+                    for (ordinal, declaration, producer) in receipts {
+                        let point = query.censused_record_call(*ordinal, declaration)?;
                         query = query.with_owning_record_input(point, producer)?;
                         let returned = producer.returning_record.as_ref()?;
                         for field in &returned.fields {

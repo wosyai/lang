@@ -6956,7 +6956,7 @@ impl ClosedAggregates {
         &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,
         producers: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
-        close_receiver: impl Fn(BodyKey, &[(OccurrenceOrdinal, &crate::scalar::control::ClosedProjectedOwner)])
+        close_receiver: impl Fn(BodyKey, &[(OccurrenceOrdinal, &SourceSpan, &crate::scalar::control::ClosedProjectedOwner)])
             -> Option<crate::scalar::control::ClosedProjectedOwner>,
     ) -> Result<(), String> {
         if producers.is_empty() { return Ok(()); }
@@ -7010,7 +7010,7 @@ impl ClosedAggregates {
                 }
             }
             for receiver in affected {
-                let receipts = by_receiver[&receiver].iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &proved[producer])).collect::<Vec<_>>();
+                let receipts = by_receiver[&receiver].iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
                 if let Some(plan) = close_receiver(receiver, &receipts).filter(|plan| plan.returning_record.is_some()) {
                     proved.insert(receiver, plan);
                     to_propagate.insert(receiver);
@@ -7019,7 +7019,7 @@ impl ClosedAggregates {
         }
         let mut closed_receivers = BTreeMap::new();
         for (&receiver, sites) in &by_receiver {
-            let receipts = sites.iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &proved[producer])).collect::<Vec<_>>();
+            let receipts = sites.iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
             let plan = close_receiver(receiver, &receipts).ok_or("owning record lacks an exact receiver lifecycle")?;
             if let Some(original) = proved.get(&receiver) {
                 let before = original.returning_record.as_ref().ok_or("owning record producer lacks its output proof")?;
