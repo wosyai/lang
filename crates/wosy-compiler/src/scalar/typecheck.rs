@@ -3403,9 +3403,17 @@ fn infer_float_literal_arithmetic(
 
 fn required_binary_arithmetic_type<'a>(
     expected: Option<&'a ScalarType>,
-    left: &ScalarType,
+    left: &'a ScalarType,
 ) -> Option<&'a ScalarType> {
-    expected.or_else(|| (!is_float_type(left)).then_some(&ScalarType::I32))
+    // An enclosing comparison requires bool as its result, not i32 as
+    // the width of an already-typed arithmetic operand.
+    expected.or_else(|| {
+        if integer_width(left).is_some() || is_float_type(left) {
+            Some(left)
+        } else {
+            Some(&ScalarType::I32)
+        }
+    })
 }
 
 fn float_conversion_source_context(
