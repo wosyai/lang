@@ -1061,6 +1061,22 @@ fn joined_reader_uses_the_shared_formals_own_slot_before_a_literal() {
 }
 
 #[test]
+fn joined_reader_keeps_loan_through_a_lexical_scalar_argument() {
+    let program = joined_with_pointer_read(
+        "u8 observed = pointer(child, bias); first = 3;", "*value",
+    ).replace("u8(*u8) pointer = fn(value) { *value };",
+        "u8(*u8, u8) pointer = fn(value, bias) { bias + *value };")
+        .replace("u8(bool) inspect = fn(choose)", "u8(bool, u8) inspect = fn(choose, bias)")
+        .replace("    seen\n", "    if (observed == seen + bias && first == 3) { observed } else { 0 }\n")
+        .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true, 2) != 9 || inspect(false, 4) != 13");
+    check(&program, Expected::Valid);
+    let live = program.replace("u8 observed = pointer(child, bias); first = 3;",
+        "first = 3; u8 observed = pointer(child, bias);");
+    assert_ne!(program, live);
+    check(&live, Expected::LiveConflict);
+}
+
+#[test]
 fn joined_child_returned_by_exact_identity_keeps_loan_live() {
     let program = joined("parent = &!second;", true, "",
         "*u8 echoed = identity(child); u8 observed = *echoed; first = 3;")

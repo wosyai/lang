@@ -465,7 +465,8 @@ impl Author {
         if last != &argument && !(slot == 0 && arguments.len() == 2
             && argument.0.checked_add(1) == Some(last.0)
             && points.get(argument.0).is_some_and(|p| p.successors.as_slice() == [*last])
-            && matches!(points.get(last.0).map(|p| &p.kind), Some(CfgPointKind::Evaluate(ScalarExpression::Integer { .. }))))
+            && matches!(points.get(last.0).map(|p| &p.kind),
+                Some(CfgPointKind::Evaluate(ScalarExpression::Integer { .. }) | CfgPointKind::Read { .. })))
         { return; }
         let Some(CfgPointKind::Read { binding }) = points.get(argument.0).map(|point| &point.kind)
             else { return; };

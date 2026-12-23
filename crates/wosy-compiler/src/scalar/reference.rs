@@ -2806,16 +2806,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             return None;
                         };
                         if effect.scalar_suffix {
-                            let ([_, suffix_ty], [reference, suffix], [_, literal @ ScalarExpression::Integer { .. }]) =
+                            let ([_, suffix_ty], [reference, suffix], [_, written]) =
                                 (parameters.as_slice(), argument_points.as_slice(), arguments.as_slice()) else { return None; };
                             let suffix_node = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(1));
                             let issued = self.cfg.points.get(reference.0)?;
                             let evaluated = self.cfg.points.get(suffix.0)?;
+                            let ordinary_argument = match &evaluated.kind {
+                                CfgPointKind::Evaluate(value) => matches!(written, ScalarExpression::Integer { .. }) && value == written,
+                                CfgPointKind::Read { binding } => matches!(calls.prepared_plain_name(suffix_node),
+                                    Some(PlainNameIdentity::Lexical(expected)) if expected == binding),
+                                _ => false,
+                            };
                             if effect.parameter != 0 || suffix_ty != inner.as_ref()
                                 || calls.structure.checked_types.expressions.get(&suffix_node) != Some(suffix_ty)
                                 || issued.scope != scope || evaluated.scope != scope
                                 || issued.successors.as_slice() != [*suffix] || self.cursor != Some(*suffix)
-                                || !matches!(&evaluated.kind, CfgPointKind::Evaluate(value) if value == literal)
+                                || !ordinary_argument
                             { return None; }
                         } else if parameters.len() != effect.parameter + 1
                             || (effect.parameter == 1 && (effect.descriptor || parameters.first() !=
@@ -12309,9 +12315,9 @@ fn joined_root_reborrow_binding<'a>(
                     continue;
                 }
                 // The read may be the first argument. Only the exact typed
-                // literal certified at this call may stand between it and
+                // scalar argument certified at this call may stand between it and
                 // the call point; no operation or CFG fork is skipped.
-                if !writable && matches!(&deref.kind, CfgPointKind::Evaluate(ScalarExpression::Integer { .. })) {
+                if !writable && matches!(&deref.kind, CfgPointKind::Evaluate(ScalarExpression::Integer { .. }) | CfgPointKind::Read { .. }) {
                     if let [next] = deref.successors.as_slice() {
                         let call = points.get(next.0)?;
                         if call.scope == rest.scope && contains_loan_site(holder, call)
