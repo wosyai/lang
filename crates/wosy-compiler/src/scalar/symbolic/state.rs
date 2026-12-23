@@ -101,6 +101,10 @@ impl Default for EvaluationIds {
 }
 
 impl EvaluationIds {
+    pub(super) fn owns_activation(&self, activation: &ActivationId) -> bool {
+        self.scope == activation.0.scope
+    }
+
     pub(crate) fn next(&mut self) -> GeneratedSymbol {
         let ordinal = match &mut self.sequence {
             EvaluationSequence::Local(sequence) => {

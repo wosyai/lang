@@ -1918,6 +1918,8 @@ impl ExecutionPartition {
 
     pub fn is_proof_conditioned(&self) -> bool { self.purpose == EvalPurpose::ProofConditioned }
 
+    pub(super) fn has_direct_check_purpose(&self) -> bool { self.purpose == EvalPurpose::Check }
+
     pub(super) fn parameter_defaults_are_uniform(&self) -> bool {
         self.resolved_parameter_defaults.values().all(Option::is_some)
     }

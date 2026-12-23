@@ -61,10 +61,11 @@ impl PreparedExecution<'_> {
         -> Result<DirectRootEvidence, InventoryUnknown>
     {
         let prepared = self.prepared;
-        if !self.is_check_policy_scope() || !part.matches_prepared(prepared) || part.is_proof_conditioned() {
+        if !self.is_check_policy_scope() || !part.matches_prepared(prepared) || !part.has_direct_check_purpose() {
             return Err(InventoryUnknown::WrongScope);
         }
         let root = part.root_call.as_ref().ok_or(InventoryUnknown::UnsupportedRoot)?;
+        if !ids.owns_activation(root.activation.id()) { return Err(InventoryUnknown::WrongScope); }
         if root.selector.is_some() { return Err(InventoryUnknown::UnsupportedRoot); }
         let instance = root.activation.target.nominal().ok_or(InventoryUnknown::UnsupportedRoot)?;
         let member = &instance.template.function;
@@ -177,6 +178,14 @@ mod tests {
             SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
         }).expect("authored final require");
         let mut observer = Observer::default();
+        // A genuine ordinary runtime observation of the same unattached member,
+        // before the selected driver switches this evaluator's query lens.
+        let mut runtime_ids = EvaluationIds::default();
+        let SemanticLookup::Found(runtime) = eval.partition_template_domains(
+            super::super::evaluate::EvalPurpose::RuntimeObservation, &policy.template, None,
+            &mut runtime_ids, &mut observer,
+        ) else { panic!("runtime policy contexts"); };
+        assert!(!runtime.is_empty() && runtime.iter().all(|part| part.root_call.is_some()));
         let SemanticLookup::Found(run) = eval.run_selected_check(&module, RootCoverage::MainFlowOnly, "Fixture",
             TargetMainSelection::Lowered { entry: &entry, final_policy: Some(TargetFinalPolicy {
                 instance: &policy, require_ordinal,
@@ -211,6 +220,16 @@ mod tests {
             }
         }
         assert!(run.roots.is_closed() && run.verdict.is_none() && observer.check_diagnostics().is_empty());
+        // Same actual allocator as the runtime activation; the purpose alone
+        // excludes it. Conversely the genuine Check policy with the runtime
+        // allocator must not yield a second Found([]) receipt either.
+        for part in &runtime {
+            assert!(matches!(eval.direct_root_evidence(part, &mut runtime_ids), Err(InventoryUnknown::WrongScope)));
+        }
+        for context in &target.completion {
+            let SemanticLookup::Found(part) = &context.execution else { panic!("executed Check policy"); };
+            assert!(matches!(eval.direct_root_evidence(part, &mut runtime_ids), Err(InventoryUnknown::WrongScope)));
+        }
         let SemanticLookup::Found(startup) = &run.roots.main else { panic!("real startup"); };
         assert!(matches!(eval.direct_root_evidence(startup, &mut EvaluationIds::default()), Err(InventoryUnknown::UnsupportedRoot)));
         // A missing module has no authenticated member inventory, in contrast
