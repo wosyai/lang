@@ -6,15 +6,22 @@ use crate::proof_kernel::{ProofEngine, ProofUse, VerifiedDerivation};
 use crate::{
     verify_prepared_returning, ObservedReturn, PreparedProofArm, PreparedProofEngine,
     PreparedProofFailure, PreparedProofInstance, PreparedProofPlan, PreparedProofRule,
-    ProofReadPhase, ReturnClosure, SemanticLookup,
+    restrict_proof_domain, ProofDomainEngine, ProofDomainFailure, ProofReadPhase, ReturnClosure, SemanticLookup,
 };
-use super::{ActivationId, EvaluationIds, ExecutionPartition, PreparedExecution, Value};
+use super::{ActivationId, EvaluationIds, ExecutionPartition, PathCondition, PreparedExecution, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RootProofReadFailure {
     Unsupported,
     Unavailable,
     Inconclusive,
+}
+
+#[derive(Clone)]
+struct RootProofRow {
+    index: usize,
+    path: PathCondition,
+    universals: Vec<Value>,
 }
 
 struct RootProofEngine<'a, 'p> {
@@ -26,37 +33,67 @@ struct RootProofEngine<'a, 'p> {
 }
 
 impl RootProofEngine<'_, '_> {
-    fn uniform_value(&mut self, row: usize, term: usize, phase: ProofReadPhase)
-        -> Result<bool, RootProofReadFailure>
+    fn predicate_paths(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
+        -> Result<(Vec<PathCondition>, Vec<PathCondition>), RootProofReadFailure>
     {
         use RootProofReadFailure as Failure;
-        let SemanticLookup::Found(read) = self.evaluator.partition_root_proof_term(
-            self.execution, self.owner, self.activation, row, term, phase, self.ids,
+        let SemanticLookup::Found(read) = self.evaluator.partition_root_proof_term_in_domain(
+            self.execution, self.owner, self.activation, row.index, term, phase, Some(&row.path), &row.universals, self.ids,
         ) else { return Err(Failure::Unavailable); };
         if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.observation_effects.is_empty()
-            || !read.narrow_discards.is_empty() || !read.contract_failures.is_empty()
+            || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty() || !read.contract_failures.is_empty()
             || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty()
         {
             return Err(Failure::Inconclusive);
         }
-        let mut seen = None;
+        let mut yes = Vec::new();
+        let mut no = Vec::new();
         for returned in &read.returns {
             let [Value::Bool(value)] = returned.outputs.as_slice() else { return Err(Failure::Inconclusive); };
-            let value = match (!returned.path.refine(value, true).is_empty(), !returned.path.refine(value, false).is_empty()) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => return Err(Failure::Inconclusive),
-            };
-            if seen.is_some_and(|previous| previous != value) { return Err(Failure::Inconclusive); }
-            seen = Some(value);
+            if !row.path.covers(&returned.path) { return Err(Failure::Inconclusive); }
+            yes.extend(returned.path.refine(value, true));
+            no.extend(returned.path.refine(value, false));
         }
-        seen.ok_or(Failure::Inconclusive)
+        if !row.path.uncovered_by(yes.iter().chain(&no)).is_empty() {
+            return Err(Failure::Inconclusive);
+        }
+        Ok((yes, no))
+    }
+}
+
+impl ProofDomainEngine for RootProofEngine<'_, '_> {
+    type State = RootProofRow;
+    type Failure = RootProofReadFailure;
+
+    fn bind_universal(&mut self, row: RootProofRow, ordinal: usize, ty: &crate::ScalarType)
+        -> Result<Vec<RootProofRow>, Self::Failure>
+    {
+        if row.universals.len() != ordinal || self.owner.binding().quantified.get(ordinal) != Some(ty) {
+            return Err(Self::Failure::Unavailable);
+        }
+        let prepared = self.evaluator.prepared;
+        let ty = prepared.semantic_modules().resolve_bound_type(prepared.project(), ty, &[])
+            .ok_or(Self::Failure::Unavailable)?;
+        let values = self.evaluator.typed_value_partitions(&ty, &row.path, self.ids)
+            .ok_or(Self::Failure::Inconclusive)?;
+        Ok(values.into_iter().map(|(path, value)| {
+            let mut universals = row.universals.clone();
+            universals.push(value);
+            RootProofRow { index: row.index, path, universals }
+        }).collect())
+    }
+
+    fn restrict(&mut self, row: RootProofRow, term: usize, phase: ProofReadPhase)
+        -> Result<Vec<RootProofRow>, Self::Failure>
+    {
+        let (paths, _) = self.predicate_paths(&row, term, phase)?;
+        Ok(paths.into_iter().map(|path| RootProofRow { path, ..row.clone() }).collect())
     }
 }
 
 impl ProofEngine for RootProofEngine<'_, '_> {
     type Goal = Option<usize>;
-    type State = usize;
+    type State = RootProofRow;
     type Use = usize;
     type Rewrite = usize;
     type Witness = usize;
@@ -66,19 +103,19 @@ impl ProofEngine for RootProofEngine<'_, '_> {
 
     fn is_deferred_failure(&self, _: &Self::Failure) -> bool { true }
 
-    fn establish(&mut self, row: &usize, term: &Self::Goal) -> Result<(), Self::Failure> {
+    fn establish(&mut self, row: &RootProofRow, term: &Self::Goal) -> Result<(), Self::Failure> {
         let term = term.ok_or(Self::Failure::Unsupported)?;
-        self.uniform_value(*row, term, ProofReadPhase::CallReturn)?
-            .then_some(()).ok_or(Self::Failure::Inconclusive)
+        let (_, no) = self.predicate_paths(row, term, ProofReadPhase::CallReturn)?;
+        no.is_empty().then_some(()).ok_or(Self::Failure::Inconclusive)
     }
 
-    fn with_established(&mut self, row: usize, _: &Self::Goal) -> usize {
+    fn with_established(&mut self, row: RootProofRow, _: &Self::Goal) -> RootProofRow {
         // A later term must have its own exact snapshot observation. In this
         // slice a previous Show neither mutates the row nor seeds a hypothesis.
         row
     }
 
-    fn apply(&mut self, _: &usize, _: &usize) -> Result<ProofUse<Self::Goal, Self::SummaryDependency>, Self::Failure> {
+    fn apply(&mut self, _: &RootProofRow, _: &usize) -> Result<ProofUse<Self::Goal, Self::SummaryDependency>, Self::Failure> {
         Err(Self::Failure::Unsupported)
     }
 
@@ -86,19 +123,19 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         Err(Self::Failure::Unsupported)
     }
 
-    fn validate_rewrite_transport(&mut self, _: &usize, _: &Self::Goal, _: &Self::Goal)
+    fn validate_rewrite_transport(&mut self, _: &RootProofRow, _: &Self::Goal, _: &Self::Goal)
         -> Result<std::collections::BTreeSet<Self::SummaryDependency>, Self::Failure>
     {
         Err(Self::Failure::Unsupported)
     }
 
-    fn witness_obligations(&mut self, _: &usize, _: &Self::Goal, _: &usize)
+    fn witness_obligations(&mut self, _: &RootProofRow, _: &Self::Goal, _: &usize)
         -> Result<(Self::Goal, Self::Goal), Self::Failure>
     {
         Err(Self::Failure::Unsupported)
     }
 
-    fn partition(&mut self, _: usize, _: &[Self::Goal]) -> Result<Vec<(usize, usize)>, Self::Failure> {
+    fn partition(&mut self, _: RootProofRow, _: &[Self::Goal]) -> Result<Vec<(usize, RootProofRow)>, Self::Failure> {
         Err(Self::Failure::Unsupported)
     }
 }
@@ -113,12 +150,16 @@ impl PreparedProofEngine for RootProofEngine<'_, '_> {
     fn context(&self, index: usize) -> usize { index }
     fn value(&self, index: usize) -> usize { index }
 
-    fn applicable_returns(&mut self, row: usize, plan: &PreparedProofPlan) -> Result<Vec<usize>, Self::Failure> {
-        if let Some(term) = plan.applicability {
-            if !self.uniform_value(row, term, ProofReadPhase::CallEntry)? { return Ok(Vec::new()); }
-        }
-        Ok(vec![row])
+    fn applicable_returns(&mut self, row: RootProofRow, _: &PreparedProofPlan)
+        -> Result<Vec<RootProofRow>, <Self as ProofEngine>::Failure>
+    {
+        let binding = self.owner.binding();
+        restrict_proof_domain(self, binding, row).map_err(|error| match error {
+            ProofDomainFailure::Engine { failure, .. } => failure,
+            ProofDomainFailure::NotPrepared => RootProofReadFailure::Unavailable,
+        })
     }
+
 }
 
 impl PreparedExecution<'_> {
@@ -132,13 +173,17 @@ impl PreparedExecution<'_> {
         let plan = binding.plan.as_ref().ok_or(Failure::NotPrepared)?;
         let rows = self.closed_root_proof_rows(execution, owner, activation)
             .ok_or(Failure::OpenSymbolicPartition)?;
-        if !binding.quantified.is_empty() || !plan.decreases.is_empty()
+        if !plan.decreases.is_empty()
             || plan.steps.iter().any(|step| !matches!(step.rule, PreparedProofRule::Show(_)))
         {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));
         }
         let mut engine = RootProofEngine { evaluator: self, execution, owner, activation, ids };
-        let rows = rows.map(|row| ObservedReturn { activation: activation.clone(), state: row });
+        let rows = rows.map(|index| ObservedReturn {
+            activation: activation.clone(), state: RootProofRow {
+                index, path: execution.returns[index].path.clone(), universals: Vec::new(),
+            },
+        });
         verify_prepared_returning(&mut engine, binding, activation, ReturnClosure::Closed, rows)
     }
 }

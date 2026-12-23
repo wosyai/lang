@@ -2388,6 +2388,14 @@ impl PreparedExecution<'_> {
         activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_root_proof_term_in_domain(execution, owner, activation, row, term, phase, None, &[], ids)
+    }
+
+    pub(super) fn partition_root_proof_term_in_domain(
+        &mut self, execution: &ExecutionPartition, owner: &crate::PreparedProofInstance,
+        activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
+        path: Option<&PathCondition>, universals: &[Value], ids: &mut EvaluationIds,
+    ) -> SemanticLookup<ExecutionPartition> {
         use crate::ProofReadPhase;
 
         if !self.closed_root_proof_rows(execution, owner, activation).is_some_and(|rows| rows.contains(&row)) {
@@ -2415,8 +2423,13 @@ impl PreparedExecution<'_> {
         };
         // The proof term sees the original return path even when it reads
         // the entry snapshot. Its domain cannot change the program path.
-        self.partition_bound_proof_region(owner, term, &call.activation.arguments, outputs,
-            returned.path, memory, observations, returned.trace, ids)
+        let path = match path {
+            Some(path) if returned.path.covers(path) => path.clone(),
+            Some(_) => return SemanticLookup::Unavailable,
+            None => returned.path,
+        };
+        self.partition_bound_proof_region(owner, term, &call.activation.arguments, outputs, universals,
+            path, memory, observations, returned.trace, ids)
     }
 
     /// Observe a measure coordinate at the two real call entries. This
@@ -2495,7 +2508,7 @@ impl PreparedExecution<'_> {
         // The child's entry path is the actual corridor where this call was
         // observed. Its memory and the parent's entry memory remain distinct.
         let path = &child.entry_path;
-        let current = match self.partition_bound_proof_region(owner, term, &parent.arguments, None,
+        let current = match self.partition_bound_proof_region(owner, term, &parent.arguments, None, &[],
             path.clone(), parent.entry_memory(), parent_observations, trace.clone(), ids)
         {
             SemanticLookup::Found(current) => current,
@@ -2503,14 +2516,14 @@ impl PreparedExecution<'_> {
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
-        self.partition_bound_proof_region(owner, term, &child.arguments, None,
+        self.partition_bound_proof_region(owner, term, &child.arguments, None, &[],
             path.clone(), child.entry_memory(), child_observations.clone(), trace.clone(), ids)
             .map(|next| (current, next))
     }
 
     fn partition_bound_proof_region(
         &mut self, owner: &crate::PreparedProofInstance, term: usize, inputs: &[Value], outputs: Option<&[Value]>,
-        path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
+        universals: &[Value], path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
         use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation};
@@ -2529,6 +2542,7 @@ impl PreparedExecution<'_> {
         let Some(arguments) = region.parameters.iter().map(|slot| match slot {
             Input::CallInput(position) => inputs.get(*position).cloned(),
             Input::CallOutput(position) => outputs?.get(*position).cloned(),
+            Input::Universal(position) => universals.get(*position).cloned(),
             _ => None,
         }).collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
         // This is an analysis partition, including unresolved or terminal
