@@ -295,9 +295,20 @@ fn exposes_checked_occurrences_without_running_build() {
         assert_eq!(invocation.signature.outputs, vec![SemanticType::Primitive(SemanticPrimitive::U8)]);
         let mut observer = prepared.semantic_queries();
         assert!(matches!(observer.selected_invocation(&body, call.ordinal), SemanticLookup::Found(_)));
-        assert!(observer.finish().reads().any(|(query, _)| matches!(
+        assert_eq!(observer.comparisons, 2); // Invocation and its candidate set.
+        let witness = observer.finish();
+        assert!(witness.belongs_to(&prepared));
+        assert!(witness.reads().any(|(query, _)| matches!(
             query, SemanticQuery::CallableTemplates(callee) if callee.name == "id"
         )));
+        // Daemon revalidation explicitly visits both rows, even though
+        // reading the invocation itself also reads the candidate set.
+        let mut replay = prepared.semantic_queries();
+        for (query, value) in witness.reads() {
+            assert_eq!(&replay.read(query.clone()), value);
+        }
+        assert_eq!(replay.comparisons, 2);
+        assert_eq!(replay.finish(), witness);
         assert!(body.operand_graph().iter().any(|edge|
             edge.parent == SemanticNode::Expression(call.ordinal)
                 && edge.role == SemanticOperandRole::CallArgument(0)
@@ -452,6 +463,8 @@ fn observes_named_scope_including_absence_without_build() {
         let mut session = before.semantic_queries();
         assert_eq!(session.read(first.query), first.result.map(SemanticFact::MemberType));
         assert_eq!(session.read(missing.query.clone()), SemanticLookup::Absent);
+        assert_eq!(session.read(missing.query.clone()), SemanticLookup::Absent);
+        assert_eq!(session.comparisons, 2); // first and second; no duplicate absent lookup.
         let missing_template = SemanticQuery::CallableTemplates(SemanticBodyId {
             module: module.clone(), name: "not_a_function".to_owned(),
         });
@@ -466,7 +479,11 @@ fn observes_named_scope_including_absence_without_build() {
         }
         assert!(!reads.reads().any(|(query, _)| matches!(query, SemanticQuery::ModuleMember { name, .. } if name == "unread")));
         assert!(reads.changed(&before).is_empty());
-        assert_eq!(reads.changed(&after), vec![missing.query]);
+        assert_eq!(reads.changed(&after), vec![missing.query.clone()]);
+        let mut edited = after.semantic_queries();
+        assert_eq!(edited.read(missing.query), present.result.map(SemanticFact::MemberType));
+        assert_eq!(edited.comparisons, 1);
+        assert!(!reads.belongs_to(&after));
         let other_package = SemanticModuleId::from(&source("other", "r1"));
         assert_ne!(other_package, module);
         assert_eq!(before.semantic_module_member(&other_package, "first").result, SemanticLookup::Absent);

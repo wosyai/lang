@@ -122,6 +122,8 @@ pub struct SemanticReceipt {
 pub struct SemanticQuerySession<'a> {
     prepared: &'a PreparedScalarProject,
     receipts: SemanticReads,
+    #[cfg(test)]
+    pub(super) comparisons: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -139,12 +141,26 @@ impl Eq for SemanticReads {}
 
 impl<'a> SemanticQuerySession<'a> {
     pub(in crate::scalar) fn new(prepared: &'a PreparedScalarProject) -> Self {
-        Self { prepared, receipts: SemanticReads::default() }
+        Self {
+            prepared,
+            receipts: SemanticReads::default(),
+            #[cfg(test)]
+            comparisons: 0,
+        }
     }
 
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
-        let fact = compare_query(self.prepared, &query);
-        self.receipts.rows.insert(query, fact.clone());
+        // These rows belong to this live, immutable Prepare, never to a
+        // previous session. In particular an explicitly replayed candidate
+        // read and the implicit read from its invocation share one result.
+        let entry = match self.receipts.rows.entry(query) {
+            std::collections::btree_map::Entry::Occupied(entry) => return entry.get().clone(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry,
+        };
+        #[cfg(test)]
+        { self.comparisons += 1; }
+        let fact = compare_query(self.prepared, entry.key());
+        entry.insert(fact.clone());
         if let SemanticLookup::Found(SemanticFact::Invocation(row)) = &fact {
             if let Some(owner) = invocation_candidates(row) {
                 self.read(SemanticQuery::CallableTemplates(owner));
