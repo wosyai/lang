@@ -8857,7 +8857,7 @@ mod tests {
             let plan = binding.plan.as_ref().unwrap();
             assert!(matches!(prepared.materialize_proof_instance(0, instance),
                 Err(crate::PreparedProofInstantiationError::AlreadyPrepared)));
-            let owner = prepared.root_proof_instance(0, instance).unwrap();
+            let owner = prepared.verification_proof_instance(0, instance).unwrap();
             let ordinal = binding.region_ordinal(plan.conclusion);
             assert!(matches!(owner.address(ordinal), Some(Root::ProofTerm { ordinal: t, .. }) if t == ordinal));
             let other = &plans[1-i];

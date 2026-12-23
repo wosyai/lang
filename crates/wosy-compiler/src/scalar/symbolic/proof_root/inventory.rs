@@ -161,10 +161,7 @@ impl<'p> PreparedExecution<'p> {
             let outcome = if row.selector.external.is_some() {
                 LocalObligation::UnsupportedOwner
             } else {
-                let owner = match &site {
-                    LocalSite::Root(..) => prepared.root_proof_instance(ordinal, instance),
-                    LocalSite::Child(..) => prepared.materialize_proof_instance(ordinal, instance),
-                };
+                let owner = prepared.verification_proof_instance(ordinal, instance);
                 match owner {
                     Err(reason) => LocalObligation::MaterializationPending(reason),
                     Ok(owner) if row.owns(&owner, instance, prepared) => {

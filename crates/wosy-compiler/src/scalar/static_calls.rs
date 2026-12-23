@@ -350,7 +350,7 @@ impl PreparedScalarProject {
 
     /// For an already typed arm, borrow its flattened region table from
     /// this Prepare. Never repeat resolution or assign it a lazy address.
-    pub(in crate::scalar) fn root_proof_instance(&self, declaration: usize, instance: &SemanticInstanceId)
+    pub(in crate::scalar) fn verification_proof_instance(&self, declaration: usize, instance: &SemanticInstanceId)
         -> Result<std::sync::Arc<proof::PreparedProofInstance>, proof::PreparedProofInstantiationError> {
         use proof::PreparedProofInstantiationError as Error;
         match self.materialize_proof_instance(declaration, instance) {

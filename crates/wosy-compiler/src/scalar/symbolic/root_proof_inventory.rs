@@ -273,6 +273,69 @@ mod tests {
     }
 
     #[test]
+    fn completed_overload_calls_use_the_selected_eager_arm() {
+        use super::super::{CallCompletion, ReturnRefinement, Term, Value};
+        #[derive(Default)]
+        struct Collector(Vec<LocalChildEvidence>);
+        impl RegionInputs for Collector {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+            fn call_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                done: &CallCompletion, ids: &mut EvaluationIds) -> Vec<ReturnRefinement> {
+                self.0.push(eval.drained_leaf_evidence(part, done, ids).expect("direct completed overload arm"));
+                vec![]
+            }
+        }
+        let source = SourceIdentity::new("p".into(), "fixture".into(), "family-calls.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            choose = overload {
+                u8(u8) => fn(v) { v };
+                u16(u16) => fn(v) { v; 9 };
+            };
+            proof law for choose(v) -> (out) ensures (out == v) {}
+            u8 narrow_arg = 7;
+            u16 wide_arg = 7;
+            u8 first = choose(narrow_arg);
+            u16 second = choose(wide_arg);
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let mut eval = PreparedExecution::new(&prepared);
+        let mut observer = Collector::default();
+        let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut observer)
+            else { panic!("startup roots"); };
+        let SemanticLookup::Found(startup) = roots.main else { panic!("executed startup"); };
+        let [first, second] = observer.0.as_slice() else { panic!("both authored calls"); };
+        assert_ne!(first.activation, second.activation);
+        assert_ne!(first.instance, second.instance);
+        assert_ne!(first.site, second.site);
+        for (receipt, ty, expected) in [(first, crate::ScalarType::U8, 7), (second, crate::ScalarType::U16, 9)] {
+            assert_eq!(receipt.selector, crate::SemanticInvocationTarget::Instance(receipt.instance.clone()));
+            let binding = prepared.proof_plans(0).iter()
+                .find(|p| p.instance.as_ref() == Some(&receipt.instance)).expect("selected family arm");
+            assert_eq!(binding.inputs.as_slice(), &[ty]);
+            let [item] = receipt.declarations.as_slice() else { panic!("one family law"); };
+            assert_eq!((&item.source, item.ordinal, item.name.as_str()), (&source, 0, "law"));
+            let done = startup.completed_call(receipt.observation, &receipt.activation).unwrap();
+            let [row] = done.return_rows.as_slice() else { panic!("one actual return"); };
+            let returned = &startup.call_returns[*row];
+            assert_eq!(returned.activation, receipt.activation);
+            assert!(matches!(returned.outputs.as_slice(), [Value::Integer(n)] if n == &Term::constant(expected)));
+            if expected == 7 {
+                assert!(matches!(&item.outcome, LocalObligation::Verified(d) if d.dependencies().is_empty()), "{item:?}");
+            } else {
+                let conclusion = binding.plan.as_ref().unwrap().conclusion;
+                assert!(matches!(&item.outcome, LocalObligation::Pending(PreparedProofFailure::Step(s))
+                    if s.span == binding.terms[conclusion].span &&
+                    s.reason == ProofFailureKind::Goal(RootProofReadFailure::Inconclusive)), "{item:?}");
+            }
+        }
+    }
+
+    #[test]
     fn child_inventory_distinguishes_observed_empty_expired_and_four_authored_outcomes() {
         use super::super::{CallCompletion, ReturnRefinement};
         #[derive(Default)]
