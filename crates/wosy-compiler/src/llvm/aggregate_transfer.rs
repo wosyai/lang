@@ -2653,7 +2653,7 @@ fn emit_ordinary_result_call<'ctx, 'module>(
     let [output] = outputs.outputs.as_slice() else {
         return Err("invalid ordinary aggregate output sequence".into());
     };
-    let record_input = super::projected_owner::reserve_record_input(context, state, expression)?;
+    let record_input = super::projected_owner::reserve_record_input(context, state, expression, &output.ty)?;
     if !matches!(output.ty, ScalarType::Struct(_)) || parameters.len() != arguments.len()
         || function.count_params() as usize != parameters.len() + 1 + usize::from(record_input.is_some())
         || function.get_type().get_return_type().is_some()

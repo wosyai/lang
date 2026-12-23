@@ -1500,6 +1500,11 @@ pub(super) fn publish_record_return<'ctx>(
     let (expression, _) = expressions.next().ok_or("missing owning record returned expression")?;
     let [output] = outputs.outputs.as_slice() else { return Err("owning record changed output arity".into()); };
     let ScalarType::Struct(structure) = &output.ty else { return Err("owning record changed nominal type".into()); };
+    let stamp = frame.plan.record_return_stamp.as_ref().ok_or("owning record lost the output ABI stamp")?;
+    if stamp.target != state.target_layout || &stamp.nominal != structure
+        || !stamp.lanes.keys().eq(returned.fields.iter())
+        || stamp.lanes.iter().any(|(field, element)| frame.plan.elements.get(field) != Some(element))
+    { return Err("owning record output descriptor stamp changed at emission".into()); }
     if !nodes.is_root_block(block) || expressions.next().is_some() || frame.returned
         || nodes.expression_ordinal(expression) != Some(returned.ordinal)
         || returned.fields.is_empty() || returned.fields.iter().any(|field| &field.structure != structure)
@@ -1679,12 +1684,17 @@ fn take_record_descriptors<'ctx>(
 }
 
 pub(super) fn reserve_record_input<'ctx>(
-    context: &'ctx Context, state: &EmitState<'ctx, '_>, expression: &ScalarExpression,
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, expression: &ScalarExpression, output: &ScalarType,
 ) -> Result<Option<(usize, PointerValue<'ctx>)>, String> {
     let Some(frame) = state.projected_owner.as_ref() else { return Ok(None); };
     let Some(call) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) else { return Ok(None); };
     let Some(fields) = frame.record_calls.get(&call) else { return Ok(None); };
-    if fields.is_empty() { return Err("owning record call has empty field inventory".into()); }
+    let stamp = frame.plan.record_call_stamps.get(&call).ok_or("owning record call lost the input ABI stamp")?;
+    if fields.is_empty() || stamp.target != state.target_layout
+        || !matches!(output, ScalarType::Struct(nominal) if nominal == &stamp.nominal)
+        || !stamp.lanes.keys().eq(fields.iter())
+        || stamp.lanes.iter().any(|(field, element)| frame.plan.elements.get(field) != Some(element))
+    { return Err("owning record call descriptor stamp changed at emission".into()); }
     let slot = entry_alloca(state, record_return_sidecar_type(context, fields).into(), "owning_record_sidecar")?;
     Ok(Some((call, slot)))
 }

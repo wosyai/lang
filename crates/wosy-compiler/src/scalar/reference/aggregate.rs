@@ -7017,10 +7017,32 @@ impl ClosedAggregates {
                 }
             }
         }
+        let mut stamps = BTreeMap::new();
+        for producer in &activated {
+            let target = reservations.target_layout.ok_or("owning record has no target layout")?;
+            let projected = &proved[producer];
+            let result = projected.returning_record.as_ref().ok_or("owning record lacks result stamp")?;
+            let nominal = result.fields.first().ok_or("owning record has an empty descriptor stamp")?.structure.clone();
+            let lanes = result.fields.iter().map(|field|
+                (field.structure == nominal).then(|| projected.elements.get(field).cloned()
+                    .map(|element| (field.clone(), element))).flatten())
+                .collect::<Option<BTreeMap<_, _>>>().ok_or("owning record has a heterogeneous nominal stamp")?;
+            stamps.insert(*producer, crate::scalar::control::projected_extents::RecordDescriptorStamp {
+                target, nominal, lanes,
+            });
+        }
         let mut closed_receivers = BTreeMap::new();
         for (&receiver, sites) in &by_receiver {
             let receipts = sites.iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
-            let plan = close_receiver(receiver, &receipts).ok_or("owning record lacks an exact receiver lifecycle")?;
+            let mut plan = close_receiver(receiver, &receipts).ok_or("owning record lacks an exact receiver lifecycle")?;
+            for (&ordinal, producer) in sites {
+                let stamp = stamps.get(producer).ok_or("owning record call lacks a sealed ABI stamp")?;
+                let mut bind = plan.received_record_fields.values().filter(|(_, call, _)| *call == ordinal);
+                let (_, _, fields) = bind.next().ok_or("owning record call lost its exact bind stamp")?;
+                if bind.next().is_some() || fields != &stamp.lanes
+                    || plan.record_call_stamps.insert(ordinal, stamp.clone()).is_some()
+                { return Err("owning record call changed its sealed ABI stamp".into()); }
+            }
             if let Some(original) = proved.get(&receiver) {
                 let before = original.returning_record.as_ref().ok_or("owning record producer lacks its output proof")?;
                 let after = plan.returning_record.as_ref().ok_or("owning record relay lost its output proof")?;
@@ -7034,8 +7056,11 @@ impl ClosedAggregates {
         }
         for producer in activated {
             let plan = self.bodies.entry(producer).or_default();
+            let mut projected = closed_receivers.get(&producer).unwrap_or(&proved[&producer]).clone();
+            projected.record_return_stamp = Some(stamps.remove(&producer)
+                .ok_or("owning record lost the producer ABI stamp")?);
             if plan.ordinary_result || plan.returning.is_some() || plan.projected_tree.is_some()
-                || plan.projected_record_return.replace(closed_receivers.get(&producer).unwrap_or(&proved[&producer]).clone()).is_some()
+                || plan.projected_record_return.replace(projected).is_some()
             { return Err("owning record producer claims a competing result ABI".into()); }
             plan.ordinary_result = true;
         }
