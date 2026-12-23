@@ -1717,6 +1717,27 @@ pub(super) fn bind_record_input<'ctx>(
     let shape: BTreeSet<_> = fields.keys().cloned().collect();
     let raw = state.builder.build_load(record_return_sidecar_type(context, &shape), sidecar, "owned_record_descriptor")
         .map_err(builder_error)?.into_struct_value();
+    let slots = unpack_record_descriptors(context, state, &owner, fields, raw)?;
+    let frame = state.projected_owner.as_mut().ok_or("owning record lost its receipt frame")?;
+    for (key, slot) in slots {
+        if frame.fields.insert(key, slot).is_some() { return Err("owning record receipt overwrote a live field".into()); }
+    }
+    frame.pending_records.remove(&call);
+    frame.received_records.insert(call);
+    state.storage.insert(receiver.name.clone(), (physical, receiver.ty.clone()));
+    Ok(true)
+}
+
+// Decode the same ordered, by-value descriptor aggregate that the return
+// sidecar stores. A future formal cannot install a pointer to a caller slot.
+fn unpack_record_descriptors<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, owner: &ReferenceBindingId,
+    fields: BTreeMap<ScalarStructFieldId, ScalarType>, raw: StructValue<'ctx>,
+) -> Result<BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>, String> {
+    let shape = fields.keys().cloned().collect();
+    if fields.is_empty() || raw.get_type() != record_return_sidecar_type(context, &shape) {
+        return Err("owning record receipt changed its descriptor shape".into());
+    }
     let mut slots = BTreeMap::new();
     for (index, (field, element)) in fields.into_iter().enumerate() {
         let index = u32::try_from(index).map_err(|_| "owning record sidecar index nonrepresentable")?;
@@ -1727,14 +1748,7 @@ pub(super) fn bind_record_input<'ctx>(
         slot.publish(context, state, pair)?;
         slots.insert((owner.clone(), field), slot);
     }
-    let frame = state.projected_owner.as_mut().ok_or("owning record lost its receipt frame")?;
-    for (key, slot) in slots {
-        if frame.fields.insert(key, slot).is_some() { return Err("owning record receipt overwrote a live field".into()); }
-    }
-    frame.pending_records.remove(&call);
-    frame.received_records.insert(call);
-    state.storage.insert(receiver.name.clone(), (physical, receiver.ty.clone()));
-    Ok(true)
+    Ok(slots)
 }
 
 pub(super) fn expected_tree_input(

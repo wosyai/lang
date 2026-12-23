@@ -222,7 +222,9 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
         let record_return_sidecar = plan.projected_record_return.as_ref().map(|projected| {
             let returned = projected.returning_record.as_ref().ok_or("missing owning record ABI proof")?;
             if returned.fields.is_empty() { return Err("empty owning record ABI inventory"); }
-            definition.get_last_param().map(|value| value.into_pointer_value())
+            let position = u32::try_from(parameter_count + 1)
+                .map_err(|_| "invalid owning record result sidecar position")?;
+            definition.get_nth_param(position).map(|value| value.into_pointer_value())
                 .ok_or("missing owning record result sidecar")
         }).transpose()?;
         let inputs = plan.inputs.keys().copied().enumerate().map(|(offset, slot)| {
