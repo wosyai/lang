@@ -8630,6 +8630,27 @@ fn widened_f32_decimal_normalizer_steps_divide_at_the_f64_width() {
     assert_decimal_normalization_cut("widened_steps");
 }
 
+#[test]
+fn widened_decimal_digit_retains_the_fraction_after_its_integral_part() {
+    // _format_f32 widens the source; _format_digits_f32 subtracts the
+    // integral digit and multiplies the remaining fraction by ten.
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "next-decimal-digit.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(f32) digit = fn(input) {
+            if (input >= 3.0 && input < 4.0) {
+                f64 scaled = core.float_extend<f64>(input);
+                i32 digit_value = core.float_to_sint_trunc<i32>(scaled);
+                f64 whole = core.sint_to_float<f64>(digit_value);
+                f64 fraction = scaled - whole;
+                f64 next = fraction * 10.0;
+                digit_value == 3 && ((next >= 5.0) == (input >= 3.5))
+                    && ((next > 5.0) == (input > 3.5))
+            } else { true }
+        };
+    %%end"#;
+    assert_decimal_root(source, script.into(), "digit");
+}
+
 fn assert_decimal_normalization_cut(root: &str) {
     let std = include_str!("../../../stdlib/src/bootstrap.w");
     let declaration = "(f64, i32)(f64, i32, u64) _format_normalize_float_down = ";
@@ -8674,6 +8695,10 @@ fn assert_decimal_normalization_cut(root: &str) {
             }} else {{ true }}
         }};
     %%end"#, &std[start..start + end]);
+    assert_decimal_root(source, script, root);
+}
+
+fn assert_decimal_root(source: SourceIdentity, script: String, root: &str) {
     let parsed = parse_source(source.clone(), script, &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
