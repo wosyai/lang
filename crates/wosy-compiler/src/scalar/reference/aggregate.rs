@@ -6995,11 +6995,10 @@ impl ClosedAggregates {
         let mut by_receiver = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
         let mut activated = BTreeSet::new();
         while let Some(producer) = to_propagate.pop_first() {
-            let Some(uses) = census.consumers.get(&producer) else { continue; };
-            if !identities.contains_key(&producer) || census.opaque || census.excluded.contains(&(producer.0, producer.1))
-                || census.exact_external_uses.contains(&producer)
-                || uses.iter().any(|site| !site.closed || site.body.2.is_some())
-            { return Err("owning record result requires a complete typed call inventory".into()); }
+            if !census.consumers.contains_key(&producer) { continue; }
+            let uses = census.closed_direct_sites(producer)
+                .filter(|_| identities.contains_key(&producer))
+                .ok_or("owning record result requires a complete typed call inventory")?;
             activated.insert(producer);
             let mut affected = BTreeSet::new();
             for site in uses {
@@ -7057,6 +7056,21 @@ impl ClosedAggregates {
 }
 
 impl CheckedBackingUseCensus {
+    // A per-definition sidecar ABI is sound only when every actual call
+    // can use it. Point-level ownership proof cannot account for escapes,
+    // module initializers, or indirect calls outside that body.
+    fn closed_direct_sites(&self, producer: BodyKey) -> Option<&[CheckedBackingUse]> {
+        let uses = self.consumers.get(&producer)?;
+        if self.opaque || self.excluded.contains(&(producer.0, producer.1))
+            || self.exact_external_uses.contains(&producer)
+            || uses.iter().any(|site| !site.closed || site.body.2.is_some())
+        { return None; }
+        let mut seen = BTreeSet::new();
+        uses.iter().all(|site| seen.insert((site.body, site.occurrence.0)))
+            .then_some(uses.as_slice())
+    }
+
+
     fn collect<'a>(
         reservations: &AggregateReservations,
         module_at: &impl Fn(usize) -> Option<ModuleInput<'a>>,
