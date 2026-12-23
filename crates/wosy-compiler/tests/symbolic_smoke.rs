@@ -1600,13 +1600,40 @@ fn borrowed_match_invokes_the_selected_null_guard_before_dispatch() {
             assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
                 && matches!(&row.outputs[..], [Value::Integer(value)] if *value == Term::constant(7))));
         }
-        // Observe the ordinary match dispatch independently of Check. The value
-        // and its backing are local to probe; no imported state is assumed.
-        use wosy_compiler::{SemanticFlowGuard, symbolic::RuntimeCorridorEvidence};
-        let id = SemanticBodyId { module: (&source).into(), name: "probe".into() };
-        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("probe body"); };
-        let root = Root::Callable(body.template_id().unwrap().clone());
-        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("probe flow"); };
+    }
+}
+
+#[test]
+fn runtime_corridor_preserves_borrowed_match_dispatch_after_reading_its_tag() {
+    use wosy_compiler::{SemanticFlowGuard, StdlibPolicySource, symbolic::RuntimeCorridorEvidence};
+    for (setup, scrutinee, payload, invalid) in [
+        ("", "item", "payload", false),
+        ("", "&item", "*payload", false),
+        ("*Mark ptr = null; item;", "ptr", "*payload", true),
+    ] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "runtime-match.w".into(), "r1".into());
+        let input = format!(r#"%%start
+            enum Mark {{ low(u8); high(u8); }}
+            Mark item = Mark::high(7);
+            {setup}
+            match ({scrutinee}) {{
+                low(payload) {{ {payload} }}
+                high(payload) {{ {payload} }}
+            }};
+        %%end"#);
+        let parsed = parse_source(source.clone(), input.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "r1".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w").into(), comment_categories: Vec::new(), used: Default::default(),
+        }).expect("real std guard");
+        let root = Root::ModuleInitialization((&source).into());
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("module flow"); };
         let arms: Vec<_> = flow.edges.iter().filter_map(|edge| match edge.guard {
             SemanticFlowGuard::Match { index, .. } => Some((index, *edge)), _ => None,
         }).collect();
