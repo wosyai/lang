@@ -8572,17 +8572,23 @@ mod tests {
     fn runtime_array_binder_extents_are_typed_without_allocating_elements() {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "main.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), "%%start
+u64(u8[]) length = fn(values) { core.array_len(&values) };
 %%end".into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let id = SemanticBodyId { module: (&source).into(), name: "length".into() };
         let prepared = prepare_scalar_project(
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
             vec![source], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
         ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
         let mut evaluator = PreparedExecution::new(&prepared);
-        let ty = SemanticType::RuntimeArray { element: Box::new(SemanticType::Primitive(SemanticPrimitive::U8)) };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed length"); };
+        let SemanticType::Callable { parameters, .. } = &body.template_id().unwrap().signature else { panic!("callable"); };
+        let [ty] = parameters.as_slice() else { panic!("one declared binder"); };
+        assert!(matches!(ty, SemanticType::RuntimeArray { element } if **element == SemanticType::Primitive(SemanticPrimitive::U8)));
         let mut ids = EvaluationIds::default();
         let boundary = ids.input_boundary();
         let start = PathCondition::default();
-        let [(path, binder)]: [(PathCondition, Value); 1] = evaluator.typed_value_partitions(&ty, &start, &mut ids).unwrap().try_into().unwrap();
+        let [(path, binder)]: [(PathCondition, Value); 1] = evaluator.typed_value_partitions(ty, &start, &mut ids).unwrap().try_into().unwrap();
         let Value::SparseArray(array) = &binder else { panic!("lazy runtime array"); };
         let extent = array.extent.bounds(&path);
         assert_eq!(extent.low, Some(0.into()));
@@ -8735,7 +8741,7 @@ mod tests {
     #[test]
     fn build_index_probe_compares_values_at_their_frozen_points() {
         let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
-        let parsed = parse_source(source.clone(), "%%start\nu8() indexes = fn { u8 a = 1; u8 b = 2; b };\n%%end".into(), &[]);
+        let parsed = parse_source(source.clone(), "%%start\nu8() indexes = fn { u8 a = 1; a; u8 b = 2; b };\n%%end".into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
@@ -8943,7 +8949,7 @@ mod tests {
         let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
         let parse = parse_source(source.clone(), r#"%%start
             u8(u8) count_down = fn(n) {
-                if (n == 0) { 0 } else { count_down(core.sub_wrapping(n, 1)) }
+                if (n == 0) { 0 } else { count_down(core.sub_wrapping<u8>(n, 1)) }
             };
         %%end"#.into(), &[]);
         assert!(parse.diagnostics.is_empty());
@@ -9159,7 +9165,7 @@ mod tests {
     #[test]
     fn match_moves_the_payload_from_the_selected_prepared_variant() {
         let result = execute("choose",
-            "enum Event { ready(u8); idle; } u8() choose = fn { Event e = Event.ready(17); match (e) { ready(value) { value } idle { 0 } } };",
+            "enum Event { ready(u8); idle; } u8() choose = fn { Event e = Event::ready(17); match (e) { ready(value) { value } idle { 0 } } };",
             &[]);
         assert!(result.pending.is_empty());
         let [state] = result.returns.as_slice() else { panic!("one outcome"); };
@@ -9169,7 +9175,7 @@ mod tests {
     #[test]
     fn borrowed_match_binds_a_place_for_the_payload_not_a_new_value() {
         let result = execute("borrow_variant",
-            "enum Event { ready(u8); idle; } u8() borrow_variant = fn { Event e = Event.ready(17); match (&e) { ready(value) { *value } idle { 0 } } };",
+            "enum Event { ready(u8); idle; } u8() borrow_variant = fn { Event e = Event::ready(17); match (&e) { ready(value) { *value } idle { 0 } } };",
             &[]);
         assert!(result.pending.is_empty());
         let [state] = result.returns.as_slice() else { panic!("one outcome"); };
@@ -9187,7 +9193,7 @@ mod tests {
 
     #[test]
     fn typed_primitive_comparisons_reuse_the_fact_of_the_taken_branch() {
-        let result = execute("ordered", "bool(u8) ordered = fn(x) { if x < 9 { x != 9 } else { x >= 9 } };",
+        let result = execute("ordered", "bool(u8) ordered = fn(x) { if (x < 9) { x != 9 } else { x >= 9 } };",
             &[Value::Integer(Term::constant(2))]);
         assert!(result.pending.is_empty());
         let [state] = result.returns.as_slice() else { panic!("one outcome"); };
