@@ -182,22 +182,22 @@ impl FloatProjection {
         // Decimal normalization scales an already rounded value. Keep the
         // previous map on its original coordinate; combining factors would
         // incorrectly round only once.
-        let (source, source_rank, prior) = match input {
-            Value::FloatProjection(image) if image.source == image.result =>
-                (image.source, Arc::clone(&image.source_rank), Some(Arc::new(image.clone()))),
+        let (source, source_rank, operand_order, prior) = match input {
+            Value::FloatProjection(image) =>
+                (image.source, Arc::clone(&image.source_rank), image.result, Some(Arc::new(image.clone()))),
             other => {
                 let (order, rank) = FiniteOrder::rank_expression(other)?;
-                (order, Arc::new(rank), None)
+                (order, Arc::new(rank), order, None)
             }
         };
-        let factor = match (source, factor) {
+        let factor = match (operand_order, factor) {
             (FiniteOrder::F32, Value::Float32(bits))
                 if f32::from_bits(*bits).is_finite() && f32::from_bits(*bits) > 0.0 => u64::from(*bits),
             (FiniteOrder::F64, Value::Float64(bits))
                 if f64::from_bits(*bits).is_finite() && f64::from_bits(*bits) > 0.0 => *bits,
             _ => return None,
         };
-        let image = Self { source_rank, source, result: source, prior,
+        let image = Self { source_rank, source, result: operand_order, prior,
             mapping: FloatMapping::PositiveRoundedScale { factor, divide }, lifted_f32: false };
         // No NaN or infinity is introduced. Both admitted extrema must
         // have finite machine results; only then is the whole lane finite.
@@ -339,7 +339,10 @@ impl FloatProjection {
                     | FloatMapping::PositiveRoundedScale { divide: true, .. }) {
                     BinaryOperator::Divide
                 } else { BinaryOperator::Multiply };
-                let factor = match self.source {
+                // The coordinate may be f32 while the prepared operation
+                // scales its widened f64 value. Decode at the operation's
+                // format rather than the original coordinate's width.
+                let factor = match format {
                     FiniteOrder::F32 => Value::Float32(u32::try_from(factor).ok()?),
                     FiniteOrder::F64 => Value::Float64(factor),
                     FiniteOrder::Char => return None,
