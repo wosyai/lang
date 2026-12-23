@@ -43,6 +43,25 @@ impl RegionInputs for EqualityObserver {
 }
 
 impl PreparedExecution<'_> {
+    /// Run the authored context, not a reconstructed predicate. The caller
+    /// supplies the selected value from the equality on this particular row.
+    pub(in crate::scalar::symbolic) fn read_rewrite_context(
+        &mut self, execution: &ExecutionPartition, owner: &PreparedProofInstance, activation: &ActivationId,
+        row: usize, term: usize, path: &PathCondition, hole: &Value, ids: &mut EvaluationIds,
+    ) -> Option<ExecutionPartition> {
+        if !self.is_check_policy_scope() || !ids.owns_activation(activation)
+            || !self.closed_root_proof_rows(execution, owner, activation)?.contains(&row) { return None; }
+        let [step] = owner.binding().plan.as_ref()?.steps.as_slice() else { return None; };
+        if !matches!(step.rule, crate::PreparedProofRule::Rewrite { context, .. } if context == term) { return None; }
+        let returned = execution.root_return(row)?;
+        if !returned.path.covers(path) { return None; }
+        let args = &execution.root_call.as_ref()?.activation.arguments;
+        let SemanticLookup::Found(read) = self.read_bound_proof_region(owner, term, args, Some(&returned.outputs),
+            &[], None, path.clone(), &returned.memory, returned.observations, returned.trace, ids, ProofReadMode::RewriteHole(hole))
+            else { return None; };
+        Some(read)
+    }
+
     /// Deliver no observations unless the *entire* requested returning row
     /// has a closed snapshot evaluation. Pair by receipt, not by order or
     /// a later read of the same source expression.

@@ -1081,6 +1081,7 @@ enum ProofReadMode<'a, 'r> {
     Ordinary,
     Entry(&'a mut ProofEntryReads<'r>),
     Rewrite(&'a mut rewrite_observation::EqualityObserver),
+    RewriteHole(&'a Value),
 }
 
 /// Only a term bound to a real returning activation can service an entry
@@ -2747,6 +2748,10 @@ impl PreparedExecution<'_> {
                 None => Some(RegionInput::Demand(ordinal)),
             },
             Input::Universal(position) => universals.get(*position).cloned().map(RegionInput::Ready),
+            Input::RewriteHole => match &mode {
+                ProofReadMode::RewriteHole(value) => Some(RegionInput::Ready((*value).clone())),
+                _ => None,
+            },
             Input::Logical(crate::ProofLogicalBinding::Entry { .. }) if matches!(mode, ProofReadMode::Entry(_)) => Some(RegionInput::Demand(ordinal)),
             Input::Existential(_) | Input::MatchPayload { .. } => witness?.input(slot).cloned().map(RegionInput::Ready),
             _ => None,
@@ -2755,7 +2760,7 @@ impl PreparedExecution<'_> {
         // rows, never permission to reuse ordinary returns.
         let mut none = NoDemands;
         let resolver: &mut dyn RegionInputs = match mode { ProofReadMode::Entry(entries) => entries,
-            ProofReadMode::Rewrite(capture) => capture, ProofReadMode::Ordinary => &mut none };
+            ProofReadMode::Rewrite(capture) => capture, ProofReadMode::Ordinary | ProofReadMode::RewriteHole(_) => &mut none };
         self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, path, arguments,
             ids, memory.clone(), observations, resolver, None, None, Arc::from([]), None, trace, None)
     }
@@ -8820,6 +8825,50 @@ mod tests {
         let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(), arguments)
             else { panic!("missing flow"); };
         result
+    }
+
+    #[test]
+    fn rewrite_runs_the_selected_prepared_context_with_the_observed_scalar() {
+        use super::super::proof_root::RootProofReadFailure as F;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "contexts.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(u8,u8) select = fn(v, other) { if (v == other) { other } else { v } };
+            bool(bool) echo = fn(v) { v };
+            proof same for select(v, other) -> (out) ensures (out == v) { core.rewrite(out == v, _ == v); }
+            proof reverse for select(v, other) -> (out) ensures (v == out) { core.rewrite(v == out, v == _); }
+            proof different for select(v, other) -> (out) ensures (out == other) { core.rewrite(out == v, _ == other); }
+            proof negative for echo(v) -> (out) ensures (!out) { core.rewrite(out == v, !_); }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let mut evaluator = PreparedExecution::new(&prepared);
+        evaluator.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        for (name, args, expected) in [
+            ("select", vec![Value::Integer(Term::constant(7)), Value::Integer(Term::constant(11))], vec![(0,true),(1,true),(2,false)]),
+            ("echo", vec![Value::Bool(Condition::Constant(false))], vec![(3,true)]),
+            ("echo", vec![Value::Bool(Condition::Constant(true))], vec![(3,false)]),
+        ] {
+            let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("{name}"); };
+            let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+                PathCondition::default(), ready_inputs(&args), &mut ids, Memory::default(), PlaceObservations::default(),
+                &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("real root"); };
+            for (ordinal, pass) in expected {
+                let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+                let result = evaluator.verify_direct_root_proof(&run, &owner, run.root_call.as_ref().unwrap().activation.id(), &mut ids);
+                if pass { assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{ordinal}: {result:?}"); }
+                else {
+                    let binding = owner.binding();
+                    assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span ==
+                        binding.terms[binding.plan.as_ref().unwrap().conclusion].span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(F::Inconclusive)), "{ordinal}: {result:?}");
+                }
+            }
+        }
     }
 
     #[test]
