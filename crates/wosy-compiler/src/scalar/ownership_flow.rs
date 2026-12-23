@@ -2521,9 +2521,9 @@ u8() inspect = fn { identity(pair()) };
     fn descriptor_pass_only_proves_a_local_environment_for_an_unused_formal() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         use super::super::ownership_closures::CellPlacement;
-        for (body, expected) in [("7", CellPlacement::Local), ("input()", CellPlacement::NeedsEscapeProof)] {
+        for (parameter, body, expected) in [("_", "7", CellPlacement::Local), ("input", "input()", CellPlacement::NeedsEscapeProof)] {
             let declarations = format!(r#"
-u8(u8()) receive = fn(input) {{ {body} }};
+u8((u8())) receive = fn({parameter}) {{ {body} }};
 u8() inspect = fn {{
     u8 value = 5;
     u8() descriptor = fn {{ value }};
@@ -2679,8 +2679,8 @@ bool() always = fn { true };
 generic T;
 T(T) inner = fn(value) { value };
 generic U;
-U(U) outer = fn(value) { inner(value) };
-*u8(*u8) inspect = fn(value) { outer(value) };
+U(U) outer = fn(value) { inner<U>(value) };
+*u8(*u8) inspect = fn(value) { outer<*u8>(value) };
 "#);
         let context = Context::validated(&root, None).unwrap();
         let result = super::super::ownership_analysis::derive_from_roots(&prepared, [context.clone()],
@@ -2755,14 +2755,14 @@ u8() inspect = fn {
     #[test]
     fn returned_callable_formal_is_substituted_at_each_prepared_call() {
         let (prepared, root) = prepare(r#"
-u8()(u8()) bounce = fn(input) { input };
+u8()((u8())) bounce = fn(input) { input };
 u8() inspect = fn {
     u8 first = 4;
     u8 second = 5;
     u8() left = fn { first };
     u8() right = fn { second };
     u8() returned = bounce(left);
-    u8() discarded = bounce(right);
+    bounce(right);
     returned()
 };
 "#);
@@ -2814,6 +2814,7 @@ u8(bool) inspect = fn(choose) {
     u8() left = fn { first };
     u8() right = fn { second };
     u8() unrelated = fn { 7 };
+    unrelated;
     u8() selected = if (choose) { left } else { right };
     selected()
 };
@@ -3146,7 +3147,7 @@ u8() inspect = fn {
     Payload saved = holder.data;
     u8 unaffected = holder.other;
     holder.data = {.value = 9};
-    holder.data.value + unaffected
+    holder.data.value + unaffected + saved.value
 };
 "#);
         let mut query = prepared.semantic_queries();
