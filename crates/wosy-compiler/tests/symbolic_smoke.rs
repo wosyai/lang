@@ -1709,6 +1709,29 @@ fn a_fixed_value_field_guard_precedes_the_next_real_index_call() {
             assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
                 && matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(3))));
         }
+        // Build freezes the first source index once, even when its guard
+        // returns to the same point. A failing guard never reaches index two.
+        let id = SemanticBodyId { module: (&source).into(), name: "probe".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("probe"); };
+        let root = Root::Callable(body.template_id().unwrap().clone());
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("probe flow"); };
+        let mut indices = [None; 2];
+        for edge in &flow.edges {
+            let SemanticFlowPoint::Leave(node @ SemanticNode::Expression(occurrence)) = edge.to else { continue; };
+            if let SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedValueFieldExtent {
+                position, index, ..
+            })) = queries.read(SemanticQuery::CheckedAccessSite { root: root.clone(), occurrence, type_arguments: Vec::new() }) {
+                assert_eq!(index, node);
+                indices[position] = Some((edge.to, node));
+            }
+        }
+        let capture = indices[0].expect("first field index");
+        let at = indices[1].expect("second field index").0;
+        use wosy_compiler::symbolic::RuntimeIndexRelation;
+        let exact = engine.runtime_exact_index(&root, None, at, capture);
+        let compared = engine.compare_runtime_index_with_literal(&root, None, at, capture, &first.into());
+        assert_eq!((exact, compared), if outside { (None, RuntimeIndexRelation::Unknown) }
+            else { (Some(first.into()), RuntimeIndexRelation::Same) });
     }
 }
 
