@@ -66,16 +66,16 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
     type Failure = RootProofReadFailure;
 
     fn bind_universal(&mut self, row: RootProofRow, ordinal: usize, ty: &crate::ScalarType)
-        -> Result<Vec<RootProofRow>, Self::Failure>
+        -> Result<Vec<RootProofRow>, RootProofReadFailure>
     {
         if row.universals.len() != ordinal || self.owner.binding().quantified.get(ordinal) != Some(ty) {
-            return Err(Self::Failure::Unavailable);
+            return Err(RootProofReadFailure::Unavailable);
         }
         let prepared = self.evaluator.prepared;
         let ty = prepared.semantic_modules().resolve_bound_type(prepared.project(), ty, &[])
-            .ok_or(Self::Failure::Unavailable)?;
+            .ok_or(RootProofReadFailure::Unavailable)?;
         let values = self.evaluator.typed_value_partitions(&ty, &row.path, self.ids)
-            .ok_or(Self::Failure::Inconclusive)?;
+            .ok_or(RootProofReadFailure::Inconclusive)?;
         Ok(values.into_iter().map(|(path, value)| {
             let mut universals = row.universals.clone();
             universals.push(value);
@@ -84,7 +84,7 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
     }
 
     fn restrict(&mut self, row: RootProofRow, term: usize, phase: ProofReadPhase)
-        -> Result<Vec<RootProofRow>, Self::Failure>
+        -> Result<Vec<RootProofRow>, RootProofReadFailure>
     {
         let (paths, _) = self.predicate_paths(&row, term, phase)?;
         Ok(paths.into_iter().map(|path| RootProofRow { path, ..row.clone() }).collect())
@@ -101,12 +101,12 @@ impl ProofEngine for RootProofEngine<'_, '_> {
     type SummaryDependency = std::convert::Infallible;
     type Failure = RootProofReadFailure;
 
-    fn is_deferred_failure(&self, _: &Self::Failure) -> bool { true }
+    fn is_deferred_failure(&self, _: &RootProofReadFailure) -> bool { true }
 
-    fn establish(&mut self, row: &RootProofRow, term: &Self::Goal) -> Result<(), Self::Failure> {
-        let term = term.ok_or(Self::Failure::Unsupported)?;
+    fn establish(&mut self, row: &RootProofRow, term: &Self::Goal) -> Result<(), RootProofReadFailure> {
+        let term = term.ok_or(RootProofReadFailure::Unsupported)?;
         let (_, no) = self.predicate_paths(row, term, ProofReadPhase::CallReturn)?;
-        no.is_empty().then_some(()).ok_or(Self::Failure::Inconclusive)
+        no.is_empty().then_some(()).ok_or(RootProofReadFailure::Inconclusive)
     }
 
     fn with_established(&mut self, row: RootProofRow, _: &Self::Goal) -> RootProofRow {
@@ -115,28 +115,28 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         row
     }
 
-    fn apply(&mut self, _: &RootProofRow, _: &usize) -> Result<ProofUse<Self::Goal, Self::SummaryDependency>, Self::Failure> {
-        Err(Self::Failure::Unsupported)
+    fn apply(&mut self, _: &RootProofRow, _: &usize) -> Result<ProofUse<Self::Goal, Self::SummaryDependency>, RootProofReadFailure> {
+        Err(RootProofReadFailure::Unsupported)
     }
 
-    fn rewrite(&mut self, _: &Self::Goal, _: &Self::Goal, _: &usize) -> Result<Self::Goal, Self::Failure> {
-        Err(Self::Failure::Unsupported)
+    fn rewrite(&mut self, _: &Self::Goal, _: &Self::Goal, _: &usize) -> Result<Self::Goal, RootProofReadFailure> {
+        Err(RootProofReadFailure::Unsupported)
     }
 
     fn validate_rewrite_transport(&mut self, _: &RootProofRow, _: &Self::Goal, _: &Self::Goal)
-        -> Result<std::collections::BTreeSet<Self::SummaryDependency>, Self::Failure>
+        -> Result<std::collections::BTreeSet<Self::SummaryDependency>, RootProofReadFailure>
     {
-        Err(Self::Failure::Unsupported)
+        Err(RootProofReadFailure::Unsupported)
     }
 
     fn witness_obligations(&mut self, _: &RootProofRow, _: &Self::Goal, _: &usize)
-        -> Result<(Self::Goal, Self::Goal), Self::Failure>
+        -> Result<(Self::Goal, Self::Goal), RootProofReadFailure>
     {
-        Err(Self::Failure::Unsupported)
+        Err(RootProofReadFailure::Unsupported)
     }
 
-    fn partition(&mut self, _: RootProofRow, _: &[Self::Goal]) -> Result<Vec<(usize, RootProofRow)>, Self::Failure> {
-        Err(Self::Failure::Unsupported)
+    fn partition(&mut self, _: RootProofRow, _: &[Self::Goal]) -> Result<Vec<(usize, RootProofRow)>, RootProofReadFailure> {
+        Err(RootProofReadFailure::Unsupported)
     }
 }
 

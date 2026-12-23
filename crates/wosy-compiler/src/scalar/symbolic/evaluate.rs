@@ -8589,6 +8589,16 @@ generic T;
 T(T) identity = fn(n) { n };
 proof reflexive for identity(input) -> (out) where (input == input) ensures (input == out) {}
 proof contradictory for identity(input) -> (out) ensures (input != out) {}
+proof universal for identity(input) -> (out)
+forall (T arbitrary where arbitrary == input)
+ensures (arbitrary == out) {}
+proof uncovered for identity(input) -> (out)
+forall (T arbitrary)
+ensures (arbitrary == out) {}
+proof emptyDomain for identity(input) -> (out)
+forall (T arbitrary where false)
+ensures (false) {}
+
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -8639,6 +8649,15 @@ proof contradictory for identity(input) -> (out) ensures (input != out) {}
         let opposite = prepared.materialize_proof_instance(1, &instance).unwrap();
         assert!(matches!(evaluator.verify_direct_root_proof(&run, &opposite, activation, &mut ids),
             Err(crate::PreparedProofFailure::Step(_))));
+        let universal = prepared.materialize_proof_instance(2, &instance).unwrap();
+        assert!(matches!(evaluator.verify_direct_root_proof(&run, &universal, activation, &mut ids),
+            Ok(Some(_))));
+        let uncovered = prepared.materialize_proof_instance(3, &instance).unwrap();
+        assert!(matches!(evaluator.verify_direct_root_proof(&run, &uncovered, activation, &mut ids),
+            Err(crate::PreparedProofFailure::Step(_))));
+        let empty = prepared.materialize_proof_instance(4, &instance).unwrap();
+        assert!(matches!(evaluator.verify_direct_root_proof(&run, &empty, activation, &mut ids),
+            Ok(None)));
         assert!(matches!(evaluator.verify_direct_root_proof(&run, &owner, other_activation, &mut ids),
             Err(crate::PreparedProofFailure::OpenSymbolicPartition)));
         for (activation, row, phase) in [
