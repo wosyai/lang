@@ -8617,6 +8617,15 @@ fn a_signed_quotient_keeps_identity_across_bitcast_and_modular_full_word_reflect
 
 #[test]
 fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input() {
+    assert_decimal_normalization_cut("normalize");
+}
+
+#[test]
+fn completed_decimal_normalizer_steps_keep_each_separately_rounded_result() {
+    assert_decimal_normalization_cut("steps");
+}
+
+fn assert_decimal_normalization_cut(root: &str) {
     let std = include_str!("../../../stdlib/src/bootstrap.w");
     let declaration = "(f64, i32)(f64, i32, u64) _format_normalize_float_down = ";
     let start = std.find(declaration).expect("standard decimal normalization");
@@ -8636,6 +8645,17 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
                 exponent == 2 && ((scaled >= core.bitcast<f64>(cut)) == (input >= core.bitcast<f64>(first)))
             }} else {{ true }}
         }};
+        bool(f64) steps = fn(input) {{
+            if (input >= 100.0 && input < 1000.0) {{
+                u64 one = 1;
+                i32 start = 0;
+                f64 left, i32 first_exponent = _format_normalize_float_down(input, start, one);
+                f64 scaled, i32 exponent = _format_normalize_float_down(left, first_exponent, one);
+                u64 first = 4641240890982006786;
+                u64 cut = 4611686018427387906;
+                exponent == 2 && ((scaled >= core.bitcast<f64>(cut)) == (input >= core.bitcast<f64>(first)))
+            }} else {{ true }}
+        }};
     %%end"#, &std[start..start + end]);
     let parsed = parse_source(source.clone(), script, &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -8643,7 +8663,7 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
-    let id = SemanticBodyId { module: (&source).into(), name: "normalize".into() };
+    let id = SemanticBodyId { module: (&source).into(), name: root.into() };
     // The helper has ordinary integer arithmetic too: `budget / two`
     // and the exponent update use the project's real standard policy.
     let prepared = prepared.with_effective_integer_policy(&wosy_compiler::StdlibPolicySource {
