@@ -3396,8 +3396,17 @@ u8() inspect = fn {
     *left + *right
 };
 "#);
-        let BodyObservations { borrow_candidates: candidates, stats, .. } =
-            observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let (BodyObservations { borrow_candidates: candidates, stats, .. }, misses) =
+            super::super::ownership_origins::trace_refinement_misses(||
+                observe_body(&facts, |_, _, _| IndexRelation::Unknown));
+        for (candidate, caller) in &misses {
+            let at = facts.point_anchors[candidate.point.0];
+            let origin = facts.keys.iter().find(|(_, id)| **id == candidate.origin);
+            let site = facts.sites.get(candidate.loan.0);
+            let probes: Vec<_> = facts.places.iter().filter(|row| row.point == at).collect();
+            eprintln!("refinement miss {candidate:?} at {at:?}, carrier {origin:?}, loan site {site:?}, probes {probes:?}\n{caller}");
+        }
+        assert_eq!(misses.len(), stats.candidates_refined);
         assert!(candidates.is_empty());
         assert_eq!(stats.candidates_refined, 0);
     }
