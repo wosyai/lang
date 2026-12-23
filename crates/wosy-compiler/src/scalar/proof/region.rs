@@ -51,4 +51,5 @@ pub(in crate::scalar) struct ProofRegionSeed {
 }
 
 pub(in crate::scalar) type ProofRegionSeeds = Vec<Vec<Vec<Option<ProofRegionSeed>>>>;
-pub(in crate::scalar) type PreparedProofRegions = Vec<Vec<Option<PreparedProofRegion>>>;
+pub(in crate::scalar) type ProofRegionTable = std::sync::Arc<[Option<PreparedProofRegion>]>;
+pub(in crate::scalar) type PreparedProofRegions = Vec<ProofRegionTable>;

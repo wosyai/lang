@@ -8656,7 +8656,7 @@ pub(super) fn resolve_proof_families(
             }
             result.append(&mut prepared);
         }
-        result
+        result.into()
     }).collect();
     if errors.is_empty() { Ok(regions) } else { Err(errors) }
 }

@@ -1134,7 +1134,7 @@ impl RegionInputs for ProofEntryReads<'_> {
             || at.reader.is_some() || !self.activation.entry_path.covers(at.path)
         { return None; }
         let Input::Logical(ProofLogicalBinding::Entry { expression }) =
-            self.owner.regions.get(outer)?.as_ref()?.parameters.get(at.input)? else { return None; };
+            self.owner.region(outer)?.parameters.get(at.input)? else { return None; };
         // The selected operand must itself be a snapshot read, not a call,
         // raw access, assignment, atomic operation, or nested logical demand.
         let operand = binding.terms.get(*expression)?;
@@ -2733,9 +2733,9 @@ impl PreparedExecution<'_> {
             return SemanticLookup::Unavailable;
         }
         let ordinal = binding.region_ordinal(term);
-        let Some(root @ Root::InstantiatedProofTerm { .. }) = owner.address(ordinal)
+        let Some(root @ (Root::InstantiatedProofTerm { .. } | Root::ProofTerm { .. })) = owner.address(ordinal)
             else { return SemanticLookup::Unavailable; };
-        let Some(region) = owner.regions.get(ordinal).and_then(Option::as_ref)
+        let Some(region) = owner.region(ordinal)
             .filter(|region| region.captures.is_none())
             else { return SemanticLookup::Unavailable; };
         let Some(arguments) = region.parameters.iter().enumerate().map(|(ordinal, slot)| match slot {
@@ -8830,6 +8830,62 @@ mod tests {
     #[test]
     fn unresolved_domain_on_one_return_does_not_erase_the_sibling_obligation() {
         check_domain_siblings(false);
+    }
+
+    #[test]
+    fn direct_overload_roots_verify_their_own_eager_regions() {
+        use super::super::{root_proof_inventory::LocalObligation, proof_root::RootProofReadFailure};
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "family.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            choose = overload {
+                u8(u8) => fn(v) { v };
+                u16(u16) => fn(v) { v; 9 };
+            };
+            proof law for choose(v) -> (out) ensures (out == v) {}
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let plans = prepared.proof_plans(0);
+        assert_eq!(plans.len(), 2);
+        let mut eval = PreparedExecution::new(&prepared);
+        eval.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        for (i, binding) in plans.iter().enumerate() {
+            let instance = binding.instance.as_ref().unwrap();
+            let plan = binding.plan.as_ref().unwrap();
+            assert!(matches!(prepared.materialize_proof_instance(0, instance),
+                Err(crate::PreparedProofInstantiationError::AlreadyPrepared)));
+            let owner = prepared.root_proof_instance(0, instance).unwrap();
+            let ordinal = binding.region_ordinal(plan.conclusion);
+            assert!(matches!(owner.address(ordinal), Some(Root::ProofTerm { ordinal: t, .. }) if t == ordinal));
+            let other = &plans[1-i];
+            assert!(owner.address(other.region_ordinal(other.plan.as_ref().unwrap().conclusion)).is_none());
+            let SemanticLookup::Found(run) = eval.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+                PathCondition::default(), ready_inputs(&[Value::Integer(Term::constant(7))]), &mut ids,
+                Memory::default(), PlaceObservations::default(), &mut NoDemands, Some(instance), None, Arc::from([]), None)
+                else { panic!("real overload root"); };
+            let law = eval.direct_root_evidence(&run, &mut ids).unwrap();
+            assert_eq!(&law.instance, instance);
+            let [item] = law.declarations.as_slice() else { panic!("one declaration"); };
+            assert_eq!((&item.source, item.ordinal, item.name.as_str()), (&source, 0, "law"));
+            let expected = match binding.inputs.as_slice() {
+                [crate::ScalarType::U8] => {
+                    assert!(matches!(&item.outcome, LocalObligation::Verified(d) if d.dependencies().is_empty()), "{item:?}");
+                    7
+                }
+                [crate::ScalarType::U16] => {
+                    assert!(matches!(&item.outcome, LocalObligation::Pending(crate::PreparedProofFailure::Step(s))
+                        if s.span == binding.terms[plan.conclusion].span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(RootProofReadFailure::Inconclusive)), "{item:?}");
+                    9
+                }
+                _ => panic!("unexpected arm"),
+            };
+            assert!(matches!(run.returns.as_slice(), [r] if matches!(r.outputs.as_slice(),
+                [Value::Integer(n)] if n == &Term::constant(expected))));
+        }
     }
 
     #[test]

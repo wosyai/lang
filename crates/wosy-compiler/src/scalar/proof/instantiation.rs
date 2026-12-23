@@ -29,6 +29,7 @@ pub enum PreparedProofInstantiationError {
 #[derive(PartialEq)]
 enum ProofTypingSubject {
     Instance,
+    EagerInstance,
     ParametricTemplate(SemanticTemplateId),
 }
 
@@ -39,7 +40,7 @@ pub struct PreparedProofInstance {
     snapshot: Arc<()>,
     binding: TypedProofForBinding,
     typing_subject: ProofTypingSubject,
-    pub(in crate::scalar) regions: Vec<Option<PreparedProofRegion>>,
+    pub(in crate::scalar) regions: super::region::ProofRegionTable,
 }
 
 impl PartialEq for PreparedProofInstance {
@@ -59,10 +60,11 @@ impl PreparedProofInstance {
 
     pub fn binding(&self) -> &TypedProofForBinding { &self.binding }
     pub fn address(&self, ordinal: usize) -> Option<SemanticExecutionAddress> {
-        self.regions.get(ordinal)?.as_ref()?;
+        self.region(ordinal)?;
         let module = self.module.clone();
         let proof = self.proof.clone();
         Some(match &self.typing_subject {
+            ProofTypingSubject::EagerInstance => SemanticExecutionAddress::ProofTerm { module, proof, ordinal },
             ProofTypingSubject::Instance =>
                 SemanticExecutionAddress::InstantiatedProofTerm { module, proof, instance: self.binding.instance.as_ref()?.clone(), ordinal },
             ProofTypingSubject::ParametricTemplate(template) =>
@@ -70,13 +72,20 @@ impl PreparedProofInstance {
         })
     }
     pub fn inputs(&self, ordinal: usize) -> Option<&[PreparedProofInput]> {
-        self.regions.get(ordinal)?.as_ref().map(|region| region.parameters.as_slice())
+        self.region(ordinal).map(|region| region.parameters.as_slice())
+    }
+    pub(in crate::scalar) fn region(&self, ordinal: usize) -> Option<&PreparedProofRegion> {
+        // Eager overloads share the declaration's immutable table, not each other's terms.
+        let local = ordinal.checked_sub(self.binding.region_base)?;
+        self.binding.terms.get(local)?;
+        self.regions.get(ordinal)?.as_ref()
     }
 }
 
 #[derive(Eq, Hash, PartialEq)]
 enum Key {
     Instance(usize, SemanticInstanceId),
+    Eager(usize, SemanticInstanceId),
     ParametricTemplate(usize, SemanticTemplateId),
 }
 type Materialization = Result<Arc<PreparedProofInstance>, PreparedProofInstantiationError>;
@@ -178,7 +187,7 @@ impl ProofInstantiations {
             Ok(Arc::new(PreparedProofInstance {
                 module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(),
                 snapshot: Arc::clone(prepared.live_snapshot_token()), binding,
-                typing_subject: ProofTypingSubject::Instance, regions,
+                typing_subject: ProofTypingSubject::Instance, regions: regions.into(),
             }))
         }).clone()
     }
@@ -189,6 +198,24 @@ impl ProofInstantiations {
         self.entries.lock().expect("proof instance registry")
             .get(&Key::ParametricTemplate(ordinal, template.clone()))
             .and_then(|entry| entry.get()?.as_ref().ok().cloned())
+    }
+
+    pub(in crate::scalar) fn retain_eager(&self, prepared: &PreparedScalarProject, ordinal: usize,
+        instance: &SemanticInstanceId, regions: &super::region::ProofRegionTable) -> Materialization {
+        use PreparedProofInstantiationError as Error;
+        let proof = prepared.proof_declarations().get(ordinal).ok_or(Error::WrongTarget)?;
+        let key = Key::Eager(ordinal, instance.clone());
+        let slot = self.entries.lock().expect("proof instance registry").entry(key).or_default().clone();
+        slot.get_or_init(|| {
+            let mut plans = prepared.proof_plans(ordinal).iter().filter(|p| p.instance.as_ref() == Some(instance));
+            let binding = plans.next().ok_or(Error::WrongTarget)?;
+            if plans.next().is_some() || binding.plan.is_none() { return Err(Error::Unavailable); }
+            Ok(Arc::new(PreparedProofInstance {
+                module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(),
+                snapshot: Arc::clone(prepared.live_snapshot_token()), binding: binding.clone(),
+                typing_subject: ProofTypingSubject::EagerInstance, regions: regions.clone(),
+            }))
+        }).clone()
     }
 
     pub(in crate::scalar) fn materialize_parametric(
@@ -229,7 +256,7 @@ impl ProofInstantiations {
             Ok(Arc::new(PreparedProofInstance {
                 module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(),
                 snapshot: Arc::clone(prepared.live_snapshot_token()), binding,
-                typing_subject: ProofTypingSubject::ParametricTemplate(template.clone()), regions,
+                typing_subject: ProofTypingSubject::ParametricTemplate(template.clone()), regions: regions.into(),
             }))
         }).clone()
     }

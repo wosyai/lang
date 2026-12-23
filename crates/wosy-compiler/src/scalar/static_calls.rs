@@ -348,6 +348,20 @@ impl PreparedScalarProject {
             .materialize(self, declaration, instance)
     }
 
+    /// For an already typed arm, borrow its flattened region table from
+    /// this Prepare. Never repeat resolution or assign it a lazy address.
+    pub(in crate::scalar) fn root_proof_instance(&self, declaration: usize, instance: &SemanticInstanceId)
+        -> Result<std::sync::Arc<proof::PreparedProofInstance>, proof::PreparedProofInstantiationError> {
+        use proof::PreparedProofInstantiationError as Error;
+        match self.materialize_proof_instance(declaration, instance) {
+            Err(Error::AlreadyPrepared) => {
+                let regions = self.proof_regions.get(declaration).ok_or(Error::Unavailable)?;
+                self.proof_instances.as_ref().ok_or(Error::Unavailable)?.retain_eager(self, declaration, instance, regions)
+            }
+            result => result,
+        }
+    }
+
     /// Resolve the possible concrete nominal instances for a typed
     /// logical application without choosing a body by position or name.
     pub fn semantic_proof_logical_candidates(
