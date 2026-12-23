@@ -1046,6 +1046,15 @@ impl<'a> ProjectedExtents<'a> {
         Some(FormalRecordMoveReceipt { source: source.clone(), moved, call, ordinal, endpoint })
     }
 
+    pub(in crate::scalar) fn transport_record_call(
+        receipt: &FormalRecordMoveReceipt, stamp: RecordDescriptorStamp,
+    ) -> ClosedFormalRecordCall {
+        ClosedFormalRecordCall {
+            owner: receipt.source.clone(), stamp,
+            tail: matches!(&receipt.endpoint, RecordCallEndpoint::ReturnOutput { .. }),
+        }
+    }
+
     pub(in crate::scalar) fn censused_formal_record_move(
         &self, ordinal: OccurrenceOrdinal, declaration: &wosy_syntax::SourceSpan, nominal: &ScalarStructId,
     ) -> Option<FormalRecordMoveReceipt> {
