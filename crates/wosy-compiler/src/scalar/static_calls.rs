@@ -1467,8 +1467,16 @@ fn projected_fields_by<'p>(
 ) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
     let structure = lookup(&id.structure)?;
     if structure.fields.get(id.index)?.id != *id { return None; }
+    let lanes = nominal_projected_fields_by(structure, lookup)?;
+    lanes.contains_key(id).then_some(lanes)
+}
+
+fn nominal_projected_fields_by<'p>(
+    structure: &ScalarStruct, lookup: &impl Fn(&ScalarStructId) -> Option<&'p ScalarStruct>,
+) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
     let mut lanes = BTreeMap::new();
-    for field in &structure.fields {
+    for (index, field) in structure.fields.iter().enumerate() {
+        if field.id.structure != structure.id || field.id.index != index { return None; }
         if let ScalarType::RuntimeArray { element, .. } = &field.ty {
             if !(reference::aggregate::ordinary_value(element) || matches!(element.as_ref(), ScalarType::Struct(id)
                     if lookup(id).is_some_and(|row| matches!(row.copy_policy, CopyPolicy::Copy | CopyPolicy::Move))))
@@ -1478,7 +1486,7 @@ fn projected_fields_by<'p>(
             return None;
         }
     }
-    lanes.contains_key(id).then_some(lanes)
+    (!lanes.is_empty()).then_some(lanes)
 }
 
 #[cfg(test)]
