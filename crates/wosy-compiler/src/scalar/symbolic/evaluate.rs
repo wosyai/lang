@@ -1668,6 +1668,9 @@ pub struct ExecutionPartition {
     /// Work that must be resolved before this state space is closed.
     /// Never converted to success or a fabricated witness.
     pub pending: Vec<PendingExecution>,
+    // Pending row ordinals with a same-frame totality receipt for the
+    // *whole* proof term. Ordinary readers still see an open execution.
+    pub(super) total_only_proof_coordinates: BTreeSet<usize>,
     // Runtime-only: seeds for this exact outer frame, collected when the
     // scheduler retires a pending flight. A missing projection is not dead.
     runtime_pending_origins: Vec<Option<Point>>,
@@ -1690,7 +1693,7 @@ impl ExecutionIsland {
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
             purpose, selected_target_requirement,
-            terminal_paths: Vec::new(), pending: Vec::new(), runtime_pending_origins: Vec::new(),
+            terminal_paths: Vec::new(), pending: Vec::new(), total_only_proof_coordinates: BTreeSet::new(), runtime_pending_origins: Vec::new(),
             prepared,
         };
         Self {
@@ -5228,10 +5231,12 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             }
                         }
-                        if let Some(operator) = partitioned_binary_operator(&op, frame) {
+                        let proof_coordinate = purpose == EvalPurpose::SnapshotObservation && frame.returns_to.is_none()
+                            && root == &result.entry_root && matches!(root, Root::InstantiatedProofTerm { .. });
+                        if let Some(operator) = partitioned_binary_operator(&op, frame, proof_coordinate) {
                             let node = Node::Expression(ordinal);
                             match self.transfer_observed_binary(root, node, operator, frame, &state.path) {
-                                Some(transfer) => {
+                                Some(super::pure::ObservedBinaryTransfer::Represented(transfer)) => {
                                     for path in transfer.arithmetic_violation {
                                         result.pending.push(PendingExecution {
                                             root: root.clone(), trace: state.trace.clone(), point, path,
@@ -5245,9 +5250,17 @@ impl PreparedExecution<'_> {
                                         work.schedule((Point::Leave(node), next), current_activation.as_ref());
                                     }
                                 }
-                                None => result.pending.push(PendingExecution {
-                                    root: root.clone(), trace: state.trace, point, path: state.path,
-                                }),
+                                missing => {
+                                    if matches!(missing, Some(super::pure::ObservedBinaryTransfer::TotalWithoutComparisonValue))
+                                        && proof_coordinate
+                                        && self.is_direct_proof_output(root, &graph, node)
+                                    {
+                                        result.total_only_proof_coordinates.insert(result.pending.len());
+                                    }
+                                    result.pending.push(PendingExecution {
+                                        root: root.clone(), trace: state.trace, point, path: state.path,
+                                    });
+                                }
                             }
                             break 'step;
                         }
@@ -6985,9 +6998,20 @@ impl PreparedExecution<'_> {
 
     fn transfer_observed_binary(&mut self, root: &Root, node: Node, operator: PureOp,
         frame: &Frame, path: &PathCondition,
-    ) -> Option<super::PurePartition> {
+    ) -> Option<super::pure::ObservedBinaryTransfer> {
         let values = self.observed_binary_operands(root, node, frame)?.map(Value::clone);
-        operator.transfer(path, &values)
+        operator.observed_binary(path, &values)
+    }
+
+    /// No checks, calls, guards or other work may remain after this
+    /// producer. A total subexpression does not certify its enclosing term.
+    fn is_direct_proof_output(&mut self, root: &Root, graph: &ExecutionGraph, node: Node) -> bool {
+        let end = graph.completion();
+        let Point::Leave(Node::Block(block)) = end else { return false; };
+        let direct = |from, to| matches!(graph.successors(from), [edge] if edge.guard == Guard::Next && edge.to == to);
+        direct(Point::Execute(node), Point::Leave(node)) && direct(Point::Leave(node), end)
+            && matches!(self.published_outputs(root, block), SemanticLookup::Found(outputs)
+                if matches!(outputs.as_slice(), [out] if out.producer == node && out.projection == 0 && out.position == 0))
     }
 
     /// A nonnull alias relation may still be unresolved. Its absence does
@@ -7666,15 +7690,16 @@ fn partition_defined_division(
 
 /// These mechanical operators may return several exact arriving states.
 /// Ordinary authored integer modes are selected by Prepare before here.
-fn partitioned_binary_operator(operation: &ObservedOperation, frame: &Frame) -> Option<PureOp> {
+fn partitioned_binary_operator(operation: &ObservedOperation, frame: &Frame, proof_coordinate: bool) -> Option<PureOp> {
     if operation.constant.is_some() { return None; }
     let Op::Binary(operator) = operation.operation else { return None; };
-    if !matches!(operator, Bin::ShiftLeft | Bin::ShiftRight | Bin::Add | Bin::Subtract
+    if operator == Bin::BitXor && !proof_coordinate { return None; }
+    if !matches!(operator, Bin::BitXor | Bin::ShiftLeft | Bin::ShiftRight | Bin::Add | Bin::Subtract
         | Bin::Multiply | Bin::Divide | Bin::Remainder) { return None; }
     let SemanticType::Primitive(primitive) = operation.ty.substitute_arguments(
         frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))? else { return None; };
     match operator {
-        Bin::ShiftLeft | Bin::ShiftRight =>
+        Bin::BitXor | Bin::ShiftLeft | Bin::ShiftRight =>
             Some(PureOp::Bitwise(operator, IntegerType::from_primitive(primitive)?)),
         _ if matches!(primitive, SemanticPrimitive::F32 | SemanticPrimitive::F64) => Some(PureOp::FloatBinary(operator)),
         _ => None,
@@ -8898,6 +8923,10 @@ proof invalidSuffix for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
 decreases (n, core.div_trunc<u8>(a,0)) { core.use(invalidSuffix(tag,0,b,c,a)); }
 proof xorStrict for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
 decreases (n, a ^ b) { core.use(xorStrict(tag,0,b,c,a)); }
+proof xorEqual for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
+decreases (core.sub_wrapping<u8>(n,n), a ^ b) { core.use(xorEqual(tag,0,b,c,a)); }
+proof nestedPartial for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
+decreases (n, core.div_trunc<u8>(a ^ b,0)) { core.use(nestedPartial(tag,0,b,c,a)); }
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -8943,12 +8972,17 @@ decreases (n, a ^ b) { core.use(xorStrict(tag,0,b,c,a)); }
         let equal_product = check(1);
         let partial_division = check(2);
         let strict_xor = check(3);
+        let equal_xor = check(4);
+        let nested_partial = check(5);
         assert!(strict_product.is_ok()
             && matches!(equal_product, Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Open)))
             && matches!(partial_division, Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(
                 RootMeasureFailure::OpenCoordinate))))
-            && strict_xor.is_ok(),
-            "strict product={strict_product:?}; equal products={equal_product:?}; partial division={partial_division:?}; strict xor={strict_xor:?}");
+            && strict_xor.is_ok()
+            && matches!(equal_xor, Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Open)))
+            && matches!(nested_partial, Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(
+                RootMeasureFailure::OpenCoordinate)))),
+            "strict product={strict_product:?}; equal products={equal_product:?}; partial division={partial_division:?}; strict xor={strict_xor:?}; equal xor={equal_xor:?}; nested partial={nested_partial:?}");
     }
 
     #[test]

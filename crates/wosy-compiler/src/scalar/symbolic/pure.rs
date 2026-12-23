@@ -37,7 +37,28 @@ pub struct PurePartition {
     pub arithmetic_violation: Vec<PathCondition>,
 }
 
+pub(super) enum ObservedBinaryTransfer {
+    Represented(PurePartition),
+    TotalWithoutComparisonValue,
+}
+
 impl PureOp {
+    /// Unlike a missing transfer in general, finite XOR of two in-range
+    /// integers cannot overflow or violate a precondition. This evidence
+    /// contains no output and cannot be used to execute a continuation.
+    pub(super) fn observed_binary(&self, path: &PathCondition, inputs: &[Value; 2])
+        -> Option<ObservedBinaryTransfer>
+    {
+        if let Some(rows) = self.transfer(path, inputs) {
+            return Some(ObservedBinaryTransfer::Represented(rows));
+        }
+        let Self::Bitwise(BinaryOperator::BitXor, ty) = self else { return None; };
+        inputs.iter().all(|v| integer_bounds(path, v).is_some_and(|bounds|
+            bounds.low.as_ref().is_some_and(|lo| lo >= ty.low())
+                && bounds.high.as_ref().is_some_and(|hi| hi <= ty.high())
+        )).then_some(ObservedBinaryTransfer::TotalWithoutComparisonValue)
+    }
+
     pub fn transfer(&self, path: &PathCondition, inputs: &[Value]) -> Option<PurePartition> {
         use PureOp::*;
         let one = |value| Some(PurePartition {

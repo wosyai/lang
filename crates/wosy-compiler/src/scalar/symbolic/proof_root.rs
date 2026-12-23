@@ -292,25 +292,41 @@ pub(crate) type RootMeasureAuthorityFailure = crate::proof_kernel::ProofAuthorit
 
 struct MeasureVectorRow {
     path: super::PathCondition,
-    next: Vec<Value>,
-    current: Vec<Value>,
+    next: Vec<Option<Value>>,
+    current: Vec<Option<Value>>,
 }
 
 fn covered_measure_rows(partition: ExecutionPartition, incoming: &super::PathCondition)
     -> (Vec<(super::PathCondition, Value)>, bool)
 {
-    let mut open = !partition.pending.is_empty() || !partition.terminal_paths.is_empty()
+    let (rows, open) = coordinate_observations(partition, incoming, false);
+    (rows.into_iter().filter_map(|(path, value)| Some((path, value?))).collect(), open)
+}
+
+/// Only descent may defer a comparison value. Citation arguments and
+/// applicability still require actual values on every incoming row.
+fn coordinate_observations(partition: ExecutionPartition, incoming: &super::PathCondition, allow_total_only: bool)
+    -> (Vec<(super::PathCondition, Option<Value>)>, bool)
+{
+    let mut open = !partition.terminal_paths.is_empty()
         || !partition.observation_effects.is_empty() || !partition.parameter_diagnostics.is_empty()
         || !partition.narrow_discards.is_empty() || !partition.contract_failures.is_empty()
         || !partition.deferred_cycles.is_empty() || !partition.conditional_returns.is_empty();
     // A mutable or unresolved partition is not an observation source. In
     // particular don't use its remaining rows to manufacture a counterexample.
     if open { return (Vec::new(), true); }
-    let rows = partition.returns.into_iter().filter_map(|row| {
+    let mut rows = Vec::new();
+    for (ordinal, row) in partition.pending.into_iter().enumerate() {
+        if !allow_total_only || !partition.total_only_proof_coordinates.contains(&ordinal)
+            || !incoming.covers(&row.path)
+        { return (Vec::new(), true); }
+        rows.push((row.path, None));
+    }
+    rows.extend(partition.returns.into_iter().filter_map(|row| {
         let Ok([value]) = <[_; 1]>::try_from(row.outputs) else { open = true; return None; };
         if !incoming.covers(&row.path) { open = true; return None; }
-        Some((row.path, value))
-    }).collect::<Vec<_>>();
+        Some((row.path, Some(value)))
+    }));
     open |= !incoming.uncovered_by(rows.iter().map(|(path, _)| path)).is_empty();
     (rows, open)
 }
@@ -352,8 +368,8 @@ impl PreparedExecution<'_> {
             ) else { return Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(
                 RootMeasureFailure::OpenCoordinate,
             ))); };
-            let (before, before_open) = covered_measure_rows(before, path);
-            let (after, after_open) = covered_measure_rows(after, path);
+            let (before, before_open) = coordinate_observations(before, path, true);
+            let (after, after_open) = coordinate_observations(after, path, true);
             open |= before_open || after_open;
             let mut extended = Vec::new();
             for row in &rows {
@@ -381,6 +397,7 @@ impl PreparedExecution<'_> {
                     Ok((row.next, row.current))
                 },
                 |path, comparison, next, current| -> Option<Condition> {
+                    let (next, current) = (next.as_ref()?, current.as_ref()?);
                     let relation = match comparison { MeasureComparison::Less => Relation::Lt, MeasureComparison::Equal => Relation::Eq };
                     let operation = if next.is_integer() && current.is_integer() {
                         PureOp::CompareIntegers(relation)
