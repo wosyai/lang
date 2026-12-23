@@ -48,3 +48,21 @@ combination of Boolean edges executes. Membership in an active lexical
 scope says nothing by itself about initialization, moves, conflicting
 loans, invalidation or release. The script only reports fixture events;
 it must not be used by the compiler to authorize an operation.
+
+### Where the temporary is actually consumed
+
+At compiler `87282482`, the original `plain` inputs have a complete CFG on
+both layouts. For the scalar owner the holder read, child borrow, and
+`read_byte` call are points 15, 16, and 17; for the array they are 17, 18,
+and 19. The call's sole `argument_points` entry is the child borrow itself.
+Its Fresh loan names the parent loan, and both Fresh entries name the same
+allocation. The parent is **not** the binding of the local handle `view`.
+The call point also shows `possible_origins: [1]` even though its declared
+result is a byte, and the following byte binding has `possible_origins:
+null`. An origin on a call point is not proof that its scalar result carries
+a loan.
+
+In the four corresponding `neutral` observations the prefix ends at the
+holder read: there is no child borrow or `read_byte` call to match.
+`initial_points` is empty. Consequently a consumer lookup in that graph
+cannot establish the temporary's lifetime after the earlier join.
