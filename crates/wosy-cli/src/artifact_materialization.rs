@@ -317,3 +317,6 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
+
+#[cfg(test)]
+mod preflight_tests;
