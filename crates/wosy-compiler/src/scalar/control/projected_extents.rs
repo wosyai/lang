@@ -2896,6 +2896,7 @@ impl<'a> ProjectedExtents<'a> {
                 .map(|loan| (&loan.field.structure, &loan.owner)))
             .chain(self.facts.indexed_owner_installs.values().filter_map(|receipt|
                 receipt.carrier.as_ref().map(|(owner, field)| (&field.structure, owner))))
+            .chain(self.facts.module_field_installs.values().map(|install| (&install.field.structure, &install.owner)))
             .chain(self.facts.indexed_carrier_roots.keys().map(|(owner, field)| (&field.structure, owner)))
             .chain(self.facts.indexed_carrier_installs.values().map(|((owner, field), _)| (&field.structure, owner)))
             .chain(self.record_inputs.values().flat_map(|(owner, _, _, fields)|
