@@ -234,19 +234,18 @@ impl SemanticModuleIndex {
         };
         let source = &project.modules[module];
         let ScalarItem::Function(declaration) = &source.items[item] else { return SemanticLookup::Unavailable; };
-        let declarations: Vec<_> = if declaration.overload_arms.is_empty() {
-            vec![(None, declaration)]
+        let ordinary = declaration.overload_arms.is_empty();
+        let declarations = if ordinary {
+            std::slice::from_ref(declaration)
         } else {
-            declaration.overload_arms.iter().enumerate().map(|(i, arm)| (Some(i), arm)).collect()
+            declaration.overload_arms.as_slice()
         };
         let mut templates: Vec<SemanticTemplate<'_>> = Vec::with_capacity(declarations.len());
-        for (arm, declaration) in declarations {
+        for (position, declaration) in declarations.iter().enumerate() {
             let Some(template) = self.template_id(project, id, declaration) else {
                 return SemanticLookup::Unavailable;
             };
-            if templates.iter().any(|row| row.id == template) {
-                return SemanticLookup::Unavailable;
-            }
+            let arm = (!ordinary).then_some(position);
             let Some(prepared) = calls.function_body(module, item, arm) else { return SemanticLookup::Unavailable; };
             templates.push(SemanticTemplate {
                 id: template.clone(),
@@ -255,6 +254,14 @@ impl SemanticModuleIndex {
                     prepared, template: Some(template), symbols: self, project,
                 },
             });
+        }
+        // Keep authored order and full normalized IDs. Borrow the completed
+        // rows so duplicate lookup does not clone their resolved signatures.
+        if templates.len() > 1 {
+            let mut unique = std::collections::HashSet::with_capacity(templates.len());
+            if templates.iter().any(|row| !unique.insert(&row.id)) {
+                return SemanticLookup::Unavailable;
+            }
         }
         SemanticLookup::Found(templates)
     }

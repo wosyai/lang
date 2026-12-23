@@ -404,6 +404,31 @@ fn overload_template_keys_do_not_use_source_arm_order() {
 }
 
 #[test]
+fn overload_family_preserves_authored_order_and_nominal_signatures_after_reordering() {
+    let from = source("p", "nominal_arms_forward");
+    let module = SemanticModuleId::from(&from);
+    let id = SemanticBodyId { module: module.clone(), name: "pick".to_owned() };
+    let declarations = (0..24).map(|i| format!("struct Case{i} {{ u8 value; }}"))
+        .collect::<Vec<_>>().join(" ");
+    let arms: Vec<_> = (0..24).map(|i| format!("Case{i}(Case{i}) => fn(x) {{ x }};")).collect();
+    let code = |arms: Vec<&str>| format!("{declarations} pick = overload {{ {} }};", arms.join(" "));
+    let before = prepare(from, &code(arms.iter().map(String::as_str).collect()), ScalarTargetLayout::NATIVE64);
+    let after = prepare(source("p", "nominal_arms_reverse"),
+        &code(arms.iter().rev().map(String::as_str).collect()), ScalarTargetLayout::NATIVE64);
+    let SemanticLookup::Found(left) = before.semantic_templates(&id).result else { panic!("forward"); };
+    let SemanticLookup::Found(right) = after.semantic_templates(&id).result else { panic!("reverse"); };
+    assert_eq!((left.len(), right.len()), (24, 24));
+    for (i, (forward, reverse)) in left.iter().zip(right.iter().rev()).enumerate() {
+        let ty = SemanticType::Struct { module: module.clone(), name: format!("Case{i}") };
+        assert_eq!(forward.id.signature, SemanticType::Callable { outputs: vec![ty.clone()], parameters: vec![ty] });
+        assert_eq!(forward.id, reverse.id);
+    }
+    let mut reads = before.semantic_queries();
+    assert!(matches!(reads.read(SemanticQuery::CallableTemplates(id)), SemanticLookup::Found(_)));
+    assert!(reads.finish().changed(&after).is_empty());
+}
+
+#[test]
 fn initializer_exposes_order_and_checked_invocation_without_build() {
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let from = source("p", "init");
