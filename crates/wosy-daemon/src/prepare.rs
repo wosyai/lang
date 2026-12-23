@@ -230,6 +230,10 @@ impl PreparedRevision {
     fn load_kernel(&self, store: &crate::graph::GraphStore) -> Result<KernelInputs, Error> {
         store.with_selected_asts(self.snapshot, |root, next| {
             let record: PreparationRecord = serde_json::from_slice(root.data())?;
+            let ast_count = root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).count();
+            if ast_count != record.routing.len() {
+                return Err(Error::Invalid("retained Prepare AST count does not match routing"));
+            }
             let mut declarations = Vec::with_capacity(record.routing.len());
             for (slot, (source, aliases)) in record.routing.into_iter().enumerate() {
                 let (node, fragments) = next(slot)?;
@@ -1003,6 +1007,21 @@ mod tests {
             assert_eq!(serde_json::to_vec(&loaded).unwrap(), serde_json::to_vec(&fresh).unwrap(),
                 "reused structure must restore all fresh source spans");
 
+            let root = current.component(RootKind::Preparation).unwrap().unwrap();
+            let mut snapshot = current.selected_snapshot().unwrap();
+            let mut edges = root.edges().to_vec();
+            edges.push(Edge { kind: EdgeKind::Contains, slot: 2, to: old_file.id().unwrap() });
+            let root = Node::new(NodeKind::Lowered, root.data().to_vec(), edges).unwrap();
+            snapshot.roots.insert(RootKind::Preparation, root.id().unwrap());
+            drop(prior);
+            drop(current);
+            let snapshot = store.publish_with_lease(&snapshot, [root], Some(scope(4).prepared)).await.unwrap();
+            let invalid = PreparedRevision {
+                snapshot, occurrence_context: warm.occurrence_context, prepared: OnceLock::new(),
+                files_rederived: 0, files_reused: 0, changed_items_derived: 0, changed_items_reused: 0,
+            };
+            assert!(matches!(invalid.typed(&store),
+                Err(KernelError::Graph(Error::Invalid("retained Prepare AST count does not match routing")))));
         }
 
         let PreparationResponse::Prepared(same_inputs) = prepare_revision(&store, scope(3), PreparationRequest {
