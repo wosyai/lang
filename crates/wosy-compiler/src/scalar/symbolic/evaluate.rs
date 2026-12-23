@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::scheduler::CallScheduler;
 use super::exact_cycle::{prove_exact_cycle, ExactCycleCertificate};
 use std::sync::Arc;
+mod rewrite_observation;
 
 
 
@@ -1075,6 +1076,12 @@ impl EvalPurpose {
 }
 
 pub(super) struct NoDemands;
+
+enum ProofReadMode<'a, 'r> {
+    Ordinary,
+    Entry(&'a mut ProofEntryReads<'r>),
+    Rewrite(&'a mut rewrite_observation::EqualityObserver),
+}
 
 /// Only a term bound to a real returning activation can service an entry
 /// observation. A dead operand never requests its old expression.
@@ -2570,7 +2577,7 @@ impl PreparedExecution<'_> {
         let mut entries = ProofEntryReads { owner, outer_term: term, activation, entry: entry_observations,
             universals, trace: &returned.trace };
         self.read_bound_proof_region(owner, term, &activation.arguments, outputs, universals, witness,
-            path, memory, observations, returned.trace.clone(), ids, Some(&mut entries))
+            path, memory, observations, returned.trace.clone(), ids, ProofReadMode::Entry(&mut entries))
     }
 
     pub(super) fn with_drained_leaf<R>(
@@ -2707,18 +2714,20 @@ impl PreparedExecution<'_> {
         universals: &[Value], witness: Option<&super::proof_root::ObservedProofLocals>, path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
-        self.read_bound_proof_region(owner, term, inputs, outputs, universals, witness, path, memory, observations, trace, ids, None)
+        self.read_bound_proof_region(owner, term, inputs, outputs, universals, witness, path, memory, observations, trace, ids, ProofReadMode::Ordinary)
     }
 
     fn read_bound_proof_region(
         &mut self, owner: &crate::PreparedProofInstance, term: usize, inputs: &[Value], outputs: Option<&[Value]>,
         universals: &[Value], witness: Option<&super::proof_root::ObservedProofLocals>, path: PathCondition, memory: &Memory<Value>,
-        observations: PlaceObservations, trace: PathTrace, ids: &mut EvaluationIds, entries: Option<&mut ProofEntryReads<'_>>,
+        observations: PlaceObservations, trace: PathTrace, ids: &mut EvaluationIds, mode: ProofReadMode<'_, '_>,
     ) -> SemanticLookup<ExecutionPartition> {
         use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation};
         let binding = owner.binding();
+        let expected = if matches!(mode, ProofReadMode::Rewrite(_)) { PreparedProofTermEvaluation::RewriteEqualityOperands }
+            else { PreparedProofTermEvaluation::Value };
         if !owner.matches_prepared(self.prepared)
-            || !binding.terms.get(term).is_some_and(|typed| typed.evaluation == PreparedProofTermEvaluation::Value)
+            || !binding.terms.get(term).is_some_and(|typed| typed.evaluation == expected)
         {
             return SemanticLookup::Unavailable;
         }
@@ -2738,14 +2747,15 @@ impl PreparedExecution<'_> {
                 None => Some(RegionInput::Demand(ordinal)),
             },
             Input::Universal(position) => universals.get(*position).cloned().map(RegionInput::Ready),
-            Input::Logical(crate::ProofLogicalBinding::Entry { .. }) if entries.is_some() => Some(RegionInput::Demand(ordinal)),
+            Input::Logical(crate::ProofLogicalBinding::Entry { .. }) if matches!(mode, ProofReadMode::Entry(_)) => Some(RegionInput::Demand(ordinal)),
             Input::Existential(_) | Input::MatchPayload { .. } => witness?.input(slot).cloned().map(RegionInput::Ready),
             _ => None,
         }).collect::<Option<Arc<[_]>>>() else { return SemanticLookup::Unavailable; };
         // This is an analysis partition, including unresolved or terminal
         // rows, never permission to reuse ordinary returns.
         let mut none = NoDemands;
-        let resolver: &mut dyn RegionInputs = match entries { Some(entries) => entries, None => &mut none };
+        let resolver: &mut dyn RegionInputs = match mode { ProofReadMode::Entry(entries) => entries,
+            ProofReadMode::Rewrite(capture) => capture, ProofReadMode::Ordinary => &mut none };
         self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, path, arguments,
             ids, memory.clone(), observations, resolver, None, None, Arc::from([]), None, trace, None)
     }
@@ -8810,6 +8820,53 @@ mod tests {
         let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(), arguments)
             else { panic!("missing flow"); };
         result
+    }
+
+    #[test]
+    fn rewrite_observes_both_sides_of_only_the_published_equality_on_each_path() {
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "pairs.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(bool, u8) keep = fn(flag, n) { if (flag) { n } else { n } };
+            proof pairs for keep(flag, n) -> (out) ensures ((if (flag) { out } else { 11 }) == n) {
+                core.rewrite((if (flag) { out } else { 11 }) == n, _ == n);
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "keep".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed keep"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let owner = prepared.materialize_proof_instance(0, &instance).unwrap();
+        let plan = owner.binding().plan.as_ref().unwrap();
+        let crate::PreparedProofRule::Rewrite { equality, .. } = plan.steps[0].rule else { panic!("rewrite step"); };
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let flag = Value::input_bool(BooleanInput(0));
+        let arguments = ready_inputs(&[flag.clone(), Value::Integer(Term::constant(7))]);
+        let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+            PathCondition::default(), arguments, &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("actual root"); };
+        let activation = run.root_call.as_ref().unwrap().activation.id();
+        let Value::Bool(flag) = flag else { unreachable!() };
+        let mut arms = BTreeSet::new();
+        for row in 0..run.returns.len() {
+            evaluator.observe_root_rewrite_equality(&run, &owner, activation, row, equality, &mut ids, |p, pair, equal| {
+                let tested = p.fact(&flag);
+                assert_ne!(tested, ConditionFact::BothPossible);
+                let taken = tested == ConditionFact::AlwaysTrue;
+                assert!(matches!(pair, [Value::Integer(left), Value::Integer(right)]
+                    if left == &Term::constant(if taken { 7 } else { 11 }) && right == &Term::constant(7)));
+                assert_eq!(p.fact(equal), tested);
+                arms.insert(taken);
+            }).expect("exact equality occurrence and covered receipts");
+            assert!(evaluator.observe_root_rewrite_equality(&run, &owner, activation, row, plan.conclusion,
+                &mut ids, |_,_,_| panic!("conclusion is not the authored rewrite equality")).is_none());
+            assert!(evaluator.observe_root_rewrite_equality(&run, &owner, activation, row, equality,
+                &mut EvaluationIds::default(), |_,_,_| panic!("foreign identities")).is_none());
+        }
+        assert_eq!(arms, [false, true].into_iter().collect());
     }
 
     #[test]

@@ -1,0 +1,90 @@
+//! Paired operands of the authored rewrite equality on one returning root.
+//! This is an observation, not proof that the equality holds or that values
+//! can be transported to a different occurrence.
+use super::*;
+use crate::{PreparedProofInstance, PreparedProofTermEvaluation};
+
+struct Captured {
+    path: PathCondition,
+    pair: [Value; 2],
+    equal: Condition,
+}
+
+pub(super) struct EqualityObserver {
+    root: Root,
+    occurrence: usize,
+    captured: BTreeMap<OperandObservationId, Captured>,
+}
+
+impl RegionInputs for EqualityObserver {
+    fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+        -> Option<Vec<RegionInputOutcome>> { None }
+
+    fn wants_operand_observation(&self, root: &Root, occurrence: usize) -> bool {
+        root == &self.root && occurrence == self.occurrence
+    }
+
+    fn observe_operands(&mut self, event: RegionOperandObservation<'_>) {
+        if !self.wants_operand_observation(event.root, event.occurrence) { return; }
+        let [a, b] = event.operands.as_slice() else { return; };
+        let (left, right) = match (a.role, b.role) {
+            (Role::BinaryLeft, Role::BinaryRight) => (a,b),
+            (Role::BinaryRight, Role::BinaryLeft) => (b,a),
+            _ => return,
+        };
+        use SemanticPrimitive as P;
+        if !matches!(left.ty, Some(SemanticType::Primitive(P::Bool | P::I8 | P::I16 | P::I32 | P::I64 | P::I128
+            | P::U8 | P::U16 | P::U32 | P::U64 | P::U128))) || left.ty != right.ty { return; }
+        let (Some([left]), Some([right]), [Value::Bool(equal)]) = (left.values, right.values, event.outputs)
+            else { return; };
+        self.captured.insert(event.id.clone(), Captured { path: event.path.clone(),
+            pair: [left.clone(), right.clone()], equal: equal.clone() });
+    }
+}
+
+impl PreparedExecution<'_> {
+    /// Deliver no observations unless the *entire* requested returning row
+    /// has a closed snapshot evaluation. Pair by receipt, not by order or
+    /// a later read of the same source expression.
+    pub(in crate::scalar::symbolic) fn observe_root_rewrite_equality(
+        &mut self, execution: &ExecutionPartition, owner: &PreparedProofInstance, activation: &ActivationId,
+        row: usize, term: usize, ids: &mut EvaluationIds,
+        mut observe: impl FnMut(&PathCondition, &[Value; 2], &Condition),
+    ) -> Option<()> {
+        if !self.is_check_policy_scope() || !ids.owns_activation(activation)
+            || !self.closed_root_proof_rows(execution, owner, activation)?.contains(&row) { return None; }
+        let binding = owner.binding();
+        let typed = binding.terms.get(term)?;
+        if typed.evaluation != PreparedProofTermEvaluation::RewriteEqualityOperands { return None; }
+        let root = owner.address(binding.region_ordinal(term))?;
+        let SemanticLookup::Found(graph) = self.graph(&root) else { return None; };
+        let Point::Enter(Node::Block(block)) = graph.entry() else { return None; };
+        let SemanticLookup::Found(outputs) = self.published_outputs(&root, block) else { return None; };
+        let [slot] = outputs.as_slice() else { return None; };
+        let Node::Expression(occurrence) = slot.producer else { return None; };
+        if slot.position != 0 || slot.projection != 0 || !matches!(self.operation(&root, occurrence),
+            SemanticLookup::Found(op) if op.operation == Op::Binary(Bin::Equal)
+                && op.ty == SemanticType::Primitive(SemanticPrimitive::Bool)) { return None; }
+        let call = execution.root_call.as_ref()?;
+        let returned = execution.root_return(row)?;
+        let mut observer = EqualityObserver { root, occurrence, captured: BTreeMap::new() };
+        let SemanticLookup::Found(read) = self.read_bound_proof_region(owner, term, &call.activation.arguments,
+            Some(&returned.outputs), &[], None, returned.path.clone(), &returned.memory, returned.observations,
+            returned.trace, ids, ProofReadMode::Rewrite(&mut observer)) else { return None; };
+        if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.contract_failures.is_empty()
+            || !read.observation_effects.is_empty() || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty()
+            || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty() || !read.calls.is_empty()
+            || read.returns.is_empty() || !returned.path.uncovered_by(read.returns.iter().map(|r| &r.path)).is_empty() { return None; }
+        let mut joined = Vec::new();
+        for r in &read.returns {
+            let [Value::Bool(equal)] = r.outputs.as_slice() else { return None; };
+            let mut receipts = r.observations.operand_observations().filter_map(|id| observer.captured.get(id));
+            let seen = receipts.next()?;
+            if receipts.next().is_some() || !returned.path.covers(&r.path) || !seen.path.covers(&r.path)
+                || equal != &seen.equal { return None; }
+            joined.push((&r.path, &seen.pair, equal));
+        }
+        for (path, values, equal) in joined { observe(path, values, equal); }
+        Some(())
+    }
+}
