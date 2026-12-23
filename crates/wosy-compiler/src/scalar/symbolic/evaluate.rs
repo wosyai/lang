@@ -8868,7 +8868,7 @@ mod tests {
                 }
             }
             assert_eq!(run.returns.len(), 1);
-            assert_eq!(run.returns[0].outputs.as_slice(), &[arg]);
+            assert!(matches!(run.returns[0].outputs.as_slice(), [Value::Integer(t)] if t == &Term::constant(v)));
         }
     }
 
