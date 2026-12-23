@@ -903,20 +903,31 @@ impl<'a> ProjectedExtents<'a> {
         Some((binding, moved.id, ty, &moved.successors))
     }
 
+    // Source-side call proof, independent of the result's Bind/ReturnOutput.
+    // This only authenticates the edge; it cannot mint backing or prove a
+    // different endpoint received the descriptor.
+    fn exact_direct_formal_argument(
+        &self, call: CfgPointId,
+    ) -> Option<(&ReferenceBindingId, CfgPointId, &ScalarType)> {
+        use CfgPointKind as K;
+        let node = self.cfg.points.get(call.0)?;
+        let K::Call { output: 0, argument_points, target: super::super::ResolvedCallTarget::ModuleCallable {
+            concrete: super::super::ConcreteCallSelection::Declaration, .. }, .. }
+            = &node.kind else { return None; };
+        let [read] = argument_points.as_slice() else { return None; };
+        let (binding, moved, ty, successors) = self.whole_formal_move(*read)?;
+        if successors != [call] || self.predecessors.get(call.0)?.as_slice() != [moved] {
+            return None;
+        }
+        Some((binding, moved, ty))
+    }
+
     pub(in crate::scalar) fn direct_owned_array_argument(
         &self, call: CfgPointId, element: &ScalarType,
     ) -> Option<ReferenceBindingId> {
-        use CfgPointKind as K;
-        let K::Call { output: 0, argument_points, target: super::super::ResolvedCallTarget::ModuleCallable {
-            concrete: super::super::ConcreteCallSelection::Declaration, .. }, .. }
-            = &self.cfg.points.get(call.0)?.kind else { return None; };
-        let [read] = argument_points.as_slice() else { return None; };
-        let (binding, _, ty, successors) = self.whole_formal_move(*read)?;
-        if successors != [call]
-            || !matches!(ty, ScalarType::RuntimeArray { element: actual, .. }
-                if actual.as_ref() == element)
-        { return None; }
-        Some(binding.clone())
+        let (binding, _, ty) = self.exact_direct_formal_argument(call)?;
+        matches!(ty, ScalarType::RuntimeArray { element: actual, .. }
+            if actual.as_ref() == element).then(|| binding.clone())
     }
 
     // Endpoint receipts are deliberately distinct: a bind creates a lexical
