@@ -9172,6 +9172,57 @@ mod tests {
     }
 
     #[test]
+    fn runtime_access_completions_belong_to_the_actual_helper_activation() {
+        let stock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../stdlib/src/checked_access.w"));
+        for ordinary_rejects_second in [false, true] {
+            let source = SourceIdentity::new("project".into(), "p".into(), "two-reads.w".into(), "r1".into());
+            let parsed = parse_source(source.clone(), "%%start
+                u8() probe = fn { u8[2] values = [3, 7]; u8 first = values[0]; first; values[1] };
+            %%end".into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = prepare_scalar_project(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+            ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            // Both addresses are valid. Only an ordinary branch may stop runtime observation.
+            let mut policy = stock.replace("core.require(index < count,", "core.require(index < count && index != 1,");
+            if ordinary_rejects_second {
+                policy = policy.replace("if (index >= count)", "if (index >= count || index == 1)");
+            }
+            let prepared = prepared.with_effective_checked_access_policy(&crate::StdlibPolicySource {
+                identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+                text: policy, comment_categories: Vec::new(), used: Default::default(),
+            }).expect("selected ordinary helpers");
+            let id = SemanticBodyId { module: (&source).into(), name: "probe".into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("probe body"); };
+            let mut evaluator = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(domains) = evaluator.partition_template_domains(EvalPurpose::RuntimeObservation,
+                body.template_id().unwrap(), None, &mut EvaluationIds::default(), &mut NoDemands)
+                else { panic!("ordinary execution"); };
+            let [run] = domains.as_slice() else { panic!("zero-argument domain"); };
+            assert!(run.pending.is_empty());
+            let calls: Vec<_> = run.calls.iter().enumerate().filter(|(_, c)|
+                matches!(c.site, ObservedCallSite::CheckedAccess { .. })).collect();
+            let [(i, first), (j, second)] = calls.as_slice() else { panic!("two real checked reads"); };
+            assert_eq!(first.activation.target, second.activation.target);
+            assert_eq!(first.parent_activation, second.parent_activation);
+            assert_ne!(first.site, second.site);
+            assert_ne!(first.activation.id(), second.activation.id());
+            assert!(run.completed_call(*i, second.activation.id()).is_none());
+            assert!(run.completed_call(*j, first.activation.id()).is_none());
+            for (index, (observation, call)) in calls.into_iter().enumerate() {
+                assert!(matches!(call.activation.arguments.as_slice(), [Value::Integer(i), Value::Integer(n)]
+                    if i == &Term::constant(index as u64) && n == &Term::constant(2)));
+                let done = run.completed_call(observation, call.activation.id()).expect("matching drain");
+                let stopped = ordinary_rejects_second && index == 1;
+                assert_eq!((done.returning, done.terminating, done.open), (usize::from(!stopped), usize::from(stopped), false));
+            }
+            assert_eq!(run.returns.len(), usize::from(!ordinary_rejects_second));
+            assert_eq!(run.terminal_paths.len(), usize::from(ordinary_rejects_second));
+        }
+    }
+
+    #[test]
     fn equal_source_snapshots_do_not_authenticate_the_same_execution_receipt() {
         let prepare = || {
             let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
