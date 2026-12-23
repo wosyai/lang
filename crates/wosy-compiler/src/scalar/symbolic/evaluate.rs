@@ -8842,6 +8842,7 @@ mod tests {
         let plan = owner.binding().plan.as_ref().unwrap();
         let crate::PreparedProofRule::Rewrite { equality, .. } = plan.steps[0].rule else { panic!("rewrite step"); };
         let mut evaluator = PreparedExecution::new(&prepared);
+        evaluator.use_check_policy_scope();
         let mut ids = EvaluationIds::default();
         let flag = Value::input_bool(BooleanInput(0));
         let arguments = ready_inputs(&[flag.clone(), Value::Integer(Term::constant(7))]);
