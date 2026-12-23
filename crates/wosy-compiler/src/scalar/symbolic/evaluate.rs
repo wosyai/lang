@@ -1107,6 +1107,13 @@ enum AllocatorSlot {
 }
 
 #[derive(Clone)]
+struct ReturnedAllocation {
+    resume: Point,
+    value: Value,
+    region: RegionAcquisition,
+}
+
+#[derive(Clone)]
 enum Resume {
     Call { occurrence: usize, activation: ActivationId },
     Compound { site: SemanticAssignmentSite, lane: usize, activation: ActivationId },
@@ -1274,7 +1281,7 @@ struct Frame {
     checked_access_after: Option<Point>,
     access_requirement_satisfied: bool,
     materialized: BTreeMap<(usize, usize), bool>,
-    allocator_returns: BTreeMap<AllocatorSlot, (Value, RegionAcquisition)>,
+    allocator_returns: BTreeMap<AllocatorSlot, ReturnedAllocation>,
     raw_array_initializers: BTreeMap<(usize, usize), RawArrayInitialization>,
     raw_object_initializers: BTreeMap<(usize, usize), BackedStorage>,
     allocator_release: BTreeMap<AllocatorSlot, SelectedCallee>,
@@ -1311,7 +1318,11 @@ impl Frame {
         // clears that view before any subsequent real arrival. A compound
         // install has zero completed lanes on entry, and advances one lane
         // for each actual policy return before committing the assignment.
-        self.checked_access_after == Some(point) || matches!(point,
+        // An allocator return resumes the same acquisition. Its result is
+        // consumed at that point before following either materialization edge.
+        self.checked_access_after == Some(point)
+            || self.allocator_returns.values().any(|returned| returned.resume == point)
+            || matches!(point,
             Point::Leave(Node::Expression(ordinal)) if self.match_views.contains_key(&ordinal))
             || self.expression_install.as_ref().is_some_and(|frozen|
                 frozen.completed_lanes != 0 && assignment_install_point(frozen.site) == point)
@@ -3224,7 +3235,7 @@ impl PreparedExecution<'_> {
                         break 'step;
                     };
                     if let Some(operand) = allocator_operand {
-                        if let Some((returned, region)) = frame.allocator_returns.remove(&AllocatorSlot::Binding { block, item }) {
+                        if let Some(ReturnedAllocation { value: returned, region, .. }) = frame.allocator_returns.remove(&AllocatorSlot::Binding { block, item }) {
                             let release = frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                             match returned {
                                 Value::Null => (), // follow the exact failure edge below
@@ -3437,7 +3448,7 @@ impl PreparedExecution<'_> {
                         };
                         frame.qualified_widen_entries.insert(value, QualifiedWidenSource { memory: state.memory.clone(), place });
                     }
-                    if let Some((returned, region)) = frame.allocator_returns.remove(&slot) {
+                    if let Some(ReturnedAllocation { value: returned, region, .. }) = frame.allocator_returns.remove(&slot) {
                         let release = frame.allocator_release.remove(&slot);
                         let copy_entry = frame.qualified_widen_entries.remove(&value);
                         if matches!(returned, Value::Null) {
@@ -3763,8 +3774,8 @@ impl PreparedExecution<'_> {
                     };
                     if let Some(operand) = allocator_operand {
                         match frame.allocator_returns.remove(&AllocatorSlot::Binding { block, item }) {
-                            Some((Value::Null, _)) => { frame.allocator_release.remove(&AllocatorSlot::Binding { block, item }); }
-                            Some((Value::Place(SymbolicPlace::Raw { allocation, offset }), region)) if widens => {
+                            Some(ReturnedAllocation { value: Value::Null, .. }) => { frame.allocator_release.remove(&AllocatorSlot::Binding { block, item }); }
+                            Some(ReturnedAllocation { value: Value::Place(SymbolicPlace::Raw { allocation, offset }), region, .. }) if widens => {
                                 let release = frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                                 let backing = (|| {
                                     let SemanticType::Array { element, length } = &payload else { return None; };
@@ -3793,7 +3804,7 @@ impl PreparedExecution<'_> {
                                 work.schedule((success.to, state), current_activation.as_ref());
                                 break 'step;
                             }
-                            Some((Value::Place(SymbolicPlace::Raw { allocation, offset }), region)) => {
+                            Some(ReturnedAllocation { value: Value::Place(SymbolicPlace::Raw { allocation, offset }), region, .. }) => {
                                 let release = frame.allocator_release.remove(&AllocatorSlot::Binding { block, item });
                                 let contained = match initialized_cell(&allocation, &state.memory) {
                                     Some(Value::RawAllocation(data)) => data.span(&state.path, &offset, &layout)
@@ -5208,7 +5219,9 @@ impl PreparedExecution<'_> {
                                     trace: state.trace, path: state.path });
                                 break 'step;
                             };
-                            parent.allocator_returns.insert(slot, (value.clone(), region));
+                            parent.allocator_returns.insert(slot, ReturnedAllocation {
+                                resume: destination, value: value.clone(), region,
+                            });
                             let caller = parent.graph.root().clone();
                             state.trace.push(match slot {
                                 AllocatorSlot::Binding { block, item } => TraceStep::AllocationReturn { caller, block, item },
