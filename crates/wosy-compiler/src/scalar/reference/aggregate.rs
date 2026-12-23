@@ -7041,13 +7041,31 @@ impl ClosedAggregates {
                 }
             }
         }
-        let mut closed_identity_sites = BTreeSet::new();
+        let mut closed_identity_sites = BTreeMap::new();
         for (key, candidate) in identity_candidates {
-            for (&(caller, ordinal), receipt) in &candidate.calls {
-                let producers = by_receiver.get(&caller).into_iter().flatten().map(|(&call, producer)|
-                    (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
-                if check_formal_flow(caller, receipt, &candidate.nominal, &producers).is_some() {
-                    closed_identity_sites.insert((caller, ordinal));
+            let cohort = (|| {
+                let target = reservations.target_layout?;
+                let mut agreed = None;
+                for (&(caller, _), receipt) in &candidate.calls {
+                    let producers = by_receiver.get(&caller).into_iter().flatten().map(|(&call, producer)|
+                        (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
+                    let flow = check_formal_flow(caller, receipt, &candidate.nominal, &producers)?;
+                    let lanes = flow.elements.into_iter().filter(|(field, _)| field.structure == candidate.nominal)
+                        .collect::<BTreeMap<_, _>>();
+                    if lanes.is_empty() { return None; }
+                    let stamp = crate::scalar::control::projected_extents::RecordDescriptorStamp {
+                        target, nominal: candidate.nominal.clone(), lanes,
+                    };
+                    if agreed.as_ref().is_some_and(|prior| prior != &stamp) { return None; }
+                    agreed = Some(stamp);
+                }
+                agreed
+            })();
+            if let Some(stamp) = cohort {
+                for &site in candidate.calls.keys() {
+                    if closed_identity_sites.insert(site, stamp.clone()).is_some() {
+                        return Err("owning record formal call has two descriptor cohorts".into());
+                    }
                 }
             }
             if let Some(proof) = proved.get(&key) {
@@ -7076,7 +7094,7 @@ impl ClosedAggregates {
         let mut closed_receivers = BTreeMap::new();
         for (&receiver, sites) in &by_receiver {
             let receipts = sites.iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
-            if closed_identity_sites.iter().any(|(caller, _)| *caller == receiver) {
+            if closed_identity_sites.keys().any(|(caller, _)| *caller == receiver) {
                 // A formal flow closes, but only a compatible ABI on
                 // every call site may publish it. Never fall back to Fresh.
                 return Err("owning record lacks an exact receiver lifecycle".into());
