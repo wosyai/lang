@@ -179,7 +179,17 @@ impl FloatProjection {
             BinaryOperator::Divide => true,
             _ => return None,
         };
-        let (source, source_rank) = FiniteOrder::rank_expression(input)?;
+        // Decimal normalization scales an already rounded value. Keep the
+        // previous map on its original coordinate; combining factors would
+        // incorrectly round only once.
+        let (source, source_rank, prior) = match input {
+            Value::FloatProjection(image) if image.source == image.result =>
+                (image.source, Arc::clone(&image.source_rank), Some(Arc::new(image.clone()))),
+            other => {
+                let (order, rank) = FiniteOrder::rank_expression(other)?;
+                (order, Arc::new(rank), None)
+            }
+        };
         let factor = match (source, factor) {
             (FiniteOrder::F32, Value::Float32(bits))
                 if f32::from_bits(*bits).is_finite() && f32::from_bits(*bits) > 0.0 => u64::from(*bits),
@@ -187,7 +197,7 @@ impl FloatProjection {
                 if f64::from_bits(*bits).is_finite() && f64::from_bits(*bits) > 0.0 => *bits,
             _ => return None,
         };
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source, prior: None,
+        let image = Self { source_rank, source, result: source, prior,
             mapping: FloatMapping::PositiveRoundedScale { factor, divide }, lifted_f32: false };
         // No NaN or infinity is introduced. Both admitted extrema must
         // have finite machine results; only then is the whole lane finite.

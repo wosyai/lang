@@ -8629,6 +8629,8 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
                 u64 budget = 2;
                 i32 start = 0;
                 f64 scaled, i32 exponent = _format_normalize_float_down(input, start, budget);
+                // At first, two rounded divisions yield cut. A single
+                // division by 100 yields the immediately preceding double.
                 u64 first = 4641240890982006786;
                 u64 cut = 4611686018427387906;
                 exponent == 2 && ((scaled >= core.bitcast<f64>(cut)) == (input >= core.bitcast<f64>(first)))
@@ -8646,7 +8648,13 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
     let mut evaluator = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("prepared numeric body"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| {
+        let operation = match row.point {
+            wosy_compiler::SemanticFlowPoint::Execute(SemanticNode::Expression(id)) => Some(evaluator.operation(&row.root, id)),
+            _ => None,
+        };
+        (&row.root, row.point, operation)
+    }).collect::<Vec<_>>());
     assert!(run.terminal_paths.is_empty() && !run.returns.is_empty());
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
         if row.path.fact(value) == ConditionFact::AlwaysTrue)));
