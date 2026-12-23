@@ -3416,10 +3416,23 @@ u8() inspect = fn {
     *left + *right
 };
 "#);
-        let full = observe_body_from_origins(&facts, super::super::ownership_closures::observe_descriptors(&facts),
-            |_| IndexRelation::Unknown, Origins::new(&facts.graph), Default::default());
-        let BodyObservations { borrow_candidates: candidates, access_candidates, stats, direct_read_work, .. } =
-            observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        use super::super::ownership_origins::trace_refinement_misses;
+        let (full, baseline_misses) = trace_refinement_misses(|| observe_body_from_origins(
+            &facts, super::super::ownership_closures::observe_descriptors(&facts),
+            |_| IndexRelation::Unknown, Origins::new(&facts.graph), Default::default()));
+        let (observed, receipt_misses) =
+            trace_refinement_misses(|| observe_body(&facts, |_, _, _| IndexRelation::Unknown));
+        for (label, body, misses) in [("baseline", &full, &baseline_misses), ("receipt", &observed, &receipt_misses)] {
+            for (candidate, caller) in misses {
+                let at = facts.point_anchors[candidate.point.0];
+                let carrier = facts.keys.iter().find(|(_, origin)| **origin == candidate.origin);
+                eprintln!("{label} unary miss {candidate:?}, anchor {at:?}, carrier {carrier:?}\n{caller}");
+            }
+            eprintln!("{label} scalar placements: {:?}", body.scalar_placements);
+            assert_eq!(misses.len(), body.stats.candidates_refined);
+        }
+        assert_eq!(observed.scalar_placements, full.scalar_placements);
+        let BodyObservations { borrow_candidates: candidates, access_candidates, stats, direct_read_work, .. } = observed;
         assert_eq!(access_candidates, full.access_candidates);
         assert_eq!(candidates, full.borrow_candidates);
         eprintln!("direct reads: baseline {:?}, receipt {:?}, construction {:?}", full.stats, stats, direct_read_work);

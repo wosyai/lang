@@ -57,6 +57,23 @@ pub(super) struct Candidate {
     pub(super) loan: Loan,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static REFINEMENT_MISSES: std::cell::RefCell<Option<Vec<(Candidate, std::backtrace::Backtrace)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn trace_refinement_misses<T>(observe: impl FnOnce() -> T)
+    -> (T, Vec<(Candidate, std::backtrace::Backtrace)>)
+{
+    REFINEMENT_MISSES.with(|slot| {
+        assert!(slot.replace(Some(Vec::new())).is_none());
+        let result = observe();
+        (result, slot.take().expect("trace enabled for this observation"))
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OriginVerdict {
     NotInFunctionWideRelation,
@@ -429,6 +446,12 @@ impl<'a> Origins<'a> {
         }
         if let Some(&answer) = self.refined.get(&candidate) { return answer; }
         self.stats.candidates_refined += 1;
+        #[cfg(test)]
+        REFINEMENT_MISSES.with(|slot| {
+            if let Some(trace) = slot.borrow_mut().as_mut() {
+                trace.push((candidate, std::backtrace::Backtrace::force_capture()));
+            }
+        });
         let answer = self.refine(candidate);
         self.refined.insert(candidate, answer);
         answer
