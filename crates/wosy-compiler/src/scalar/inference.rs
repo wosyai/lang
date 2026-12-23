@@ -621,6 +621,17 @@ impl<'a> ScalarInferenceBuilder<'a> {
             || !match index.as_ref() {
                 ScalarExpression::Integer { .. } => true,
                 ScalarExpression::Name { name, .. } => scope.get(name) == Some(&ScalarType::U64),
+                ScalarExpression::Binary { operator: BinaryOperator::Add, left, right, .. }
+                    if matches!(left.as_ref(), ScalarExpression::Name { .. })
+                        && matches!(right.as_ref(), ScalarExpression::Integer { .. }) =>
+                {
+                    // Only nominate a checked, effect-free offset. The later
+                    // place walk must still bind this very index to its module
+                    // owner and ordinary lowering checks the live extent.
+                    [index.as_ref(), left.as_ref(), right.as_ref()].iter().all(|operand|
+                        self.occurrences.expressions.get(&std::ptr::from_ref(*operand))
+                            .is_some_and(|row| row.ty == ScalarType::U64))
+                }
                 _ => false,
             }
         { return false }

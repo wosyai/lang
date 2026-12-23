@@ -451,3 +451,33 @@ exit = 0
 source = "project/src/mark_record_transfer_oob.w"
 command = ["wosy", "run", "app"]
 exit = 1
+
+[[assert]]
+source = "../runtime_array_native/project/src/shift_copy_row.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "../runtime_array_native/project/src/shift_copy_row.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[assert]]
+source = "../runtime_array_native/project/src/shift_copy_row_oob.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "../runtime_array_native/project/src/shift_copy_row_oob.w"
+command = ["wosy", "run", "app"]
+exit = 1
+
+[[assert]]
+source = "../runtime_array_native/project/src/shift_copy_row_wide_oob.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "../runtime_array_native/project/src/shift_copy_row_wide_oob.w"
+command = ["wosy", "run", "app"]
+exit = 1
