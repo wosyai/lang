@@ -262,30 +262,26 @@ impl PreparedExecution<'_> {
         owner: &PreparedProofInstance, ids: &mut EvaluationIds,
     ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>> {
         use PreparedProofFailure as Failure;
-        let call = self.drained_leaf_observation(execution, done, owner, ids).ok_or(Failure::OpenSymbolicPartition)?;
-        let member = &call.activation.target.nominal().ok_or(Failure::NotPrepared)?.template.function;
-        let prepared = self.prepared;
-        let SemanticLookup::Found(module) = prepared.semantic_modules().module(prepared.project(), &member.module)
-            else { return Err(Failure::NotPrepared); };
-        if prepared.check_integer_policies().and_then(|scope| scope.lookup(&member.module)).is_some()
-            || prepared.is_runtime_policy_companion(&module.source) || owner.binding().module != module.source
-            || owner.binding().member != member.name { return Err(Failure::NotPrepared); }
-        let SemanticLookup::Found(facts) = self.proof_attachment_facts(member) else { return Err(Failure::NotPrepared); };
-        let indexed = prepared.proof_attachments(&member.module, &member.name).ok_or(Failure::NotPrepared)?;
-        if facts.len() != indexed.len() { return Err(Failure::NotPrepared); }
-        let mut matches = 0;
-        for (&ordinal, fact) in indexed.iter().zip(&facts) {
-            let decl = prepared.proof_declarations().get(ordinal).ok_or(Failure::NotPrepared)?;
-            let selector = prepared.proof_binding_selector(ordinal).ok_or(Failure::NotPrepared)?;
-            if selector.module != module.source || selector.member != member.name
-                || crate::scalar::proof::SemanticProofAttachment::from_prepared(decl, selector) != *fact {
-                return Err(Failure::NotPrepared);
-            }
-            if selector.external.is_none() && decl.source == owner.source && decl.name == owner.proof
-                && owner.module == crate::SemanticModuleId::from(&decl.source) { matches += 1; }
+        self.with_drained_leaf(execution, done, ids, |eval, leaf, ids| {
+            let population = eval.nominal_declarations(leaf.instance()).map_err(|_| Failure::NotPrepared)?;
+            let mut matching = population.iter().filter(|row| row.owns(owner, leaf.instance(), eval.prepared));
+            let row = matching.next().ok_or(Failure::NotPrepared)?;
+            if matching.next().is_some() { return Err(Failure::NotPrepared); }
+            eval.verify_indexed_leaf(leaf, row, owner, ids)
+        }).ok_or(Failure::OpenSymbolicPartition)?
+    }
+
+    pub(super) fn verify_indexed_leaf(&mut self, leaf: &super::evaluate::DrainedLeafObservation<'_>,
+        row: &super::root_proof_inventory::IndexedDeclaration<'_>, owner: &PreparedProofInstance, ids: &mut EvaluationIds,
+    ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>> {
+        use PreparedProofFailure as Failure;
+        let done = leaf.completion();
+        let execution = leaf.execution();
+        if !ids.owns_activation(&done.activation) || !execution.matches_prepared(self.prepared)
+            || !self.is_check_policy_scope() || !row.owns(owner, leaf.instance(), self.prepared) {
+            return Err(Failure::NotPrepared);
         }
-        if matches != 1 { return Err(Failure::NotPrepared); }
-        self.verify_direct_rows(execution, owner, &done.activation, Some(call),
+        self.verify_direct_rows(execution, owner, &done.activation, Some(leaf.observation()),
             done.return_rows.iter().map(|&index| (index, execution.call_returns[index].path.clone())), ids)
     }
 

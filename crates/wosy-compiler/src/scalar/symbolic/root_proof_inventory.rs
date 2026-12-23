@@ -3,6 +3,7 @@
 
 use super::{ActivationId, EvaluationIds, ExecutionPartition, PreparedExecution};
 use super::proof_root::RootProofReadFailure;
+use super::evaluate::DrainedLeafObservation;
 use crate::proof_kernel::VerifiedDerivation;
 use crate::scalar::proof::{PreparedProofInstantiationError, SemanticProofAttachment};
 use crate::{PreparedProofFailure, SemanticInstanceId, SemanticLookup, SemanticModuleId};
@@ -14,6 +15,7 @@ use wosy_syntax::SourceIdentity;
 pub(super) enum InventoryUnknown {
     WrongScope,
     UnsupportedRoot,
+    UnsupportedChild,
     Companion,
     Absent,
     Unavailable,
@@ -56,7 +58,40 @@ pub(super) struct DirectRootEvidence {
     pub(super) declarations: Vec<LocalDeclaration>,
 }
 
-impl PreparedExecution<'_> {
+pub(super) struct LocalChildEvidence {
+    pub(super) activation: ActivationId,
+    pub(super) observation: usize,
+    pub(super) caller: crate::SemanticExecutionAddress,
+    pub(super) site: super::ObservedCallSite,
+    pub(super) selector: crate::SemanticInvocationTarget,
+    pub(super) instance: SemanticInstanceId,
+    pub(super) declarations: Vec<LocalDeclaration>,
+}
+
+pub(super) struct IndexedDeclaration<'p> {
+    ordinal: usize,
+    declaration: &'p crate::ProofDeclaration,
+    selector: &'p crate::PreparedProofSelector,
+}
+
+impl IndexedDeclaration<'_> {
+    pub(super) fn owns(&self, owner: &crate::PreparedProofInstance, instance: &SemanticInstanceId,
+        prepared: &crate::PreparedScalarProject) -> bool {
+        owner.matches_prepared(prepared) && self.selector.external.is_none()
+            && owner.source == self.declaration.source && owner.proof == self.declaration.name
+            && owner.module == SemanticModuleId::from(&self.declaration.source)
+            && owner.binding().instance.as_ref() == Some(instance)
+            && owner.binding().module == self.selector.module && owner.binding().member == self.selector.member
+            && owner.binding().external.is_none()
+    }
+}
+
+enum LocalSite<'a,'c> {
+    Root(&'a ExecutionPartition, &'a ActivationId),
+    Child(&'a DrainedLeafObservation<'c>),
+}
+
+impl<'p> PreparedExecution<'p> {
     pub(super) fn direct_root_evidence(&mut self, part: &ExecutionPartition, ids: &mut EvaluationIds)
         -> Result<DirectRootEvidence, InventoryUnknown>
     {
@@ -68,6 +103,25 @@ impl PreparedExecution<'_> {
         if !ids.owns_activation(root.activation.id()) { return Err(InventoryUnknown::WrongScope); }
         if root.selector.is_some() { return Err(InventoryUnknown::UnsupportedRoot); }
         let instance = root.activation.target.nominal().ok_or(InventoryUnknown::UnsupportedRoot)?;
+        let declarations = self.local_declarations(instance, LocalSite::Root(part, root.activation.id()), ids)?;
+        Ok(DirectRootEvidence { activation: root.activation.id().clone(), instance: instance.clone(), declarations })
+    }
+
+    pub(super) fn drained_leaf_evidence(&mut self, part: &ExecutionPartition, done: &super::CallCompletion,
+        ids: &mut EvaluationIds) -> Result<LocalChildEvidence, InventoryUnknown> {
+        self.with_drained_leaf(part, done, ids, |eval, leaf, ids| {
+            let instance = leaf.instance();
+            let declarations = eval.local_declarations(instance, LocalSite::Child(leaf), ids)?;
+            let call = leaf.observation();
+            Ok(LocalChildEvidence { activation: done.activation.clone(), observation: done.observation,
+                caller: call.caller.clone(), site: call.site, selector: call.selector.clone(),
+                instance: instance.clone(), declarations })
+        }).ok_or(InventoryUnknown::UnsupportedChild)?
+    }
+
+    pub(super) fn nominal_declarations(&mut self, instance: &SemanticInstanceId)
+        -> Result<Vec<IndexedDeclaration<'p>>, InventoryUnknown> {
+        let prepared = self.prepared;
         let member = &instance.template.function;
         if prepared.check_integer_policies().and_then(|scope| scope.lookup(&member.module)).is_some() {
             return Err(InventoryUnknown::Companion);
@@ -88,7 +142,7 @@ impl PreparedExecution<'_> {
             None if facts.is_empty() => &[],
             _ => return Err(InventoryUnknown::InconsistentIndex),
         };
-        let mut declarations = Vec::with_capacity(facts.len());
+        let mut result = Vec::with_capacity(facts.len());
         let mut seen = BTreeSet::new();
         for (&ordinal, fact) in ordinals.iter().zip(&facts) {
             let declaration = prepared.proof_declarations().get(ordinal).ok_or(InventoryUnknown::InconsistentIndex)?;
@@ -98,21 +152,35 @@ impl PreparedExecution<'_> {
             {
                 return Err(InventoryUnknown::InconsistentIndex);
             }
-            let outcome = if selector.external.is_some() {
+            result.push(IndexedDeclaration { ordinal, declaration, selector });
+        }
+        Ok(result)
+    }
+
+    fn local_declarations(&mut self, instance: &SemanticInstanceId, site: LocalSite<'_, '_>,
+        ids: &mut EvaluationIds) -> Result<Vec<LocalDeclaration>, InventoryUnknown> {
+        let population = self.nominal_declarations(instance)?;
+        let prepared = self.prepared;
+        let mut declarations = Vec::with_capacity(population.len());
+        for row in population {
+            let ordinal = row.ordinal;
+            let declaration = row.declaration;
+            let outcome = if row.selector.external.is_some() {
                 LocalObligation::UnsupportedOwner
             } else {
                 match prepared.materialize_proof_instance(ordinal, instance) {
                     Err(reason) => LocalObligation::MaterializationPending(reason),
-                    Ok(owner) if owner.matches_prepared(prepared) && owner.source == declaration.source
-                        && owner.module == SemanticModuleId::from(&declaration.source)
-                        && owner.proof == declaration.name && owner.binding().instance.as_ref() == Some(instance)
-                        && owner.binding().module == selector.module && owner.binding().member == selector.member
-                        && owner.binding().external == selector.external =>
-                        match self.verify_direct_root_proof(part, &owner, root.activation.id(), ids) {
+                    Ok(owner) if row.owns(&owner, instance, prepared) => {
+                        let result = match &site {
+                            LocalSite::Root(part, id) => self.verify_direct_root_proof(part, &owner, id, ids),
+                            LocalSite::Child(leaf) => self.verify_indexed_leaf(leaf, &row, &owner, ids),
+                        };
+                        match result {
                             Ok(Some(proof)) => LocalObligation::Verified(proof),
                             Ok(None) => LocalObligation::NoApplicableReturn,
                             Err(reason) => LocalObligation::Pending(reason),
-                        },
+                        }
+                    }
                     Ok(_) => LocalObligation::UnsupportedOwner,
                 }
             };
@@ -120,7 +188,7 @@ impl PreparedExecution<'_> {
                 ordinal, source: declaration.source.clone(), name: declaration.name.clone(), outcome,
             });
         }
-        Ok(DirectRootEvidence { activation: root.activation.id().clone(), instance: instance.clone(), declarations })
+        Ok(declarations)
     }
 }
 
@@ -142,6 +210,79 @@ mod tests {
             _: &RootCall, ids: &mut EvaluationIds)
         {
             self.0.push(eval.direct_root_evidence(part, ids).expect("direct root evidence"));
+        }
+    }
+
+    #[test]
+    fn child_inventory_distinguishes_observed_empty_expired_and_four_authored_outcomes() {
+        use super::super::{CallCompletion, ReturnRefinement};
+        #[derive(Default)]
+        struct Collector { seen: Vec<LocalChildEvidence>, stream: Option<EvaluationIds> }
+        impl RegionInputs for Collector {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+            fn call_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                done: &CallCompletion, ids: &mut EvaluationIds) -> Vec<ReturnRefinement>
+            {
+                self.seen.push(eval.drained_leaf_evidence(part, done, ids).expect("ordinary direct leaf"));
+                self.stream = Some(ids.share_source());
+                vec![]
+            }
+        }
+        let source = SourceIdentity::new("p".into(), "fixture".into(), "leaf-inventory.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool() helper = fn { true };
+            proof law for helper() -> (out) ensures (out) {}
+            proof opposite for helper() -> (out) ensures (out) { core.show(!out); }
+            proof outside for helper() -> (out) where (false) ensures (!out) {}
+            proof partial for helper() -> (out) where (core.div_trunc<u8>(1,0) == 1) ensures (out) {}
+            bool() plain = fn { false };
+            bool first = helper();
+            bool second = plain();
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let module = SemanticModuleId::from(&source);
+        let mut eval = PreparedExecution::new(&prepared);
+        let mut observer = Collector::default();
+        let SemanticLookup::Found(roots) = eval.check_roots(&module, RootCoverage::MainFlowOnly, &mut observer)
+            else { panic!("startup"); };
+        let SemanticLookup::Found(startup) = roots.main else { panic!("observed startup"); };
+        let [helper, plain] = observer.seen.as_slice() else { panic!("two actual calls"); };
+        assert_eq!((helper.instance.template.function.name.as_str(), plain.instance.template.function.name.as_str()),
+            ("helper", "plain"));
+        assert_ne!(helper.activation, plain.activation);
+        for evidence in [helper, plain] {
+            let (index, call) = startup.observed_call(&evidence.activation).unwrap();
+            assert_eq!((index, &call.caller, call.site, &call.selector),
+                (evidence.observation, &evidence.caller, evidence.site, &evidence.selector));
+        }
+        assert_eq!(helper.declarations.len(), 4);
+        for item in &helper.declarations {
+            assert_eq!((&item.name, &item.source),
+                (&prepared.proof_declarations()[item.ordinal].name, &source));
+            match (item.name.as_str(), &item.outcome) {
+                ("law", LocalObligation::Verified(d)) if d.dependencies().is_empty() => (),
+                ("opposite", LocalObligation::Pending(PreparedProofFailure::Step(step)))
+                    if step.reason == ProofFailureKind::Goal(RootProofReadFailure::Inconclusive) => (),
+                ("partial", LocalObligation::Pending(PreparedProofFailure::Domain(RootProofReadFailure::Inconclusive))) => (),
+                ("outside", LocalObligation::NoApplicableReturn) => (),
+                _ => panic!("unexpected local declaration: {item:?}"),
+            }
+        }
+        assert!(plain.declarations.is_empty());
+        let done = startup.completed_call(plain.observation, &plain.activation).unwrap();
+        let mut ids = observer.stream.unwrap();
+        assert!(ids.owns_activation(&plain.activation));
+        assert!(matches!(eval.drained_leaf_evidence(&startup, done, &mut ids), Err(InventoryUnknown::UnsupportedChild)));
+        let reads = eval.finish();
+        for (member, count) in [("helper", 4), ("plain", 0)] {
+            let key = SemanticQuery::ProofAttachments { module: module.clone(), member: member.into() };
+            assert!(reads.reads().any(|(query, fact)| *query == key &&
+                matches!(fact, SemanticLookup::Found(SemanticFact::ProofAttachments(rows)) if rows.len() == count)));
         }
     }
 

@@ -1590,6 +1590,21 @@ pub struct CallCompletion {
     pub open: bool,
 }
 
+/// Borrowed only within the consumer of this callback's scheduler drain.
+pub(super) struct DrainedLeafObservation<'a> {
+    execution: &'a ExecutionPartition,
+    completion: &'a CallCompletion,
+    observation: &'a ObservedCall,
+    instance: &'a SemanticInstanceId,
+}
+
+impl DrainedLeafObservation<'_> {
+    pub(super) fn execution(&self) -> &ExecutionPartition { self.execution }
+    pub(super) fn completion(&self) -> &CallCompletion { self.completion }
+    pub(super) fn observation(&self) -> &ObservedCall { self.observation }
+    pub(super) fn instance(&self) -> &SemanticInstanceId { self.instance }
+}
+
 impl ObservedCall {
     /// Entry and return must have the same live activation ID. Initial
     /// observations made while evaluating a different call cannot pair.
@@ -2477,12 +2492,12 @@ impl PreparedExecution<'_> {
             path, memory, observations, returned.trace.clone(), ids)
     }
 
-    pub(super) fn drained_leaf_observation<'a>(
-        &mut self, execution: &'a ExecutionPartition, done: &CallCompletion,
-        owner: &crate::PreparedProofInstance, ids: &EvaluationIds,
-    ) -> Option<&'a ObservedCall> {
+    pub(super) fn with_drained_leaf<R>(
+        &mut self, execution: &ExecutionPartition, done: &CallCompletion, ids: &mut EvaluationIds,
+        consume: impl for<'scope> FnOnce(&mut Self, &DrainedLeafObservation<'scope>, &mut EvaluationIds) -> R,
+    ) -> Option<R> {
         if !execution.drained_observation.as_ref()?.matches(done) || !execution.has_direct_check_purpose()
-            || !execution.matches_prepared(self.prepared) || !owner.matches_prepared(self.prepared)
+            || !execution.matches_prepared(self.prepared)
             || !self.is_check_policy_scope() || !ids.owns_activation(&done.activation)
             || !std::ptr::eq(execution.completed_call(done.observation, &done.activation)?, done)
             || done.open || done.terminating != 0 || done.returning == 0 || done.returning != done.return_rows.len()
@@ -2499,7 +2514,6 @@ impl PreparedExecution<'_> {
         let SemanticLookup::Found(invoked) = self.invocation(&call.caller, site) else { return None; };
         if index != done.observation || call.selector != SemanticInvocationTarget::Instance(instance.clone())
             || invoked.target != call.selector || instance.template.generic_arity != 0
-            || owner.binding().instance.as_ref() != Some(instance) || owner.binding().external.is_some()
             || !self.mechanically_readonly_instance(instance)
         { return None; }
         let root = Root::Callable(instance.template.clone());
@@ -2512,7 +2526,8 @@ impl PreparedExecution<'_> {
             if returned.activation != done.activation || !call.activation.entry_path.covers(&returned.path) { return None; }
             paths.push(&returned.path);
         }
-        call.activation.entry_path.uncovered_by(paths).is_empty().then_some(call)
+        if !call.activation.entry_path.uncovered_by(paths).is_empty() { return None; }
+        Some(consume(self, &DrainedLeafObservation { execution, completion: done, observation: call, instance }, ids))
     }
 
     /// Observe a measure coordinate at the two real call entries. This
