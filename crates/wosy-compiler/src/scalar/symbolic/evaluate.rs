@@ -1087,11 +1087,32 @@ struct ProofEntryReads<'a> {
     trace: &'a PathTrace,
 }
 
+/// Eligibility, not interpretation: evaluation/partiality belongs to the
+/// existing prepared region, even for arithmetic over constants.
+fn scalar_snapshot_expression(node: &crate::ProofTypedNode) -> bool {
+    use crate::{PreparedProofInput as Input, ProofTypedForm as Form, ScalarType as T};
+    if !matches!(node.ty, Some(T::Bool | T::Char | T::I8 | T::I16 | T::I32 | T::I64 | T::I128
+        | T::U8 | T::U16 | T::U32 | T::U64 | T::U128 | T::F32 | T::F64)) { return false; }
+    match &node.form {
+        Form::Bound(Input::CallInput(_)) | Form::Constant(_) => true,
+        Form::Dereference { pointer, raw_explicit: false } =>
+            matches!(pointer.form, Form::Bound(Input::CallInput(_))) && matches!(pointer.ty, Some(T::CheckedReference { .. })),
+        Form::Apply { operation: Op::Unary(UnaryOperator::LogicalNot), operands } =>
+            matches!(operands.as_slice(), [arg] if scalar_snapshot_expression(arg)),
+        Form::Apply { operation: Op::Binary(Bin::Equal | Bin::NotEqual | Bin::Less | Bin::LessEqual
+            | Bin::Greater | Bin::GreaterEqual | Bin::And | Bin::Or), operands }
+        | Form::Core { operation: CoreOperationId::DivTrunc | CoreOperationId::Rem | CoreOperationId::AddWrapping
+            | CoreOperationId::SubWrapping | CoreOperationId::MulWrapping, operands, .. } =>
+            matches!(operands.as_slice(), [a, b] if scalar_snapshot_expression(a) && scalar_snapshot_expression(b)),
+        _ => false,
+    }
+}
+
 impl RegionInputs for ProofEntryReads<'_> {
     fn demand(&mut self, eval: &mut PreparedExecution<'_>, at: RegionDemand<'_>, ids: &mut EvaluationIds)
         -> Option<Vec<RegionInputOutcome>>
     {
-        use crate::{PreparedProofInput as Input, ProofLogicalBinding, ProofTypedForm as Form};
+        use crate::{PreparedProofInput as Input, ProofLogicalBinding};
         let binding = self.owner.binding();
         let outer = binding.region_ordinal(self.outer_term);
         if self.owner.address(outer).as_ref() != Some(at.root) || at.lexical.owner != at.root
@@ -1107,18 +1128,12 @@ impl RegionInputs for ProofEntryReads<'_> {
         use crate::ScalarType as T;
         if !matches!(operand.ty, T::Bool | T::Char | T::I8 | T::I16 | T::I32 | T::I64 | T::I128
             | T::U8 | T::U16 | T::U32 | T::U64 | T::U128 | T::F32 | T::F64) { return None; }
-        match &operand.graph.form {
-            Form::Bound(Input::CallInput(_)) => (),
-            Form::Dereference { pointer, raw_explicit: false }
-                if matches!(pointer.form, Form::Bound(Input::CallInput(_)))
-                    && matches!(pointer.ty, Some(crate::ScalarType::CheckedReference { .. })) => (),
-            _ => return None,
-        }
+        if !scalar_snapshot_expression(&operand.graph) { return None; }
         let obs = self.entry.merge_initial_observations(at.observations)?;
         let SemanticLookup::Found(read) = eval.partition_bound_proof_region(self.owner, *expression,
             &self.activation.arguments, None, self.universals, None, at.path.clone(),
             self.activation.entry_memory(), obs, self.trace.clone(), ids) else { return None; };
-        if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.contract_failures.is_empty()
+        if !read.calls.is_empty() || !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.contract_failures.is_empty()
             || !read.observation_effects.is_empty() || !read.parameter_diagnostics.is_empty()
             || !read.narrow_discards.is_empty() || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty()
         { return None; }
@@ -8792,10 +8807,19 @@ mod tests {
 
     #[test]
     fn old_scalar_dereference_uses_each_activations_entry_store_after_an_actual_write() {
+        check_old_entry_expressions(false);
+    }
+
+    #[test]
+    fn old_scalar_composition_observes_entry_and_checks_partial_division_only_when_demanded() {
+        check_old_entry_expressions(true);
+    }
+
+    fn check_old_entry_expressions(composed: bool) {
         use super::super::proof_root::RootProofReadFailure;
         use crate::proof_kernel::ProofFailureKind;
         let source = SourceIdentity::new("p".into(), "pkg".into(), "before.w".into(), "r1".into());
-        let parsed = parse_source(source.clone(), r#"%%start
+        let script = r#"%%start
             u8(*!u8) paint = fn(p) { *p = 11; *p };
             proof seven for paint(p) -> (out) ensures (out == *p) {
                 core.show(core.old(*p) == 7);
@@ -8809,7 +8833,16 @@ mod tests {
             proof demanded for paint(p) -> (out) ensures (out == *p) {
                 core.show(core.old(core.div_trunc<u8>(1, 0)) == 0);
             }
-        %%end"#.into(), &[]);
+        %%end"#;
+        let script = if composed { script.replace("%%end", r#"
+            proof divided for paint(p) -> (out) ensures (out == *p) {
+                core.show(core.old(core.div_trunc<u8>(*p, 2) == 3));
+            }
+            proof guarded for paint(p) -> (out) ensures (out == *p) {
+                core.show(core.old(*p == 7 || core.div_trunc<u8>(*p, 0) == 0));
+            }
+            %%end"#) } else { script.into() };
+        let parsed = parse_source(source.clone(), script, &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
@@ -8837,7 +8870,9 @@ mod tests {
                 CellState::Initialized(Value::Integer(t)) if t == &Term::constant(initial)));
             assert!(matches!(ret.memory.observe(&cell).unwrap().state,
                 CellState::Initialized(Value::Integer(t)) if t == &Term::constant(11)));
-            for (ordinal, verified) in [(0, initial == 7), (1, initial == 11), (2, true), (3, false)] {
+            let cases = if composed { vec![(4, initial == 7), (5, initial == 7)] }
+                else { vec![(0, initial == 7), (1, initial == 11), (2, true), (3, false)] };
+            for (ordinal, verified) in cases {
                 let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
                 let result = evaluator.verify_direct_root_proof(&run, &owner, activation.id(), &mut ids);
                 if verified {
