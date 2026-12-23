@@ -113,7 +113,7 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     let syntax = crate::source_revision::SourcePublication::syntax(
         None, &current.revision, &current.deltas, schema,
     ).unwrap().publish_for_session(&store, lease(30)).await.unwrap();
-    current.deltas.clear();
+    let independent_deltas = std::mem::take(&mut current.deltas);
     current.base = Some(syntax.wire());
     let mut stale_revision = current.revision.clone();
     stale_revision.executable_inputs = Identity([42; 32]);
@@ -126,6 +126,19 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     ));
     let response = prepare_revision(&store, scope(1), current, config, |catalog| plan.route(catalog)).await.unwrap();
     let PreparationResponse::Prepared(prepared) = response else { panic!("manifest route was not prepared"); };
+    assert!(prepared.typed_is_resident());
+    // A different principal can select the same files independently. AST
+    // sharing still works, but the first principal's Prepare is not a hit.
+    let mut independent = request();
+    independent.deltas = independent_deltas;
+    let mut separate = scope(61);
+    for grant in [&mut separate.source, &mut separate.prepared, &mut separate.derive_inputs, &mut separate.result] {
+        grant.principal = Retainer::from_authenticated([8; 32]);
+    }
+    let response = prepare_revision(&store, separate, independent, plan.configuration().unwrap(), |catalog| plan.route(catalog)).await.unwrap();
+    let PreparationResponse::Prepared(other_owner) = response else { panic!("separate project was not prepared"); };
+    assert_eq!((other_owner.files_rederived, other_owner.files_reused), (0, 2));
+    assert!(other_owner.typed_is_resident());
     let parse_snapshot = store.snapshot(syntax).unwrap().unwrap();
     let build_inputs = store.snapshot(prepared.snapshot).unwrap().unwrap();
     assert_eq!(parse_snapshot.event, build_inputs.event);
@@ -165,6 +178,8 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     annotated.base = Some(annotated_base.wire());
     let response = prepare_revision(&store, scope(41), annotated, plan.configuration().unwrap(), |catalog| plan.route(catalog)).await.unwrap();
     let PreparationResponse::Prepared(after_parse) = response else { panic!("annotation-only input rejected"); };
+    assert_eq!((after_parse.files_rederived, after_parse.files_reused), (0, 2));
+    assert!(!after_parse.typed_is_resident());
     assert_eq!(after_parse.occurrence_context, prepared.occurrence_context);
     assert_eq!(store.snapshot(after_parse.snapshot).unwrap().unwrap().roots[&RootKind::Preparation], build_inputs.roots[&RootKind::Preparation]);
     let entry_module = SemanticModuleId { project: entry.project, package: entry.package, path: "sources/tool.w".into() };

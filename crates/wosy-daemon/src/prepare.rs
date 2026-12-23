@@ -385,6 +385,18 @@ impl PrepareBatch {
         options: ScalarPreparationInputs,
         occurrence_context: crate::graph::RevisionEvent,
     ) -> Result<PreparedRevision, PrepareError> {
+        self.finish_at(store, grant, initialization_order, options, occurrence_context, None).await
+    }
+
+    async fn finish_at(
+        self,
+        store: &crate::graph::GraphStore,
+        grant: crate::graph::LeaseGrant,
+        initialization_order: Vec<SourceIdentity>,
+        options: ScalarPreparationInputs,
+        occurrence_context: crate::graph::RevisionEvent,
+        observed_at: Option<u64>,
+    ) -> Result<PreparedRevision, PrepareError> {
         use crate::graph::RootKind;
         let mut source = self.source;
         // Changed source invalidates projections until their real producers
@@ -441,7 +453,24 @@ impl PrepareBatch {
                     a == b || (a.kind == EdgeKind::DerivedFrom && a.slot == 1 && a.kind == b.kind && a.slot == b.slot)
                 })
         });
-        let prepared = match (!same_kernel).then(|| prepare_scalar_project(declarations, initialization_order, options)) {
+        // A Parse publication has no Preparation slot. After routing the
+        // selected inputs, the exact reconstructed kernel may nevertheless
+        // have a retained successful Prepare. A bare Lowered node (also
+        // stored by comptime drafts) is not such evidence.
+        let mut validated = same_kernel;
+        if !validated && files_rederived == 0 && files_reused != 0 {
+            if let Some(now) = observed_at {
+                for (parent, _) in store.parents(root_id)? {
+                    if let Some((_, read)) = store.read_authorized(parent.wire(), grant.principal, now).await? {
+                        if read.selected_snapshot()?.roots.get(&RootKind::Preparation) == Some(&root_id) {
+                            validated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let prepared = match (!validated).then(|| prepare_scalar_project(declarations, initialization_order, options)) {
             None => OnceLock::new(),
             Some(Ok(typed)) => OnceLock::from(Ok(typed)),
             Some(Err(rejection)) if !rejection.comptime_type_observations().is_empty() => {
@@ -684,7 +713,7 @@ pub async fn prepare_revision(
         let batch = PrepareBatch::from_source(catalog, routing.selected_files, previous_preparation)?;
         (batch, (routing.initialization_order, routing.target))
     };
-    match batch.finish(store, prepared, routing.0, routing.1, occurrence_context).await {
+    match batch.finish_at(store, prepared, routing.0, routing.1, occurrence_context, Some(now_unix_millis)).await {
         Ok(value) => Ok(PreparationResponse::Prepared(value)),
         Err(PrepareError::User(rejection)) => Ok(PreparationResponse::Rejected {
             source_snapshot: current,
@@ -844,13 +873,25 @@ mod tests {
             target: None, parameter_overrides: Default::default(),
         };
         let result = prepare_fixture(&store, scope, PreparationRequest {
-            projection: wosy_protocol::Projection::Check(wosy_protocol::CheckOptions { main_flow_only: false, dependencies: false }), base: None, revision,
+            projection: wosy_protocol::Projection::Check(wosy_protocol::CheckOptions { main_flow_only: false, dependencies: false }), base: None, revision: revision.clone(),
             deltas: vec![structure.delta(package, "a.w".into(), None).unwrap()],
         }, &[("a.w", &structure)], package).await.unwrap();
         let PreparationResponse::ComptimePending { source_snapshot, draft, planning, .. } = result
             else { panic!("unresolved comptime must retain its type observations without accepting Prepare"); };
         assert_ne!(source_snapshot, draft);
         assert_eq!(planning.types().len(), 1);
+        // The real draft retains the exact lexical Lowered node and AST.
+        // Re-routing from its source-only snapshot must still request the
+        // evaluator; that lexical root was never a successful Preparation.
+        let retry_scope = PreparationScope {
+            source: lease(10), prepared: lease(11), derive_inputs: lease(12), result: lease(13),
+            now_unix_millis: 500, schema, prepare_producer: [12; 32],
+        };
+        let retry = prepare_fixture(&store, retry_scope, PreparationRequest {
+            projection: wosy_protocol::Projection::Build, base: Some(source_snapshot.wire()), revision,
+            deltas: vec![],
+        }, &[("a.w", &structure)], package).await.unwrap();
+        assert!(matches!(retry, PreparationResponse::ComptimePending { draft: again, .. } if again == draft));
         store.close().await.unwrap();
         drop(store);
         let store = GraphStore::open(path, 1_048_576, 1_048_576).await.unwrap();
