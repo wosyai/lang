@@ -201,11 +201,21 @@ type KernelInputs = (
 );
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct PreparationRecord {
+struct PreparationRecord<Order = Vec<SourceIdentity>, Routing = Vec<(SourceIdentity, Vec<ScalarNamespaceBinding>)>> {
     producer: [u8; 32],
     layout: wosy_compiler::ScalarTargetLayout,
-    order: Vec<SourceIdentity>,
-    routing: Vec<(SourceIdentity, Vec<ScalarNamespaceBinding>)>,
+    order: Order,
+    routing: Routing,
+}
+
+fn encode_preparation_record(
+    producer: [u8; 32], layout: wosy_compiler::ScalarTargetLayout, order: &[SourceIdentity],
+    declarations: &[(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)],
+) -> Result<Vec<u8>, Error> {
+    Ok(serde_json::to_vec(&PreparationRecord {
+        producer, layout, order,
+        routing: declarations.iter().map(|(ast, bindings)| (ast.source(), bindings.as_slice())).collect::<Vec<_>>(),
+    })?)
 }
 
 #[derive(Debug)]
@@ -414,7 +424,7 @@ impl PrepareBatch {
         let mut ast_nodes = Vec::new();
         let mut declarations = Vec::new();
         let mut edges = Vec::new();
-        let mut routing = Vec::new();
+        let mut routed_sources = Vec::with_capacity(self.inputs.len());
         let mut files_rederived = 0;
         let mut files_reused = 0;
         let mut changed_items_derived = 0;
@@ -427,7 +437,7 @@ impl PrepareBatch {
                 slot: u32::try_from(slot).map_err(|_| Error::Invalid("prepare inputs exceed graph format"))?,
             });
             if entry.reused { files_reused += 1; } else { files_rederived += 1; }
-            routing.push((entry.ast.source().clone(), aliases.clone()));
+            routed_sources.push(entry.ast.source().clone());
             changed_items_derived += entry.changed_items_derived;
             changed_items_reused += entry.changed_items_reused;
             ast_nodes.extend(entry.additions);
@@ -441,10 +451,10 @@ impl PrepareBatch {
                 edges.push(Edge { to, kind: EdgeKind::DerivedFrom, slot: slot as u32 });
             }
         }
-        let record = PreparationRecord {
-            producer: self.producer, layout: options.target_layout, order: initialization_order.clone(), routing,
-        };
-        let data = serde_json::to_vec(&record).map_err(Error::from)?;
+        // The graph owns encoded bytes, not a second copy of the compiler's
+        // alias tables or initialization order. Readers still deserialize
+        // the same owned record. Keep just source identities for draft facts.
+        let data = encode_preparation_record(self.producer, options.target_layout, &initialization_order, &declarations)?;
         let root = Node::new(NodeKind::Lowered, data, edges)?;
         let root_id = root.id()?;
         // The ordinary resolver has traversed this revision. An edit in an
@@ -473,7 +483,7 @@ impl PrepareBatch {
             None => OnceLock::new(),
             Some(Ok(typed)) => OnceLock::from(Ok(typed)),
             Some(Err(rejection)) if !rejection.comptime_type_observations().is_empty() => {
-                let sources: std::collections::HashMap<_, _> = record.routing.iter().map(|(source, _)| source)
+                let sources: std::collections::HashMap<_, _> = routed_sources.iter()
                     .zip(root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| edge.to)).collect();
                 let mut facts = vec![Edge { to: root_id, kind: EdgeKind::DerivedFrom, slot: 0 }];
                 for (slot, observation) in rejection.comptime_type_observations().iter().enumerate() {
@@ -801,6 +811,34 @@ mod tests {
     use super::*;
     use crate::{graph::{GraphStore, LeaseGrant, LeaseId, Retainer}, source_revision::ProducerSchema};
     use wosy_protocol::{source::FileStructure, Identity, WorkspaceRevision};
+
+    #[test]
+    fn encoded_preparation_keeps_the_owned_route_bytes_and_the_compilers_bindings() {
+        let parse = |path: &str, text: &str| {
+            let source = SourceIdentity::new("demo".into(), "main".into(), path.into(), "r1".into());
+            let parsed = wosy_syntax::parse(source, text.into(), &[]);
+            assert!(parsed.is_valid(), "{:?}", parsed.errors);
+            wosy_compiler::derive_scalar_declarations_from_cst(&parsed.canonical_cst())
+        };
+        let lib = parse("lib.w", "%%start\ni32() answer = fn { 42 };\n%%end");
+        let app = parse("app.w", "%%start\nlib = namespace main \"lib.w\";\ni32() call = fn { lib.answer() };\n%%end");
+        let ns = app.namespaces().next().unwrap();
+        let binding = ScalarNamespaceBinding { binding: ns.binding.clone(), target: lib.source().clone(), span: ns.span };
+        let order = vec![lib.source().clone(), app.source().clone()];
+        let declarations = vec![(app, vec![binding]), (lib, vec![])];
+        let layout = wosy_compiler::ScalarTargetLayout::NATIVE64;
+        let expected: PreparationRecord = PreparationRecord {
+            producer: [12; 32], layout, order: order.clone(),
+            routing: declarations.iter().map(|(ast, bindings)| (ast.source().clone(), bindings.clone())).collect(),
+        };
+        let actual = encode_preparation_record(expected.producer, layout, &order, &declarations).unwrap();
+        assert_eq!(actual, serde_json::to_vec(&expected).unwrap());
+        let restored: PreparationRecord = serde_json::from_slice(&actual).unwrap();
+        assert_eq!(restored.order, order);
+        assert_eq!(restored.routing, expected.routing);
+        let typed = prepare_scalar_project(declarations, order, ScalarPreparationInputs { target_layout: layout }).unwrap();
+        assert_eq!(typed.project().initialization_order, restored.order);
+    }
 
     #[test]
     fn reassembles_mixed_declaration_fragments_in_compiler_order() {
