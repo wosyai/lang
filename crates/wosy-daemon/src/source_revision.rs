@@ -115,6 +115,7 @@ impl SourcePublication {
         let event = RevisionEvent::from_producer_event(revision.event.0);
         let mut adjacent_epoch = None;
         let mut prior_event_source = None;
+        let mut prior_event_annotations = None;
         if let Some(read) = base {
             let prior = read.selected_snapshot()?;
             if prior.event == event {
@@ -126,6 +127,7 @@ impl SourcePublication {
                 }
                 adjacent_epoch = observed.file_epoch;
                 prior_event_source = prior.roots.get(&RootKind::ExecutableSource).copied();
+                prior_event_annotations = prior.roots.get(&RootKind::Annotations).copied();
             } else if Some(prior.event.wire()) == revision.previous_observation {
                 adjacent_epoch = selected_file_epoch(read)?;
             }
@@ -136,6 +138,9 @@ impl SourcePublication {
         let source = forest.finish()?;
         if prior_event_source.is_some_and(|previous| previous != source.executable) {
             return Err(Error::Invalid("one exact revision event cannot have two executable source roots"));
+        }
+        if prior_event_annotations.is_some_and(|previous| previous != source.annotations) {
+            return Err(Error::Invalid("one exact revision event cannot have two annotation roots"));
         }
         let mut nodes = source.nodes;
         let configuration = Node::new(NodeKind::ProjectConfig, serde_json::to_vec(&Configuration {

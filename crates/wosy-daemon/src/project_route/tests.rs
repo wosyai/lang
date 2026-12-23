@@ -147,6 +147,13 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     };
     let delta = source_file(&edited_text).delta(package, "sources/tool.w".into(), Some(&source_file(entry_text))).unwrap();
     let (_, read) = store.read_authorized(prepared.snapshot.wire(), lease(1).principal, 500).await.unwrap().unwrap();
+    // Both source roots describe one observation. Only a new observation
+    // may change the typed-comment payload, even when the code is unchanged.
+    assert!(matches!(
+        crate::source_revision::SourcePublication::syntax(
+            Some(&read), &request().revision, std::slice::from_ref(&delta), schema),
+        Err(Error::Invalid("one exact revision event cannot have two annotation roots"))
+    ));
     let parsed = crate::source_revision::SourcePublication::syntax(Some(&read), &annotated.revision, &[delta], schema).unwrap();
     drop(read);
     let annotated_base = parsed.publish_for_session(&store, lease(40)).await.unwrap();
