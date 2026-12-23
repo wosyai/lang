@@ -5324,66 +5324,75 @@ fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
             )
         } else { direct.to_owned() };
         let parsed = parse_source(source.clone(), text.into(), &[]);
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let prepared = prepare_scalar_project(
-        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
-        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
-    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
-        module: (&source).into(), name: "trial".into(),
-    }).result else { panic!("typed allocator fixture"); };
-    let mut eval = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
-        else { panic!("actual trial flow"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
-    assert_eq!(run.returns.len(), 2);
-    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
-        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: "trial".into(),
+        }).result else { panic!("typed allocator fixture"); };
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual trial flow"); };
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        assert_eq!(run.returns.len(), 2);
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+            [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 
-    use wosy_compiler::symbolic::{CellState, MemoryChangeKind, ObservedCallSite, SymbolicPlace};
+        use wosy_compiler::symbolic::{CellState, MemoryChangeKind, ObservedCallSite, SymbolicPlace};
 
-    let allocation = run.calls.iter().find(|call| matches!(call.site, ObservedCallSite::Allocation { .. }))
-        .expect("actual allocator callback");
-    let mut allocated = run.call_returns.iter()
-        .filter(|row| &row.activation == allocation.activation.id())
-        .filter_map(|row| match row.outputs.as_slice() {
-            [Value::Place(SymbolicPlace::Raw { allocation, .. })] => Some((row, allocation)),
-            _ => None,
-        });
-    let (successful_return, backing) = allocated.next().expect("actual non-null allocator return");
-    assert!(allocated.next().is_none());
-    let [declined_return] = run.call_returns.iter()
-        .filter(|row| &row.activation == allocation.activation.id()
-            && matches!(row.outputs.as_slice(), [Value::Null]))
-        .collect::<Vec<_>>()[..]
-    else { panic!("the same allocator activation has one explicit null return"); };
-    assert!(declined_return.memory.observe(backing).is_none(),
-        "a null callback result does not create the successful return's backing cell");
-    assert!(matches!(successful_return.memory.observe(backing).unwrap().state,
-        CellState::Initialized(Value::RawAllocation(_))));
+        let allocation = run.calls.iter().find(|call| matches!(call.site, ObservedCallSite::Allocation { .. }))
+            .expect("actual allocator callback");
+        let mut allocated = run.call_returns.iter()
+            .filter(|row| &row.activation == allocation.activation.id())
+            .filter_map(|row| match row.outputs.as_slice() {
+                [Value::Place(SymbolicPlace::Raw { allocation, .. })] => Some((row, allocation)),
+                _ => None,
+            });
+        let (successful_return, backing) = allocated.next().expect("actual non-null allocator return");
+        assert!(allocated.next().is_none());
+        let [declined_return] = run.call_returns.iter()
+            .filter(|row| &row.activation == allocation.activation.id()
+                && matches!(row.outputs.as_slice(), [Value::Null]))
+            .collect::<Vec<_>>()[..]
+        else { panic!("the same allocator activation has one explicit null return"); };
+        assert!(declined_return.memory.observe(backing).is_none(),
+            "a null callback result does not create the successful return's backing cell");
+        assert!(matches!(successful_return.memory.observe(backing).unwrap().state,
+            CellState::Initialized(Value::RawAllocation(_))));
 
-    let free = run.calls.iter().find(|call| {
-        matches!(&call.activation.arguments[..],
-            [Value::Place(SymbolicPlace::Raw { allocation, .. })] if allocation == backing)
-            && call.selector == wosy_compiler::SemanticInvocationTarget::Core(wosy_compiler::CoreOperationId::Free)
-    }).expect("the retained callback frees the very allocation returned earlier");
-    if nested {
-        let relay = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
-            target.template.function.name == "release_backing")).expect("actual nested release relay");
-        assert_eq!(free.parent_activation.as_ref(), Some(relay.activation.id()));
-        assert!(matches!(&relay.activation.arguments[..],
-            [Value::Place(SymbolicPlace::Raw { allocation, .. })] if allocation == backing));
-    }
-    let release_return = run.call_returns.iter().find(|row| &row.activation == free.activation.id())
-        .expect("physical free returned");
-    let releases = release_return.memory.changes_since(free.activation.entry_memory())
-        .expect("same activation's memory lineage")
-        .filter(|change| &change.cell == backing && change.kind == MemoryChangeKind::Release)
-        .count();
-    assert_eq!(releases, 1);
-    assert_eq!(run.returns.iter().filter(|row| row.memory.observe(backing)
-        .is_some_and(|cell| matches!(&cell.state, CellState::Released))).count(), 1,
-        "only the successful allocation's caller exit has the actual released cell");
+        let free = run.calls.iter().find(|call| {
+            matches!(&call.activation.arguments[..],
+                [Value::Place(SymbolicPlace::Raw { allocation, .. })] if allocation == backing)
+                && call.selector == wosy_compiler::SemanticInvocationTarget::Core(wosy_compiler::CoreOperationId::Free)
+        }).expect("the retained callback frees the very allocation returned earlier");
+        if nested {
+            let relay = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+                target.template.function.name == "release_backing")).expect("actual nested release relay");
+            // The checked free dispatch invokes the frozen callback; the raw
+            // free inside the relay is an immediate operation in its memory.
+            assert_eq!(relay.parent_activation.as_ref(), Some(free.activation.id()));
+            assert!(matches!(&relay.activation.arguments[..],
+                [Value::Place(SymbolicPlace::Raw { allocation, .. })] if allocation == backing));
+            let relay_return = run.call_returns.iter().find(|row| &row.activation == relay.activation.id())
+                .expect("nested release relay returned");
+            let relay_releases = relay_return.memory.changes_since(relay.activation.entry_memory())
+                .expect("relay's memory lineage")
+                .filter(|change| &change.cell == backing && change.kind == MemoryChangeKind::Release)
+                .count();
+            assert_eq!(relay_releases, 1);
+        }
+        let release_return = run.call_returns.iter().find(|row| &row.activation == free.activation.id())
+            .expect("physical free returned");
+        let releases = release_return.memory.changes_since(free.activation.entry_memory())
+            .expect("same activation's memory lineage")
+            .filter(|change| &change.cell == backing && change.kind == MemoryChangeKind::Release)
+            .count();
+        assert_eq!(releases, 1);
+        assert_eq!(run.returns.iter().filter(|row| row.memory.observe(backing)
+            .is_some_and(|cell| matches!(&cell.state, CellState::Released))).count(), 1,
+            "only the successful allocation's caller exit has the actual released cell");
     }
 }
 
