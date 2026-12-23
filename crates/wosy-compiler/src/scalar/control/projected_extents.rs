@@ -512,6 +512,7 @@ struct ForwardedExtentCache {
 enum RecordCallEndpoint {
     Bind { destination: ReferenceBindingId, point: CfgPointId },
     ReturnOutput { point: CfgPointId },
+    ReturnArm { exit: CfgPointId, join: CfgPointId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1039,9 +1040,20 @@ impl<'a> ProjectedExtents<'a> {
             RecordCallEndpoint::Bind { destination: destination.clone(), point }
         } else {
             let [point] = self.cfg.points.get(call.0)?.successors.as_slice() else { return None; };
-            self.exact_unchecked_root_output(*point, call)?;
             if self.predecessors.get(point.0)?.as_slice() != [call] { return None; }
-            RecordCallEndpoint::ReturnOutput { point: *point }
+            if self.exact_unchecked_root_output(*point, call).is_some() {
+                RecordCallEndpoint::ReturnOutput { point: *point }
+            } else {
+                let exit = self.cfg.points.get(point.0)?;
+                let [join] = exit.successors.as_slice() else { return None; };
+                let [output] = self.cfg.points.get(join.0)?.successors.as_slice() else { return None; };
+                self.exact_unchecked_root_output(*output, *join)?;
+                let arms = self.facts.conditional_record_arms.get(join)?;
+                if !matches!(exit.kind, CfgPointKind::ScopeExit)
+                    || exit.scope != self.cfg.points.get(call.0)?.scope
+                    || !arms.contains(&(ordinal, call, *point)) { return None; }
+                RecordCallEndpoint::ReturnArm { exit: *point, join: *join }
+            }
         };
         Some(FormalRecordMoveReceipt { source: source.clone(), moved, call, ordinal, endpoint })
     }
@@ -1051,7 +1063,7 @@ impl<'a> ProjectedExtents<'a> {
     ) -> ClosedFormalRecordCall {
         ClosedFormalRecordCall {
             owner: receipt.source.clone(), stamp,
-            tail: matches!(&receipt.endpoint, RecordCallEndpoint::ReturnOutput { .. }),
+            tail: !matches!(&receipt.endpoint, RecordCallEndpoint::Bind { .. }),
         }
     }
 
@@ -1162,17 +1174,23 @@ impl<'a> ProjectedExtents<'a> {
     pub(in crate::scalar) fn with_formal_record_binds<'receipt>(
         mut self, receipts: &[&'receipt FormalRecordMoveReceipt], nominal: &ScalarStructId,
         lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
-    ) -> Option<(Self, Option<&'receipt FormalRecordMoveReceipt>)> {
+    ) -> Option<(Self, Option<&'receipt FormalRecordMoveReceipt>, BTreeMap<CfgPointId, &'receipt FormalRecordMoveReceipt>)> {
         let mut tail = None;
+        let mut arms = BTreeMap::new();
         for &receipt in receipts {
             match &receipt.endpoint {
                 RecordCallEndpoint::Bind { .. } =>
                     self = self.with_formal_record_bind(receipt, nominal, lanes)?,
                 RecordCallEndpoint::ReturnOutput { .. } if tail.is_none() => tail = Some(receipt),
                 RecordCallEndpoint::ReturnOutput { .. } => return None,
+                RecordCallEndpoint::ReturnArm { .. } => {
+                    if &self.formal_record_call_receipt(receipt.call, receipt.ordinal, nominal)? != receipt
+                        || arms.insert(receipt.call, receipt).is_some() { return None; }
+                }
             }
         }
-        Some((self, tail))
+        if tail.is_some() && !arms.is_empty() { return None; }
+        Some((self, tail, arms))
     }
 
     fn with_formal_record_bind(
@@ -1196,19 +1214,34 @@ impl<'a> ProjectedExtents<'a> {
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
         structure: &ScalarStructId,
     ) -> Option<ClosedProjectedOwner> {
+        self.closed_record_return_with_arms(lanes, ordinal, structure, &BTreeMap::new())
+    }
+
+    pub(in crate::scalar) fn closed_record_return_with_arms(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
+        structure: &ScalarStructId, arms: &BTreeMap<CfgPointId, &FormalRecordMoveReceipt>,
+    ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         let fields: BTreeSet<_> = lanes.keys().filter(|field| &field.structure == structure).cloned().collect();
         if fields.is_empty() { return None; }
         let &root = self.facts.evaluations.get(&ordinal)?;
         let make_move = |value: CfgPointId, expression: OccurrenceOrdinal, end: Option<CfgPointId>| {
-            let K::Read { binding } = &self.cfg.points.get(value.0)?.kind else { return None; };
-            let moved = point_of_exact_move(self.cfg, value)?;
+            let (binding, read, moved, formal_call) = if let Some(receipt) = arms.get(&value) {
+                let RecordCallEndpoint::ReturnArm { exit, join } = &receipt.endpoint else { return None; };
+                if end != Some(*exit) || *join != root || receipt.ordinal != expression { return None; }
+                let K::Call { argument_points, .. } = &self.cfg.points.get(value.0)?.kind else { return None; };
+                let [read] = argument_points.as_slice() else { return None; };
+                (&receipt.source, *read, receipt.moved, Some(value))
+            } else {
+                let K::Read { binding } = &self.cfg.points.get(value.0)?.kind else { return None; };
+                (binding, value, point_of_exact_move(self.cfg, value)?, None)
+            };
             let transfer = self.cfg.points.get(moved.0)?;
             if !matches!(&transfer.kind, K::Move { ty: ScalarType::Struct(actual), owner, place }
                 if actual == structure && owner == binding && &place.binding == binding && place.projections.is_empty())
                 || self.facts.evaluations.get(&expression) != Some(&value)
             { return None; }
-            let [next] = transfer.successors.as_slice() else { return None; };
+            let [next] = self.cfg.points.get(formal_call.unwrap_or(moved).0)?.successors.as_slice() else { return None; };
             let preexisting = if let Some(end) = end {
                 let endpoint = self.cfg.points.get(end.0)?;
                 let exits = self.facts.scope_exit_bindings.as_ref()?;
@@ -1222,7 +1255,7 @@ impl<'a> ProjectedExtents<'a> {
                 !ends_here
             } else { false };
             Some((EmittableProjectedRecordMove {
-                owner: binding.clone(), ordinal: expression.0, scope_exit: end, preexisting, read: value, moved, formal_call: None,
+                owner: binding.clone(), ordinal: expression.0, scope_exit: end, preexisting, read, moved, formal_call,
             }, *next))
         };
         let (movements, output) = if let Some(&arms) = self.facts.conditional_record_arms.get(&root) {
@@ -1245,6 +1278,7 @@ impl<'a> ProjectedExtents<'a> {
             let (movement, output) = make_move(root, ordinal, None)?;
             (vec![movement], output)
         };
+        if movements.iter().filter(|m| m.formal_call.is_some()).count() != arms.len() { return None; }
         self.exact_unchecked_root_output(output, root)?;
         self.closed_owners_with_return(lanes, HashMap::new(), None, None, None, None,
             Some(EmittableProjectedRecordReturn { ordinal: ordinal.0, fields, movements, output }), &BTreeSet::new())
@@ -3957,7 +3991,7 @@ impl<'a> ProjectedExtents<'a> {
                     if live.carried.contains_key(&key) || live.vacant.contains_key(&key)
                         || !live.owners.remove(&key)
                     { return None; }
-                    if record.movements.len() == 1
+                    if (record.movements.len() == 1 || movement.formal_call.is_some())
                         && !live.pending.insert((movement.moved, Some(field)))
                     { return None; }
                     if let Some((complement, _)) = record.complementary_cleanup(movement.ordinal) {
@@ -3972,18 +4006,18 @@ impl<'a> ProjectedExtents<'a> {
                 }
                 // Conditional arms already carry the selected result through
                 // their join. A direct move instead has an exact output edge.
-                if record.movements.len() != 1 {
+                if record.movements.len() != 1 && movement.formal_call.is_none() {
                     live.transferred_result = true;
                 }
             }
             if let Some(record) = returning_record {
-                if let [movement] = record.movements.as_slice() {
+                for movement in record.movements.iter().filter(|m| m.formal_call.is_some()) {
                     if movement.formal_call == Some(point.id) {
                         // Successful transport changes the pending key, not
                         // the number of obligations or their typed lanes.
                         let (source, moved, _) = self.exact_direct_formal_argument(point.id)?;
                         if source != &movement.owner || moved != movement.moved
-                            || point.successors.as_slice() != [record.output]
+                            || point.successors.as_slice() != [movement.scope_exit.unwrap_or(record.output)]
                             || live.transferred_result || live.pending.len() != record.fields.len()
                         { return None; }
                         for field in &record.fields {
@@ -3992,6 +4026,16 @@ impl<'a> ProjectedExtents<'a> {
                             { return None; }
                         }
                     }
+                    if movement.scope_exit == Some(point.id) {
+                        let custody = movement.formal_call?;
+                        if live.transferred_result || live.pending.len() != record.fields.len() { return None; }
+                        for field in &record.fields {
+                            if !live.pending.remove(&(custody, Some(field))) { return None; }
+                        }
+                        live.transferred_result = true;
+                    }
+                }
+                if let [movement] = record.movements.as_slice() {
                     if record.output == point.id {
                         let value = movement.formal_call.unwrap_or(movement.read);
                         let custody = movement.formal_call.unwrap_or(movement.moved);

@@ -1516,17 +1516,9 @@ pub(super) fn publish_record_return<'ctx>(
             return Err("direct record return changed its exact scope".into());
         }
         if movement.formal_call.is_some() {
-            let formal = frame.plan.formal_record_calls.get(&returned.ordinal)
-                .ok_or("owning record formal return lacks authorized descriptor emission")?;
-            let (physical, incoming) = frame.pending_records.remove(&returned.ordinal)
-                .ok_or("owning record formal tail lost its staged result")?;
-            if !formal.tail || &formal.stamp != stamp || formal.owner != movement.owner
-                || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(actual)) if *actual == physical)
-                || !frame.received_records.insert(returned.ordinal)
-            { return Err("owning record formal tail changed its exact receipt".into()); }
-            let packed = state.builder.build_load(record_return_sidecar_type(context, &returned.fields),
-                incoming, "formal_record_result").map_err(builder_error)?;
-            state.builder.build_store(sidecar, packed).map_err(builder_error)?;
+            let at = returned.ordinal;
+            let owner = movement.owner.clone();
+            forward_record_result(context, state, &mut frame, at, result, sidecar, &owner)?;
         } else {
             let owner = movement.owner.clone();
             let fields = returned.fields.clone();
@@ -1634,13 +1626,18 @@ pub(super) fn publish_record_return_arm<'ctx>(
     };
     if expressions.next().is_some() { return Err("owning record arm changed its tail arity".into()); }
     let owner = arm.owner.clone();
+    let formal = arm.formal_call.is_some();
     let cleanup = returned.complementary_cleanup(at).map(|(owner, conditional)| (owner.cloned(), conditional));
     let fields = returned.fields.clone();
     let mut frame = state.projected_owner.take().ok_or("record result arm lost its prepared ownership")?;
     if !frame.record_return_arms.insert(at) {
         return Err("owning record result arm published its backing twice".into());
     }
-    write_record_return_sidecar(context, state, &mut frame, expression, result, sidecar, &owner, &fields)?;
+    if formal {
+        forward_record_result(context, state, &mut frame, at, result, sidecar, &owner)?;
+    } else {
+        write_record_return_sidecar(context, state, &mut frame, expression, result, sidecar, &owner, &fields)?;
+    }
     if let Some((complement, conditional)) = cleanup {
         for field in &fields {
             let element = frame.plan.elements.get(field).ok_or("unselected return lane lost its type")?.clone();
@@ -1649,6 +1646,26 @@ pub(super) fn publish_record_return_arm<'ctx>(
         }
     }
     state.projected_owner = Some(frame);
+    Ok(())
+}
+
+fn forward_record_result<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, frame: &mut ProjectedOwnerEmitter<'ctx>,
+    at: usize, result: &EmitValue<'ctx>, sidecar: PointerValue<'ctx>, owner: &ReferenceBindingId,
+) -> Result<(), String> {
+    let stamp = frame.plan.record_return_stamp.as_ref().ok_or("owning record lost the output ABI stamp")?;
+    let formal = frame.plan.formal_record_calls.get(&at)
+        .ok_or("owning record formal return lacks authorized descriptor emission")?;
+    let (physical, incoming) = frame.pending_records.remove(&at)
+        .ok_or("owning record formal tail lost its staged result")?;
+    if !formal.tail || &formal.stamp != stamp || &formal.owner != owner
+        || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(actual)) if *actual == physical)
+        || !frame.received_records.insert(at)
+    { return Err("owning record formal tail changed its exact receipt".into()); }
+    let fields = stamp.lanes.keys().cloned().collect();
+    let packed = state.builder.build_load(record_return_sidecar_type(context, &fields),
+        incoming, "formal_record_result").map_err(builder_error)?;
+    state.builder.build_store(sidecar, packed).map_err(builder_error)?;
     Ok(())
 }
 

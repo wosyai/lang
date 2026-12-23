@@ -736,7 +736,7 @@ impl<'a> ScalarBuildValidation<'a> {
                             }
                         }
                     }
-                    let (query, tail) = query.with_formal_record_binds(formals, nominal, &lanes)?;
+                    let (query, tail, arms) = query.with_formal_record_binds(formals, nominal, &lanes)?;
                     if let Some(tail) = tail {
                         return query.closed_formal_record_tail(&lanes, tail, nominal);
                     }
@@ -751,7 +751,7 @@ impl<'a> ScalarBuildValidation<'a> {
                             let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
                             let output = outputs.next()?;
                             if output.output != 0 || outputs.next().is_some() { return None; }
-                            query.closed_owning_record_return(&lanes, output.expression, structure)
+                            query.closed_record_return_with_arms(&lanes, output.expression, structure, &arms)
                         }
                         ty if reference::aggregate::ordinary_value(ty) =>
                             query.closed_plain_scalar_owner(&lanes, &BTreeSet::new()),
