@@ -357,3 +357,31 @@ source = "project/src/lexical_field_after_module_move_invalid.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["B0003", "read or move of unavailable place"]
+
+[[assert]]
+source = "project/src/write_module_copy_row.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/write_module_copy_row_oob.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "project/src/write_module_copy_row_oob.w"
+command = ["wosy", "run", "app"]
+exit = 1
+
+[[assert]]
+source = "project/src/write_module_copy_row_wide_oob.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "project/src/write_module_copy_row_wide_oob.w"
+command = ["wosy", "run", "app"]
+exit = 1

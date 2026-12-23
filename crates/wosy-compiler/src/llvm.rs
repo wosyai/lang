@@ -5806,6 +5806,23 @@ fn retain_assignment_destination<'ctx>(
                 }
             }
         }
+        place @ crate::ScalarPlace::Index { base, .. }
+            if state.body_call_nodes.and_then(|nodes| nodes.module_copy_index_owner(place)).is_some() =>
+        {
+            let nodes = state.body_call_nodes.ok_or("missing prepared module destination")?;
+            let crate::ScalarPlace::Name { name, .. } = base.as_ref()
+                else { return Err("module row write requires a direct backing".into()); };
+            if !state.require_release_checked_access || nodes.checked_place_type(place) != Some(ty)
+                || nodes.module_place_declaration(base) != nodes.module_copy_index_owner(place)
+                || state.storage.get(name).is_some()
+                || !state.globals.get(name).is_some_and(|(global, array)|
+                    matches!(array, ScalarType::RuntimeArray { element, .. } if element.as_ref() == ty)
+                        && state.globals.runtime_extent(*global).is_some())
+            { return Err("module row write lost its prepared owner or backing extent".into()); }
+            // place_pointer snapshots this module slot and its count before
+            // invoking the ordinary standard-library check on the u64 index.
+            Ok(AssignmentDestination::Existing(place_pointer(context, state, place, project)?))
+        }
         place @ crate::ScalarPlace::Index { .. } if matches!(ty, ScalarType::Struct(_))
             && state.body_call_nodes.is_some_and(|nodes| nodes.checked_place_type(place) == Some(ty)
                 && nodes.place_ordinal(place).is_some_and(|ordinal| state.aggregate.as_ref().is_some_and(

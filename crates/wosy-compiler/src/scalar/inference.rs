@@ -90,6 +90,7 @@ pub(super) struct PreparationOccurrenceTyping {
     members: HashMap<*const ScalarExpression, CheckedMember>,
     literal_fields: HashMap<*const ScalarExpression, ScalarStructFieldId>,
     copy_struct_literals: HashSet<*const ScalarExpression>,
+    module_copy_index_writes: HashSet<*const ScalarPlace>,
     value_fields: HashMap<*const ScalarExpression, ScalarStructFieldId>,
     folded_expressions: HashMap<*const ScalarExpression, FoldedOccurrence>,
     needs_checked_access: bool,
@@ -122,6 +123,10 @@ impl PreparationOccurrenceTyping {
 
     pub(super) fn take_copy_struct_literal(&mut self, value: &ScalarExpression) -> bool {
         self.copy_struct_literals.remove(&std::ptr::from_ref(value))
+    }
+
+    pub(super) fn take_module_copy_index_write(&mut self, place: &ScalarPlace) -> bool {
+        self.module_copy_index_writes.remove(&std::ptr::from_ref(place))
     }
 
     pub(super) fn take_literal_field(
@@ -603,6 +608,25 @@ impl<'a> ScalarInferenceBuilder<'a> {
         matches!((self.private_runtime_write_formal.as_deref(), base),
             (Some(formal), ScalarPlace::Dereference { pointer, .. }) if matches!(pointer.as_ref(),
                 ScalarExpression::Name { name, .. } if name == formal))
+    }
+
+    pub(super) fn nominate_module_copy_index_write(
+        &mut self, place: &ScalarPlace, element: &ScalarType, scope: &BTreeMap<String, ScalarType>,
+    ) -> bool {
+        let ScalarPlace::Index { base, index, .. } = place else { return false };
+        let ScalarPlace::Name { name, .. } = base.as_ref() else { return false };
+        if !self.plain_function || !self.owners.module_bindings.contains(name)
+            || !matches!(scope.get(name), Some(ScalarType::RuntimeArray { element: actual, .. })
+                if actual.as_ref() == element)
+            || !match index.as_ref() {
+                ScalarExpression::Integer { .. } => true,
+                ScalarExpression::Name { name, .. } => scope.get(name) == Some(&ScalarType::U64),
+                _ => false,
+            }
+        { return false }
+        self.occurrences.module_copy_index_writes.insert(std::ptr::from_ref(place));
+        self.occurrences.needs_checked_access = true;
+        true
     }
 
     // Type nomination only: scope types do not distinguish otherwise

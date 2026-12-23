@@ -1382,6 +1382,7 @@ fn assignment_type_in_module(
         .map(|target| {
             assignment_target_type_in_module(
                 target,
+                !unsafe_context && assignment.targets.len() == 1 && assignment.values.len() == 1,
                 scope,
                 module,
                 modules,
@@ -1496,6 +1497,7 @@ fn assignment_type_in_module(
 
 fn assignment_target_type_in_module(
     target: &ScalarAssignmentTarget,
+    single_safe_destination: bool,
     scope: &BTreeMap<String, ScalarType>,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
@@ -1566,6 +1568,7 @@ fn assignment_target_type_in_module(
         }
         place => Some(writable_place_type_in_module(
             place,
+            single_safe_destination,
             target.span,
             scope,
             module,
@@ -5808,6 +5811,7 @@ fn writable_place_type(
 
 fn writable_place_type_in_module(
     place: &ScalarPlace,
+    single_safe_destination: bool,
     target_span: ByteSpan,
     scope: &BTreeMap<String, ScalarType>,
     module: &ScalarModuleTyping<'_>,
@@ -5859,6 +5863,15 @@ fn writable_place_type_in_module(
         );
         if (fixed && policy == Ok(CopyPolicy::Copy))
             || (nominated && matches!(policy, Ok(CopyPolicy::Copy | CopyPolicy::Move)))
+        { return ty; }
+        if single_safe_destination && matches!(ty, ScalarType::Struct(_))
+            && matches!(place, ScalarPlace::Index { base, .. } if matches!(base.as_ref(),
+                ScalarPlace::Name { name, .. } if !is_const_binding_name(name)
+                    && module.members.get(name) == scope.get(name)))
+            && super::reference::aggregate::ordinary_snapshot_copy(&ty, &|id|
+                modules.iter().find(|m| m.source == &id.source)
+                    .and_then(|m| m.structs.iter().find(|row| &row.id == id)), &mut Default::default())
+            && inference.nominate_module_copy_index_write(place, &ty, scope)
         { return ty; }
         diagnostics.push(module_diagnostic(
             module,

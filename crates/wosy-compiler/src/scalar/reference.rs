@@ -16585,6 +16585,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) callful_arguments: HashSet<OccurrenceOrdinal>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     copy_struct_literals: HashSet<OccurrenceOrdinal>,
+    pub(super) module_copy_index_writes: HashMap<OccurrenceOrdinal, SourceSpan>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     module_array_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
@@ -16662,6 +16663,7 @@ impl OccurrenceStructure {
             callful_arguments: HashSet::new(),
             literal_fields: HashMap::new(),
             copy_struct_literals: HashSet::new(),
+            module_copy_index_writes: HashMap::new(),
             value_fields: HashMap::new(),
             module_storage_uses: HashMap::new(),
             module_array_uses: HashMap::new(),
@@ -19531,12 +19533,28 @@ impl StructuralWalker<'_, '_> {
                 }
             }
             ScalarPlace::Index { base, index, .. } => {
-                self.place_at(base, names, types, parent, OccurrenceEdge::PlaceBase, storage_role)?;
+                let owner_place = self.place_at(base, names, types, parent, OccurrenceEdge::PlaceBase, storage_role)?;
                 let index_ordinal =
                     self.expression_at(index, names, types, parent, OccurrenceEdge::PlaceIndex)?;
                 if matches!(self.mode, WalkMode::Callable(ref callable) if callable.prepared)
                     && self.structure.checked_types.expressions.get(&index_ordinal) == Some(&ScalarType::U64)
                 {
+                    if self.occurrence_typing.take_module_copy_index_write(place)
+                        && matches!(edge, OccurrenceEdge::AssignmentDestination { .. })
+                        && matches!(self.structure.checked_types.places.get(&owner_place),
+                            Some(ScalarType::RuntimeArray { element, .. }) if
+                                self.structure.checked_types.places.get(&ordinal) == Some(element.as_ref()))
+                    {
+                        if let NamedPlaceRootFacts::Prepared(roots) = &self.named_place_roots {
+                            if let Some(NamedPlaceRootIdentity::ModuleValue(owner)) = roots.get(&owner_place) {
+                                if self.structure.module_array_uses.get(owner).is_some_and(|uses|
+                                    uses.contains(&(owner_place, ModuleStorageRole::Replace)))
+                                {
+                                    self.structure.module_copy_index_writes.insert(ordinal, owner.clone());
+                                }
+                            }
+                        }
+                    }
                     if let ScalarExpression::Name { name, .. } = index.as_ref() {
                         if let Some(local) = names.get(name) {
                             let span = local.declaration_span;

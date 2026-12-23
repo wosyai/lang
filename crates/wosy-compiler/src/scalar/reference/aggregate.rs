@@ -6213,7 +6213,7 @@ fn ordinary_snapshot_binding_sites(
     pairs
 }
 
-fn ordinary_snapshot_copy<'a>(
+pub(in crate::scalar) fn ordinary_snapshot_copy<'a>(
     ty: &ScalarType,
     lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
     copy: &mut HashMap<ScalarStructId, bool>,

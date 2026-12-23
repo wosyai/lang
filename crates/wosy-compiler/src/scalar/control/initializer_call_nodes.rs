@@ -1113,6 +1113,11 @@ impl<'a> CallableBodyCallNodes<'a> {
         Some(declaration)
     }
 
+    pub(crate) fn module_copy_index_owner(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
+        let ordinal = self.proof_nodes.places.get(&std::ptr::from_ref(place))?;
+        self.proof_nodes.calls?.structure.module_copy_index_writes.get(ordinal)
+    }
+
     pub(crate) fn module_direct_destination(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
         let DirectDestinationIdentity::Module(declaration) = self.direct_destination(place)? else { return None; };
         Some(declaration)
