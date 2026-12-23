@@ -19432,11 +19432,29 @@ impl StructuralWalker<'_, '_> {
         let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place else { return None };
         let ScalarPlace::Index { base: owner, index, .. } = base.as_ref() else { return None };
         let ScalarPlace::Name { name, .. } = owner.as_ref() else { return None };
-        if !matches!(index.as_ref(), ScalarExpression::Name { .. } | ScalarExpression::Integer { .. }) { return None; }
         let child = |parent, edge| self.structure.edges.get(&(OccurrenceParent::Place(parent), edge)).copied();
         let Some(OccurrenceNode::Place(prefix)) = child(leaf, OccurrenceEdge::PlaceBase) else { return None };
         let Some(OccurrenceNode::Place(root)) = child(prefix, OccurrenceEdge::PlaceBase) else { return None };
         let Some(OccurrenceNode::Expression(selector)) = child(prefix, OccurrenceEdge::PlaceIndex) else { return None };
+        match index.as_ref() {
+            ScalarExpression::Name { .. } | ScalarExpression::Integer { .. } => {}
+            ScalarExpression::Call { arguments, .. } if matches!(arguments.as_slice(), [ScalarExpression::Name { .. }]) => {
+                // The selector and its only argument have just been walked.
+                // A spelling or an arbitrary u64-returning call is not evidence
+                // that evaluating the selector leaves the array untouched.
+                let WalkMode::Callable(callable) = &self.mode else { return None };
+                let call = callable.call_occurrences.last()?;
+                let Some(OccurrenceNode::Expression(input)) = self.structure.edges.get(&(
+                    OccurrenceParent::Expression(selector), OccurrenceEdge::CallArgument(0),
+                )) else { return None };
+                if !callable.prepared || call.ordinal != selector
+                    || callable.declared_unsafe_calls.contains(&selector.0)
+                    || !matches!(&callable.sites.get(call.site)?.target, ResolvedCallTarget::Core(CoreOperationId::IntExtend))
+                    || self.structure.checked_types.expressions.get(input) != Some(&ScalarType::I32)
+                { return None; }
+            }
+            _ => return None,
+        }
         let (declarations, source, declaration) = match &self.mode {
             WalkMode::ModuleInitialization { source, declarations } => {
                 let InitializationStorage::Module(span) = self.initialization_identities.roots.get(&root)? else { return None };

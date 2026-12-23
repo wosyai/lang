@@ -400,6 +400,14 @@ command = ["wosy", "run", "app"]
 exit = 0
 
 [[assert]]
+source = "project/src/read_module_copy_field_extended_index.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
 source = "project/src/read_module_copy_field_oob.w"
 command = ["wosy", "build", "app"]
 exit = 0
