@@ -723,6 +723,21 @@ impl<'a> ScalarBuildValidation<'a> {
                 |(module, item, arm), ordinal, declaration, nominal|
                     self.results.projected_array_extents(module, item, arm)?
                         .censused_formal_record_move(ordinal, declaration, nominal),
+                |(module, item, arm), formal, nominal, receipts| {
+                    let mut query = self.results.projected_array_extents(module, item, arm)?;
+                    let mut lanes = BTreeMap::new();
+                    for (ordinal, declaration, producer) in receipts {
+                        let point = query.censused_record_call(*ordinal, declaration)?;
+                        query = query.with_owning_record_input(point, producer)?;
+                        for field in &producer.returning_record.as_ref()?.fields {
+                            let element = producer.elements.get(field)?;
+                            if lanes.insert(field.clone(), element.clone()).is_some_and(|prior| &prior != element) {
+                                return None;
+                            }
+                        }
+                    }
+                    query.closed_formal_record_tail(&lanes, formal, nominal)
+                },
                 |(module, item, arm), receipts| {
                     let mut query = self.results.projected_array_extents(module, item, arm)?;
                     let mut lanes = BTreeMap::new();

@@ -1186,6 +1186,26 @@ impl<'a> ProjectedExtents<'a> {
             Some(EmittableProjectedRecordReturn { ordinal: ordinal.0, fields, movements, output }), &BTreeSet::new())
     }
 
+    pub(in crate::scalar) fn closed_formal_record_tail(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, receipt: &FormalRecordMoveReceipt,
+        nominal: &ScalarStructId,
+    ) -> Option<ClosedProjectedOwner> {
+        let RecordCallEndpoint::ReturnOutput { point: output } = &receipt.endpoint else { return None; };
+        if &self.formal_record_call_receipt(receipt.call, receipt.ordinal, nominal)? != receipt { return None; }
+        let CfgPointKind::Call { argument_points, .. } = &self.cfg.points.get(receipt.call.0)?.kind else { return None; };
+        let [read] = argument_points.as_slice() else { return None; };
+        let fields: BTreeSet<_> = lanes.keys().filter(|field| &field.structure == nominal).cloned().collect();
+        if fields.is_empty() { return None; }
+        self.closed_owners_with_return(lanes, HashMap::new(), None, None, None, None,
+            Some(EmittableProjectedRecordReturn {
+                ordinal: receipt.ordinal.0, fields, output: *output,
+                movements: vec![EmittableProjectedRecordMove {
+                    owner: receipt.source.clone(), ordinal: receipt.ordinal.0, scope_exit: None,
+                    preexisting: false, read: *read, moved: receipt.moved, formal_call: Some(receipt.call),
+                }],
+            }), &BTreeSet::new())
+    }
+
     pub(in crate::scalar) fn closed_indexed_tree_return(
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
         element: &ScalarType,
