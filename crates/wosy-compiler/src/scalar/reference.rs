@@ -8897,6 +8897,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             self.aggregate_facts.structured_local_candidates.insert(value_point, slot.expression);
                         }
                         result.output_points.push(value_point);
+                        if matches!(expression, ScalarExpression::Call { .. }) {
+                            // Additional prepared slots on this one tail call
+                            // are projections, not new evaluations.
+                            for projected in region.final_outputs().filter(|row|
+                                row.item == slot.item && row.expression == slot.expression && row.output > 0)
+                            {
+                                result.output_points.push(self.project_call_output(
+                                    value_point, slot.expression, projected.output,
+                                ));
+                            }
+                        }
                         if matches!(value, ReferenceValue::Checked(_)) {
                             result.scalar = Some(value);
                         } else if matches!(value, ReferenceValue::Uncomputed)
@@ -19933,11 +19944,13 @@ impl StructuralWalker<'_, '_> {
                             slot.span = expression_span(expression);
                             self.structure.blocks[ordinal.0]
                                 .project_tail_outputs(slot, types.len());
-                            assert!(self
-                                .structure
-                                .conditional_output_projections
-                                .insert(producer, ConditionalOutputProjection { types })
-                                .is_none());
+                            if !matches!(expression, ScalarExpression::Call { .. }) {
+                                assert!(self
+                                    .structure
+                                    .conditional_output_projections
+                                    .insert(producer, ConditionalOutputProjection { types })
+                                    .is_none());
+                            }
                         }
                         BlockItemKind::FinalOutput(slot)
                     }

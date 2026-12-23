@@ -1085,6 +1085,23 @@ pub(in crate::scalar) struct InlineOwnedSelections {
 }
 
 impl<'a> CallableBodyCallNodes<'a> {
+    pub(crate) fn forwards_ordinary_arm_call(
+        &self, block: &ScalarBlock, call: &ScalarExpression, outputs: &crate::ScalarOutputSequence,
+    ) -> bool {
+        let Some(calls) = self.proof_nodes.calls else { return false };
+        let Some(&occurrence) = self.proof_nodes.expressions.get(&std::ptr::from_ref(call)) else { return false };
+        let Some(block) = self.block_ordinal(block) else { return false };
+        let Some(signature) = calls.checked_call_signatures.get(&occurrence) else { return false };
+        let slots = &outputs.outputs;
+        slots.len() > 1
+            && signature.parameters.iter().all(ordinary_value)
+            && signature.outputs.outputs.len() == slots.len()
+            && signature.outputs.outputs.iter().zip(slots).all(|(actual, expected)|
+                ordinary_value(&actual.ty) && actual.ty == expected.ty)
+            && calls.structure.blocks[block].final_outputs().map(|slot| (slot.output, slot.expression))
+                .eq((0..slots.len()).map(|position| (position, occurrence)))
+    }
+
     pub(crate) fn block_ordinal(&self, block: &ScalarBlock) -> Option<usize> {
         self.proof_nodes.blocks.get(&std::ptr::from_ref(block)).map(|ordinal| ordinal.0)
     }

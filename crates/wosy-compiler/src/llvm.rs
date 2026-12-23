@@ -5134,6 +5134,15 @@ fn final_output_expression(block: &ScalarBlock, position: usize) -> &ScalarExpre
     expression
 }
 
+fn forwarded_ordinary_arm_call<'src>(
+    state: &EmitState<'_, '_>, block: &'src ScalarBlock, emission: BlockEmission<'_>,
+) -> Option<&'src ScalarExpression> {
+    let BlockEmission::TailArm(outputs) = emission else { return None };
+    let (call @ ScalarExpression::Call { .. }, _) =
+        block.final_expression(0).filter(|_| block.final_output_values.len() == 1)? else { return None };
+    state.body_call_nodes?.forwards_ordinary_arm_call(block, call, outputs).then_some(call)
+}
+
 fn emit_final_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -5167,6 +5176,9 @@ fn emit_final_outputs<'ctx, 'module>(
         if let ScalarExpression::Block(nested) = final_output_expression(block, 0) {
             return emit_block_at(context, state, nested, BlockEmission::TailArm(emission.return_outputs().unwrap()));
         }
+    }
+    if let Some(call) = forwarded_ordinary_arm_call(state, block, emission) {
+        return emit_expression(context, state, call);
     }
     if let Some(outputs) = emission.explicit_ordered_outputs(block.final_output_values.len())? {
         return emit_ordered_final_outputs(context, state, block, outputs, None);
@@ -5302,6 +5314,9 @@ fn emit_project_final_outputs<'ctx, 'module>(
         if let ScalarExpression::Block(nested) = final_output_expression(block, 0) {
             return emit_project_block_at(context, state, nested, module, modules, BlockEmission::TailArm(emission.return_outputs().unwrap()));
         }
+    }
+    if let Some(call) = forwarded_ordinary_arm_call(state, block, emission) {
+        return emit_project_expression(context, state, call, module, modules);
     }
     if let Some(outputs) = emission.explicit_ordered_outputs(block.final_output_values.len())? {
         return emit_ordered_final_outputs(context, state, block, outputs, Some((module, modules)));

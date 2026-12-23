@@ -1132,6 +1132,40 @@ fn conditional_arm_types(
             inference,
         );
     }
+    // One call can supply the complete ordered sequence. Resolve the call in
+    // this arm's lexical scope (including its prefix), not a tuple of copies
+    // of its first result. Owning, borrowed and indirect results are separate.
+    if let Some((call @ ScalarExpression::Call { receiver: None, name, type_arguments, .. }, value)) =
+        block.final_expression(0).filter(|_| block.final_output_values.len() == 1)
+        && type_arguments.is_empty()
+        && matches!(scope.types.get(name), Some(ScalarType::Callable { outputs, parameters })
+            if parameters.iter().all(super::reference::aggregate::ordinary_value)
+                && outputs.outputs.iter().all(|o| super::reference::aggregate::ordinary_value(&o.ty)))
+        && expected.iter().all(|o| super::reference::aggregate::ordinary_value(&o.ty))
+    {
+        let before = diagnostics.len();
+        typing.expression_type(
+            call, None, &scope.types, &scope.names, &scope.folded_names, diagnostics,
+            unsafe_context, overloads, inference,
+        );
+        let signature = match typing {
+            TailConditionalTyping::Program(program) => call_output_sequence(call, &scope.types, program, overloads),
+            TailConditionalTyping::Module { module, modules } =>
+                call_output_sequence_in_module(call, &scope.types, module, modules, overloads),
+        };
+        if let Some(outputs) = inference.checked_non_core_call_outputs(call).or(signature.as_ref())
+            && outputs.outputs.len() == expected.len()
+            && outputs.outputs.iter().all(|o| super::reference::aggregate::ordinary_value(&o.ty))
+        {
+            let types: Vec<_> = outputs.outputs.iter().map(|o| o.ty.clone()).collect();
+            if diagnostics.len() == before {
+                inference.record_tail_conditional_outputs(call, &types);
+            }
+            return types;
+        }
+        diagnostics.push(typing.diagnostic("B0004", "function output arity does not match its final output list", value.span));
+        return vec![ScalarType::Error; expected.len()];
+    }
     if block.final_output_values.len() != expected.len() {
         diagnostics.push(
             typing.diagnostic(
