@@ -8,13 +8,30 @@ use crate::{
     PreparedProofFailure, PreparedProofInstance, PreparedProofPlan, PreparedProofRule,
     restrict_proof_domain, ProofDomainEngine, ProofDomainFailure, ProofReadPhase, ReturnClosure, SemanticLookup,
 };
-use super::{ActivationId, EvaluationIds, ExecutionPartition, PathCondition, PreparedExecution, Value};
+use super::{ActivationId, EvaluationIds, ExecutionPartition, PathCondition, PlaceObservations, PreparedExecution, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RootProofReadFailure {
     Unsupported,
     Unavailable,
     Inconclusive,
+    WitnessDomainNotEstablished,
+    WitnessPredicateNotEstablished,
+}
+
+#[derive(Clone)]
+pub(super) struct RootWitness {
+    pub(super) binder: wosy_syntax::ByteSpan,
+    pub(super) value: Value,
+    pub(super) observations: PlaceObservations,
+}
+
+#[derive(Clone)]
+enum RootGoal {
+    Term(usize),
+    WitnessDomain(Option<usize>),
+    WitnessPredicate(usize),
+    Unsupported,
 }
 
 #[derive(Clone)]
@@ -22,6 +39,7 @@ struct RootProofRow {
     index: usize,
     path: PathCondition,
     universals: Vec<Value>,
+    witness: Option<RootWitness>,
 }
 
 struct RootProofEngine<'a, 'p> {
@@ -33,12 +51,13 @@ struct RootProofEngine<'a, 'p> {
 }
 
 impl RootProofEngine<'_, '_> {
-    fn predicate_paths(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
-        -> Result<(Vec<PathCondition>, Vec<PathCondition>), RootProofReadFailure>
+    fn observed_values(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
+        -> Result<Vec<(PathCondition, Value, PlaceObservations)>, RootProofReadFailure>
     {
         use RootProofReadFailure as Failure;
         let SemanticLookup::Found(read) = self.evaluator.partition_root_proof_term_in_domain(
-            self.execution, self.owner, self.activation, row.index, term, phase, Some(&row.path), &row.universals, self.ids,
+            self.execution, self.owner, self.activation, row.index, term, phase, Some(&row.path), &row.universals,
+            row.witness.as_ref(), self.ids,
         ) else { return Err(Failure::Unavailable); };
         if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.observation_effects.is_empty()
             || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty() || !read.contract_failures.is_empty()
@@ -46,17 +65,29 @@ impl RootProofEngine<'_, '_> {
         {
             return Err(Failure::Inconclusive);
         }
-        let mut yes = Vec::new();
-        let mut no = Vec::new();
-        for returned in &read.returns {
-            let [Value::Bool(value)] = returned.outputs.as_slice() else { return Err(Failure::Inconclusive); };
+        let mut rows = Vec::new();
+        for returned in read.returns {
+            let Ok([value]) = <[_; 1]>::try_from(returned.outputs) else { return Err(Failure::Inconclusive); };
             if !row.path.covers(&returned.path) { return Err(Failure::Inconclusive); }
-            yes.extend(returned.path.refine(value, true));
-            no.extend(returned.path.refine(value, false));
+            rows.push((returned.path, value, returned.observations));
         }
-        if !row.path.uncovered_by(yes.iter().chain(&no)).is_empty() {
+        if !row.path.uncovered_by(rows.iter().map(|(path, _, _)| path)).is_empty() {
             return Err(Failure::Inconclusive);
         }
+        Ok(rows)
+    }
+
+    fn predicate_paths(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
+        -> Result<(Vec<PathCondition>, Vec<PathCondition>), RootProofReadFailure>
+    {
+        let mut yes = Vec::new();
+        let mut no = Vec::new();
+        for (path, value, _) in self.observed_values(row, term, phase)? {
+            let Value::Bool(value) = value else { return Err(RootProofReadFailure::Inconclusive); };
+            yes.extend(path.refine(&value, true));
+            no.extend(path.refine(&value, false));
+        }
+        if !row.path.uncovered_by(yes.iter().chain(&no)).is_empty() { return Err(RootProofReadFailure::Inconclusive); }
         Ok((yes, no))
     }
 }
@@ -79,7 +110,7 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
         Ok(values.into_iter().map(|(path, value)| {
             let mut universals = row.universals.clone();
             universals.push(value);
-            RootProofRow { index: row.index, path, universals }
+            RootProofRow { index: row.index, path, universals, witness: None }
         }).collect())
     }
 
@@ -92,7 +123,7 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
 }
 
 impl ProofEngine for RootProofEngine<'_, '_> {
-    type Goal = Option<usize>;
+    type Goal = RootGoal;
     type State = RootProofRow;
     type Use = usize;
     type Rewrite = usize;
@@ -104,7 +135,7 @@ impl ProofEngine for RootProofEngine<'_, '_> {
     fn is_deferred_failure(&self, _: &RootProofReadFailure) -> bool { true }
 
     fn establish(&mut self, row: &RootProofRow, term: &Self::Goal) -> Result<(), RootProofReadFailure> {
-        let term = term.ok_or(RootProofReadFailure::Unsupported)?;
+        let RootGoal::Term(term) = *term else { return Err(RootProofReadFailure::Unsupported); };
         let (_, no) = self.predicate_paths(row, term, ProofReadPhase::CallReturn)?;
         no.is_empty().then_some(()).ok_or(RootProofReadFailure::Inconclusive)
     }
@@ -135,6 +166,47 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         Err(RootProofReadFailure::Unsupported)
     }
 
+    fn witness_cases(&mut self, row: RootProofRow, current: &RootGoal, value: &usize)
+        -> Result<Vec<(RootProofRow, RootGoal, RootGoal)>, RootProofReadFailure>
+    {
+        use RootProofReadFailure as F;
+        let RootGoal::Term(current) = *current else { return Err(F::Unsupported); };
+        let binding = self.owner.binding();
+        let goal = binding.terms.get(current).ok_or(F::Unavailable)?;
+        let crate::ProofTypedForm::Logical(crate::ProofLogicalBinding::Existential { binder, ty, domain, predicate, .. })
+            = &goal.graph.form else { return Err(F::Unsupported); };
+        if binding.terms.get(*value).map(|value| &value.ty) != Some(ty) { return Err(F::Unavailable); }
+        let (binder, domain, predicate) = (*binder, *domain, *predicate);
+        let selected = self.observed_values(&row, *value, ProofReadPhase::CallReturn)?;
+        Ok(selected.into_iter().map(|(path, value, observations)| {
+            let witness = Some(RootWitness { binder, value, observations });
+            (RootProofRow { path, witness, ..row.clone() }, RootGoal::WitnessDomain(domain), RootGoal::WitnessPredicate(predicate))
+        }).collect())
+    }
+
+    fn establish_states(&mut self, row: RootProofRow, goal: &RootGoal) -> Result<Vec<RootProofRow>, RootProofReadFailure> {
+        use RootProofReadFailure as F;
+        let (term, failure) = match *goal {
+            RootGoal::WitnessDomain(None) if row.witness.is_some() => return Ok(vec![row]),
+            RootGoal::WitnessDomain(Some(term)) => (term, F::WitnessDomainNotEstablished),
+            RootGoal::WitnessPredicate(term) => (term, F::WitnessPredicateNotEstablished),
+            _ => { self.establish(&row, goal)?; return Ok(vec![row]); }
+        };
+        let selected = row.witness.as_ref().ok_or(F::Unavailable)?;
+        let mut established = Vec::new();
+        for (path, value, observations) in self.observed_values(&row, term, ProofReadPhase::CallReturn)? {
+            let Value::Bool(condition) = value else { return Err(F::Inconclusive); };
+            if !path.refine(&condition, false).is_empty() { return Err(failure); }
+            for path in path.refine(&condition, true) {
+                established.push(RootProofRow { path, witness: Some(RootWitness {
+                    observations: observations.clone(), ..selected.clone()
+                }), ..row.clone() });
+            }
+        }
+        if !row.path.uncovered_by(established.iter().map(|state| &state.path)).is_empty() { return Err(F::Inconclusive); }
+        Ok(established)
+    }
+
     fn partition(&mut self, _: RootProofRow, _: &[Self::Goal]) -> Result<Vec<(usize, RootProofRow)>, RootProofReadFailure> {
         Err(RootProofReadFailure::Unsupported)
     }
@@ -143,9 +215,9 @@ impl ProofEngine for RootProofEngine<'_, '_> {
 impl PreparedProofEngine for RootProofEngine<'_, '_> {
     type Activation = ActivationId;
 
-    fn term(&self, index: usize) -> Self::Goal { Some(index) }
-    fn not_term(&self, _: usize) -> Self::Goal { None }
-    fn variant(&self, _: usize, _: &PreparedProofArm) -> Self::Goal { None }
+    fn term(&self, index: usize) -> Self::Goal { RootGoal::Term(index) }
+    fn not_term(&self, _: usize) -> Self::Goal { RootGoal::Unsupported }
+    fn variant(&self, _: usize, _: &PreparedProofArm) -> Self::Goal { RootGoal::Unsupported }
     fn use_at(&self, index: usize) -> usize { index }
     fn context(&self, index: usize) -> usize { index }
     fn value(&self, index: usize) -> usize { index }
@@ -174,14 +246,15 @@ impl PreparedExecution<'_> {
         let rows = self.closed_root_proof_rows(execution, owner, activation)
             .ok_or(Failure::OpenSymbolicPartition)?;
         if !plan.decreases.is_empty()
-            || plan.steps.iter().any(|step| !matches!(step.rule, PreparedProofRule::Show(_)))
+            || !(plan.steps.iter().all(|step| matches!(step.rule, PreparedProofRule::Show(_)))
+                || matches!(plan.steps.as_slice(), [step] if matches!(step.rule, PreparedProofRule::Witness(_))))
         {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));
         }
         let mut engine = RootProofEngine { evaluator: self, execution, owner, activation, ids };
         let rows = rows.map(|index| ObservedReturn {
             activation: activation.clone(), state: RootProofRow {
-                index, path: execution.returns[index].path.clone(), universals: Vec::new(),
+                index, path: execution.returns[index].path.clone(), universals: Vec::new(), witness: None,
             },
         });
         verify_prepared_returning(&mut engine, binding, activation, ReturnClosure::Closed, rows)
@@ -397,7 +470,7 @@ impl PreparedExecution<'_> {
         let observations = parent.observations.merge_initial_observations(&cycle.observations).ok_or_else(open)?;
         for (&term, actual) in usage.arguments.iter().zip(&cycle.activation.arguments) {
             let SemanticLookup::Found(read) = self.partition_bound_proof_region(
-                owner, term, &parent.activation.arguments, None, &[], corridor.clone(),
+                owner, term, &parent.activation.arguments, None, &[], None, corridor.clone(),
                 parent.activation.entry_memory(), observations.clone(), cycle.trace.clone(), ids,
             ) else { return Err(open()); };
             let (rows, incomplete) = covered_measure_rows(read, corridor);
@@ -412,7 +485,7 @@ impl PreparedExecution<'_> {
         )?;
         if let Some(where_term) = plan.applicability {
             let SemanticLookup::Found(domain) = self.partition_bound_proof_region(
-                owner, where_term, &cycle.activation.arguments, None, &[], corridor.clone(),
+                owner, where_term, &cycle.activation.arguments, None, &[], None, corridor.clone(),
                 cycle.activation.entry_memory(), cycle.observations.clone(), cycle.trace.clone(), ids,
             ) else { return Err(open()); };
             let (rows, incomplete) = covered_measure_rows(domain, corridor);
@@ -426,7 +499,7 @@ impl PreparedExecution<'_> {
 
         let seed = seed.outcome();
         let SemanticLookup::Found(read) = self.partition_bound_proof_region(
-            owner, plan.conclusion, &cycle.activation.arguments, Some(&seed.outputs), &[], seed.path.clone(),
+            owner, plan.conclusion, &cycle.activation.arguments, Some(&seed.outputs), &[], None, seed.path.clone(),
             &seed.memory, seed.observations.clone(), seed.trace.clone(), ids,
         ) else { return Err(open()); };
         if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.observation_effects.is_empty()

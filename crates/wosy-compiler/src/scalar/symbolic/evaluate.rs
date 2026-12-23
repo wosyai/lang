@@ -2407,13 +2407,13 @@ impl PreparedExecution<'_> {
         activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
-        self.partition_root_proof_term_in_domain(execution, owner, activation, row, term, phase, None, &[], ids)
+        self.partition_root_proof_term_in_domain(execution, owner, activation, row, term, phase, None, &[], None, ids)
     }
 
     pub(super) fn partition_root_proof_term_in_domain(
         &mut self, execution: &ExecutionPartition, owner: &crate::PreparedProofInstance,
         activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
-        path: Option<&PathCondition>, universals: &[Value], ids: &mut EvaluationIds,
+        path: Option<&PathCondition>, universals: &[Value], witness: Option<&super::proof_root::RootWitness>, ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
         use crate::ProofReadPhase;
 
@@ -2447,7 +2447,15 @@ impl PreparedExecution<'_> {
             Some(_) => return SemanticLookup::Unavailable,
             None => returned.path,
         };
-        self.partition_bound_proof_region(owner, term, &call.activation.arguments, outputs, universals,
+        let observations = match witness {
+            Some(selected) if !entry => match observations.merge_initial_observations(&selected.observations) {
+                Some(observations) => observations,
+                None => return SemanticLookup::Unavailable,
+            },
+            Some(_) => return SemanticLookup::Unavailable,
+            None => observations,
+        };
+        self.partition_bound_proof_region(owner, term, &call.activation.arguments, outputs, universals, witness,
             path, memory, observations, returned.trace, ids)
     }
 
@@ -2529,7 +2537,7 @@ impl PreparedExecution<'_> {
         // The child's entry path is the actual corridor where this call was
         // observed. Its memory and the parent's entry memory remain distinct.
         let path = &child.entry_path;
-        let current = match self.partition_bound_proof_region(owner, term, &parent.arguments, None, &[],
+        let current = match self.partition_bound_proof_region(owner, term, &parent.arguments, None, &[], None,
             path.clone(), parent.entry_memory(), parent_observations, trace.clone(), ids)
         {
             SemanticLookup::Found(current) => current,
@@ -2537,14 +2545,14 @@ impl PreparedExecution<'_> {
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
-        self.partition_bound_proof_region(owner, term, &child.arguments, None, &[],
+        self.partition_bound_proof_region(owner, term, &child.arguments, None, &[], None,
             path.clone(), child.entry_memory(), child_observations.clone(), trace.clone(), ids)
             .map(|next| (current, next))
     }
 
     pub(super) fn partition_bound_proof_region(
         &mut self, owner: &crate::PreparedProofInstance, term: usize, inputs: &[Value], outputs: Option<&[Value]>,
-        universals: &[Value], path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
+        universals: &[Value], witness: Option<&super::proof_root::RootWitness>, path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
         use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation};
@@ -2570,6 +2578,8 @@ impl PreparedExecution<'_> {
                 None => Some(RegionInput::Demand(ordinal)),
             },
             Input::Universal(position) => universals.get(*position).cloned().map(RegionInput::Ready),
+            Input::Existential(binder) => witness.filter(|selected| selected.binder == *binder)
+                .map(|selected| RegionInput::Ready(selected.value.clone())),
             _ => None,
         }).collect::<Option<Arc<[_]>>>() else { return SemanticLookup::Unavailable; };
         // This is an analysis partition, including unresolved or terminal
@@ -8705,6 +8715,72 @@ ensures (false) {}
                 &run, &owner, activation, row, term, phase, &mut ids,
             ), SemanticLookup::Unavailable));
         }
+    }
+
+    #[test]
+    fn direct_witness_binds_each_supplied_value_to_its_own_return_partition() {
+        use super::super::proof_root::RootProofReadFailure as Failure;
+        use crate::proof_kernel::ProofFailureKind;
+        let source = SourceIdentity::new("project".into(), "p".into(), "root_witness.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+        let parsed = parse_source(source.clone(), r#"%%start
+generic T;
+bool(T) observed = fn(input) { true };
+proof chosen for observed(input) -> (out) forall (bool flag)
+ensures (exists (bool w where w == flag) { w == flag }) {
+    core.witness(if (flag) { out } else { false });
+}
+proof domainFails for observed(input) -> (out) forall (bool flag)
+ensures (exists (bool w where w) { true }) { core.witness(flag); }
+proof predicateFails for observed(input) -> (out) forall (bool flag)
+ensures (exists (bool w where true) { w }) { core.witness(flag); }
+proof noWhere for observed(input) -> (out)
+ensures (exists (bool w) { w == out }) { core.witness(out); }
+proof neverApplies for observed(input) -> (out) where (false)
+ensures (exists (bool w) { false }) { core.witness(out); }
+proof openValue for observed(input) -> (out) forall (bool flag)
+ensures (exists (u8 w) { true }) {
+    core.witness(if (flag) { core.sub_wrapping<u8>(1, 1) } else { core.div_trunc<u8>(1, 0) });
+}
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
+        let SemanticLookup::Found(crate::SemanticFact::CallableTemplates(templates)) =
+            prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id)) else { panic!("callable"); };
+        let [template] = templates.as_slice() else { panic!("one template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let start = |evaluator: &mut PreparedExecution<'_>, ids: &mut EvaluationIds| {
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(
+                EvalPurpose::Check, &Root::Callable(template.clone()), PathCondition::default(),
+                ready_inputs(&[Value::Integer(Term::constant(17))]), ids, Memory::default(),
+                PlaceObservations::default(), &mut NoDemands, Some(&instance), None, Arc::from([]), None,
+            ) else { panic!("root"); };
+            run
+        };
+        let run = start(&mut evaluator, &mut ids);
+        let other = start(&mut evaluator, &mut ids);
+        let activation = run.root_call.as_ref().unwrap().activation.id();
+        let mut verify = |ordinal, activation: &ActivationId| {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids)
+        };
+        for ordinal in [0, 3] { assert!(matches!(verify(ordinal, activation), Ok(Some(_)))); }
+        for (ordinal, expected) in [
+            (1, Failure::WitnessDomainNotEstablished), (2, Failure::WitnessPredicateNotEstablished),
+            (5, Failure::Inconclusive),
+        ] {
+            let result = verify(ordinal, activation);
+            assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(step))
+                if step.reason == ProofFailureKind::Goal(expected)), "{result:?}");
+        }
+        assert!(matches!(verify(4, activation), Ok(None)));
+        assert!(matches!(verify(0, other.root_call.as_ref().unwrap().activation.id()),
+            Err(crate::PreparedProofFailure::OpenSymbolicPartition)));
     }
 
     #[test]
