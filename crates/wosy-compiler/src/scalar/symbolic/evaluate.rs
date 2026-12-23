@@ -8828,6 +8828,51 @@ mod tests {
     }
 
     #[test]
+    fn partial_rewrite_requires_defined_context_on_its_actual_path() {
+        use super::super::proof_root::RootProofReadFailure as F;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "partial.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(u8) echo = fn(v) { v };
+            proof quotient for echo(v) -> (out) ensures (core.div_trunc<u8>(8,out) == 4) {
+                core.rewrite(out == v, core.div_trunc<u8>(8,_) == 4);
+            }
+            proof guarded for echo(v) -> (out) ensures (if (v == 0) { true } else { core.div_trunc<u8>(8,out) == 4 }) {
+                core.rewrite(out == v, if (v == 0) { true } else { core.div_trunc<u8>(8,_) == 4 });
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "echo".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("echo"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        evaluator.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        for v in [0,2,4] {
+            let arg = Value::Integer(Term::constant(v));
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+                PathCondition::default(), ready_inputs(&[arg.clone()]), &mut ids, Memory::default(), PlaceObservations::default(),
+                &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("real return"); };
+            for ordinal in 0..2 {
+                let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+                let plan = owner.binding().plan.as_ref().unwrap();
+                let result = evaluator.verify_direct_root_proof(&run, &owner, run.root_call.as_ref().unwrap().activation.id(), &mut ids);
+                if v == 2 || (v == 0 && ordinal == 1) {
+                    assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{v} {ordinal}: {result:?}");
+                } else {
+                    let span = if v == 0 { plan.steps[0].span } else { owner.binding().terms[plan.conclusion].span };
+                    assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span == span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(F::Inconclusive)), "{v} {ordinal}: {result:?}");
+                }
+            }
+            assert_eq!(run.returns.len(), 1);
+            assert_eq!(run.returns[0].outputs.as_slice(), &[arg]);
+        }
+    }
+
+    #[test]
     fn conditional_rewrite_selects_one_occurrence_but_executes_only_the_taken_arm() {
         use super::super::proof_root::RootProofReadFailure as F;
         let source = SourceIdentity::new("p".into(), "pkg".into(), "arms.w".into(), "r1".into());

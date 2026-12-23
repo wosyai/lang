@@ -47,7 +47,7 @@ enum RootGoal {
     Variant { term: usize, tag: u32, span: wosy_syntax::ByteSpan, arity: usize },
     WitnessDomain(Option<usize>),
     WitnessPredicate(usize),
-    RewrittenBool { equality: usize, context: usize, side: crate::RewriteOperand },
+    RewrittenBool { equality: usize, context: usize, side: crate::RewriteOperand, partial: bool },
     Unsupported,
 }
 
@@ -79,11 +79,16 @@ impl RootProofEngine<'_, '_> {
     // Classify a fragment of Prepare's typed graph, not its result. Only
     // the existing region evaluator chooses the arm or computes a value.
     // A statement, unresolved type or unmodelled observer does not qualify.
-    fn total_scalar_tree(&self, expression: &crate::ProofTypedNode, context: bool) -> bool {
+    fn scalar_tree(&self, expression: &crate::ProofTypedNode, context: bool, partial: &mut bool) -> bool {
         use crate::{ProofTypedForm as F, PreparedProofInput as I, SemanticOperation as Op, SemanticPrimitive as P};
         let mut todo = vec![expression];
         while let Some(node) = todo.pop() {
             match &node.form {
+                F::Core { operation: crate::CoreOperationId::DivTrunc, operands, .. } if context => {
+                    let [a,b] = operands.as_slice() else { return false; };
+                    *partial = true;
+                    todo.extend([a,b]);
+                }
                 F::ExpressionBlock { unsafe_context: false, terminated, expressions } =>
                     match (terminated.as_slice(), expressions.as_slice()) {
                         ([false], [only]) => todo.push(only),
@@ -107,6 +112,31 @@ impl RootProofEngine<'_, '_> {
             }
         }
         true
+    }
+
+    // Both truth partitions are actual outcomes of the lowered context. A
+    // missing, failing or incompletely covered read cannot authorize transport.
+    fn context_truth(&mut self, row: &RootProofRow, context: usize, hole: &Value)
+        -> Result<[Vec<PathCondition>; 2], RootProofReadFailure>
+    {
+        use RootProofReadFailure as F;
+        let read = self.evaluator.read_rewrite_context(self.execution, self.owner, self.activation,
+            context, row, hole, self.ids).ok_or(F::Unavailable)?;
+        if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.contract_failures.is_empty()
+            || !read.observation_effects.is_empty() || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty()
+            || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty() || !read.calls.is_empty()
+            || read.returns.is_empty() { return Err(F::Inconclusive); }
+        let mut truth = [Vec::new(), Vec::new()];
+        for r in read.returns {
+            let [Value::Bool(value)] = r.outputs.as_slice() else { return Err(F::Inconclusive); };
+            if !row.path.covers(&r.path) { return Err(F::Inconclusive); }
+            for b in [false,true] { truth[b as usize].extend(r.path.refine(value,b)); }
+        }
+        if !row.path.uncovered_by(truth.iter().flatten()).is_empty()
+            || truth[0].iter().any(|no| truth[1].iter().any(|yes| no.intersection(yes).is_some())) {
+            return Err(F::Inconclusive);
+        }
+        Ok(truth)
     }
 
     fn observed_values(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
@@ -229,26 +259,37 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         let terms = &self.owner.binding().terms;
         let graph = |i: usize| terms.get(i).map(|t| &t.graph).ok_or(RootProofReadFailure::Unavailable);
         let (current, equation, template) = (graph(*current)?, graph(*equality)?, graph(*context)?);
-        // Only total built-in observers of the scalar value. A source equality
-        // is not authority for an arbitrary context, call or representation read.
-        if !self.total_scalar_tree(template, true) || !self.total_scalar_tree(equation, false) {
+        // A partial observer additionally requires both actual context reads.
+        // Equality never authorizes an arbitrary call or representation read.
+        let mut partial = false;
+        if !self.scalar_tree(template, true, &mut partial) || !self.scalar_tree(equation, false, &mut partial) {
             return Err(RootProofReadFailure::Unsupported);
         }
         let (_, side) = crate::select_prepared_rewrite(current, equation, template, terms)
             .map_err(|_| RootProofReadFailure::Unsupported)?;
-        Ok(RootGoal::RewrittenBool { equality: *equality, context: *context, side })
+        Ok(RootGoal::RewrittenBool { equality: *equality, context: *context, side, partial })
     }
 
     fn validate_rewrite_transport(&mut self, row: &RootProofRow, _: &Self::Goal, rewritten: &Self::Goal)
         -> Result<std::collections::BTreeSet<Self::SummaryDependency>, RootProofReadFailure>
     {
-        let RootGoal::RewrittenBool { equality, .. } = rewritten else { return Err(RootProofReadFailure::Unsupported); };
+        let RootGoal::RewrittenBool { equality, context, partial, .. } = rewritten else { return Err(RootProofReadFailure::Unsupported); };
         let (_, pair) = row.rewrite_pair.as_ref().filter(|(i, _)| i == equality).ok_or(RootProofReadFailure::Unavailable)?;
         if !matches!(pair, [Value::Bool(_), Value::Bool(_)]) && !(pair[0].is_integer() && pair[1].is_integer()) {
             return Err(RootProofReadFailure::Unsupported);
         }
         let same = row.path.observed_equality_condition(&pair[0], &pair[1]).ok_or(RootProofReadFailure::Inconclusive)?;
         if !row.path.refine(&same, false).is_empty() { return Err(RootProofReadFailure::Inconclusive); }
+        if *partial {
+            let a = self.context_truth(row, *context, &pair[0])?;
+            let b = self.context_truth(row, *context, &pair[1])?;
+            for (left, right) in a.iter().zip(&b) {
+                if left.iter().any(|p| !p.uncovered_by(right.iter()).is_empty()) ||
+                   right.iter().any(|p| !p.uncovered_by(left.iter()).is_empty()) {
+                    return Err(RootProofReadFailure::Inconclusive);
+                }
+            }
+        }
         Ok(Default::default())
     }
 
@@ -282,7 +323,7 @@ impl ProofEngine for RootProofEngine<'_, '_> {
     fn establish_states(&mut self, row: RootProofRow, goal: &RootGoal) -> Result<Vec<RootProofRow>, RootProofReadFailure> {
         use RootProofReadFailure as F;
         let (term, failure) = match *goal {
-            RootGoal::RewrittenBool { equality, context, side } => {
+            RootGoal::RewrittenBool { equality, context, side, .. } => {
                 let (_, pair) = row.rewrite_pair.as_ref().filter(|(i, _)| *i == equality).ok_or(F::Unavailable)?;
                 let hole = &pair[match side { crate::RewriteOperand::Left => 0, crate::RewriteOperand::Right => 1 }];
                 let read = self.evaluator.read_rewrite_context(self.execution, self.owner, self.activation,
