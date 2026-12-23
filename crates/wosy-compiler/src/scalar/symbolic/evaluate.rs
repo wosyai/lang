@@ -8698,6 +8698,45 @@ u64(u8[]) length = fn(values) { core.array_len(&values) };
     }
 
     #[test]
+    fn a_later_represented_generator_does_not_erase_an_observed_caller_prefix() {
+        use RuntimeCorridorEvidence::{Observed, Unknown};
+        for count in [0, 3] {
+            let source = SourceIdentity::new("p".into(), "fixture".into(), "generator-prefix.w".into(), "r1".into());
+            let text = format!(r#"%%start
+                u64(u64) factory = fn(index) {{ index }};
+                u64 extent = if (true) {{ {count} }} else {{ 1 }};
+                u64[] values = [factory; extent];
+                core.array_len(&values);
+            %%end"#);
+            let parsed = parse_source(source.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = prepare_scalar_project(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+            ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            let root = Root::ModuleInitialization((&source).into());
+            let mut evaluator = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(
+                EvalPurpose::RuntimeObservation, &root, PathCondition::default(), Arc::from([]),
+                &mut EvaluationIds::default(), Memory::default(), PlaceObservations::default(), &mut NoDemands,
+                None, None, Arc::from([]), None,
+            ) else { panic!("module execution"); };
+            assert!(run.pending.is_empty() && !run.returns.is_empty());
+            assert_eq!(run.represented_generators.iter().any(|t| t.function.name == "factory"), count != 0);
+            let SemanticLookup::Found(flow) = evaluator.flow(&root) else { panic!("module flow"); };
+            let prefix: Vec<_> = flow.edges.iter().copied().filter(|edge|
+                matches!(edge.guard, Guard::Boolean { value: true, .. })).collect();
+            let done: Vec<_> = flow.edges.iter().copied().filter(|edge|
+                matches!(edge.guard, Guard::Iteration { more: false, .. })).collect();
+            let ([prefix], [done]) = (prefix.as_slice(), done.as_slice()) else { panic!("unique prepared edges"); };
+            assert_eq!(evaluator.observe_runtime_corridor(&root, None, done.from, &[*done]),
+                if count == 0 { Observed } else { Unknown }, "a compressed family is not an observed iteration");
+            assert_eq!(evaluator.observe_runtime_corridor(&root, None, prefix.from, &[*prefix]),
+                Observed, "caller prefix before generating {count} elements");
+        }
+    }
+
+    #[test]
     fn generated_array_uses_real_factory_calls_in_order() {
         let partition = execute("generate",
             "u64() generate = fn { u64[3] values = [fn(index) { index }; 3]; values[2] };", &[]);
