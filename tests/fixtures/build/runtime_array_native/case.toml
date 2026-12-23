@@ -337,3 +337,9 @@ exact = true
 source = "project/src/reset_module_before_startup_invalid.w"
 command = ["wosy", "run", "app"]
 exit = 1
+
+[[assert]]
+source = "project/src/reset_nonempty_fixed_array_invalid.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "array literal element count does not match fixed array length"]
