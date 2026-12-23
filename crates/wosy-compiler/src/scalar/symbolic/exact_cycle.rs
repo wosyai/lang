@@ -6,7 +6,7 @@ use super::evaluate::{arbitrary_scalars, ready_inputs, EvalPurpose, NoDemands};
 use super::{
     Condition, ConditionFact, DeferredCycle, Difference, EvaluationIds, ExecutionPartition, FiniteOrder, IntegerType, Memory,
     PathCondition, PlaceObservations, PreparedExecution, RegionDemand, RegionInputOutcome,
-    RegionInputs, Relation, ReturnFacts, ReturningState, Term, Value,
+    RegionInputs, Relation, ReturnFacts, Term, Value,
 };
 use super::super::{SemanticLookup, SemanticPrimitive, SemanticTemplateId, SemanticType};
 use std::collections::BTreeSet;

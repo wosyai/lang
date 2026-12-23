@@ -338,3 +338,122 @@ impl PreparedExecution<'_> {
         Ok(())
     }
 }
+
+/// A local returning assumption of this exact conditioned child. This is
+/// never an ordinary return, proof certificate, or persisted fact.
+pub(crate) struct ConditionedProofFacts {
+    pub(crate) activation: ActivationId,
+    pub(crate) rows: Vec<super::ReturnFacts>,
+}
+
+impl PreparedExecution<'_> {
+    /// Authorize one direct authored self-use over a scheduler-owned
+    /// returning seed. Nested proof cases need the rule-path driver; this
+    /// slice does not scan a nested branch as if it were executed.
+    pub(crate) fn authorize_deferred_root_self_use(
+        &mut self,
+        authority: &crate::proof_kernel::ProofAuthority<ConcreteProofDeclaration, ActivationId>,
+        execution: &ExecutionPartition, owner: &PreparedProofInstance,
+        deferred_index: usize, citation: usize, seed: &super::ConditionalReturnSeed,
+        ids: &mut EvaluationIds,
+    ) -> Result<
+        ProofUse<ConditionedProofFacts, crate::proof_kernel::ProofContext<ConcreteProofDeclaration, ActivationId>>,
+        RootMeasureAuthorityFailure,
+    > {
+        use crate::proof_kernel::{InductionMeasureFailure, ProofAuthorityError};
+        let failure = |reason| ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(reason));
+        let wrong = || failure(RootMeasureFailure::WrongObservation);
+        let open = || failure(RootMeasureFailure::OpenCoordinate);
+
+        let declaration = ConcreteProofDeclaration::from_prepared(owner).ok_or_else(wrong)?;
+        let binding = owner.binding();
+        let plan = binding.plan.as_ref().ok_or_else(wrong)?;
+        if !execution.matches_prepared(self.prepared) || !owner.matches_prepared(self.prepared)
+            || !binding.quantified.is_empty()
+        {
+            return Err(wrong());
+        }
+        let cycle = execution.deferred_cycles.get(deferred_index)
+            .filter(|cycle| seed.matches(execution, deferred_index, cycle)).ok_or_else(wrong)?;
+        let parent = execution.root_call.as_ref().filter(|root|
+            cycle.caller_activation.as_ref() == Some(root.activation.id())).ok_or_else(wrong)?;
+        let parent_id = parent.activation.id();
+        let child_id = cycle.activation.id();
+        if authority.active_observation_for(&declaration) != Some(parent_id) {
+            return Err(ProofAuthorityError::NotVerifyingCurrentProof);
+        }
+        let usage = binding.uses.get(citation).filter(|_| plan.steps.iter().any(|step|
+            matches!(step.rule, PreparedProofRule::Use(ordinal) if ordinal == citation))).ok_or_else(wrong)?;
+        let cited = self.prepared.proof_declarations().get(usage.declaration_ordinal)
+            .filter(|cited| cited.source == usage.declaration_source && cited.name == usage.proof_name
+                && cited.source == owner.source && cited.name == owner.proof).ok_or_else(wrong)?;
+        if crate::SemanticModuleId::from(&cited.source) != owner.module
+            || usage.arguments.len() != cycle.activation.arguments.len()
+        {
+            return Err(wrong());
+        }
+
+        let corridor = &cycle.activation.entry_path;
+        let observations = parent.observations.merge_initial_observations(&cycle.observations).ok_or_else(open)?;
+        for (&term, actual) in usage.arguments.iter().zip(&cycle.activation.arguments) {
+            let SemanticLookup::Found(read) = self.partition_bound_proof_region(
+                owner, term, &parent.activation.arguments, None, &[], corridor.clone(),
+                parent.activation.entry_memory(), observations.clone(), cycle.trace.clone(), ids,
+            ) else { return Err(open()); };
+            let (rows, incomplete) = covered_measure_rows(read, corridor);
+            if incomplete || rows.iter().any(|(path, evaluated)| !path.same_observed_value(evaluated, actual)) {
+                return Err(open());
+            }
+        }
+
+        self.check_deferred_root_descent(
+            authority, execution, owner, parent_id, child_id,
+            deferred_index, cycle.occurrence, ids,
+        )?;
+        if let Some(where_term) = plan.applicability {
+            let SemanticLookup::Found(domain) = self.partition_bound_proof_region(
+                owner, where_term, &cycle.activation.arguments, None, &[], corridor.clone(),
+                cycle.activation.entry_memory(), cycle.observations.clone(), cycle.trace.clone(), ids,
+            ) else { return Err(open()); };
+            let (rows, incomplete) = covered_measure_rows(domain, corridor);
+            if incomplete || rows.iter().any(|(path, result)| match result {
+                Value::Bool(condition) => !path.refine(condition, false).is_empty(),
+                _ => true,
+            }) {
+                return Err(ProofAuthorityError::OutsideApplicability);
+            }
+        }
+
+        let seed = seed.outcome();
+        let SemanticLookup::Found(read) = self.partition_bound_proof_region(
+            owner, plan.conclusion, &cycle.activation.arguments, Some(&seed.outputs), &[], seed.path.clone(),
+            &seed.memory, seed.observations.clone(), seed.trace.clone(), ids,
+        ) else { return Err(open()); };
+        if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.observation_effects.is_empty()
+            || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty() || !read.contract_failures.is_empty()
+            || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty()
+        {
+            return Err(open());
+        }
+        let mut facts = Vec::new();
+        let mut coverage = Vec::new();
+        for row in read.returns {
+            let [Value::Bool(condition)] = row.outputs.as_slice() else { return Err(open()); };
+            if !seed.path.covers(&row.path) { return Err(open()); }
+            let observations = seed.observations.merge_initial_observations(&row.observations).ok_or_else(open)?;
+            for path in row.path.refine(condition, true) {
+                coverage.push(path.clone());
+                facts.push(super::ReturnFacts { path, observations: observations.clone() });
+            }
+            coverage.extend(row.path.refine(condition, false));
+        }
+        if !seed.path.uncovered_by(&coverage).is_empty() { return Err(open()); }
+
+        // No proof authorization is made until the exact citation, descent,
+        // child applicability and conclusion coverage checks have all passed.
+        authority.induct_checked(
+            &declaration, ConditionedProofFacts { activation: child_id.clone(), rows: facts },
+            |active| Ok(&active.observation == parent_id),
+        )
+    }
+}
