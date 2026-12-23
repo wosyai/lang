@@ -1231,6 +1231,13 @@ struct FrozenAssignment {
     completed_lanes: usize,
 }
 
+fn assignment_install_point(site: SemanticAssignmentSite) -> Point {
+    match site {
+        SemanticAssignmentSite::Expression { occurrence } => Point::Execute(Node::Expression(occurrence)),
+        SemanticAssignmentSite::Block { block, item } => Point::Install { block, item },
+    }
+}
+
 #[derive(Clone)]
 struct RawArrayInitialization {
     view: ReboundArray,
@@ -1298,12 +1305,16 @@ impl Frame {
         self.captures = captures;
     }
 
-    fn resumes_observed_access(&self, point: Point) -> bool {
-        // Both transfers park the caller at the same CFG point. A borrowed
+    fn resumes_observed_point(&self, point: Point) -> bool {
+        // These transfers park the caller at the same CFG point. A borrowed
         // scrutinee gets its tag view on resume; re-executing the expression
-        // clears that view before any subsequent real arrival.
+        // clears that view before any subsequent real arrival. A compound
+        // install has zero completed lanes on entry, and advances one lane
+        // for each actual policy return before committing the assignment.
         self.checked_access_after == Some(point) || matches!(point,
             Point::Leave(Node::Expression(ordinal)) if self.match_views.contains_key(&ordinal))
+            || self.expression_install.as_ref().is_some_and(|frozen|
+                frozen.completed_lanes != 0 && assignment_install_point(frozen.site) == point)
     }
 
     /// Exact lexical re-entry of a static slice. Other in-flight transfer
@@ -2851,7 +2862,7 @@ impl PreparedExecution<'_> {
                     }
                     *verified = state.memory.clone();
                 }
-                if runtime_probe.is_some() && frame.returns_to.is_none() && !frame.resumes_observed_access(point) {
+                if runtime_probe.is_some() && frame.returns_to.is_none() && !frame.resumes_observed_point(point) {
                     match runtime_probe.as_mut().filter(|_| !purpose.static_parameter()) {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
@@ -2916,10 +2927,7 @@ impl PreparedExecution<'_> {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     };
-                    let install = match site {
-                        SemanticAssignmentSite::Expression { occurrence } => Point::Execute(Node::Expression(occurrence)),
-                        SemanticAssignmentSite::Block { block, item } => Point::Install { block, item },
-                    };
+                    let install = assignment_install_point(site);
                     if edge.guard != Guard::Next || edge.to != install {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
@@ -2962,10 +2970,7 @@ impl PreparedExecution<'_> {
                     break 'step;
                 }
                 if let Some(frozen) = &frame.expression_install {
-                    let sink = match frozen.site {
-                        SemanticAssignmentSite::Expression { occurrence } => Point::Execute(Node::Expression(occurrence)),
-                        SemanticAssignmentSite::Block { block, item } => Point::Install { block, item },
-                    };
+                    let sink = assignment_install_point(frozen.site);
                     if point == sink && frozen.compound && frozen.completed_lanes < frozen.installs.len() {
                         let site = frozen.site;
                         let lane = frozen.completed_lanes;
@@ -5178,10 +5183,7 @@ impl PreparedExecution<'_> {
                         }
                         Some(Resume::Compound { site, lane, activation }) => {
                             let parent = state.frames.last_mut().expect("compound caller");
-                            let destination = match site {
-                                SemanticAssignmentSite::Expression { occurrence } => Point::Execute(Node::Expression(occurrence)),
-                                SemanticAssignmentSite::Block { block, item } => Point::Install { block, item },
-                            };
+                            let destination = assignment_install_point(site);
                             let (Some(frozen), [value]) = (parent.expression_install.as_mut(), outputs.as_slice()) else {
                                 result.pending.push(PendingExecution { root: parent.graph.root().clone(), point: destination,
                                     trace: state.trace, path: state.path });
