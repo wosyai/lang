@@ -3194,10 +3194,7 @@ u8() inspect = fn {
         assert!(!trace.incomplete);
     }
 
-    #[test]
-    fn unused_scalar_address_is_distinct_from_an_observed_address() {
-        use super::super::ownership_resources::ScalarPlacement;
-        let (prepared, root) = prepare(r#"
+    const OBSERVED_AND_DISCARDED_ADDRESS: &str = r#"
 u8() inspect = fn {
     u8 unused =? 4;
     &unused;
@@ -3205,7 +3202,12 @@ u8() inspect = fn {
     *u8 alias = &observed;
     *alias
 };
-"#);
+"#;
+
+    #[test]
+    fn unused_scalar_address_is_distinct_from_an_observed_address() {
+        use super::super::ownership_resources::ScalarPlacement;
+        let (prepared, root) = prepare(OBSERVED_AND_DISCARDED_ADDRESS);
         let mut query = prepared.semantic_queries();
         let facts = lower_local_origins(&mut query, &root).expect("prepared scalar body");
         let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
@@ -3436,9 +3438,8 @@ u8() inspect = fn {
 
     #[test]
     fn direct_read_receipts_preserve_candidates_outside_single_owned_origin() {
-        let unobserved = "u8() inspect = fn { u8 x = 2; *u8 unused = &x; u8 y = 3; *u8 r = &y; *r };";
         for (source, read_count) in [
-            (unobserved, 1),
+            (OBSERVED_AND_DISCARDED_ADDRESS, 1),
             ("u8() inspect = fn { u8 x = 2; *!u8 a = &!x; *!u8 b = &!x; *a + *b };", 2),
             ("u8() inspect = fn { u8 x = 2; *u8 a = &x; *u8 b = &x; *a + *b };", 2),
             ("u8() inspect = fn { u8 x = 2; *!u8 a = &!x; *u8 b = &(*a); *b };", 0),
@@ -3465,9 +3466,9 @@ u8() inspect = fn {
             assert_eq!(fast.borrow_candidates, full.borrow_candidates, "{source}");
             assert_eq!(fast.access_candidates, full.access_candidates, "{source}");
             assert_eq!(fast.scalar_placements, full.scalar_placements, "{source}");
-            if source == unobserved {
+            if source == OBSERVED_AND_DISCARDED_ADDRESS {
                 use super::super::ownership_resources::ScalarPlacement::{NeedsStorageProof, ValueOnly};
-                assert_eq!(fast.scalar_placements, [ValueOnly, NeedsStorageProof, NeedsStorageProof, NeedsStorageProof]);
+                assert_eq!(fast.scalar_placements, [ValueOnly, NeedsStorageProof, NeedsStorageProof]);
             }
         }
     }
