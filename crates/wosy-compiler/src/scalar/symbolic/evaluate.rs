@@ -8828,6 +8828,61 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_needs_both_operands_of_its_own_executed_equality() {
+        use super::super::proof_root::RootProofReadFailure as F;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "operands.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(u8) echo = fn(v) { v };
+            proof raw for echo(v) -> (out) ensures (out == v) {
+                core.rewrite(core.div_trunc<u8>(16,v) == out, _ == v);
+            }
+            proof guarded for echo(v) -> (out) ensures (out == v) {
+                core.rewrite((if (v == 0) { v } else { core.div_trunc<u8>(16,v) }) == out, _ == v);
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "echo".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("echo"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        evaluator.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        for v in [0,2,4] {
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+                PathCondition::default(), ready_inputs(&[Value::Integer(Term::constant(v))]), &mut ids, Memory::default(),
+                PlaceObservations::default(), &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("real root"); };
+            let activation = run.root_call.as_ref().unwrap().activation.id();
+            for ordinal in 0..2 {
+                let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+                let step = &owner.binding().plan.as_ref().unwrap().steps[0];
+                let crate::PreparedProofRule::Rewrite { equality, .. } = step.rule else { panic!("rewrite"); };
+                let mut facts = Vec::new();
+                let receipt = evaluator.observe_scoped_rewrite_equality(&run, &owner, activation, 0, equality, None, &mut ids,
+                    |path, _, fact| facts.push(path.fact(fact)));
+                if v == 0 && ordinal == 0 {
+                    assert_eq!(receipt, Err(F::Inconclusive));
+                    assert!(facts.is_empty());
+                } else {
+                    assert_eq!(receipt, Ok(()));
+                    assert_eq!(facts, [if v == 2 { ConditionFact::AlwaysFalse } else { ConditionFact::AlwaysTrue }]);
+                }
+                let result = evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids);
+                if v == 4 || (v == 0 && ordinal == 1) {
+                    assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{v} {ordinal}: {result:?}");
+                } else {
+                    assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span == step.span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(F::Inconclusive)), "{v} {ordinal}: {result:?}");
+                }
+            }
+            assert_eq!(run.returns.len(), 1);
+            assert!(matches!(run.returns[0].outputs.as_slice(), [Value::Integer(t)] if t == &Term::constant(v)));
+        }
+    }
+
+    #[test]
     fn partial_rewrite_requires_defined_context_on_its_actual_path() {
         use super::super::proof_root::RootProofReadFailure as F;
         let source = SourceIdentity::new("p".into(), "pkg".into(), "partial.w".into(), "r1".into());

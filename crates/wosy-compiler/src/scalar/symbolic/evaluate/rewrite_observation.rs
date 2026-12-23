@@ -3,7 +3,7 @@
 //! can be transported to a different occurrence.
 use super::*;
 use crate::{PreparedProofInstance, PreparedProofTermEvaluation};
-use crate::scalar::symbolic::proof_root::RootProofRow;
+use crate::scalar::symbolic::proof_root::{RootProofReadFailure as Failure, RootProofRow};
 
 struct Captured {
     path: PathCondition,
@@ -90,45 +90,49 @@ impl PreparedExecution<'_> {
         row: usize, term: usize, ids: &mut EvaluationIds,
         observe: impl FnMut(&PathCondition, &[Value; 2], &Condition),
     ) -> Option<()> {
-        self.observe_scoped_rewrite_equality(execution, owner, activation, row, term, None, ids, observe)
+        self.observe_scoped_rewrite_equality(execution, owner, activation, row, term, None, ids, observe).ok()
     }
 
     pub(in crate::scalar::symbolic) fn observe_scoped_rewrite_equality(
         &mut self, execution: &ExecutionPartition, owner: &PreparedProofInstance, activation: &ActivationId,
         row: usize, term: usize, domain: Option<&RootProofRow>, ids: &mut EvaluationIds,
         mut observe: impl FnMut(&PathCondition, &[Value; 2], &Condition),
-    ) -> Option<()> {
+    ) -> Result<(), Failure> {
         if !self.is_check_policy_scope() || !ids.owns_activation(activation)
-            || !self.closed_root_proof_rows(execution, owner, activation)?.contains(&row) { return None; }
+            || !self.closed_root_proof_rows(execution, owner, activation).ok_or(Failure::Unavailable)?.contains(&row) {
+            return Err(Failure::Unavailable);
+        }
         let binding = owner.binding();
-        let typed = binding.terms.get(term)?;
-        if typed.evaluation != PreparedProofTermEvaluation::RewriteEqualityOperands { return None; }
-        let root = owner.address(binding.region_ordinal(term))?;
-        let SemanticLookup::Found(graph) = self.graph(&root) else { return None; };
-        let Point::Enter(Node::Block(block)) = graph.entry() else { return None; };
-        let SemanticLookup::Found(outputs) = self.published_outputs(&root, block) else { return None; };
-        let [slot] = outputs.as_slice() else { return None; };
-        let Node::Expression(occurrence) = slot.producer else { return None; };
+        let typed = binding.terms.get(term).ok_or(Failure::Unavailable)?;
+        if typed.evaluation != PreparedProofTermEvaluation::RewriteEqualityOperands { return Err(Failure::Unavailable); }
+        let root = owner.address(binding.region_ordinal(term)).ok_or(Failure::Unavailable)?;
+        let SemanticLookup::Found(graph) = self.graph(&root) else { return Err(Failure::Unavailable); };
+        let Point::Enter(Node::Block(block)) = graph.entry() else { return Err(Failure::Unavailable); };
+        let SemanticLookup::Found(outputs) = self.published_outputs(&root, block) else { return Err(Failure::Unavailable); };
+        let [slot] = outputs.as_slice() else { return Err(Failure::Unavailable); };
+        let Node::Expression(occurrence) = slot.producer else { return Err(Failure::Unavailable); };
         if slot.position != 0 || slot.projection != 0 || !matches!(self.operation(&root, occurrence),
             SemanticLookup::Found(op) if op.operation == Op::Binary(Bin::Equal)
-                && op.ty == SemanticType::Primitive(SemanticPrimitive::Bool)) { return None; }
+                && op.ty == SemanticType::Primitive(SemanticPrimitive::Bool)) { return Err(Failure::Unavailable); }
         let mut observer = EqualityObserver { root, occurrence, captured: BTreeMap::new() };
         let (path, read) = self.read_rewrite_region(execution, owner, activation, row, term, domain, ids,
-            ProofReadMode::Rewrite(&mut observer))?;
+            ProofReadMode::Rewrite(&mut observer)).ok_or(Failure::Unavailable)?;
         if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.contract_failures.is_empty()
             || !read.observation_effects.is_empty() || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty()
             || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty() || !read.calls.is_empty()
-            || read.returns.is_empty() || !path.uncovered_by(read.returns.iter().map(|r| &r.path)).is_empty() { return None; }
+            || read.returns.is_empty() || !path.uncovered_by(read.returns.iter().map(|r| &r.path)).is_empty() {
+            return Err(Failure::Inconclusive);
+        }
         let mut joined = Vec::new();
         for r in &read.returns {
-            let [Value::Bool(equal)] = r.outputs.as_slice() else { return None; };
+            let [Value::Bool(equal)] = r.outputs.as_slice() else { return Err(Failure::Unavailable); };
             let mut receipts = r.observations.operand_observations().filter_map(|id| observer.captured.get(id));
-            let seen = receipts.next()?;
+            let seen = receipts.next().ok_or(Failure::Unavailable)?;
             if receipts.next().is_some() || !path.covers(&r.path) || !seen.path.covers(&r.path)
-                || equal != &seen.equal { return None; }
+                || equal != &seen.equal { return Err(Failure::Unavailable); }
             joined.push((&r.path, &seen.pair, equal));
         }
         for (path, values, equal) in joined { observe(path, values, equal); }
-        Some(())
+        Ok(())
     }
 }

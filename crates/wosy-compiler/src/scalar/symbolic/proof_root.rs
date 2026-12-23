@@ -84,9 +84,11 @@ impl RootProofEngine<'_, '_> {
         let mut todo = vec![expression];
         while let Some(node) = todo.pop() {
             match &node.form {
-                F::Core { operation: crate::CoreOperationId::DivTrunc, operands, .. } if context => {
+                F::Core { operation: crate::CoreOperationId::DivTrunc, operands, .. } => {
                     let [a,b] = operands.as_slice() else { return false; };
-                    *partial = true;
+                    // Equality operands already have a closed execution receipt.
+                    // Only a partial *context* needs two transport probes.
+                    if context { *partial = true; }
                     todo.extend([a,b]);
                 }
                 F::ExpressionBlock { unsafe_context: false, terminated, expressions } =>
@@ -348,7 +350,7 @@ impl ProofEngine for RootProofEngine<'_, '_> {
                     |path, pair, equal| {
                         if !row.path.covers(path) || !path.refine(equal, false).is_empty() { open = true; return; }
                         cases.push(RootProofRow { path: path.clone(), rewrite_pair: Some((term, pair.clone())), ..row.clone() });
-                    }).ok_or(F::Unavailable)?;
+                    })?;
                 if open || cases.is_empty() || !row.path.uncovered_by(cases.iter().map(|r| &r.path)).is_empty() {
                     return Err(F::Inconclusive);
                 }
