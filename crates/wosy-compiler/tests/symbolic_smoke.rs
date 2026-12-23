@@ -8729,6 +8729,29 @@ fn assert_decimal_root(source: SourceIdentity, script: String, root: &str) {
 }
 
 #[test]
+fn decimal_parser_narrows_the_scaled_magnitude_then_reembeds_its_actual_f32() {
+    let std = include_str!("../../../stdlib/src/bootstrap.w");
+    let start = std.find("f64(f64, i32) _parse_scale_float_down = ").unwrap();
+    let end = std[start..].find("\n};").unwrap() + 3;
+    let script = format!(r#"%%start
+        {}
+        bool(f64) observe = fn(input) {{
+            if (input >= 10.0 && input <= 11.0) {{
+                i32 step = 1;
+                f64 scaled = _parse_scale_float_down(input, step);
+                f32 narrowed = core.float_trunc<f32>(scaled);
+                f64 back = core.float_extend<f64>(narrowed);
+                (back <= 1.0) == (input <= 10.00000059604644775390625)
+            }} else {{ true }}
+        }};
+    %%end"#, &std[start..start + end]);
+    // The exact midpoint rounds back to even 1.0f32; the next f64
+    // mantissa above it (before division by 10) must not.
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "parsed-decimal-narrowing.w".into(), "r1".into());
+    assert_decimal_root(source, script, "observe");
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
