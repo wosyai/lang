@@ -712,6 +712,104 @@ mod selected_target_tests {
     use wosy_syntax::SourceIdentity;
 
     #[test]
+    fn selected_entry_verifies_each_applicable_direct_proof_without_supplying_a_driver_verdict() {
+        use super::super::{ActivationId, Condition, RegionDemand, RegionInputOutcome, RootCall, Value};
+        use super::super::proof_root::RootProofReadFailure::Inconclusive;
+        use crate::{PreparedProofFailure, PreparedProofRule, proof_kernel::ProofFailureKind};
+
+        struct Verify<'a> {
+            entry: &'a SemanticInstanceId,
+            activations: Vec<ActivationId>,
+        }
+        impl RegionInputs for Verify<'_> {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+
+            fn root_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                root: &RootCall, ids: &mut EvaluationIds)
+            {
+                if root.activation.target.nominal() != Some(self.entry) { return; }
+                let prepared = eval.prepared;
+                assert!(eval.is_check_policy_scope() && part.matches_prepared(prepared));
+                assert!(part.pending.is_empty() && part.contract_failures.is_empty());
+                let [row] = part.returns.as_slice() else { panic!("one actual entry return"); };
+                assert!(matches!(row.outputs.as_slice(), [Value::Bool(Condition::Constant(true))]));
+                let activation = root.activation.id();
+                let member = &self.entry.template.function;
+                let ordinals = prepared.proof_attachments(&member.module, &member.name).expect("attached proofs");
+                let mut observed = BTreeSet::new();
+                for &ordinal in ordinals.iter() {
+                    let proof = &prepared.proof_declarations()[ordinal];
+                    let owner = prepared.materialize_proof_instance(ordinal, self.entry)
+                        .unwrap_or_else(|error| panic!("{} materialization: {error:?}", proof.name));
+                    assert!(owner.matches_prepared(prepared));
+                    assert_eq!(owner.binding().instance.as_ref(), Some(self.entry));
+                    assert_eq!(proof.source, owner.source);
+                    let result = eval.verify_direct_root_proof(part, &owner, activation, ids);
+                    let expected = match proof.name.as_str() {
+                        "positive" => matches!(&result, Ok(Some(derivation)) if derivation.dependencies().is_empty()),
+                        "false_step" => {
+                            let [show] = owner.binding().plan.as_ref().unwrap().steps.as_slice()
+                                else { panic!("one authored Show"); };
+                            assert!(matches!(show.rule, PreparedProofRule::Show(_)));
+                            matches!(&result, Err(PreparedProofFailure::Step(failure))
+                                if failure.span == show.span && failure.reason == ProofFailureKind::Goal(Inconclusive))
+                        }
+                        "partial_domain" => matches!(&result, Err(PreparedProofFailure::Domain(Inconclusive))),
+                        "outside" => matches!(&result, Ok(None)),
+                        name => panic!("unexpected selected attachment: {name}"),
+                    };
+                    assert!(expected, "{}: {result:?}", proof.name);
+                    assert!(observed.insert(proof.name.as_str()));
+                }
+                assert_eq!(observed, BTreeSet::from(["positive", "false_step", "partial_domain", "outside"]));
+                self.activations.push(activation.clone());
+            }
+        }
+
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "selectedproof.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool() entry = fn { true };
+            proof positive for entry() -> (out) where (true) ensures (out) { core.show(out); }
+            proof false_step for entry() -> (out) ensures (out) { core.show(!out); }
+            proof partial_domain for entry() -> (out) where (core.div_trunc<u8>(1,0) == 1) ensures (out) {}
+            proof outside for entry() -> (out) where (false) ensures (!out) {}
+            unit(bool) policy = fn(outcome) {
+                core.require(outcome, {.stdout = ""; .stderr = "entry failed"; .code = 1; .files = [];});
+            };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let module = SemanticModuleId::from(&source);
+        let select = |name: &str| {
+            let id = SemanticBodyId { module: module.clone(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+            body.template_id().unwrap().instance(vec![]).unwrap()
+        };
+        let entry = select("entry");
+        let policy = select("policy");
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(graph) = eval.flow(&SemanticExecutionAddress::Callable(policy.template.clone()))
+            else { panic!("prepared final policy"); };
+        let require_ordinal = graph.edges.iter().find_map(|edge| match edge.from {
+            SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
+        }).expect("authored final require");
+        let mut observer = Verify { entry: &entry, activations: Vec::new() };
+        let SemanticLookup::Found(run) = eval.run_selected_check(&module, RootCoverage::MainFlowOnly, "Fixture",
+            TargetMainSelection::Lowered { entry: &entry, final_policy: Some(TargetFinalPolicy {
+                instance: &policy, require_ordinal,
+            }) }, &mut observer).expect("target check") else { panic!("selected target"); };
+        let [ctx] = run.roots.target_main.as_ref().expect("target flow").entry.as_slice() else { panic!("one entry"); };
+        let SemanticLookup::Found(part) = &ctx.execution else { panic!("entry executed"); };
+        assert_eq!(observer.activations.as_slice(), std::slice::from_ref(part.root_call.as_ref().unwrap().activation.id()));
+        assert!(run.roots.is_closed());
+        assert!(observer.check_diagnostics().is_empty() && run.verdict.is_none());
+    }
+
+    #[test]
     fn selected_ordinary_entry_retains_its_static_and_instance_proof_terms_at_root_completion() {
         use super::super::{ActivationId, Condition, RegionDemand, RegionInputOutcome, RootCall, Value};
 
