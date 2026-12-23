@@ -12,7 +12,7 @@ mod initializer_call_nodes;
 pub(super) mod fixed_owner;
 pub(super) mod projected_extents;
 pub(crate) mod projected_tree;
-pub(crate) use projected_extents::{IndexedChildKey, IndexedChildPresence, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableIndexedCheckedResult, EmittableIndexedOwnerBorrow, EmittableProjectedBorrow};
+pub(crate) use projected_extents::{RecordDescriptorStamp, IndexedChildKey, IndexedChildPresence, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableIndexedCheckedResult, EmittableIndexedOwnerBorrow, EmittableProjectedBorrow};
 
 pub(crate) use super::reference::{
     DirectDestinationIdentity, NamedPlaceRootIdentity, PlainNameIdentity,

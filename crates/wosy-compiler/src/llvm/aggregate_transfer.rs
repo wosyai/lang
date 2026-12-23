@@ -2094,7 +2094,7 @@ pub(super) fn emit_array_descriptor_identity<'ctx>(
 
 fn projected_record_identity_abi<'ctx>(
     context: &'ctx Context, target: ScalarTargetLayout,
-    stamp: &crate::scalar::control::projected_extents::RecordDescriptorStamp,
+    stamp: &crate::scalar::control::RecordDescriptorStamp,
 ) -> Result<inkwell::types::StructType<'ctx>, String> {
     if target != stamp.target || stamp.lanes.is_empty()
         || stamp.lanes.keys().any(|field| field.structure != stamp.nominal)
@@ -2105,7 +2105,7 @@ fn projected_record_identity_abi<'ctx>(
 pub(super) fn emit_projected_record_identity<'ctx>(
     context: &'ctx Context, builder: &inkwell::builder::Builder<'ctx>,
     definition: FunctionValue<'ctx>, layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
-    target: ScalarTargetLayout, stamp: &crate::scalar::control::projected_extents::RecordDescriptorStamp,
+    target: ScalarTargetLayout, stamp: &crate::scalar::control::RecordDescriptorStamp,
 ) -> Result<(), String> {
     let pair = projected_record_identity_abi(context, target, stamp)?;
     let params: Vec<_> = definition.get_param_iter().collect();

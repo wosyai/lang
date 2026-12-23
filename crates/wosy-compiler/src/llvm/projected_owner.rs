@@ -1701,7 +1701,7 @@ fn take_record_descriptors<'ctx>(
 
 pub(super) fn formal_record_stamp(
     state: &EmitState<'_, '_>, expression: &ScalarExpression,
-) -> Option<crate::scalar::control::projected_extents::RecordDescriptorStamp> {
+) -> Option<crate::scalar::control::RecordDescriptorStamp> {
     let ordinal = state.body_call_nodes?.expression_ordinal(expression)?;
     Some(state.projected_owner.as_ref()?.plan.formal_record_calls.get(&ordinal)?.stamp.clone())
 }
