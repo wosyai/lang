@@ -41,6 +41,7 @@ struct CallRule {
 struct CallSubstitutions {
     arguments: Arc<BTreeMap<usize, Vec<Port>>>,
     captured: BTreeMap<Loan, Vec<Port>>,
+    partial_captures: BTreeSet<Loan>,
     projected: BTreeMap<Loan, Vec<Port>>,
 }
 
@@ -106,6 +107,9 @@ impl SummaryWorklist {
                         self.add(destination, SummarySource::FromInvocation(rule.label)),
                     SummarySource::Context(port) | SummarySource::ProjectedFormal(port) => {
                         let substitutions = Arc::clone(&rule.substitutions);
+                        if matches!(fact, SummarySource::Context(_)) && substitutions.partial_captures.contains(&port) {
+                            self.add(destination, SummarySource::PendingInvocation(label));
+                        }
                         let available = if matches!(fact, SummarySource::ProjectedFormal(_)) {
                             &substitutions.projected
                         } else {
@@ -194,6 +198,7 @@ pub(super) struct SummaryTopology {
     size: usize,
     base: BTreeMap<Context, usize>,
     targets: BTreeMap<Context, BTreeMap<usize, (Vec<Context>, bool)>>,
+    read_only_leaves: BTreeSet<Context>,
 }
 
 impl SummaryTopology {
@@ -226,7 +231,14 @@ pub(super) fn summary_topology(
         }
         if !selected.is_empty() { targets.insert(body.clone(), selected); }
     }
-    SummaryTopology { size, base, targets }
+    // No nested execution or potential write/address exposure. An unavailable
+    // body cannot qualify. This does not certify a returned value or grant.
+    use super::ownership_prepare::AccessIntent;
+    let read_only_leaves = bodies.iter().filter(|(_, (facts, _))|
+        facts.calls.is_empty() && facts.closures.is_empty() && facts.places.iter().all(|row|
+            matches!(row.intent, AccessIntent::Observe | AccessIntent::Snapshot)))
+        .map(|(body, _)| body.clone()).collect();
+    SummaryTopology { size, base, targets, read_only_leaves }
 }
 
 pub(super) fn summarize_calls(
@@ -234,7 +246,7 @@ pub(super) fn summarize_calls(
     topology: &SummaryTopology,
     lens: PortLens,
 ) -> SummaryReturns {
-    let SummaryTopology { size, base, targets } = topology;
+    let SummaryTopology { size, base, targets, read_only_leaves } = topology;
     let mut state = SummaryWorklist::new(*size);
     let mut outputs = BTreeMap::<Output, Vec<Port>>::new();
     for (body, (facts, observed)) in bodies {
@@ -294,10 +306,16 @@ pub(super) fn summarize_calls(
                             && facts.closures[row.construction].construction.invocation_root == target.scope
                     );
                     let mut captured = BTreeMap::<Loan, Vec<Port>>::new();
+                    let mut partial_captures = BTreeSet::new();
                     for row in captures {
                         for port in &callee.incoming_loans {
                             if matches!(&port.source, IncomingSource::Capture(cell) if *cell == row.source) {
                                 captured.entry(port.loan).or_default().extend(lens.captures(row).iter().map(|loan| start + loan.0));
+                                if row.preceding_shared_calls.iter().any(|prior| call_targets.get(prior).is_none_or(|(targets, open)|
+                                    *open || targets.is_empty() || targets.iter().any(|target| !read_only_leaves.contains(target))))
+                                {
+                                    partial_captures.insert(port.loan);
+                                }
                             }
                         }
                     }
@@ -312,7 +330,7 @@ pub(super) fn summarize_calls(
                             (position, loans.iter().map(|loan| start + loan.0).collect()))
                             .collect::<BTreeMap<_, Vec<_>>>())
                     });
-                    Arc::new(CallSubstitutions { arguments: Arc::clone(arguments), captured, projected })
+                    Arc::new(CallSubstitutions { arguments: Arc::clone(arguments), captured, partial_captures, projected })
                 });
                 let index = state.rules.len();
                 state.rules.push(CallRule {

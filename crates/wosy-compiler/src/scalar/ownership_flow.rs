@@ -1047,6 +1047,9 @@ pub(super) struct CapturedCallValue {
     pub(super) origin: Option<Origin>,
     pub(super) possible_loans: Vec<Loan>,
     pub(super) possible_grants: Vec<Loan>,
+    /// Reachable earlier invocations sharing this cell, not proof that they
+    /// wrote it. Used only when substituting an actual return port.
+    pub(super) preceding_shared_calls: Vec<usize>,
     /// Exact empty substitution at this invocation only, not a nullness
     /// verdict about an unknown cell or evidence that an allocation died.
     pub(super) authored_null: bool,
@@ -1072,7 +1075,8 @@ fn captured_call_values(
                     facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
                 captures.push(CapturedCallValue {
                     invocation: index, construction, slot, point, source: cell.clone(),
-                    origin, possible_loans: Vec::new(), possible_grants: Vec::new(), authored_null: false,
+                    origin, possible_loans: Vec::new(), possible_grants: Vec::new(),
+                    preceding_shared_calls: Vec::new(), authored_null: false,
                 });
             }
         }
@@ -1082,30 +1086,28 @@ fn captured_call_values(
         if let Some(origin) = value.origin {
             value.possible_loans = reaching_loans(solver, value.point, origin);
             value.possible_grants = reaching_grants(solver, value.point, origin);
+            if !facts.call_loans.iter().any(|port| port.invocation == value.invocation) { continue; }
+            let cell = cells.iter().find(|cell| cell.cell == value.source);
+            if let Some(cell) = cell {
+                for row in descriptors {
+                    let DescriptorDemand::Invocation { index } = row.demand else { continue; };
+                    if index == value.invocation && !solver.can_reissue(value.point) { continue; }
+                    if !row.constructions.iter().any(|id| cell.descriptors.contains(id)) { continue; }
+                    let earlier = facts.calls[index].point;
+                    if (earlier == value.point && index != value.invocation)
+                        || solver.reaches_after_without_edge(earlier, value.point, |_, prior|
+                        prior != earlier && facts.direct_null_installs.contains(&(prior, origin))) {
+                        value.preceding_shared_calls.push(index);
+                    }
+                }
+            }
             if !facts.authored_null_values.is_empty() && value.possible_loans.is_empty()
                 && value.possible_grants.is_empty() && matches!(value.source.storage, SemanticStorageFact::Local(_))
-                // Empty substitutions are consumed only by actual returned-reference ports.
-                && facts.call_loans.iter().any(|port| port.invocation == value.invocation)
                 && !solver.can_reissue(value.point)
             {
                 // The local origin graph does not summarize writes via an
                 // escaped cell, another closure invocation, or an alias.
                 // Only reuse its all-path null fact with those writers absent.
-                let local = cells.iter().find(|cell| cell.cell == value.source &&
-                    cell.placement == super::ownership_closures::CellPlacement::Local);
-                let isolated_at_call = || local.is_some_and(|cell| !descriptors.iter().any(|row| {
-                    let DescriptorDemand::Invocation { index } = row.demand else { return false; };
-                    if index == value.invocation || !row.constructions.iter().any(|id| cell.descriptors.contains(id)) {
-                        return false;
-                    }
-                    // A sibling can invalidate the slot only if its execution can
-                    // precede this observation in the same nonescaping activation.
-                    // Retain the blocker on any path without an actual whole-slot
-                    // null replacement. The previous-value snapshot is not a commit.
-                    let sibling = facts.calls[index].point;
-                    sibling == value.point || solver.reaches_after_without_edge(sibling, value.point,
-                        |_, prior| prior != sibling && facts.direct_null_installs.contains(&(prior, origin)))
-                }));
                 let exposed = || facts.places.iter().any(|row|
                     matches!(row.intent, AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress)
                     && matches!(&row.place.root, PlaceRoot::Storage(storage) if *storage == value.source.storage));
@@ -1116,7 +1118,8 @@ fn captured_call_values(
                         && row.formal_providers.is_empty());
                 value.authored_null = selected_here && !exposed()
                     && solver.always_resolved_by(value.point, origin, &HashSet::new(), Some(&facts.authored_null_values))
-                    && isolated_at_call();
+                    && cell.is_some_and(|cell| cell.placement == super::ownership_closures::CellPlacement::Local)
+                    && value.preceding_shared_calls.is_empty();
             }
         }
     }
@@ -1815,9 +1818,29 @@ struct Packet { u8 value; }
         let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
         let output = (caller, 0);
         for sources in [&closed.analysis.returns[&output], &closed.analysis.returned_grants.scalar[&output]] {
+            assert!(sources.contains(&SummarySource::Formal(0)), "retain the unchanged path: {sources:?}");
             assert!(sources.iter().any(|source| matches!(source, SummarySource::PendingInvocation(_)))
                 || [0, 1].iter().all(|index| sources.contains(&SummarySource::Formal(*index))),
                 "expected both possibilities or an explicit open invocation, got {sources:?}");
+        }
+    }
+
+    #[test]
+    fn return_capture_uncertainty_applies_to_the_selected_cell_and_time_only() {
+        use super::super::{ownership_analysis::derive_from_roots, ownership_summaries::SummarySource};
+        for (body, formal) in [
+            ("unit() replace = fn { current = second; }; *u8() read = fn { current }; *u8 before = read(); replace(); before", 0),
+            ("unit() peek = fn { current != null; }; *u8() read = fn { current }; peek(); second != null; read()", 0),
+            ("unit() replace = fn { current = second; }; *u8(*u8) inspect_cell = fn(other) { current != null; other }; replace(); inspect_cell(second)", 1),
+        ] {
+            let source = format!("*u8(*u8, *u8) inspect = fn(first, second) {{ *u8 current = first; {body} }};");
+            let (prepared, root) = prepare(&source);
+            let caller = Context::validated(&root, None).unwrap();
+            let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+            let output = (caller, 0);
+            let expected = BTreeSet::from([SummarySource::Formal(formal)]);
+            assert_eq!(closed.analysis.returns[&output], expected, "{body}");
+            assert_eq!(closed.analysis.returned_grants.scalar[&output], expected, "{body}");
         }
     }
 
