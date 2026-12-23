@@ -3194,7 +3194,10 @@ u8() inspect = fn {
         assert!(!trace.incomplete);
     }
 
-    const OBSERVED_AND_DISCARDED_ADDRESS: &str = r#"
+    #[test]
+    fn unused_scalar_address_is_distinct_from_an_observed_address() {
+        use super::super::ownership_resources::ScalarPlacement;
+        let (prepared, root) = prepare(r#"
 u8() inspect = fn {
     u8 unused =? 4;
     &unused;
@@ -3202,12 +3205,7 @@ u8() inspect = fn {
     *u8 alias = &observed;
     *alias
 };
-"#;
-
-    #[test]
-    fn unused_scalar_address_is_distinct_from_an_observed_address() {
-        use super::super::ownership_resources::ScalarPlacement;
-        let (prepared, root) = prepare(OBSERVED_AND_DISCARDED_ADDRESS);
+"#);
         let mut query = prepared.semantic_queries();
         let facts = lower_local_origins(&mut query, &root).expect("prepared scalar body");
         let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
@@ -3438,6 +3436,8 @@ u8() inspect = fn {
 
     #[test]
     fn direct_read_receipts_preserve_candidates_outside_single_owned_origin() {
+        const OBSERVED_AND_DISCARDED_ADDRESS: &str =
+            "u8() inspect = fn { u8 x = 4; &x; u8 y = 5; *u8 alias = &y; *alias };";
         for (source, read_count) in [
             (OBSERVED_AND_DISCARDED_ADDRESS, 1),
             ("u8() inspect = fn { u8 x = 2; *!u8 a = &!x; *!u8 b = &!x; *a + *b };", 2),
