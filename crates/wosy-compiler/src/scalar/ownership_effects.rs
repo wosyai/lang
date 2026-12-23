@@ -1,6 +1,22 @@
 //! Summarize demanded referent operations independently from returned
 //! reference provenance. A pass that returns a pointer need not read
 //! the backing, and an opaque target is never treated as transparent.
+//!
+//! The summary answers two separate questions at a call: which operation
+//! was observed, and which referent could it have used? Forwarding a
+//! reference unchanged does not itself record a read. Dereferencing it
+//! records a read even if the function returns a scalar rather than a
+//! reference.
+//!
+//! An applied read with `grant: None` therefore means "read, referent
+//! undetermined", not "no read". It may coexist with a read of a known
+//! grant: if a closure reads a shared cell after a conditional reassignment,
+//! the old value can still account for the branch without reassignment.
+//! The body summary represents the undetermined alternative as
+//! `EffectSource::Open`. Neither representation says that the callee
+//! itself is unknown; `opaque_calls` tracks call-target uncertainty
+//! separately. Conversely, finding no applied rows for an opaque call
+//! does not establish that the call has no effects.
 
 use super::ownership_descriptor_summary::{DescriptorPort, Provider};
 use super::ownership_flow::{BodyObservations, IncomingLoan, IncomingSource, LocalOriginFacts, ReferentIntent};
@@ -36,6 +52,8 @@ pub(super) struct EffectSummaries {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct AppliedEffect {
     pub(super) mode: ReferentIntent,
+    /// One possible caller-local grant for this operation, or an
+    /// undetermined referent. Inspect all rows for the invocation.
     pub(super) grant: Option<Loan>,
 }
 
