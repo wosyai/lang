@@ -12308,6 +12308,21 @@ fn joined_root_reborrow_binding<'a>(
                 {
                     continue;
                 }
+                // The read may be the first argument. Only the exact typed
+                // literal certified at this call may stand between it and
+                // the call point; no operation or CFG fork is skipped.
+                if !writable && matches!(&deref.kind, CfgPointKind::Evaluate(ScalarExpression::Integer { .. })) {
+                    if let [next] = deref.successors.as_slice() {
+                        let call = points.get(next.0)?;
+                        if call.scope == rest.scope && contains_loan_site(holder, call)
+                            && matches!(&call.kind, CfgPointKind::Call { output: 0, argument_points, .. }
+                                if argument_points.as_slice() == [rest.id, deref.id])
+                            && read_calls.binary_search(&(call.id, rest.id)).is_ok()
+                        {
+                            continue;
+                        }
+                    }
+                }
                 if !matches!(&deref.kind, CfgPointKind::ReadPlace {
                         place: ScalarPlace::Dereference { .. }, pointer_point: Some(ptr), reads_origin: false, ..
                     } if *ptr == rest.id)
