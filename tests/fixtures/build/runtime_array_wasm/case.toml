@@ -328,3 +328,41 @@ source = "project/src/owning_formal_aliased_move_invalid.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
+
+[[assert]]
+source = "project/src/owning_formal_tail.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_formal_bind.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_formal_heterogeneous_tail.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_formal_two_callers.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_formal_mixed_caller_double_move_invalid.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
