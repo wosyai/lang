@@ -260,7 +260,10 @@ pub fn restore_lowered(
             placements.entry(path).or_default().push(payload);
         }
     }
-    let root = restore_node(executable, &mut Vec::new(), &mut placements, &mut resolve)?;
+    let Some(StructuralElement::Node { kind, children }) = resolve(executable) else {
+        return Err(invalid("structured CST node missing"));
+    };
+    let root = restore_node(kind, children, &mut Vec::new(), &mut placements, &mut resolve)?;
     if root.kind != SyntaxKind::Root || !placements.is_empty() {
         return Err(invalid("source or annotation root could not be reconstructed"));
     }
@@ -268,14 +271,12 @@ pub fn restore_lowered(
 }
 
 fn restore_node(
-    id: Identity,
+    kind: SyntaxKind,
+    children: Vec<Identity>,
     path: &mut Vec<u32>,
     annotations: &mut BTreeMap<Vec<u32>, Vec<String>>,
     resolve: &mut impl FnMut(Identity) -> Option<StructuralElement>,
 ) -> io::Result<CanonicalCstSnapshotNode> {
-    let Some(StructuralElement::Node { kind, children }) = resolve(id) else {
-        return Err(invalid("structured CST node missing"));
-    };
     let count = children.len();
     let mut result = Vec::new();
     for (slot, child) in children.into_iter().map(Some).chain(std::iter::once(None)).enumerate() {
@@ -287,8 +288,8 @@ fn restore_node(
         if let Some(child) = child {
             let row = match resolve(child) {
                 Some(StructuralElement::Token { kind, text }) => CanonicalCstSnapshotElement::Token { kind, text },
-                Some(StructuralElement::Node { .. }) =>
-                    CanonicalCstSnapshotElement::Node(restore_node(child, path, annotations, resolve)?),
+                Some(StructuralElement::Node { kind, children }) =>
+                    CanonicalCstSnapshotElement::Node(restore_node(kind, children, path, annotations, resolve)?),
                 _ => return Err(invalid("CST child unavailable")),
             };
             result.push(row);
