@@ -116,10 +116,10 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     // Read through the actual configured-input port, not through a fabricated
     // comp_param occurrence. No configured value is embedded by this fixture.
     use wosy_project::compile_parameters::ConfiguredValue::{Integer, Override};
-    let rows = async |plan: &CommandPlan, p: &crate::prepare::PreparedRevision| {
+    let rows = async |store: &GraphStore, plan: &CommandPlan, p: &crate::prepare::PreparedRevision| {
+        let typed = p.typed(store).unwrap();
         let (_, read) = store.read_authorized(p.snapshot.wire(), lease(1).principal, 500)
             .await.unwrap().unwrap();
-        let typed = p.typed(&store).unwrap();
         let source = |owner: &str| &typed.project().modules.iter()
             .find(|module| module.source.package == owner).unwrap().source;
         let get = |owner: &str, name: &str, pkg: Identity| {
@@ -139,7 +139,7 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
             get("app", "typed_text", package), get("app", "oversize", package),
         ]
     };
-    let before = rows(&plan, &prepared).await;
+    let before = rows(&store, &plan, &prepared).await;
     assert_eq!(before[0].0, Some(Integer(7)));
     assert_eq!(before[0].2, Ok(Some(wosy_compiler::SemanticConstant::Integer(7.into()))));
     assert_eq!(before[1].0, Some(Integer(19)));
@@ -165,12 +165,13 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     changed_profile.base = Some(prepared.snapshot.wire());
     changed_profile.revision.previous_observation = Some(changed_profile.revision.event);
     changed_profile.revision.event = Identity([2; 32]);
+    let configured_revision = changed_profile.revision.clone();
     let revised_plan = CommandPlan::load(&root, &changed_profile).unwrap();
     let response = prepare_revision(&store, scope(5), changed_profile, revised_plan.configuration().unwrap(),
         |catalog| revised_plan.route(catalog)).await.unwrap();
     let PreparationResponse::Prepared(revised) = response else { panic!("changed configuration was not prepared"); };
     assert_ne!(revised.snapshot, prepared.snapshot);
-    let after = rows(&revised_plan, &revised).await;
+    let after = rows(&store, &revised_plan, &revised).await;
     assert_eq!(after[0].0, Some(Override("01".into())));
     assert_eq!(after[0].2, Ok(Some(wosy_compiler::SemanticConstant::Integer(1.into()))));
     assert_ne!(after[0].1, before[0].1);
@@ -194,6 +195,36 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
         for key in ["quota", "later"] {
             assert!(matches!(wrong_plan.configured_parameter(&read, &authored, key), Err(Error::ObservationChanged)));
         }
+    }
+
+    // Discard the actual kernel and both plans, close SurrealKV, then open
+    // two fresh requests against the previously authorized roots. This
+    // compares re-queried input evidence, not persisted parameter Uses.
+    let checkpoints = [
+        (prepared.snapshot, request().revision, before),
+        (revised.snapshot, configured_revision, after),
+    ];
+    drop((prepared, revised, plan, revised_plan));
+    store.close().await.unwrap();
+    drop(store);
+    let store = GraphStore::open(&root.join("graph"), 1_048_576, 1_048_576).await.unwrap();
+    for (index, (base, mut revision, expected)) in checkpoints.into_iter().enumerate() {
+        let previous_root = store.snapshot(base).unwrap().unwrap().roots[&RootKind::Preparation];
+        revision.previous_observation = Some(revision.event);
+        revision.event = Identity([11 + index as u8; 32]);
+        let request = PreparationRequest { projection: Projection::Build, base: Some(base.wire()), revision, deltas: vec![] };
+        let reopened_plan = CommandPlan::load(&root, &request).unwrap();
+        let response = prepare_revision(&store, scope(11 + index as u8 * 4), request,
+            reopened_plan.configuration().unwrap(), |catalog| reopened_plan.route(catalog)).await.unwrap();
+        let PreparationResponse::Prepared(reopened) = response else { panic!("retained Prepare missing"); };
+        assert_eq!(store.snapshot(reopened.snapshot).unwrap().unwrap().roots[&RootKind::Preparation], previous_root);
+        assert!(!reopened.typed_is_resident());
+        assert_eq!((reopened.files_rederived, reopened.files_reused), (0, 2));
+        assert_eq!(rows(&store, &reopened_plan, &reopened).await, expected);
+        assert!(reopened.typed_is_resident());
+        let SemanticLookup::Found(SemanticFact::MemberType(_)) =
+            reopened.typed(&store).unwrap().semantic_queries().namespace_member(&entry_module, "lib", "answer")
+            else { panic!("reopened compiler lost the selected library member"); };
     }
 
     // Only the installed package's comment-category declaration changes.
