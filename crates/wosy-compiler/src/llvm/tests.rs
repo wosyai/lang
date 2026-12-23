@@ -109,7 +109,11 @@ u8(bool) inspect = fn(choose) {
     *u8 reader = &(*parent);
     old = 7;
 "#);
-    if write_current { source.push_str("    current = 8;\n"); }
+    if write_current {
+        source.push_str("    current = 8;\n");
+    } else {
+        source.push_str("    if (old != 7) { core.system_panic(); };\n");
+    }
     source.push_str(r#"    *reader
 };
 if (inspect(true) != 6) { core.system_panic(); };
