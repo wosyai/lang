@@ -158,8 +158,9 @@ impl<'a, 'g> SourceForest<'a, 'g> {
                 (Some(executable), Some(annotations))
             }
         };
+        let executable_changed = executable != prior.as_ref().map(super::KnownFile::executable_file);
         if let Some(mut lineage) = self.lineage {
-            if executable != prior.as_ref().map(super::KnownFile::executable_file) {
+            if executable_changed {
                 let changed = if let Some(executable) = executable.filter(|_| lineage.event != lineage.epoch) {
                     let data = serde_json::to_vec(&Incarnation { package: delta.package, path: delta.path.clone(),
                         executable, birth: lineage.event })?;
@@ -172,8 +173,15 @@ impl<'a, 'g> SourceForest<'a, 'g> {
                 self.lineage = Some(lineage);
             }
         }
-        self.executable = self.edit(self.executable, &slots, executable, NodeKind::SourceTree)?;
-        self.annotations = self.edit(self.annotations, &slots, annotations, NodeKind::AnnotationTree)?;
+        // The delta has been validated and each path appears at most once
+        // in this batch. Sibling edits can change the current root but not
+        // this leaf: keep the *current* root without walking an unchanged plane.
+        if executable_changed {
+            self.executable = self.edit(self.executable, &slots, executable, NodeKind::SourceTree)?;
+        }
+        if annotations != prior.as_ref().map(super::KnownFile::annotation_file) {
+            self.annotations = self.edit(self.annotations, &slots, annotations, NodeKind::AnnotationTree)?;
+        }
         Ok(())
     }
 

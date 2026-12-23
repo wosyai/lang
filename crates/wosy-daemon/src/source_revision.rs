@@ -249,6 +249,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_plane_edits_preserve_sibling_roots_in_either_order_after_reopen() {
+        let path = std::env::temp_dir().join(format!("wosy-mixed-planes-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Remove(path.clone());
+        let store = GraphStore::open(&path, 1_048_576, 1_048_576).await.unwrap();
+        let package = Identity([12; 32]);
+        let parse = |name: &str, text: &str| {
+            let id = wosy_syntax::SourceIdentity::new("fixture".into(), "main".into(), name.into(),
+                blake3::hash(text.as_bytes()).to_hex().to_string());
+            let parsed = wosy_syntax::parse(id, text.to_owned(), &["WHY".into()]);
+            assert!(parsed.errors.is_empty());
+            FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
+        };
+        let a = parse("a.w", "%%start\n#WHY: before\ni32 a = 7;\n%%end");
+        let a1 = parse("a.w", "%%start\n#WHY: after\ni32 a = 7;\n%%end");
+        let b = parse("b.w", "%%start\ni32 b = 9;\n%%end");
+        let b1 = parse("b.w", "%%start\ni32 b = 8;\n%%end");
+        assert_eq!(a.executable, a1.executable);
+        assert_ne!(a.annotations, a1.annotations);
+        assert_ne!(b.executable, b1.executable);
+        assert_eq!(b.annotations, b1.annotations);
+        let base = publish(&store, None, revision(1, None, 1), vec![
+            a.delta(package, "a.w".into(), None).unwrap(), b.delta(package, "b.w".into(), None).unwrap(),
+        ]).await;
+        store.close().await.unwrap();
+        drop(store);
+        let store = GraphStore::open(&path, 1_048_576, 1_048_576).await.unwrap();
+        let da = a1.delta(package, "a.w".into(), Some(&a)).unwrap();
+        let db = b1.delta(package, "b.w".into(), Some(&b)).unwrap();
+        let ab = publish(&store, Some(base), revision(2, Some(1), 1), vec![da.clone(), db.clone()]).await;
+        let ba = publish(&store, Some(base), revision(2, Some(1), 1), vec![db, da]).await;
+        assert_eq!(ab, ba);
+        let fresh = publish(&store, None, revision(3, None, 1), vec![
+            a1.delta(package, "a.w".into(), None).unwrap(), b1.delta(package, "b.w".into(), None).unwrap(),
+        ]).await;
+        let result = store.snapshot(ab).unwrap().unwrap();
+        let fresh = store.snapshot(fresh).unwrap().unwrap();
+        let initial = store.snapshot(base).unwrap().unwrap();
+        for plane in [RootKind::ExecutableSource, RootKind::Annotations] {
+            assert_eq!(result.roots[&plane], fresh.roots[&plane]);
+            assert_ne!(result.roots[&plane], initial.roots[&plane]);
+        }
+        let read = store.read(ab).await.unwrap().unwrap();
+        assert_eq!(read.selected_file_birth(package, "a.w").unwrap(), Some(initial.event));
+        assert_eq!(read.selected_file_birth(package, "b.w").unwrap(), Some(result.event));
+        drop(read);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn file_lineage_survives_sibling_edits_not_deletion_or_a_gap() {
         let path = std::env::temp_dir().join(format!("wosy-file-lineage-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
