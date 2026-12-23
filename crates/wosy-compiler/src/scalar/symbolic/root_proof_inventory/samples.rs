@@ -95,6 +95,114 @@ mod tests {
     use wosy_syntax::SourceIdentity;
 
     #[test]
+    fn one_leaf_keeps_same_named_proofs_from_distinct_declaring_sources() {
+        use super::super::{LocalObligation, RootProofReadFailure};
+        use crate::{PreparedProofFailure, ScalarNamespaceBinding};
+        use crate::proof_kernel::ProofFailureKind;
+
+        #[derive(Default)]
+        struct Host(LocalSamples);
+        impl RegionInputs for Host {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+            fn call_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                done: &CallCompletion, ids: &mut EvaluationIds) -> Vec<ReturnRefinement> {
+                self.0.observe_call(eval, part, done, ids);
+                vec![]
+            }
+        }
+        let app = SourceIdentity::new("p".into(), "pkg".into(), "app.w".into(), "app-r1".into());
+        let lib = SourceIdentity::new("p".into(), "pkg".into(), "values.w".into(), "lib-r4".into());
+        let parse = |id: &SourceIdentity, text: &str| {
+            let parsed = parse_source(id.clone(), text.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let library = parse(&lib, r#"%%start
+            bool() helper = fn { true };
+            proof law for helper() -> (out) ensures (out) {}
+            bool() wrapper = fn { helper() };
+        %%end"#);
+        let application = parse(&app, r#"%%start
+            imported = namespace package "values.w";
+            proof law for imported.helper() -> (out) ensures (out) { core.show(!out); }
+            bool initialized = imported.wrapper();
+            bool() entry = fn { initialized };
+            unit(bool) policy = fn(outcome) {
+                core.require(outcome, {.stdout = ""; .stderr = "failed"; .code = 1; .files = [];});
+            };
+        %%end"#);
+        let namespace = application.namespaces().next().expect("declared import");
+        let binding = ScalarNamespaceBinding {
+            binding: namespace.binding.clone(), target: lib.clone(), span: namespace.span,
+        };
+        let prepared = prepare_scalar_project(vec![(application, vec![binding]), (library, vec![])],
+            vec![lib.clone(), app.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
+        let select = |source: &SourceIdentity, name: &str| {
+            let id = SemanticBodyId { module: source.into(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+            body.template_id().unwrap().instance(vec![]).unwrap()
+        };
+        let (helper, wrapper) = (select(&lib, "helper"), select(&lib, "wrapper"));
+        let (entry, policy) = (select(&app, "entry"), select(&app, "policy"));
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = eval.flow(&SemanticExecutionAddress::Callable(policy.template.clone()))
+            else { panic!("policy flow"); };
+        let require_ordinal = flow.edges.iter().find_map(|edge| match edge.from {
+            SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
+        }).expect("authored final require");
+        let mut host = Host::default();
+        let SemanticLookup::Found(run) = eval.run_selected_check(&SemanticModuleId::from(&app),
+            RootCoverage::Package, "Fixture", TargetMainSelection::Lowered {
+                entry: &entry, final_policy: Some(TargetFinalPolicy { instance: &policy, require_ordinal })
+            }, &mut host).expect("check") else { panic!("package"); };
+        let SemanticLookup::Found(startup) = &run.roots.main else { panic!("startup"); };
+        let samples = host.0.finish();
+        let mut calls = samples.calls(startup);
+        let (wrapper_call, sample) = calls.find(|(c, _)| c.activation.target.nominal() == Some(&wrapper))
+            .expect("startup called the imported wrapper");
+        assert!(matches!(sample, Sample::Observed(Err(InventoryUnknown::UnsupportedChild))));
+        let mut children = samples.calls(startup).filter(|(call, _)| call.parent_activation.as_ref()
+            == Some(wrapper_call.activation.id()) && call.activation.target.nominal() == Some(&helper));
+        let (call, sample) = children.next().expect("wrapper called its helper");
+        assert!(children.next().is_none());
+        let e = match sample {
+            Sample::Observed(Ok(e)) => e,
+            Sample::Observed(Err(reason)) => panic!("helper inventory: {reason:?}"),
+            _ => panic!("missing unambiguous helper observation"),
+        };
+        assert_eq!((&e.activation, &e.instance, &e.caller, e.site, &e.selector),
+            (call.activation.id(), &helper, &call.caller, call.site, &SemanticInvocationTarget::Instance(helper.clone())));
+        let [one, other] = e.declarations.as_slice() else { panic!("expected exactly both laws: {:?}", e.declarations); };
+        assert_ne!(one.ordinal, other.ordinal);
+        assert_ne!(one.source, other.source);
+        for item in [one, other] {
+            let decl = &prepared.proof_declarations()[item.ordinal];
+            let selector = prepared.proof_binding_selector(item.ordinal).unwrap();
+            assert_eq!((&item.source, item.name.as_str(), decl.name.as_str()), (&decl.source, "law", "law"));
+            assert_eq!((&selector.module, selector.member.as_str()), (&lib, "helper"));
+            match (&item.source, &item.outcome) {
+                (s, LocalObligation::Verified(d)) if s == &lib => assert!(d.dependencies().is_empty()),
+                (s, LocalObligation::Pending(PreparedProofFailure::Step(failure))) if s == &app => {
+                    let [show] = decl.steps.as_slice() else { panic!("one authored app step"); };
+                    assert_eq!(failure.reason, ProofFailureKind::Goal(RootProofReadFailure::Inconclusive));
+                    assert_eq!(failure.span, show.span);
+                }
+                _ => panic!("unexpected source/obligation: {item:?}"),
+            }
+        }
+        let key = SemanticQuery::ProofAttachments { module: (&lib).into(), member: "helper".into() };
+        let fact = run.reads.reads().find(|(k, _)| **k == key).map(|(_, f)| f);
+        let Some(SemanticLookup::Found(SemanticFact::ProofAttachments(rows))) = fact else { panic!("missing target read"); };
+        assert_eq!(rows.len(), 2);
+        for declaring in [&lib, &app] {
+            assert!(rows.iter().any(|r| r.module == SemanticModuleId::from(declaring) && r.name == "law"));
+        }
+        assert!(run.verdict.is_none());
+    }
+
+    #[test]
     fn a_host_keeps_its_artifact_response_while_sampling_distinct_calls_to_one_declaration() {
         #[derive(Default)]
         struct Host { samples: LocalSamples, artifact: Option<Arc<str>> }
