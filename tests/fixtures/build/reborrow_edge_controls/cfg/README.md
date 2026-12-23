@@ -25,3 +25,26 @@ reborrow_cfg`. From the fixture directory, run `python3 cfg/check.py
 /path/to/target/debug/examples/reborrow_cfg`. The script pairs six inputs
 with their originals and invokes the observer on both layouts. It does not
 execute invalid WOSY programs, inspect private edge state, or change Build.
+
+For the **original child-forming inputs**, run `python3 cfg/prefix.py
+/path/to/reborrow_cfg`. It prints the public CFG events on every structural
+path from entry to the holder read. It pairs each authored parent loan with
+its owner declaration and installation in the distinct holder. Matching
+ScopeEnter/ScopeExit point IDs is unnecessary: the events carry their
+lexical scope IDs. The output shows which entered scopes remain open at the
+read. It does not use the holder's merged `possible_origins` as a substitute
+for these events.
+
+* **Neutral**: three structural paths share one issuance, in scope 0; the
+  scope stack at use is [0, 3].
+* **Alternate**: the two paths have different last installations. Their
+  owners were both declared in scope 0, still on the stack [0, 2].
+* **Expired**: on one path the second installation names an owner declared
+  in scope 1. That scope exits before the use; the stack is [0, 2].
+
+This directly distinguishes the cases **without changing the rejected
+expression**. The path count is structural, not an assertion that each
+combination of Boolean edges executes. Membership in an active lexical
+scope says nothing by itself about initialization, moves, conflicting
+loans, invalidation or release. The script only reports fixture events;
+it must not be used by the compiler to authorize an operation.
