@@ -8644,12 +8644,13 @@ proof contradictory for identity(input) -> (out) ensures (input != out) {}
         let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
         let parsed = parse_source(source.clone(), r#"%%start
 generic T;
-u8(T, u8, u8) walk = fn(value, level, invariant) {
+u8(T, u8, u8, bool) walk = fn(value, level, invariant, flag) {
     if (level == 0) { 7 } else {
-        walk<T>(value, if (level > 1) { level } else { 0 }, invariant)
+        walk<T>(value, if (level > 1) { level } else { 0 }, invariant, flag)
     }
 };
-proof measure for walk(input, level, invariant) -> (out) ensures (out == 7) decreases (invariant, level) {}
+proof measure for walk(input, level, invariant, flag) -> (out) ensures (out == 7)
+decreases (if (flag) { invariant } else { 0 }, level) {}
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -8667,7 +8668,7 @@ proof measure for walk(input, level, invariant) -> (out) ensures (out == 7) decr
         let mut ids = EvaluationIds::default();
         let start = |evaluator: &mut PreparedExecution<'_>, level, ids: &mut EvaluationIds| {
             let arguments = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(level)),
-                Value::Integer(Term::constant(9))];
+                Value::Integer(Term::constant(9)), Value::input_bool(BooleanInput(0))];
             let SemanticLookup::Found(run) = evaluator.evaluate_core(
                 EvalPurpose::Check, &Root::Callable(template.clone()), PathCondition::default(),
                 ready_inputs(&arguments), ids, Memory::default(), PlaceObservations::default(),
@@ -8680,6 +8681,11 @@ proof measure for walk(input, level, invariant) -> (out) ensures (out == 7) decr
         let [call] = run.deferred_cycles.as_slice() else { panic!("one deferred recursive call"); };
         let occurrence = call.occurrence;
         let child = call.activation.id();
+        let SemanticLookup::Found((left, right)) = evaluator.partition_deferred_root_decrease(
+            &run, &owner, parent, child, 0, occurrence, 0, &mut ids,
+        ) else { panic!("missing split prefix"); };
+        assert_eq!(left.returns.len(), 2);
+        assert_eq!(right.returns.len(), 2);
         let SemanticLookup::Found((current, next)) = evaluator.partition_deferred_root_decrease(
             &run, &owner, parent, child, 0, occurrence, 1, &mut ids,
         ) else { panic!("missing measure partitions"); };
@@ -8721,7 +8727,7 @@ proof measure for walk(input, level, invariant) -> (out) ensures (out == 7) decr
             );
             assert!(matches!(result,
                 Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Nondecreasing(path)))
-                    if path.covers(&child.activation.entry_path) && child.activation.entry_path.covers(&path)));
+                    if child.activation.entry_path.covers(&path)));
             Err(())
         }), Err(ProofAuthorityError::Derivation(()))));
         assert!(authority.verified(&context).unwrap().is_none());
