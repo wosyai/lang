@@ -8062,10 +8062,17 @@ fn finite_subnormal_expansion_retains_only_its_exact_ieee_rank_stride() {
 
 #[test]
 fn subtracting_a_finite_float_from_positive_zero_preserves_its_exact_result_bits() {
-    for (float, bits) in [("f32", "u32"), ("f64", "u64")] {
+    // The f32 formatter widens its input before computing the f64
+    // magnitude. Exercise that existing projected representation as well.
+    for (arg, float, init, bits) in [
+        ("f32", "f32", "arg", "u32"),
+        ("f64", "f64", "arg", "u64"),
+        ("f32", "f64", "core.float_extend<f64>(arg)", "u64"),
+    ] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "positive-zero-difference.w".into(), "r1".into());
         let script = format!(r#"%%start
-            bool({float}) difference = fn(input) {{
+            bool({arg}) difference = fn(arg) {{
+                {float} input = {init};
                 {float} actual = 0.0 - input;
                 {bits} repr = core.bitcast<{bits}>(actual);
                 if (input == 0.0) {{ repr == 0 }} else {{ repr == core.bitcast<{bits}>(-input) }}
@@ -8082,7 +8089,7 @@ fn subtracting_a_finite_float_from_positive_zero_preserves_its_exact_result_bits
         let mut evaluator = PreparedExecution::new(&prepared);
         let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
             else { panic!("finite {float} domain"); };
-        assert!(run.pending.is_empty(), "{float}: {:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(run.pending.is_empty(), "{arg} to {float}: {:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
         assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
             matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)),
             "both zero signs must yield +0, and all other finite operands must yield their exact reflection");
