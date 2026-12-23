@@ -1728,6 +1728,31 @@ struct Packet { u8 value; }
     }
 
     #[test]
+    fn explicit_cell_reset_after_a_sibling_write_replaces_its_effect_at_the_reader() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+*u8(*u8) inspect = fn(input) {
+    *u8 current = input;
+    unit() replace = fn { current = input; };
+    *u8() read = fn { current };
+    replace();
+    current = null;
+    read()
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+        let BodyDerivation::Observed { local, observed, .. } = &closed.analysis.bodies[&caller]
+            else { panic!("expected caller"); };
+        let [port] = local.call_loans.as_slice() else { panic!("one reader result"); };
+        let capture = observed.captured_call_values.iter().find(|row| row.invocation == port.invocation)
+            .expect("current captured by reader");
+        assert!(capture.possible_loans.is_empty() && capture.possible_grants.is_empty());
+        assert!(capture.authored_null);
+        assert!(closed.analysis.returns[&(caller, 0)].is_empty());
+    }
+
+    #[test]
     fn a_sibling_that_can_write_on_one_incoming_path_keeps_the_capture_open() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         let (prepared, root) = prepare(r#"
