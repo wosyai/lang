@@ -254,7 +254,8 @@ impl PreparedRevision {
         self.prepared.get().and_then(|prepared| prepared.as_ref().ok())
     }
 
-    pub fn typed_is_resident(&self) -> bool { self.prepared.get().is_some() }
+    /// A cached reconstruction error is not a resident compiler project.
+    pub fn typed_is_resident(&self) -> bool { self.resident_typed().is_some() }
 }
 
 #[derive(Debug)]
@@ -1042,6 +1043,7 @@ mod tests {
             };
             assert!(matches!(invalid.typed(&store),
                 Err(KernelError::Graph(Error::Invalid("retained Prepare AST count does not match routing")))));
+            assert!(!invalid.typed_is_resident());
         }
 
         let PreparationResponse::Prepared(same_inputs) = prepare_revision(&store, scope(3), PreparationRequest {
