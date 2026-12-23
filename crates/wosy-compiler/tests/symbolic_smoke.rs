@@ -947,13 +947,16 @@ fn an_open_allocator_limits_uncertainty_to_the_real_caller_continuation() {
     use wosy_compiler::{SemanticFlowGuard, symbolic::{ObservedCallSite, RuntimeCorridorEvidence}};
     let source = SourceIdentity::new("project".into(), "fixture".into(), "open-allocator.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
+        env = extern wasm "env" { *?u8() address; u8(*?u8) examine; };
         struct Boxed { u8 value; }
         struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
         bool() probe = fn {
             Allocator heap = {
                 .alloc = fn(bytes, alignment) {
                     bytes; alignment;
-                    u8[2] values = [3, 7]; values[1]; null
+                    *?u8 pointer = env.address();
+                    if (pointer == null) { core.system_panic(); } else { env.examine(pointer); };
+                    null
                 };
                 .free_all = fn {};
             };
@@ -966,7 +969,7 @@ fn an_open_allocator_limits_uncertainty_to_the_real_caller_continuation() {
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
-        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
         module: (&source).into(), name: "probe".into(),
@@ -975,9 +978,11 @@ fn an_open_allocator_limits_uncertainty_to_the_real_caller_continuation() {
     let mut eval = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("caller partition"); };
-    let [call] = run.calls.as_slice() else { panic!("actual allocator callback only"); };
-    assert!(matches!(call.site, ObservedCallSite::Allocation { .. }));
-    assert!(run.completed_call(0, call.activation.id()).is_some_and(|summary| summary.open && summary.returning == 0));
+    let mut allocators = run.calls.iter().enumerate().filter(|(_, call)| matches!(call.site, ObservedCallSite::Allocation { .. }));
+    let (index, call) = allocators.next().expect("real allocation callback");
+    assert!(allocators.next().is_none());
+    let summary = run.completed_call(index, call.activation.id()).expect("observed allocation outcome");
+    assert!(summary.open && summary.returning == 0, "{summary:?}");
     assert!(!run.pending.is_empty() && run.returns.is_empty());
 
     let mut runtime = PreparedExecution::new(&prepared);
