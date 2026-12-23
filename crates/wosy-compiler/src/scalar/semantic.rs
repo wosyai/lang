@@ -226,6 +226,85 @@ impl SemanticConstant {
     }
 }
 
+#[cfg(test)]
+mod contextual_parameter_tests {
+    use super::*;
+
+    struct Inputs<'a> { source: &'a SourceIdentity, value: I32ParameterInput<'a> }
+    impl I32ParameterSource for Inputs<'_> {
+        fn lookup(&self, source: &SourceIdentity, key: &str) -> Result<I32ParameterInput<'_>, String> {
+            if source != self.source || key != "quota" { return Err("unrecognized source or name".into()); }
+            Ok(match self.value {
+                I32ParameterInput::Integer(n) => I32ParameterInput::Integer(n),
+                I32ParameterInput::Override(raw) => I32ParameterInput::Override(raw),
+                I32ParameterInput::Missing => I32ParameterInput::Missing,
+                I32ParameterInput::OtherConfiguredType => I32ParameterInput::OtherConfiguredType,
+            })
+        }
+    }
+
+    fn preparation(source: &SourceIdentity, expression: &str, inputs: Option<&dyn I32ParameterSource>)
+        -> Result<(PreparedScalarProject, String), ScalarProjectPreparationRejection> {
+        let text = format!("%%start\nstd = namespace std \"src/bootstrap.w\";\ni32 limit = {expression};\ni32() read_limit = fn {{ {expression} }};\n%%end");
+        let declarations = |id: &SourceIdentity, text: &str| {
+            let parsed = crate::parse_source(id.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let app = declarations(source, &text);
+        let std = SourceIdentity::new("project".into(), "std".into(), "src/bootstrap.w".into(), "std-1".into());
+        let lib = declarations(&std, include_str!("../../../../tests/fixtures/build/conditional_utf8_return_native/project/stdlib/src/bootstrap.w"));
+        let ScalarItem::Namespace(ns) = &app.items[0] else { panic!("namespace"); };
+        let binding = ScalarNamespaceBinding { binding: ns.binding.clone(), target: std.clone(), span: ns.span };
+        let sources = vec![(app, vec![binding]), (lib, vec![])];
+        let layout = ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 };
+        let order = vec![source.clone(), std];
+        let prepared = match inputs {
+            Some(inputs) => prepare_scalar_project_with_parameters(sources, order, layout, inputs),
+            None => prepare_scalar_project(sources, order, layout),
+        }?;
+        Ok((prepared, text))
+    }
+
+    #[test]
+    fn parameter_constants_belong_to_the_initializer_and_callable_occurrences() {
+        let source = SourceIdentity::new("project".into(), "app".into(), "main.w".into(), "app-7".into());
+        let expression = "core.comp_param(\"quota\", 9)";
+        for (input, expected) in [(I32ParameterInput::Integer(7), 7), (I32ParameterInput::Override("01"), 1), (I32ParameterInput::Missing, 9)] {
+            let (project, text) = preparation(&source, expression, Some(&Inputs { source: &source, value: input }))
+                .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            let module = SemanticModuleId::from(&source);
+            let SemanticLookup::Found(init) = project.semantic_initialization(&module).result else { panic!("initializer"); };
+            let body_id = SemanticBodyId { module, name: "read_limit".into() };
+            let SemanticLookup::Found(body) = project.semantic_ordinary_body(&body_id).result else { panic!("body"); };
+            assert_eq!(body.provenance(), &source);
+            let init_calls: Vec<_> = init.occurrences().filter(|row| row.initializer_call.as_ref().and_then(|c| c.core_operation()) == Some(CoreOperationId::CompParam)).collect();
+            let body_calls: Vec<_> = body.occurrences().filter(|row| matches!(row.call_target, Some(ResolvedCallTarget::Core(CoreOperationId::CompParam)))).collect();
+            assert_eq!((init_calls.len(), body_calls.len()), (1, 1));
+            for (row, start) in [(&init_calls[0], text.find(expression).unwrap()), (&body_calls[0], text.rfind(expression).unwrap())] {
+                assert_eq!(row.provenance, ByteSpan::new(start as u32, (start+expression.len()) as u32));
+                assert_eq!(row.constant, Some(&SemanticConstant::Integer(expected.into())));
+                assert_eq!(row.resolved_type, Some(&ScalarType::I32));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_parameter_or_port_failure_cannot_select_a_default() {
+        let source = SourceIdentity::new("project".into(), "app".into(), "main.w".into(), "app-7".into());
+        let inputs = |value| Inputs { source: &source, value };
+        let check = |expr: &str, input: Option<&dyn I32ParameterSource>, message: &str| {
+            let Err(error) = preparation(&source, expr, input) else { panic!("accepted {expr}"); };
+            assert!(error.diagnostics.iter().any(|d| d.message.contains(message)), "{:?}", error.diagnostics);
+        };
+        check("core.comp_param(\"quota\", 9)", Some(&inputs(I32ParameterInput::Override("1x"))), "InvalidInteger");
+        check("core.comp_param(\"quota\", false)", Some(&inputs(I32ParameterInput::Integer(7))), "default does not type-check");
+        check("core.comp_param(\"quota\")", Some(&inputs(I32ParameterInput::Missing)), "absent and has no default");
+        check("core.comp_param(\"quota\", 9)", None, "no parameter source");
+        check("core.comp_param(\"other\", 9)", Some(&inputs(I32ParameterInput::Missing)), "unrecognized source or name");
+    }
+}
+
 pub use reference::OccurrenceEdge as SemanticOperandRole;
 
 /// Nodes are relative to the queried body or initializer snapshot. They are

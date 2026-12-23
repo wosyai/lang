@@ -4289,6 +4289,72 @@ pub trait I32ParameterSource {
     fn lookup(&self, source: &SourceIdentity, name: &str) -> Result<I32ParameterInput<'_>, String>;
 }
 
+fn type_contextual_parameter(
+    expression: &ScalarExpression, expected: Option<&ScalarType>, scope: &BTreeMap<String, ScalarType>,
+    visible: &BTreeSet<String>, folded: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>, diagnostics: &mut Vec<Diagnostic>, unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>, inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { receiver, name, span, type_arguments, arguments, .. } = expression else { return None };
+    if receiver.as_deref() != Some("core") || CoreOperationId::from_name(name) != Some(CoreOperationId::CompParam) {
+        return None;
+    }
+    let result = (|| -> Result<(), String> {
+        if expected != Some(&ScalarType::I32) { return Err("core.comp_param needs a supported contextual type (i32)".into()); }
+        if !type_arguments.is_empty() || !(1..=2).contains(&arguments.len()) {
+            return Err("core.comp_param requires a static name and optionally one default".into());
+        }
+        let ScalarExpression::Utf8 { value: key, .. } = &arguments[0] else {
+            return Err("core.comp_param requires a static parameter name".into());
+        };
+        let key = std::str::from_utf8(key).map_err(|error| error.to_string())?;
+        let source = match typing { TailConditionalTyping::Program(p) => p.source, TailConditionalTyping::Module { module, .. } => module.source };
+        let key_type = match typing {
+            TailConditionalTyping::Program(p) => ScalarType::Struct(p.local_utf8_id().ok_or("std.utf8 is unavailable")?.clone()),
+            TailConditionalTyping::Module { module, modules } => utf8_type_from_namespace_target(module, modules, *span, diagnostics),
+        };
+        if !matches!(&key_type, ScalarType::Struct(id) if id.source.package == "std") {
+            return Err("parameter name requires the standard std.utf8 type".into());
+        }
+        let mut signature = vec![key_type.clone()];
+        inference.record_expression_type(&arguments[0], &key_type, true);
+        if let Some(default) = arguments.get(1) {
+            let before = diagnostics.len();
+            let actual = typing.expression_type(default, Some(&ScalarType::I32), scope, visible, folded,
+                diagnostics, unsafe_context, overloads, inference);
+            if actual != ScalarType::I32 || diagnostics.len() != before {
+                return Err("parameter default does not type-check as i32".into());
+            }
+            signature.push(ScalarType::I32);
+        }
+        let port = inference.parameters.ok_or("no parameter source was supplied to Prepare")?;
+        let input = port.lookup(source, key)?;
+        let constant = match contextual_i32_parameter(input).map_err(|error| format!("invalid i32 parameter {key}: {error:?}"))? {
+            Some(value) => value,
+            None => match arguments.get(1) {
+                None => return Err(format!("parameter {key} is absent and has no default")),
+                Some(ScalarExpression::Integer { value, .. }) => SemanticConstant::Integer(value.clone()),
+                Some(ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. })
+                    if matches!(operand.as_ref(), ScalarExpression::Integer { .. }) => {
+                    let ScalarExpression::Integer { value, .. } = operand.as_ref() else { unreachable!() };
+                    SemanticConstant::Integer(-value)
+                }
+                Some(_) => return Err("Prepare cannot yet materialize this nonliteral i32 default".into()),
+            },
+        };
+        inference.record_core_call_signature(expression, signature, &ScalarType::I32, *span);
+        inference.record_parameter_constant(expression, constant);
+        Ok(())
+    })();
+    Some(match result {
+        Ok(()) => ScalarType::I32,
+        Err(message) => {
+            diagnostics.push(typing.diagnostic("B0003", &message, *span));
+            ScalarType::Error
+        }
+    })
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum I32ParameterError {
     InvalidInteger,
@@ -5701,6 +5767,8 @@ fn check_expression_type_in_module_expected(
     if expected.is_some_and(is_error_type) {
         return ScalarType::Error;
     }
+    if let Some(ty) = type_contextual_parameter(expression, expected, scope, visible_names, folded_names,
+        TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference) { return ty }
     if let Some(ty) = type_core_float_rounding(expression, expected, scope, visible_names, folded_names,
         TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
     {
@@ -11042,6 +11110,8 @@ fn check_expression_type_expected(
     {
         return expected.clone();
     }
+    if let Some(ty) = type_contextual_parameter(expression, Some(expected), scope, visible_names, folded_names,
+        TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference) { return ty }
     if let Some(ty) = type_core_float_rounding(expression, Some(expected), scope, visible_names, folded_names,
         TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
     {
