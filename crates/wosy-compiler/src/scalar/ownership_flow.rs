@@ -3066,13 +3066,18 @@ u8() inspect = fn {{
     *after.{selected}
 }};
 "#);
-            let (facts, point, _) = borrow_probe(&source);
+            let (prepared, root) = prepare(&source);
+            let facts = lower_local_origins(&mut prepared.semantic_queries(), &root).expect("prepared field read");
+            let reads = facts.places.iter().enumerate().filter(|(_, access)|
+                access.intent == AccessIntent::Observe && matches!(access.place.root, PlaceRoot::CheckedReference { .. }))
+                .map(|(index, _)| index).collect::<Vec<_>>();
+            let [read] = reads.as_slice() else { panic!("expected one checked referent load: {reads:?}"); };
             let [result] = facts.call_loans.as_slice() else { panic!("expected one demanded result leaf"); };
             assert!(matches!(result.projection.as_deref(),
                 Some([super::super::ownership_subplaces::Segment::Field { name, .. }]) if name == selected));
             let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
             let still_requires_refinement = observed.access_candidates.iter().any(|candidate|
-                candidate.active == result.loan && facts.points[&facts.places[candidate.observation].point] == point);
+                candidate.active == result.loan && candidate.observation == *read);
             assert_eq!(still_requires_refinement, !shared, "checking *after.{selected}");
         }
     }
