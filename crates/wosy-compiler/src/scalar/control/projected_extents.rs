@@ -500,6 +500,7 @@ struct ForwardedExtentCache {
 // Construct only at a requested private preparation query. The ordinary builder
 // neither computes a second CFG nor traverses every join.
 pub(in crate::scalar) struct ProjectedExtents<'a> {
+    record_markers: Vec<crate::scalar::reference::record_marker::RecordCall>,
     cfg: &'a ScalarReferenceCfg,
     facts: &'a CallablePointFacts,
     predecessors: Vec<Vec<CfgPointId>>,
@@ -555,12 +556,26 @@ impl<'a> ProjectedExtents<'a> {
         for (&point, access) in &facts.projected_array_accesses {
             authored_accesses.entry(access.place).and_modify(|point| *point = None).or_insert(Some(point));
         }
-        Some(Self { cfg, facts, predecessors, initialized, installed, expression_at, record_inputs: BTreeMap::new(),
+        Some(Self { cfg, facts, predecessors, initialized, installed, expression_at, record_inputs: BTreeMap::new(), record_markers: Vec::new(),
             #[cfg(test)]
             authored_accesses,
             #[cfg(test)]
             forwarded: RefCell::default(),
         })
+    }
+
+    pub(in crate::scalar) fn with_record_markers(&mut self, receipts:Vec<crate::scalar::reference::record_marker::RecordCall>) -> Option<()> {
+        let mut used=BTreeSet::new();
+        for r in &receipts {
+            if ![r.issue,r.argument,r.invoke].into_iter().all(|p|used.insert(p))
+                || self.predecessors.get(r.argument.0)?.as_slice()!=[r.issue]
+                || self.predecessors.get(r.invoke.0)?.as_slice()!=[r.argument]
+                || !self.facts.module_field_installs.values().any(|i| i.owner==r.owner
+                    && i.field.structure==r.field.structure && i.field!=r.field)
+            {return None}
+        }
+        self.record_markers=receipts;
+        Some(())
     }
 
     #[cfg(test)]
@@ -2686,6 +2701,9 @@ impl<'a> ProjectedExtents<'a> {
             scalar_members.insert(point);
         }
         let mut typed_effects = scalar_calls.clone();
+        for marker in &self.record_markers {
+            typed_effects.extend([marker.issue,marker.invoke]);
+        }
         typed_effects.extend(self.record_inputs.values().map(|(_, call, _, _)| *call));
         for point in &self.cfg.points {
             // The intrinsic has no arguments, exposes no owner or loan,
@@ -3125,7 +3143,7 @@ impl<'a> ProjectedExtents<'a> {
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
         let mut carrier_flow = IndexedCarrierFlow::default();
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
-            absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &local_record_exits, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
+            absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(lanes,&transitions, exit, &releases, &local_record_exits, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
                 (&root_release_at, &mut indexed_root_releases), returning.as_ref(), returning_record.as_ref(), tree_output.as_ref(), checked_indexed_alternatives.as_ref(), &indexed_branch_exits, &branch_roots, &scoped_inventory, &local_accesses, &mut carrier_flow)?;
         // These are compile-time inventory keys for mutually exclusive
         // physical roots, never an authority to use a second lexical owner.
@@ -3453,7 +3471,7 @@ impl<'a> ProjectedExtents<'a> {
     }
 
     fn verify_closed_owner_flow<'b>(
-        &'b self, transitions: &BTreeMap<CfgPointId, Vec<ProjectedOwnerTransition<'b>>>,
+        &'b self, lanes:&BTreeMap<ScalarStructFieldId,ScalarType>, transitions: &BTreeMap<CfgPointId, Vec<ProjectedOwnerTransition<'b>>>,
         release: CfgPointId, releases: &'b [ProjectedFieldLane],
         local_record_exits: &'b BTreeMap<CfgPointId, Vec<ProjectedFieldLane>>,
         indexed_plain_releases: &'b BTreeMap<ReferenceBindingId, ScalarType>,
@@ -3670,6 +3688,18 @@ impl<'a> ProjectedExtents<'a> {
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
+            // Borrow -> scalar literal -> synchronous call is a closed corridor
+            // with no branch, alternate entry or other owner use. Custody is
+            // never removed; check the same live lanes before and at the call.
+            for m in self.record_markers.iter().filter(|m| point.id==m.issue || point.id==m.invoke) {
+                let mut fields=lanes.keys().filter(|f|f.structure==m.field.structure).peekable();
+                if fields.peek().is_none() || !live.pending.is_empty()
+                    || fields.any(|f| !live.owners.contains(&(&m.owner,Some(f)))
+                        || live.vacant.contains_key(&(&m.owner,Some(f))))
+                    || live.loans.keys().any(|(owner,_)| **owner==m.owner)
+                    || !live.indexed_loans.is_empty()
+                {return None}
+            }
             if let Some(&owner) = local_accesses.get(&point.id) {
                 let lane = (owner, None);
                 if !live.owners.contains(&lane) || live.loans.contains_key(&lane)
@@ -4713,6 +4743,9 @@ impl<'a> ProjectedExtents<'a> {
             }
             Probe::After(point, owner, fields) => {
                 let kind = &self.cfg.points.get(point.0)?.kind;
+                if self.record_markers.iter().any(|r| (point==r.issue || point==r.invoke)
+                    && owner==&r.owner && matches!(fields,[field] if field.structure==r.field.structure
+                        && field!=&r.field)) {return one(Probe::Before(point,owner,fields))}
                 match kind {
                     K::Bind { binding } if binding == owner => {
                         let value = self.initialized.get(&point).copied().flatten()?;

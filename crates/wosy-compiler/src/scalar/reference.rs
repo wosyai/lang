@@ -20,6 +20,7 @@ use super::*;
 pub(crate) mod aggregate;
 pub(super) mod self_tail;
 pub(super) mod local_borrow;
+pub(super) mod record_marker;
 
 #[cfg(test)]
 mod input_tests;

@@ -410,3 +410,28 @@ exit = 0
 source = "project/src/read_module_copy_field_wide_oob.w"
 command = ["wosy", "run", "app"]
 exit = 1
+
+[[assert]]
+source = "project/src/mark_record_before_transfer.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[assert]]
+source = "project/src/mark_record_live_overlap.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "project/src/mark_record_readonly.w"
+command = ["wosy", "build", "app"]
+exit = 1
+
+[[assert]]
+source = "project/src/mark_record_transfer_oob.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "project/src/mark_record_transfer_oob.w"
+command = ["wosy", "run", "app"]
+exit = 1

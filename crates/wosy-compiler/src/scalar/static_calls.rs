@@ -1361,6 +1361,13 @@ impl<'a> ScalarBuildValidation<'a> {
         &self, module: usize, item: usize, arm: Option<usize>, nodes: &control::CallableBodyCallNodes<'_>,
         scalar_calls: &BTreeSet<CfgPointId>,
     ) -> Option<control::ClosedProjectedOwner> {
+        self.closed_projected_owner_with_marker(module,item,arm,nodes,scalar_calls,&|_,_| false)
+    }
+
+    pub(crate) fn closed_projected_owner_with_marker(
+        &self,module:usize,item:usize,arm:Option<usize>,nodes:&control::CallableBodyCallNodes<'_>,
+        scalar_calls:&BTreeSet<CfgPointId>, private:&impl Fn(&SourceIdentity,&str)->bool,
+    ) -> Option<control::ClosedProjectedOwner> {
         if !self.diagnostics.is_empty() || self.prepared.checked_access().is_none() {
             return None;
         }
@@ -1390,7 +1397,12 @@ impl<'a> ScalarBuildValidation<'a> {
         let lanes = if fields.peek().is_some() { projected_field_lanes(&self.prepared.project, fields)? }
             else if !facts.indexed_owner_installs.is_empty() { BTreeMap::new() }
             else { return None; };
-        let extents = self.results.projected_array_extents(module, item, arm)?;
+        let mut extents = self.results.projected_array_extents(module, item, arm)?;
+        if unit && arm.is_none() && !facts.module_field_installs.is_empty() {
+            let markers = reference::record_marker::cohort(&self.prepared.project,&self.results,
+                &self.prepared.calls,(module,item),private);
+            extents.with_record_markers(markers)?;
+        }
         if unit { extents.closed_owners(&lanes, HashMap::new()) }
         else { extents.closed_plain_scalar_owner(&lanes, scalar_calls) }
     }

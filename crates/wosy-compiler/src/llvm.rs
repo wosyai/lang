@@ -2316,7 +2316,9 @@ fn emit_project_llvm<'a>(
             (Some(build), Some(nodes)) if original && build.projected_owner_lowering_enabled()
                 && projected_owner::uses_ordinary_cleanup(aggregate) =>
                 aggregate.and_then(|body| body.projected_record_return.as_ref().or(body.projected_record_receiver.as_ref()).or(body.projected_array_return.as_ref()).or(body.projected_checked_return.as_ref()).or(body.projected_tree.as_ref()).cloned())
-                    .or_else(|| build.closed_projected_owner(ordinal, item, arm, nodes))
+                    .or_else(|| build.closed_projected_owner_with_marker(ordinal,item,arm,nodes,&Default::default(),
+                        &|source,name| !exports.unwrap_or_default().iter().any(|export|
+                            export.symbol == project_function_name(source,name))))
                     .filter(|plan| plan.elements.values().all(|element| {
                         memory::ordinary_scalar_storage(element) || matches!(element, ScalarType::Struct(id)
                             if layouts.aggregate(id).is_some_and(|row| row.target == target_layout
