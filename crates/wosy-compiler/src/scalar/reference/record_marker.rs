@@ -35,7 +35,7 @@ impl MarkerEffect {
         let mut writes = cfg.points.iter().filter(|p| matches!(p.kind, K::AssignThrough { .. }));
         let store = writes.next()?;
         if writes.next().is_some() { return None; }
-        let K::AssignThrough { place: ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
+        let K::AssignThrough { place: stored @ ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
             pointer_point, rhs_point, candidates, .. } = &store.kind else { return None };
         if !matches!(base.as_ref(), ScalarPlace::Dereference { .. }) || &field.structure != id { return None; }
         let structure = module.structs.iter().find(|s| &s.id == id)?;
@@ -60,9 +60,11 @@ impl MarkerEffect {
         if loan.mode != ScalarReferenceMutability::Mutable || loan.parent.is_some()
             || &loan.origin_place.binding != holder || !loan.origin_place.projections.is_empty()
             || candidate.origin != origin || candidate.loan != *loan
-            || candidate.place.binding != *holder
-            || !matches!(candidate.place.projections.as_slice(), [ReferencePlaceProjection::Dereference(parent),
-                ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(id))] if parent.as_ref() == loan && id == field)
+            || candidate.place.binding != *holder || &candidate.place.place != stored
+            // A root formal has no reborrow parent. The physical path starts
+            // at its referent; the actual dereference is checked on the store.
+            || !matches!(candidate.place.projections.as_slice(),
+                [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(id))] if id == field)
         { return None; }
         let callee = SourceSpan::new(module.source.clone(),function.name_span);
         Some(Self { callee, field: field.clone() })
