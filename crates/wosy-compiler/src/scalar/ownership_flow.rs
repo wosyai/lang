@@ -1073,6 +1073,8 @@ fn captured_call_values(
             value.possible_grants = reaching_grants(solver, value.point, origin);
             if !facts.authored_null_values.is_empty() && value.possible_loans.is_empty()
                 && value.possible_grants.is_empty() && matches!(value.source.storage, SemanticStorageFact::Local(_))
+                // Empty substitutions are consumed only by actual returned-reference ports.
+                && facts.call_loans.iter().any(|port| port.invocation == value.invocation)
                 && !solver.can_reissue(value.point)
             {
                 // The local origin graph does not summarize writes via an
@@ -1741,11 +1743,12 @@ struct Packet { u8 value; }
         let caller = Context::validated(&root, None).unwrap();
         let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
             .expect("conditional writer and unconditional reader");
-        let BodyDerivation::Observed { observed, .. } = &closed.analysis.bodies[&caller]
+        let BodyDerivation::Observed { local, observed, .. } = &closed.analysis.bodies[&caller]
             else { panic!("expected caller"); };
-        assert!(!observed.captured_call_values.is_empty());
-        assert!(observed.captured_call_values.iter().filter(|capture| capture.possible_loans.is_empty())
-            .any(|capture| !capture.authored_null));
+        let [read_result] = local.call_loans.as_slice() else { panic!("only the reader returns a reference"); };
+        let read = observed.captured_call_values.iter().find(|capture| capture.invocation == read_result.invocation)
+            .expect("the reader captured its own current cell");
+        assert!(read.possible_loans.is_empty() && !read.authored_null);
         assert!(!closed.analysis.returns[&(caller, 0)].is_empty());
     }
 
