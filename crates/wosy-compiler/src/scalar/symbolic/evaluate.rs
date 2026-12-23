@@ -2861,7 +2861,10 @@ impl PreparedExecution<'_> {
                         Some(RuntimeProbe::CallContinuations { desired, reached }) if desired.contains(&point) => {
                             reached.insert(point);
                         },
-                        Some(RuntimeProbe::Corridor { start, edges, reached }) if !**reached => {
+                        // The implicit access helper parks the caller at this point and
+                        // resumes it there. Its return is not a second caller CFG edge.
+                        Some(RuntimeProbe::Corridor { start, edges, reached })
+                            if !**reached && frame.checked_access_after != Some(point) => {
                             let cursor = frame.corridor.get_or_insert_with(|| Box::new(CorridorFrame::default()));
                             **reached = cursor.visit(*start, edges, point);
                         }
