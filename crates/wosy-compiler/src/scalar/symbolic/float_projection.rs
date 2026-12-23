@@ -86,6 +86,8 @@ impl FloatProjection {
                       result: FiniteOrder) -> Option<Self> {
         use CoreOperationId::*;
         let (source, source_rank, input_order, prior) = match input {
+            Value::FloatProjection(prior) if operation == FloatTrunc =>
+                (prior.source, Arc::clone(&prior.source_rank), prior.result, Some(Arc::new(prior.clone()))),
             Value::FloatProjection(prior) if matches!(operation, FloatFloor | FloatCeil | FloatRoundNearest) => {
                 if prior.result == result && prior.rounds_to_integral() { return Some(prior.clone()); }
                 (prior.source, Arc::clone(&prior.source_rank), prior.result, Some(Arc::new(prior.clone())))
@@ -251,8 +253,9 @@ impl FloatProjection {
 
     /// Widen the already projected F32 image, not the original scalar
     /// and not a filled-in F64 interval.
-    pub(super) fn widen_contiguous_f32(&self) -> Option<Self> {
-        (self.result == FiniteOrder::F32 && self.has_contiguous_result_ranks()).then(|| Self {
+    pub(super) fn widen_f32_image(&self) -> Option<Self> {
+        (self.result == FiniteOrder::F32 && (self.has_contiguous_result_ranks()
+            || self.mapping == FloatMapping::Direct(CoreOperationId::FloatTrunc))).then(|| Self {
             result: FiniteOrder::F64, lifted_f32: true, ..self.clone()
         })
     }
@@ -267,7 +270,9 @@ impl FloatProjection {
         if self.mapping == FloatMapping::Direct(CoreOperationId::FloatExtend) {
             return super::pure::integer_bounds(path, self.coordinate());
         }
-        let (low, high) = self.original_f32_image()?.rank_bounds(path)?;
+        let original = self.original_f32_image()?;
+        if !original.has_contiguous_result_ranks() { return None; }
+        let (low, high) = original.rank_bounds(path)?;
         Some(super::IntegerBounds { low: Some(low.into()), high: Some(high.into()) })
     }
 
@@ -379,8 +384,12 @@ impl FloatProjection {
     }
 
     pub(super) fn has_contiguous_result_ranks(&self) -> bool {
-        !self.lifted_f32 && matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
-            | FloatMapping::PowerOfTwoScaleDown { .. } | FloatMapping::PowerOfTwoScaleUp { normal_band: true, .. })
+        !self.lifted_f32 && match self.mapping {
+            FloatMapping::Direct(CoreOperationId::FloatTrunc) =>
+                self.prior.as_ref().is_none_or(|previous| previous.has_contiguous_result_ranks()),
+            FloatMapping::PowerOfTwoScaleDown { .. } | FloatMapping::PowerOfTwoScaleUp { normal_band: true, .. } => true,
+            _ => false,
+        }
     }
 
     pub(super) fn needs_rank_strides(&self) -> bool {

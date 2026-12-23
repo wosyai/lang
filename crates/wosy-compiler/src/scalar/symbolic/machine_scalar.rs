@@ -316,7 +316,7 @@ pub(super) fn transfer(
                 if let Some(original) = image.restored_f32(path) { return Some(original); }
             }
             FloatExtend if *primitive == P::F64 => {
-                if let Some(widened) = image.widen_contiguous_f32() { return Some(Value::FloatProjection(widened)); }
+                if let Some(widened) = image.widen_f32_image() { return Some(Value::FloatProjection(widened)); }
             }
             _ => (),
         }

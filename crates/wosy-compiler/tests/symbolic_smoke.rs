@@ -8752,6 +8752,43 @@ fn decimal_parser_narrows_the_scaled_magnitude_then_reembeds_its_actual_f32() {
 }
 
 #[test]
+fn narrowing_a_sparse_scaled_magnitude_does_not_publish_the_skipped_float() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "sparse-reembedded.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f64(f32) observe = fn(input) {
+            u32 upper = 1065353217;
+            if (input >= 1.0 && input <= core.bitcast<f32>(upper)) {
+                f64 value = core.float_extend<f64>(input);
+                f32 rounded = core.float_trunc<f32>(value * 3.0);
+                core.float_extend<f64>(rounded)
+            } else { 3.0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("expected typed conversion"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("expected prepared scalar body"); };
+    assert!(run.pending.is_empty() && run.terminal_paths.is_empty() && !run.returns.is_empty());
+    let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+    let skipped = Value::Float64(f64::from(f32::from_bits(0x4040_0001)).to_bits());
+    assert!(rows.iter().all(|(path, actual)| PureOp::CompareScalars(Relation::Ne)
+        .transfer(path, &[actual.clone(), skipped.clone()]).is_some_and(|partition|
+            matches!(&partition.values[..], [(_, Value::Bool(test))] if path.fact(test) == ConditionFact::AlwaysTrue))));
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &rows).unwrap();
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::FloatRankImage {
+        symbolic_bounds, intervals, f32_intervals, ..
+    } if symbolic_bounds.len() == 1 && f32_intervals.is_empty() && intervals.iter().all(|i| i.low == i.high)),
+        "sparse input must not publish a dense F32 interval: {:?}", selected.value);
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
