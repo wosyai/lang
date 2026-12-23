@@ -8644,10 +8644,12 @@ proof contradictory for identity(input) -> (out) ensures (input != out) {}
         let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
         let parsed = parse_source(source.clone(), r#"%%start
 generic T;
-u8(T, u8) walk = fn(value, level) {
-    if (level == 0) { 7 } else { walk<T>(value, 0) }
+u8(T, u8, u8) walk = fn(value, level, invariant) {
+    if (level == 0) { 7 } else {
+        walk<T>(value, if (level > 1) { level } else { 0 }, invariant)
+    }
 };
-proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (level) {}
+proof measure for walk(input, level, invariant) -> (out) ensures (out == 7) decreases (invariant, level) {}
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -8663,18 +8665,23 @@ proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (leve
         let owner = prepared.materialize_proof_instance(0, &instance).unwrap();
         let mut evaluator = PreparedExecution::new(&prepared);
         let mut ids = EvaluationIds::default();
-        let arguments = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1))];
-        let SemanticLookup::Found(run) = evaluator.evaluate_core(
-            EvalPurpose::Check, &Root::Callable(template.clone()), PathCondition::default(),
-            ready_inputs(&arguments), &mut ids, Memory::default(), PlaceObservations::default(),
-            &mut NoDemands, Some(&instance), None, Arc::from([]), None,
-        ) else { panic!("missing executable root"); };
+        let start = |evaluator: &mut PreparedExecution<'_>, level, ids: &mut EvaluationIds| {
+            let arguments = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(level)),
+                Value::Integer(Term::constant(9))];
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(
+                EvalPurpose::Check, &Root::Callable(template.clone()), PathCondition::default(),
+                ready_inputs(&arguments), ids, Memory::default(), PlaceObservations::default(),
+                &mut NoDemands, Some(&instance), None, Arc::from([]), None,
+            ) else { panic!("missing executable root"); };
+            run
+        };
+        let run = start(&mut evaluator, 1, &mut ids);
         let parent = run.root_call.as_ref().unwrap().activation.id();
         let [call] = run.deferred_cycles.as_slice() else { panic!("one deferred recursive call"); };
         let occurrence = call.occurrence;
         let child = call.activation.id();
         let SemanticLookup::Found((current, next)) = evaluator.partition_deferred_root_decrease(
-            &run, &owner, parent, child, 0, occurrence, 0, &mut ids,
+            &run, &owner, parent, child, 0, occurrence, 1, &mut ids,
         ) else { panic!("missing measure partitions"); };
         for (partition, expected) in [(current, 1), (next, 0)] {
             assert!(partition.calls.is_empty() && partition.pending.is_empty());
@@ -8687,6 +8694,38 @@ proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (leve
         assert!(matches!(evaluator.partition_deferred_root_decrease(
             &run, &owner, parent, child, 1, occurrence, 0, &mut ids,
         ), SemanticLookup::Unavailable));
+
+        use crate::proof_kernel::{InductionMeasureFailure, ProofAuthority, ProofAuthorityError, ProofContext};
+        use super::super::proof_root::ConcreteProofDeclaration;
+        let mut authority = ProofAuthority::default();
+        let declaration = ConcreteProofDeclaration::from_prepared(&owner).unwrap();
+        assert!(matches!(evaluator.check_deferred_root_descent(
+            &authority, &run, &owner, parent, child, 0, occurrence, &mut ids,
+        ), Err(ProofAuthorityError::NotVerifyingCurrentProof)));
+        let context = ProofContext { declaration: declaration.clone(), observation: parent.clone() };
+        assert!(matches!(authority.verify(context.clone(), |active| {
+            assert!(evaluator.check_deferred_root_descent(
+                active, &run, &owner, parent, child, 0, occurrence, &mut ids,
+            ).is_ok());
+            Err(())
+        }), Err(ProofAuthorityError::Derivation(()))));
+        assert!(authority.verified(&context).unwrap().is_none());
+
+        let repeated = start(&mut evaluator, 2, &mut ids);
+        let parent = repeated.root_call.as_ref().unwrap().activation.id();
+        let [child] = repeated.deferred_cycles.as_slice() else { panic!("one deferred repeated call"); };
+        let context = ProofContext { declaration, observation: parent.clone() };
+        assert!(matches!(authority.verify(context.clone(), |active| {
+            let result = evaluator.check_deferred_root_descent(
+                active, &repeated, &owner, parent, child.activation.id(), 0, child.occurrence, &mut ids,
+            );
+            assert!(matches!(result,
+                Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Nondecreasing(path)))
+                    if path.covers(&child.activation.entry_path) && child.activation.entry_path.covers(&path)));
+            Err(())
+        }), Err(ProofAuthorityError::Derivation(()))));
+        assert!(authority.verified(&context).unwrap().is_none());
+
     }
 
     #[test]
