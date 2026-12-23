@@ -5059,6 +5059,25 @@ fn prepared_compound_modes_use_the_same_policy_and_yield_the_previous_value() {
     assert!(matches!(run.calls[0].site, ObservedCallSite::Compound { site: SemanticAssignmentSite::Block { .. }, lane: 0, .. }));
     assert!(matches!(run.calls[2].site, ObservedCallSite::Compound { site: SemanticAssignmentSite::Expression { .. }, lane: 0, .. }));
     assert!(run.completed_call(2, run.calls[2].activation.id()).is_some_and(|row| !row.open));
+
+    // Observe both assignment forms from an ordinary fresh Build lens.
+    // Before the install the previous value is frozen, and after the real
+    // policy returns there is one caller edge to the continuation.
+    use wosy_compiler::symbolic::RuntimeCorridorEvidence;
+    let root = Root::Callable(body.template_id().unwrap().clone());
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("assignment flow"); };
+    let installs: Vec<_> = flow.edges.iter().filter(|edge|
+        matches!(edge.from, SemanticFlowPoint::PreviousValues(_))).copied().collect();
+    assert_eq!(installs.len(), 2);
+    for install in installs {
+        let after: Vec<_> = flow.edges.iter().filter(|edge| edge.from == install.to).copied().collect();
+        let [after] = after.as_slice() else { panic!("one assignment continuation: {after:?}"); };
+        for path in [&[install][..], &[*after][..], &[install, *after][..]] {
+            assert_eq!(engine.observe_runtime_corridor(&root, None, path[0].from, path),
+                RuntimeCorridorEvidence::Observed, "{path:?}");
+        }
+    }
 }
 
 #[test]
