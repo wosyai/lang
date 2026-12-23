@@ -3048,6 +3048,36 @@ u8(Pair) inspect = fn(input) {
     }
 
     #[test]
+    fn projected_result_read_preserves_its_declared_reference_mode() {
+        // Both fields have the same pointee type. It is the selected field
+        // of this invocation result, not its sibling, which sets the mode.
+        for (selected, shared) in [("reader", true), ("writer", false)] {
+            let source = format!(r#"
+struct Pair {{
+    *u8 reader;
+    *!u8 writer;
+}}
+Pair(Pair) carry = fn(input) {{ input }};
+u8() inspect = fn {{
+    u8 x = 4;
+    u8 y = 5;
+    Pair before = {{.reader = &x, .writer = &!y}};
+    Pair after = carry(before);
+    *after.{selected}
+}};
+"#);
+            let (facts, point, _) = borrow_probe(&source);
+            let [result] = facts.call_loans.as_slice() else { panic!("expected one demanded result leaf"); };
+            assert!(matches!(result.projection.as_deref(),
+                Some([super::super::ownership_subplaces::Segment::Field { name, .. }]) if name == selected));
+            let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+            let still_requires_refinement = observed.access_candidates.iter().any(|candidate|
+                candidate.active == result.loan && facts.points[&facts.places[candidate.observation].point] == point);
+            assert_eq!(still_requires_refinement, !shared, "checking *after.{selected}");
+        }
+    }
+
+    #[test]
     fn an_aggregate_join_transfers_only_the_selected_reference_fields() {
         let (facts, point, origin) = borrow_probe(r#"
 struct Pair {
