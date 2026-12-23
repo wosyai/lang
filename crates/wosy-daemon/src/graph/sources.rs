@@ -30,7 +30,6 @@ pub(crate) struct SelectedExecutable<'a> {
 }
 
 impl SelectedExecutable<'_> {
-    #[cfg(feature = "compiler-kernel")]
     pub(crate) fn restore(&self) -> Result<wosy_syntax::CanonicalCstRoot, Error> {
         let members = complete_members(self.tx, vec![self.root])?;
         restore_cst(self.source.clone(), self.root.0, None, &members)

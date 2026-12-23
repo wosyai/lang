@@ -85,23 +85,26 @@ impl AuthoredFragment {
         graph: &crate::graph::GraphRead<'_>, package: wosy_protocol::Identity,
         source: &wosy_syntax::SourceIdentity,
     ) -> Result<Vec<(FragmentAnchor, wosy_syntax::CstNode)>, Error> {
-        let known = graph.selected_file(package, &source.path)?
+        let file = graph.selected_executable(package, &source.path, source.project.clone(), source.package.clone())?
             .ok_or(Error::Invalid("compile-time region source is not selected"))?;
-        let current = known.executable_provenance(source.project.clone(), source.package.clone());
-        if &current != source {
+        if &file.source != source {
             return Err(Error::Invalid("compile-time fragment belongs to a different executable revision"));
         }
-        let birth = graph.selected_file_birth(package, &source.path)?
-            .unwrap_or(graph.selected_snapshot()?.event);
-        let canonical = known.canonical_cst(current, false)?;
-        canonical.root.descendants().filter_map(|node| wosy_syntax::comptime_fragment_syntax(&node)
-            .map(|block| (node, block))).map(|(syntax, block)| {
+        let canonical = file.restore()?;
+        let mut fragments = canonical.root.descendants().filter_map(|node| wosy_syntax::comptime_fragment_syntax(&node)
+            .map(|block| (node, block))).peekable();
+        if fragments.peek().is_none() { return Ok(Vec::new()); }
+        let birth = match graph.selected_file_birth(package, &source.path)? {
+            Some(birth) => birth,
+            None => graph.selected_snapshot()?.event,
+        };
+        fragments.map(|(syntax, block)| {
             let selector = canonical.unique_executable_selector(block.span, wosy_syntax::SyntaxKind::ComptimeExpr)
                 .ok_or(Error::Invalid("compile-time region is not uniquely anchored"))?;
             let fragment = Self { package, identifier: block.identifier.text().to_owned(),
                 source: canonical.source.clone(), birth, selector, span: block.span };
             let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&fragment)?,
-                vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: known.executable_file() }])?;
+                vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file.id }])?;
             Ok((FragmentAnchor { authored: fragment, node }, syntax))
         }).collect()
     }

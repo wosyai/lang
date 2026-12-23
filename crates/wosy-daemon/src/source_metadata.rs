@@ -193,6 +193,7 @@ mod tests {
         let header = selected.selected_executable(package, "main.w", "test".into(), "main".into()).unwrap().unwrap();
         assert_eq!(header.id, found.executable_file());
         assert_eq!(header.restore().unwrap().snapshot(), plain_cst.snapshot());
+        assert!(crate::comptime::AuthoredFragment::selected_anchors(&selected, package, &executable).unwrap().is_empty());
         assert!(selected.selected_executable(Identity([15; 32]), "main.w", "test".into(), "main".into()).unwrap().is_none());
         assert_eq!(found.canonical_cst(executable.clone(), true).unwrap().root.text().to_string(), text);
         let plain = plain_cst.root.text().to_string();

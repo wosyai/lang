@@ -925,7 +925,7 @@ mod tests {
         let path = path.as_path();
         let store = GraphStore::open(path, 1_048_576, 1_048_576).await.unwrap();
         let source = SourceIdentity::new("worktree".into(), "main".into(), "a.w".into(), String::new());
-        let parsed = wosy_syntax::parse(source, "%%start\ni32 value = comptime fixture { 42 };\n%%end".into(), &[]);
+        let parsed = wosy_syntax::parse(source, "%%start\n#WHY: só anotação\ni32 value = comptime fixture { 42 };\n%%end".into(), &["WHY".into()]);
         assert!(parsed.errors.is_empty());
         let structure = FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap();
         let package = Identity([4; 32]);
@@ -951,6 +951,24 @@ mod tests {
             else { panic!("unresolved comptime must retain its type observations without accepting Prepare"); };
         assert_ne!(source_snapshot, draft);
         assert_eq!(planning.types().len(), 1);
+        let anchor_id = {
+            let read = store.read_authorized(source_snapshot.wire(), principal, 500).await.unwrap().unwrap().1;
+            let source = &planning.types()[0].source;
+            let anchors = crate::comptime::AuthoredFragment::selected_anchors(&read, package, source).unwrap();
+            assert_eq!(anchors.len(), 1);
+            let anchor = &anchors[0];
+            assert_eq!(anchor.authored().identifier, "fixture");
+            assert_eq!(anchor.authored().span, planning.types()[0].site.span);
+            assert_eq!(anchor.authored().birth, read.selected_file_birth(package, "a.w").unwrap().unwrap());
+            let known = read.selected_file(package, "a.w").unwrap().unwrap();
+            let plain = known.canonical_cst(source.clone(), false).unwrap();
+            assert_eq!(plain.unique_executable_selector(anchor.authored().span, wosy_syntax::SyntaxKind::ComptimeExpr).unwrap(),
+                anchor.authored().selector);
+            let stale = SourceIdentity { revision: String::from("stale"), ..source.clone() };
+            assert!(matches!(crate::comptime::AuthoredFragment::selected_anchors(&read, package, &stale),
+                Err(Error::Invalid("compile-time fragment belongs to a different executable revision"))));
+            anchor.node().id().unwrap()
+        };
         // The real draft retains the exact lexical Lowered node and AST.
         // Re-routing from its source-only snapshot must still request the
         // evaluator; that lexical root was never a successful Preparation.
@@ -973,6 +991,9 @@ mod tests {
         let typing = read_comptime_draft(&snapshot).await.unwrap().unwrap();
         assert_eq!(typing.len(), 1);
         assert_eq!(typing[0].observation.site.identifier, "fixture");
+        let fragments = crate::comptime::AuthoredFragment::selected(&snapshot, package, &typing[0].observation.source).unwrap();
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].node().id().unwrap(), anchor_id);
         assert_eq!(typing[0].observation.result, wosy_compiler::ScalarType::I32);
         let typed_root = snapshot.component(RootKind::ComptimeDraft).unwrap().unwrap().id().unwrap();
         drop(snapshot);
