@@ -3117,6 +3117,8 @@ u8(u64) inspect = fn(i) {{
             let [demand] = facts.dynamic_references.as_slice() else { panic!("expected one dynamic read"); };
             let [(occurrence, loan)] = facts.index_ports.as_slice() else { panic!("expected its unresolved port"); };
             assert_eq!(*occurrence, demand.occurrence);
+            assert!(matches!(&demand.place.ty, SemanticType::CheckedReference { mutability, .. }
+                if (*mutability == ScalarReferenceMutability::Shared) == shared));
             let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
             assert_eq!(observed.reachable_dynamic_reads, [demand.at]);
             let candidates = observed.access_candidates.iter().filter(|row| row.active == *loan);
