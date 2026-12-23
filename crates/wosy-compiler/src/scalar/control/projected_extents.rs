@@ -488,6 +488,21 @@ struct ForwardedExtentCache {
     edges: HashMap<CfgPointId, Option<Rc<[(CfgPointId, PreparedExtent)]>>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordCallEndpoint {
+    Bind { destination: ReferenceBindingId, point: CfgPointId },
+    ReturnOutput { point: CfgPointId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FormalRecordMoveReceipt {
+    source: ReferenceBindingId,
+    moved: CfgPointId,
+    call: CfgPointId,
+    ordinal: OccurrenceOrdinal,
+    endpoint: RecordCallEndpoint,
+}
+
 // A fresh result receipt has no preceding caller-owned lane. Keep this
 // separate from a formal transfer, which must discharge an existing move.
 struct FreshRecordInput {
@@ -974,6 +989,29 @@ impl<'a> ProjectedExtents<'a> {
             } if value_point == value)).then_some(())
     }
 
+    // Syntactic/lifecycle anti-confusion proof only. An exact move is not
+    // grant to emit a descriptor transport; the callee and every site still
+    // need a single compatible semantic/ABI proof.
+    fn formal_record_call_receipt(
+        &self, call: CfgPointId, ordinal: OccurrenceOrdinal, nominal: &ScalarStructId,
+    ) -> Option<FormalRecordMoveReceipt> {
+        if self.cfg.primary_call_point(ordinal)? != call
+            || self.facts.evaluations.get(&ordinal) != Some(&call)
+        { return None; }
+        let (source, moved, ty) = self.exact_direct_formal_argument(call)?;
+        if !matches!(ty, ScalarType::Struct(actual) if actual == nominal) { return None; }
+        let endpoint = if let Some((destination, point, authored, structure)) = self.exact_record_call_bind(call) {
+            if authored != ordinal || structure != nominal || destination == source { return None; }
+            RecordCallEndpoint::Bind { destination: destination.clone(), point }
+        } else {
+            let [point] = self.cfg.points.get(call.0)?.successors.as_slice() else { return None; };
+            self.exact_unchecked_root_output(*point, call)?;
+            if self.predecessors.get(point.0)?.as_slice() != [call] { return None; }
+            RecordCallEndpoint::ReturnOutput { point: *point }
+        };
+        Some(FormalRecordMoveReceipt { source: source.clone(), moved, call, ordinal, endpoint })
+    }
+
     // Callee half only: identify the unique whole-value move of the formal
     // into the result. A matching caller-side move and descriptor ABI are
     // still required before admitting any call.
@@ -1057,6 +1095,9 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<Self> {
         let proof = returned.returning_record.as_ref()?;
         let (owner, bind, ordinal, structure) = self.exact_record_call_bind(call)?;
+        // The fresh-creation proof may not impersonate a consumed source.
+        // Exact formal transfers must take the separate descriptor route.
+        if self.formal_record_call_receipt(call, ordinal, structure).is_some() { return None; }
         let fields = proof.fields.iter().map(|field| {
             (&field.structure == structure).then_some((field.clone(), returned.elements.get(field)?.clone()))
         }).collect::<Option<BTreeMap<_, _>>>()?;
