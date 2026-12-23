@@ -229,7 +229,7 @@ impl RunReady {
     }
 }
 
-/// Observe the actual files and configured profile before selecting Run.
+/// Reobserve files and profile only when this worktree has a selected Build.
 /// A stale or missing binary is an error; this path never opens the daemon,
 /// invokes Build or Check, or asks the builder to repair the selection.
 pub fn select_current_run(
@@ -239,6 +239,11 @@ pub fn select_current_run(
     use wosy_protocol::{artifact_variant, Projection};
     let selected = target.selected;
     let worktree = selected.worktree_key()?;
+    let project = selected.project.root.clone();
+    let mut sqlite = ClientState::open(&project)?;
+    let no_manifest = || io::Error::new(io::ErrorKind::NotFound, "no manifest selected for the current Build");
+    let current = sqlite.current(&worktree)?.ok_or_else(no_manifest)?;
+    sqlite.runnable_manifest(&worktree, &current)?.ok_or_else(no_manifest)?;
     let command = selected.inputs.target.as_ref().ok_or_else(||
         io::Error::new(io::ErrorKind::InvalidInput, "Run has no resolved target/profile"))?;
     let (_, artifact, profile, _) = selected.configuration.artifact_profile(&command.target, &command.profile)
@@ -253,16 +258,13 @@ pub fn select_current_run(
         io::Error::new(io::ErrorKind::InvalidInput, "Run profile references an unknown builder"))?;
     let builder_identity = blake3::Hash::from_bytes(wosy_project::compilation_selection::builder_identity(builder)
         .map_err(io::Error::other)?).to_hex().to_string();
-    let project = selected.project.root.clone();
     let runtime_permissions = selected.runtime_permissions.clone();
     let runtime_mounts = selected.runtime_mounts.clone();
-    let mut sqlite = ClientState::open(&project)?;
     let cst = crate::cst_store::CstStore::open(&project)?;
     let (inputs, files) = crate::project_sources::observe_target(&cst, &mut sqlite, &worktree, selected, Projection::Build)?;
     let observed = observe_canonical_sources(&mut sqlite, &cst, &worktree, inputs, Projection::Build, files)?;
     let revision = &observed.request.local;
-    let registered = sqlite.runnable_manifest(&worktree, revision)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no manifest selected for the current Build"))?;
+    let registered = sqlite.runnable_manifest(&worktree, revision)?.ok_or_else(no_manifest)?;
     let (manifest, contents) = target_manifest::load(&project, Identity(registered.bytes))?;
     if contents.target != command || contents.build_root.0 != registered.root
         || contents.event.0 != revision.event_id() || contents.input.0 != revision.roots.input

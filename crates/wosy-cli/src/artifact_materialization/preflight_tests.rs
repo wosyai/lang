@@ -8,10 +8,10 @@ use toml_edit::{value, DocumentMut, Item, Table};
 use wosy_project::incremental_state::ClientState;
 use wosy_protocol::Projection;
 
-// Diagnostic of Run's preflight only. There is no acknowledged Build, manifest
-// or runnable artifact in this test. Do not infer the loss of a published one.
+// No Build or manifest is published. Run must not change an observation
+// or create one for another profile just to report that nothing can run.
 #[test]
-fn run_preflight_without_build_override_advances_the_same_profile_observation() {
+fn run_without_a_selected_manifest_preserves_worktree_observations() {
     struct Directory(PathBuf);
     impl Drop for Directory {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
@@ -48,7 +48,7 @@ fn run_preflight_without_build_override_advances_the_same_profile_observation() 
         let observed = observe_canonical_sources(&mut state, &cst, &worktree, inputs, Projection::Build, files).unwrap();
         (worktree, observed.request.local)
     };
-    let current = |worktree: &str| ClientState::open(&project).unwrap().current(worktree).unwrap().unwrap();
+    let current = |worktree: &str| ClientState::open(&project).unwrap().current(worktree).unwrap();
     let preflight = |target| match select_current_run(target, OsStr::new("main")) {
         Err(ObservationError::Io(error)) => {
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -59,25 +59,23 @@ fn run_preflight_without_build_override_advances_the_same_profile_observation() 
     };
 
     let (dev, original) = observe_build(load("dev", &overrides));
-    assert_eq!(current(&dev), original);
+    assert_eq!(current(&dev).as_ref(), Some(&original));
     preflight(load("dev", &overrides));
-    assert_eq!(current(&dev), original);
+    assert_eq!(current(&dev).as_ref(), Some(&original));
 
     let release = load("release", &empty);
     let release_key = release.selected.worktree_key().unwrap();
     assert_ne!(release_key, dev);
+    assert!(current(&release_key).is_none());
     preflight(release);
-    let other = current(&release_key);
-    assert_eq!(current(&dev), original);
+    assert!(current(&release_key).is_none());
+    assert_eq!(current(&dev).as_ref(), Some(&original));
 
     preflight(load("dev", &empty));
-    let after = current(&dev);
-    assert_eq!(after.lineage, original.lineage);
-    assert_eq!(after.event, original.event + 1);
-    assert_ne!(after.roots.input, original.roots.input);
-    assert_eq!(after.roots.executable, original.roots.executable);
-    assert_eq!(after.roots.annotations, original.roots.annotations);
-    assert_eq!(current(&release_key), other);
+    assert_eq!(current(&dev).as_ref(), Some(&original));
+
+    fs::write(project.join("src/main.w"), "%%start\ni32 result = (\n").unwrap();
     preflight(load("dev", &empty));
-    assert_eq!(current(&dev), after);
+    assert_eq!(current(&dev).as_ref(), Some(&original));
+    assert!(current(&release_key).is_none());
 }
