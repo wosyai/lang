@@ -30,7 +30,8 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
     },
     RootReplacement { receipt: &'a super::IndexedRootReplacement, rhs: CfgPointId },
     RecordInput {
-        owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId, call: OccurrenceOrdinal,
+        owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
+        call: OccurrenceOrdinal, incoming: CfgPointId,
     },
     FieldFromLiteral {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
@@ -3289,8 +3290,8 @@ impl<'a> ProjectedExtents<'a> {
                 let owner = &receipt.destination;
                 let fields = &receipt.fields;
                 let proved = transitions.iter().map(|transition| match transition {
-                    T::RecordInput { owner: actual, field, call: actual_call }
-                        if *actual == owner && actual_call == &receipt.ordinal => Some(*field),
+                    T::RecordInput { owner: actual, field, call: actual_call, incoming }
+                        if *actual == owner && actual_call == &receipt.ordinal && incoming == &receipt.caller => Some(*field),
                     _ => None,
                 }).collect::<Option<BTreeSet<_>>>()?;
                 if proved.len() != transitions.len() || !proved.into_iter().eq(fields.keys())
@@ -3680,10 +3681,19 @@ impl<'a> ProjectedExtents<'a> {
             if !needed.contains(&loan.issuance) { return None; }
             loan_regions.insert(loan.issuance, needed);
         }
+        let mut record_results = BTreeMap::new();
+        for receipt in self.record_inputs.values() {
+            if record_results.insert(receipt.caller, receipt).is_some() { return None; }
+        }
         let mut entries = vec![None; self.cfg.points.len()];
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
+            if let Some(receipt) = record_results.get(&point.id) {
+                for field in receipt.fields.keys() {
+                    if !live.pending.insert((receipt.caller, Some(field))) { return None; }
+                }
+            }
             if let Some(&owner) = local_accesses.get(&point.id) {
                 let lane = (owner, None);
                 if !live.owners.contains(&lane) || live.loans.contains_key(&lane)
@@ -3908,8 +3918,10 @@ impl<'a> ProjectedExtents<'a> {
                             if live.nested.insert(owner, children).is_some() { return None; }
                         }
                     }
-                    T::RecordInput { owner, field, .. } => {
-                        if !live.owners.insert((owner, Some(field))) { return None; }
+                    T::RecordInput { owner, field, incoming, .. } => {
+                        if !live.pending.remove(&(*incoming, Some(*field)))
+                            || !live.owners.insert((owner, Some(field)))
+                        { return None; }
                     }
                     T::FieldFromLiteral { owner, field, source, transfer, .. } => {
                         if !live.pending.remove(&(*transfer, None)) || !live.owners.insert((owner, Some(field))) {
@@ -4541,7 +4553,9 @@ impl<'a> ProjectedExtents<'a> {
                     .filter(|receipt| &receipt.destination == owner)
                 {
                     if !receipt.fields.contains_key(field) { return None; }
-                    let event = ProjectedOwnerTransition::RecordInput { owner, field, call: receipt.ordinal };
+                    let event = ProjectedOwnerTransition::RecordInput {
+                        owner, field, call: receipt.ordinal, incoming: receipt.caller,
+                    };
                     let at = transitions.entry(point).or_default();
                     if !at.contains(&event) { at.push(event); }
                     continue;
