@@ -500,22 +500,34 @@ impl RawAllocation {
     }
 }
 
-/// Distinct successful standard allocations cannot overlap while both
-/// are live. We require a byte strictly inside each one: adjacent
-/// one-past addresses, zero-size allocations, and later reuse do not
-/// establish distinct raw addresses.
+/// A live standard allocation cannot overlap another live standard allocation
+/// or compiler-emitted static bytes. Require one byte strictly inside each
+/// object; distinct literal occurrences alone do not rule out pooling.
 pub(super) fn disjoint_live_addresses(
     path: &PathCondition, memory: &Memory<Value>, left: &Value, right: &Value,
 ) -> bool {
-    let Value::Place(SymbolicPlace::Raw { allocation: first, offset: a }) = left else { return false; };
-    let Value::Place(SymbolicPlace::Raw { allocation: second, offset: b }) = right else { return false; };
-    if first == second { return false; }
+    let (Value::Place(left), Value::Place(right)) = (left, right) else { return false; };
+    use SymbolicPlace::{Raw, StaticUtf8};
+    match (left, right) {
+        (Raw { allocation: a, .. }, Raw { allocation: b, .. }) if a != b => (),
+        (Raw { .. }, StaticUtf8 { .. }) | (StaticUtf8 { .. }, Raw { .. }) => (),
+        _ => return false,
+    }
     let byte = ScalarLayout { size: 1, alignment: 1 };
-    [ (first, a), (second, b) ].into_iter().all(|(cell, offset)| {
-        let Some(CellState::Initialized(Value::RawAllocation(storage))) = memory.observe(cell).map(|row| row.state)
-            else { return false; };
-        storage.span(path, offset, &byte)
-            .is_some_and(|inside| path.fact(&inside) == super::ConditionFact::AlwaysTrue)
+    [left, right].into_iter().all(|place| {
+        let inside = match place {
+            Raw { allocation, offset } => match memory.observe(allocation).map(|cell| cell.state) {
+                Some(CellState::Initialized(Value::RawAllocation(storage))) => storage.span(path, offset, &byte),
+                _ => None,
+            },
+            StaticUtf8 { text, offset } => u64::try_from(text.len()).ok().and_then(|len| {
+                let begin = offset.compare(&RawByteAddress::zero(), path, Relation::Ge)?;
+                let end = offset.compare(&RawByteAddress::at(Term::constant(len)), path, Relation::Lt)?;
+                Some(Condition::And(Box::new(begin), Box::new(end)))
+            }),
+            _ => None,
+        };
+        inside.is_some_and(|condition| path.fact(&condition) == super::ConditionFact::AlwaysTrue)
     })
 }
 
@@ -958,6 +970,27 @@ fn classify_allocation_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_and_heap_disjointness_requires_two_live_interior_bytes() {
+        let path = PathCondition::default();
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::default();
+        let cell = memory.reserve(&mut ids);
+        let at = |n: u64| RawByteAddress::at(Term::constant(n));
+        let raw = |i| Value::Place(SymbolicPlace::Raw { allocation: cell.clone(), offset: at(i) });
+        let literal = |text: &str, i| Value::Place(SymbolicPlace::StaticUtf8 { text: Arc::from(text), offset: at(i) });
+        let storage = |n| Value::RawAllocation(RawAllocation::allocate(at(n), 1, ScalarTargetLayout::NATIVE64));
+        assert!(memory.write(&mut ids, &cell, storage(1)));
+        let byte = literal("é", 1);
+        assert!(disjoint_live_addresses(&path, &memory, &byte, &raw(0)));
+        assert!(!disjoint_live_addresses(&path, &memory, &byte, &raw(1)));
+        assert!(!disjoint_live_addresses(&path, &memory, &literal("é", 2), &raw(0)));
+        assert!(!disjoint_live_addresses(&path, &memory, &literal("", 0), &raw(0)));
+        assert!(!disjoint_live_addresses(&path, &memory, &byte, &literal("é", 1)));
+        assert!(memory.release(&mut ids, &cell));
+        assert!(!disjoint_live_addresses(&path, &memory, &raw(0), &byte));
+    }
 
     #[test]
     fn raw_byte_store_keeps_exact_typed_reads_separate_from_unknown_data() {
