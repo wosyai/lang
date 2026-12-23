@@ -37,6 +37,7 @@ main_artifact = "binary"
 [targets.tool.profiles.dev.params]
 quota = 7
 "library.quota" = 19
+typed_text = "7"
 "#;
 const LIBRARY: &str = "[package]\nname = \"library\"\nsource_root = \"src\"\n";
 
@@ -135,6 +136,7 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
         [
             get("app", "quota", package), get("library", "quota", library_package),
             get("app", "library.quota", package), get("app", "later", package),
+            get("app", "typed_text", package), get("app", "oversize", package),
         ]
     };
     let before = rows(&plan, &prepared).await;
@@ -145,11 +147,15 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert_eq!(before[2].0, None); // sibling namespace cannot be read as a root-owned key
     assert_eq!(before[3].0, None);
     assert_eq!(before[3].2, Ok(None));
+    assert_eq!(before[4].2, Err(wosy_compiler::I32ParameterError::WrongConfiguredType));
+    assert_eq!(before[5].2, Ok(None));
 
     let mut changed_profile = request();
     changed_profile.revision.parameter_overrides.insert("amount".into(), "02".into());
     changed_profile.revision.parameter_overrides.insert("quota".into(), "01".into());
     changed_profile.revision.parameter_overrides.insert("later".into(), "11".into());
+    changed_profile.revision.parameter_overrides.insert("typed_text".into(), "1x".into());
+    changed_profile.revision.parameter_overrides.insert("oversize".into(), "2147483648".into());
     let other = select(&changed_profile.revision.parameter_overrides);
     assert_eq!(other.project_configuration, selected.project_configuration);
     assert_eq!(other.dependency_inputs, selected.dependency_inputs);
@@ -172,6 +178,8 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert_eq!(after[2], before[2]);
     assert_eq!(after[3].0, Some(Override("11".into())));
     assert_ne!(after[3].1, before[3].1);
+    assert_eq!(after[4].2, Err(wosy_compiler::I32ParameterError::InvalidInteger));
+    assert_eq!(after[5].2, Err(wosy_compiler::I32ParameterError::OutOfRange));
 
     // Only the installed package's comment-category declaration changes.
     // The target, consuming manifest and selection of source bytes stay put.
