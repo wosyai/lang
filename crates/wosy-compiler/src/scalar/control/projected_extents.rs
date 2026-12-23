@@ -487,6 +487,15 @@ struct ForwardedExtentCache {
     edges: HashMap<CfgPointId, Option<Rc<[(CfgPointId, PreparedExtent)]>>>,
 }
 
+// A fresh result receipt has no preceding caller-owned lane. Keep this
+// separate from a formal transfer, which must discharge an existing move.
+struct FreshRecordInput {
+    destination: ReferenceBindingId,
+    caller: CfgPointId,
+    ordinal: OccurrenceOrdinal,
+    fields: BTreeMap<ScalarStructFieldId, ScalarType>,
+}
+
 // Construct only at a requested private preparation query. The ordinary builder
 // neither computes a second CFG nor traverses every join.
 pub(in crate::scalar) struct ProjectedExtents<'a> {
@@ -496,8 +505,7 @@ pub(in crate::scalar) struct ProjectedExtents<'a> {
     initialized: HashMap<CfgPointId, Option<CfgPointId>>,
     expression_at: HashMap<CfgPointId, Option<OccurrenceOrdinal>>,
     installed: HashMap<CfgPointId, Option<(OccurrenceOrdinal, CfgPointId)>>,
-    record_inputs: BTreeMap<CfgPointId, (ReferenceBindingId, CfgPointId,
-        OccurrenceOrdinal, BTreeMap<ScalarStructFieldId, ScalarType>)>,
+    record_inputs: BTreeMap<CfgPointId, FreshRecordInput>,
     #[cfg(test)]
     authored_accesses: HashMap<OccurrenceOrdinal, Option<CfgPointId>>,
     #[cfg(test)]
@@ -1026,7 +1034,9 @@ impl<'a> ProjectedExtents<'a> {
         let fields = proof.fields.iter().map(|field| {
             (&field.structure == structure).then_some((field.clone(), returned.elements.get(field)?.clone()))
         }).collect::<Option<BTreeMap<_, _>>>()?;
-        if fields.is_empty() || self.record_inputs.insert(bind, (owner.clone(), call, ordinal, fields)).is_some() {
+        if fields.is_empty() || self.record_inputs.insert(bind, FreshRecordInput {
+            destination: owner.clone(), caller: call, ordinal, fields,
+        }).is_some() {
             return None;
         }
         Some(self)
@@ -2711,7 +2721,7 @@ impl<'a> ProjectedExtents<'a> {
             scalar_members.insert(point);
         }
         let mut typed_effects = scalar_calls.clone();
-        typed_effects.extend(self.record_inputs.values().map(|(_, call, _, _)| *call));
+        typed_effects.extend(self.record_inputs.values().map(|receipt| receipt.caller));
         for point in &self.cfg.points {
             // The intrinsic has no arguments, exposes no owner or loan,
             // and terminates execution rather than unwinding this scope.
@@ -2923,8 +2933,8 @@ impl<'a> ProjectedExtents<'a> {
                 receipt.carrier.as_ref().map(|(owner, field)| (&field.structure, owner))))
             .chain(self.facts.indexed_carrier_roots.keys().map(|(owner, field)| (&field.structure, owner)))
             .chain(self.facts.indexed_carrier_installs.values().map(|((owner, field), _)| (&field.structure, owner)))
-            .chain(self.record_inputs.values().flat_map(|(owner, _, _, fields)|
-                fields.keys().map(move |field| (&field.structure, owner))))
+            .chain(self.record_inputs.values().flat_map(|receipt|
+                receipt.fields.keys().map(move |field| (&field.structure, &receipt.destination))))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
             .chain(returning_record.iter().flat_map(|record| record.movements.iter().flat_map(|movement|
                 record.fields.iter().map(move |field| (&field.structure, &movement.owner)))))
@@ -3264,15 +3274,17 @@ impl<'a> ProjectedExtents<'a> {
                 BindingDefinition::Allocation { bind } | BindingDefinition::Initialized { bind, .. } => bind,
             };
             let Some(transitions) = transitions.get(&bind) else { continue; };
-            if let Some((owner, _, call, fields)) = self.record_inputs.get(&bind) {
+            if let Some(receipt) = self.record_inputs.get(&bind) {
+                let owner = &receipt.destination;
+                let fields = &receipt.fields;
                 let proved = transitions.iter().map(|transition| match transition {
                     T::RecordInput { owner: actual, field, call: actual_call }
-                        if *actual == owner && actual_call == call => Some(*field),
+                        if *actual == owner && actual_call == &receipt.ordinal => Some(*field),
                     _ => None,
                 }).collect::<Option<BTreeSet<_>>>()?;
                 if proved.len() != transitions.len() || !proved.into_iter().eq(fields.keys())
                     || received_record_fields.insert((block.0, item, position),
-                        (owner.clone(), call.0, fields.clone())).is_some()
+                        (owner.clone(), receipt.ordinal.0, fields.clone())).is_some()
                     || !installs.insert(bind)
                 { return None; }
                 planned_bind_events += transitions.len();
@@ -4495,11 +4507,11 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
             if let Probe::After(point, owner, [field]) = probe {
-                if let Some((_, _, call, fields)) = self.record_inputs.get(&point)
-                    .filter(|(destination, _, _, _)| destination == owner)
+                if let Some(receipt) = self.record_inputs.get(&point)
+                    .filter(|receipt| &receipt.destination == owner)
                 {
-                    if !fields.contains_key(field) { return None; }
-                    let event = ProjectedOwnerTransition::RecordInput { owner, field, call: *call };
+                    if !receipt.fields.contains_key(field) { return None; }
+                    let event = ProjectedOwnerTransition::RecordInput { owner, field, call: receipt.ordinal };
                     let at = transitions.entry(point).or_default();
                     if !at.contains(&event) { at.push(event); }
                     continue;
