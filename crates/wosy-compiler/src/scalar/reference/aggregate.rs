@@ -6967,7 +6967,7 @@ impl ClosedAggregates {
         reservations: &AggregateReservations,
         producers: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
         check_move_site: impl Fn(BodyKey, OccurrenceOrdinal, &SourceSpan, &ScalarStructId) -> Option<RecordMoveSite>,
-        check_formal_flow: impl Fn(BodyKey, &RecordMoveSite, &ScalarStructId,
+        check_formal_flow: impl Fn(BodyKey, &[&RecordMoveSite], &ScalarStructId,
             &[(OccurrenceOrdinal, &SourceSpan, &crate::scalar::control::ClosedProjectedOwner)])
             -> Option<crate::scalar::control::ClosedProjectedOwner>,
         close_receiver: impl Fn(BodyKey, &[(OccurrenceOrdinal, &SourceSpan, &crate::scalar::control::ClosedProjectedOwner)])
@@ -7056,10 +7056,17 @@ impl ClosedAggregates {
                     let target = reservations.target_layout?;
                     let mut agreed = None;
                     let mut callers = BTreeMap::new();
+                    // Correlate transport by ordinal, but prove custody once per body.
+                    // Independent per-site flows cannot witness a Bind feeding a later move.
+                    let mut by_caller = BTreeMap::<_, Vec<_>>::new();
                     for (&(caller, ordinal), receipt) in &candidate.calls {
+                        by_caller.entry(caller).or_default().push((ordinal, receipt));
+                    }
+                    for (caller, sites) in by_caller {
+                        let receipts = sites.iter().map(|(_, receipt)| *receipt).collect::<Vec<_>>();
                         let producers = by_receiver.get(&caller).into_iter().flatten().map(|(&call, producer)|
                             (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
-                        let mut flow = check_formal_flow(caller, receipt, &candidate.nominal, &producers)?;
+                        let mut flow = check_formal_flow(caller, &receipts, &candidate.nominal, &producers)?;
                         let lanes = flow.elements.iter().filter(|(field, _)| field.structure == candidate.nominal)
                             .map(|(field, element)| (field.clone(), element.clone())).collect::<BTreeMap<_, _>>();
                         if lanes.is_empty() { return None; }
@@ -7068,12 +7075,15 @@ impl ClosedAggregates {
                         };
                         if agreed.as_ref().is_some_and(|prior| prior != &stamp) { return None; }
                         agreed = Some(stamp.clone());
-                        if flow.formal_record_calls.insert(ordinal,
-                            crate::scalar::control::projected_extents::ProjectedExtents::transport_record_call(receipt, stamp.clone())
-                        ).is_some()
-                            || flow.record_call_stamps.insert(ordinal, stamp).is_some()
-                            || callers.insert(caller, (ordinal, flow)).is_some()
-                        { return None; }
+                        let mut targets = Vec::with_capacity(sites.len());
+                        for (ordinal, receipt) in sites {
+                            if flow.formal_record_calls.insert(ordinal,
+                                crate::scalar::control::projected_extents::ProjectedExtents::transport_record_call(receipt, stamp.clone())
+                            ).is_some() || flow.record_call_stamps.insert(ordinal, stamp.clone()).is_some()
+                            { return None; }
+                            targets.push((ordinal, key));
+                        }
+                        callers.insert(caller, (targets, flow));
                     }
                     Some((agreed?, callers))
                 })();
@@ -7085,14 +7095,14 @@ impl ClosedAggregates {
                 // Commit all caller flows as one unit; the leaf cannot be
                 // selected without the matching transport at every call.
                 formal_emitters.insert(key, stamp);
-                for (caller, (ordinal, flow)) in callers {
+                for (caller, (targets, flow)) in callers {
                     if flow.returning_record.is_some() {
                         if proved.insert(caller, flow.clone()).is_some() {
                             return Err("formal record caller overlaps a different result lifecycle".into());
                         }
                         to_propagate.insert(caller);
                     }
-                    formal_targets.insert(caller, (ordinal, key));
+                    formal_targets.insert(caller, targets);
                     formal_callers.insert(caller, flow);
                 }
                 progress = true;
@@ -7157,7 +7167,7 @@ impl ClosedAggregates {
             if plan.projected_tree.is_some() || plan.projected_record_receiver.replace(projected).is_some() {
                 return Err("owning record receiver claims a competing lifecycle".into());
             }
-            let formal = formal_targets.remove(&receiver);
+            let formal = formal_targets.remove(&receiver).into_iter().flatten();
             for (ordinal, producer) in by_receiver.remove(&receiver).into_iter().flatten().chain(formal) {
                 let declaration = identities.get(&producer).ok_or("owning record declaration absent from census")?;
                 if plan.ordinary_calls.insert(ordinal, declaration.clone()).is_some() {

@@ -723,7 +723,7 @@ impl<'a> ScalarBuildValidation<'a> {
                 |(module, item, arm), ordinal, declaration, nominal|
                     self.results.projected_array_extents(module, item, arm)?
                         .censused_formal_record_move(ordinal, declaration, nominal),
-                |(module, item, arm), formal, nominal, receipts| {
+                |(module, item, arm), formals, nominal, receipts| {
                     let mut query = self.results.projected_array_extents(module, item, arm)?;
                     let mut lanes = BTreeMap::new();
                     for (ordinal, declaration, producer) in receipts {
@@ -736,12 +736,10 @@ impl<'a> ScalarBuildValidation<'a> {
                             }
                         }
                     }
-                    // Try the source-level Bind route only if the candidate isn't
-                    // the already separately authenticated exact tail.
-                    if let Some(tail) = query.closed_formal_record_tail(&lanes, formal, nominal) {
-                        return Some(tail);
+                    let (query, tail) = query.with_formal_record_binds(formals, nominal, &lanes)?;
+                    if let Some(tail) = tail {
+                        return query.closed_formal_record_tail(&lanes, tail, nominal);
                     }
-                    let query = query.with_formal_record_bind(formal, nominal, &lanes)?;
                     let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)?
                         else { return None; };
                     let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };

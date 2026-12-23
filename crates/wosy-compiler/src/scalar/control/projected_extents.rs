@@ -1159,7 +1159,23 @@ impl<'a> ProjectedExtents<'a> {
         Some(self)
     }
 
-    pub(in crate::scalar) fn with_formal_record_bind(
+    pub(in crate::scalar) fn with_formal_record_binds<'receipt>(
+        mut self, receipts: &[&'receipt FormalRecordMoveReceipt], nominal: &ScalarStructId,
+        lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
+    ) -> Option<(Self, Option<&'receipt FormalRecordMoveReceipt>)> {
+        let mut tail = None;
+        for &receipt in receipts {
+            match &receipt.endpoint {
+                RecordCallEndpoint::Bind { .. } =>
+                    self = self.with_formal_record_bind(receipt, nominal, lanes)?,
+                RecordCallEndpoint::ReturnOutput { .. } if tail.is_none() => tail = Some(receipt),
+                RecordCallEndpoint::ReturnOutput { .. } => return None,
+            }
+        }
+        Some((self, tail))
+    }
+
+    fn with_formal_record_bind(
         mut self, receipt: &FormalRecordMoveReceipt, nominal: &ScalarStructId,
         lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
     ) -> Option<Self> {
