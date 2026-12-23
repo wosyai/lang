@@ -11,14 +11,17 @@ pub(super) struct ScalarProgramTyping<'a> {
 
 impl ScalarProgramTyping<'_> {
     fn local_utf8_id(&self) -> Option<&ScalarStructId> {
-        if self.source.package != "std" {
-            return None;
-        }
-        self.structs
-            .iter()
-            .find(|structure| structure.name == "utf8" && &structure.id.source == self.source)
-            .map(|structure| &structure.id)
+        declared_std_utf8(self.source, self.structs)
     }
+}
+
+fn declared_std_utf8<'a>(source: &SourceIdentity, structs: &'a [ScalarStruct]) -> Option<&'a ScalarStructId> {
+    if source.package != "std" {
+        return None;
+    }
+    structs.iter()
+        .find(|structure| structure.name == "utf8" && &structure.id.source == source)
+        .map(|structure| &structure.id)
 }
 
 pub(super) struct ScalarModuleTyping<'a> {
@@ -4313,13 +4316,13 @@ fn type_contextual_parameter(
         // an unrelated imported struct of the same name is not its identity.
         let key_id = match typing {
             TailConditionalTyping::Program(p) => p.local_utf8_id(),
-            TailConditionalTyping::Module { module, modules } => module.namespace_bindings.iter()
-                .filter(|binding| binding.target.package == "std")
-                .find_map(|binding| {
-                    let target = modules.iter().find(|target| target.source == &binding.target)?;
-                    target.structs.iter()
-                        .find(|s| s.name == "utf8" && s.id.source == binding.target)
-                        .map(|s| &s.id)
+            TailConditionalTyping::Module { module, modules } =>
+                declared_std_utf8(module.source, module.structs).or_else(|| {
+                    module.namespace_bindings.iter().filter(|binding| binding.target.package == "std")
+                        .find_map(|binding| {
+                            let target = modules.iter().find(|target| target.source == &binding.target)?;
+                            declared_std_utf8(target.source, target.structs)
+                        })
                 }),
         }.ok_or("parameter name requires the standard std.utf8 type")?;
         let key_type = ScalarType::Struct(key_id.clone());

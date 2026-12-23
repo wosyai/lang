@@ -326,6 +326,41 @@ mod contextual_parameter_tests {
     }
 
     #[test]
+    fn defining_standard_module_can_read_a_parameter_without_importing_itself() {
+        let declaration = STD_DECLARATIONS.trim_end().strip_suffix("%%end").unwrap();
+        let call = "core.comp_param(\"quota\")";
+        let text = format!("{declaration}\ni32 limit = {call};\ni32() read_limit = fn {{ {call} }};\n%%end");
+        for package in ["other", "std"] {
+            let source = SourceIdentity::new("project".into(), package.into(), "src/bootstrap.w".into(), "current".into());
+            let parsed = crate::parse_source(source.clone(), text.clone(), &[]);
+            assert!(parsed.diagnostics.is_empty());
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let result = prepare_scalar_project_with_parameters(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+                &Inputs { source: &source, value: I32ParameterInput::Override("01") });
+            if package != "std" {
+                let Err(error) = result else { panic!("unrelated local utf8 was accepted"); };
+                assert!(error.diagnostics.iter().any(|d| d.message.contains("requires the standard std.utf8")));
+                continue;
+            }
+            let project = result.unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            let module = SemanticModuleId::from(&source);
+            let SemanticLookup::Found(init) = project.semantic_initialization(&module).result else { panic!("initializer"); };
+            let SemanticLookup::Found(body) = project.semantic_ordinary_body(&SemanticBodyId { module, name: "read_limit".into() }).result else { panic!("body"); };
+            let literal = "\"quota\"";
+            let span = |start: usize, length: usize| ByteSpan::new(start as u32, (start + length) as u32);
+            for (rows, start) in [(init.occurrences().collect::<Vec<_>>(), text.find(call).unwrap()),
+                                  (body.occurrences().collect::<Vec<_>>(), text.rfind(call).unwrap())] {
+                let key_span = span(start + call.find(literal).unwrap(), literal.len());
+                let key = rows.iter().find(|r| r.provenance == key_span).unwrap();
+                assert_eq!(key.resolved_type, Some(&ScalarType::Struct(ScalarStructId { source: source.clone(), index: 0 })));
+                let parameter = rows.iter().find(|r| r.provenance == span(start, call.len())).unwrap();
+                assert_eq!(parameter.constant, Some(&SemanticConstant::Integer(1.into())));
+            }
+        }
+    }
+
+    #[test]
     fn invalid_parameter_or_port_failure_cannot_select_a_default() {
         let source = SourceIdentity::new("project".into(), "app".into(), "main.w".into(), "app-7".into());
         let inputs = |value| Inputs { source: &source, value };
