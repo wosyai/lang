@@ -9,6 +9,11 @@ stderr = "expected/empty"
 
 [[assert]]
 source = "project/src/typed_difference_condition.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+source = "project/src/typed_difference_condition.w"
 command = ["wosy", "run", "app"]
 exit = 0
 
