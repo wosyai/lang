@@ -290,7 +290,7 @@ pub(super) fn summarize_calls(
                 let substitutions = call_substitutions.entry((loan.invocation, target.clone())).or_insert_with(|| {
                     let captures = observed.captured_call_values.iter().filter(|row|
                         row.invocation == loan.invocation && row.origin.is_some()
-                            && !lens.captures(row).is_empty()
+                            && (row.authored_null || !lens.captures(row).is_empty())
                             && facts.closures[row.construction].construction.invocation_root == target.scope
                     );
                     let mut captured = BTreeMap::<Loan, Vec<Port>>::new();

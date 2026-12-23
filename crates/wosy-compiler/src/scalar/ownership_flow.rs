@@ -1036,11 +1036,15 @@ pub(super) struct CapturedCallValue {
     pub(super) origin: Option<Origin>,
     pub(super) possible_loans: Vec<Loan>,
     pub(super) possible_grants: Vec<Loan>,
+    /// Exact empty substitution at this invocation only, not a nullness
+    /// verdict about an unknown cell or evidence that an allocation died.
+    pub(super) authored_null: bool,
 }
 
 fn captured_call_values(
     facts: &LocalOriginFacts,
     descriptors: &[super::ownership_closures::DescriptorObservation],
+    cells: &[super::ownership_closures::EnvironmentCell],
     solver: &mut Origins<'_>,
 ) -> Vec<CapturedCallValue> {
     use super::ownership_closures::DescriptorDemand;
@@ -1057,7 +1061,7 @@ fn captured_call_values(
                     facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
                 captures.push(CapturedCallValue {
                     invocation: index, construction, slot, point, source: cell.clone(),
-                    origin, possible_loans: Vec::new(), possible_grants: Vec::new(),
+                    origin, possible_loans: Vec::new(), possible_grants: Vec::new(), authored_null: false,
                 });
             }
         }
@@ -1067,6 +1071,29 @@ fn captured_call_values(
         if let Some(origin) = value.origin {
             value.possible_loans = reaching_loans(solver, value.point, origin);
             value.possible_grants = reaching_grants(solver, value.point, origin);
+            if !facts.authored_null_values.is_empty() && value.possible_loans.is_empty()
+                && value.possible_grants.is_empty() && matches!(value.source.storage, SemanticStorageFact::Local(_))
+                && !solver.can_reissue(value.point)
+            {
+                // The local origin graph does not summarize writes via an
+                // escaped cell, another closure invocation, or an alias.
+                // Only reuse its all-path null fact with those writers absent.
+                let local = cells.iter().find(|cell| cell.cell == value.source &&
+                    cell.placement == super::ownership_closures::CellPlacement::Local);
+                let isolated = local.is_some_and(|cell| !descriptors.iter().any(|row|
+                    matches!(row.demand, DescriptorDemand::Invocation { index } if index != value.invocation)
+                        && row.constructions.iter().any(|id| cell.descriptors.contains(id))));
+                let exposed = || facts.places.iter().any(|row|
+                    matches!(row.intent, AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress)
+                    && matches!(&row.place.root, PlaceRoot::Storage(storage) if *storage == value.source.storage));
+                let selected_here = descriptors.iter().any(|row|
+                    row.demand == DescriptorDemand::Invocation { index: value.invocation }
+                        && row.constructions.as_slice() == [value.construction]
+                        && !row.includes_unresolved && row.invocation_outputs.is_empty()
+                        && row.formal_providers.is_empty());
+                value.authored_null = selected_here && isolated && !exposed()
+                    && solver.always_resolved_by(value.point, origin, &HashSet::new(), Some(&facts.authored_null_values));
+            }
         }
     }
     captures
@@ -1389,9 +1416,9 @@ fn observe_body_from_origins(
     mut solver: Origins<'_>,
     mut direct_reads: super::ownership_direct_receipt::DirectReads,
 ) -> BodyObservations {
-    let captured_call_values = captured_call_values(facts, &descriptors, &mut solver);
-    let captured_publications = captured_publications(facts, &descriptors, &mut solver);
     let environment_cells = super::ownership_closures::environment_cells(facts, &descriptors, |point| solver.is_reachable(point));
+    let captured_call_values = captured_call_values(facts, &descriptors, &environment_cells, &mut solver);
+    let captured_publications = captured_publications(facts, &descriptors, &mut solver);
     let mut borrow_candidates = Vec::new();
     for issued in &facts.sites {
         let probe = Probe { point: issued.creation, place: &issued.place,
@@ -1633,7 +1660,31 @@ struct Packet { u8 value; }
         let solver = Origins::new(&local.graph);
         assert!(solver.always_resolved_by(capture.point, capture.origin.expect("caller-local cell"),
             &HashSet::new(), Some(&local.authored_null_values)));
+        assert!(capture.authored_null);
         assert!(closed.analysis.returns[&(caller, 0)].is_empty());
+    }
+
+    #[test]
+    fn another_invoked_descriptor_keeps_captured_null_substitution_open() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+*u8(*u8) inspect = fn(input) {
+    *u8 current = input;
+    *u8() read = fn { current };
+    unit() replace = fn { current = input; };
+    current = null;
+    replace();
+    read()
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("prepared lexical invocations");
+        let BodyDerivation::Observed { observed, .. } = &closed.analysis.bodies[&caller]
+            else { panic!("expected caller"); };
+        assert!(observed.captured_call_values.iter().any(|capture| capture.possible_loans.is_empty()));
+        assert!(observed.captured_call_values.iter().all(|capture| !capture.authored_null));
+        assert!(!closed.analysis.returns[&(caller, 0)].is_empty());
     }
 
     #[test]
