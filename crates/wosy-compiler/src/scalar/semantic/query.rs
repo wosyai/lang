@@ -152,23 +152,33 @@ impl<'a> SemanticQuerySession<'a> {
     }
 
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
+        let (fact, candidates) = self.observe_one(query);
+        let result = fact.clone();
+        if let Some(owner) = candidates {
+            // Only the requested invocation is returned. Its candidate set
+            // stays in the receipt; there is no consumer for a copy here.
+            self.observe_one(SemanticQuery::CallableTemplates(owner));
+        }
+        result
+    }
+
+    fn observe_one(&mut self, query: SemanticQuery)
+        -> (&SemanticLookup<SemanticFact>, Option<SemanticBodyId>) {
         // These rows belong to this live, immutable Prepare, never to a
         // previous session. In particular an explicitly replayed candidate
         // read and the implicit read from its invocation share one result.
         let entry = match self.receipts.rows.entry(query) {
-            std::collections::btree_map::Entry::Occupied(entry) => return entry.get().clone(),
+            std::collections::btree_map::Entry::Occupied(entry) => return (entry.into_mut(), None),
             std::collections::btree_map::Entry::Vacant(entry) => entry,
         };
         #[cfg(test)]
         { self.comparisons += 1; }
         let fact = compare_query(&mut self.execution, entry.key());
-        entry.insert(fact.clone());
-        if let SemanticLookup::Found(SemanticFact::Invocation(row)) = &fact {
-            if let Some(owner) = invocation_candidates(row) {
-                self.read(SemanticQuery::CallableTemplates(owner));
-            }
-        }
-        fact
+        let candidates = match &fact {
+            SemanticLookup::Found(SemanticFact::Invocation(row)) => invocation_candidates(row),
+            _ => None,
+        };
+        (entry.insert(fact), candidates)
     }
 
     #[cfg(test)]

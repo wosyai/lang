@@ -484,7 +484,7 @@ fn overload_family_preserves_authored_order_and_nominal_signatures_after_reorder
         .collect::<Vec<_>>().join(" ");
     let arms: Vec<_> = (0..24).map(|i| format!("Case{i}(Case{i}) => fn(x) {{ x }};")).collect();
     let code = |arms: Vec<&str>| format!(
-        "{declarations} enum Kind {{ plain; detail(u16); }} Kind(Kind) echo = fn(x) {{ x }}; pick = overload {{ {} }};",
+        "{declarations} enum Kind {{ plain; detail(u16); }} Kind(Kind) echo = fn(x) {{ x }}; pick = overload {{ {} }}; Case17(Case17) call_pick = fn(x) {{ pick(x) }};",
         arms.join(" "));
     let before = prepare(from, &code(arms.iter().map(String::as_str).collect()), ScalarTargetLayout::NATIVE64);
     let after = prepare(source("p", "nominal_arms_reverse"),
@@ -505,9 +505,22 @@ fn overload_family_preserves_authored_order_and_nominal_signatures_after_reorder
     assert_eq!(before.semantic_nominal_kinds_indexed(), (1, 0));
     let echo = SemanticBodyId { module: module.clone(), name: "echo".into() };
     let SemanticLookup::Found(echo) = before.semantic_templates(&echo).result else { panic!("enum identity"); };
-    let ty = SemanticType::Enum { module, name: "Kind".into() };
+    let ty = SemanticType::Enum { module: module.clone(), name: "Kind".into() };
     assert_eq!(echo[0].id.signature, SemanticType::Callable { outputs: vec![ty.clone()], parameters: vec![ty] });
     assert_eq!(before.semantic_nominal_kinds_indexed(), (1, 1));
+    let caller = SemanticBodyId { module, name: "call_pick".into() };
+    let SemanticLookup::Found(caller) = before.semantic_ordinary_body(&caller).result else { panic!("caller"); };
+    let ordinal = caller.occurrences().find(|row| row.call_target.is_some()).unwrap().ordinal;
+    let mut observed = before.semantic_queries();
+    let SemanticLookup::Found(invocation) = observed.selected_invocation(&caller, ordinal) else { panic!("call to pick"); };
+    assert!(matches!(invocation.target, SemanticInvocationTarget::Instance(instance) if instance.template == left[17].id));
+    assert_eq!(observed.comparisons, 2);
+    let candidates = SemanticQuery::CallableTemplates(left[17].id.function.clone());
+    let SemanticLookup::Found(SemanticFact::CallableTemplates(ids)) = observed.read(candidates) else { panic!("candidates"); };
+    assert_eq!(ids.len(), 24);
+    assert!(ids.contains(&left[17].id));
+    assert_eq!(observed.comparisons, 2);
+    assert!(observed.finish().changed(&after).is_empty());
 }
 
 #[test]
