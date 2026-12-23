@@ -3,7 +3,7 @@ use super::*;
 // Inspect the type checker's input to preparation, not an emitted store.
 // In particular do not continue to the call walker with a rejected project.
 #[test]
-fn nominal_copy_leaf_separates_resolved_place_types_from_store_authority() {
+fn nominal_copy_leaf_retains_declared_field_but_no_occurrence_table_after_rejection() {
     let source = SourceIdentity::new("test".into(), "leaf".into(), "src/main.w".into(), "1".into());
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for (record, mutable, field_number) in [
@@ -19,11 +19,11 @@ fn nominal_copy_leaf_separates_resolved_place_types_from_store_authority() {
             let mut module = ScalarModule::new(source.clone(), decls.items, Vec::new());
             module.structs = decls.structs;
             module.target_layout = layout;
-            let (inspection, mut rows) = typecheck_scalar_project_with_occurrences(
+            let (inspection, rows) = typecheck_scalar_project_with_occurrences(
                 ScalarProject::new(vec![module], vec![source.clone()]),
             );
             let module = &inspection.project.modules[0];
-            let row = &mut rows[0];
+            assert!(rows.is_empty(), "rejected project cannot publish checked occurrences");
             let slot = &module.structs[0];
             let owner = if record == "Buffer" { &module.structs[1] } else { &module.structs[2] };
             let buffer_entries = &module.structs[1].fields[0].id;
@@ -36,21 +36,22 @@ fn nominal_copy_leaf_separates_resolved_place_types_from_store_authority() {
             assert_eq!(field, &owner.fields[field_number].id);
             assert_eq!(field == buffer_entries, record == "Buffer" && field_number == 0);
             let ScalarType::Callable { parameters, .. } = &f.signature else { panic!("signature") };
-            assert_eq!(row.take_expression_type(pointer), Some(parameters[0].clone()));
-            if !mutable {
-                assert!(inspection.diagnostics.iter().any(|d| d.code == "B0003" && d.message == "assignment dereference requires a mutable checked reference"), "{:?}", inspection.diagnostics);
-                assert_ne!(row.take_place_type(&target.place), Some(ScalarType::Struct(slot.id.clone())));
-                continue;
-            }
+            let slot_ty = ScalarType::Struct(slot.id.clone());
+            let owner_ty = ScalarType::Struct(owner.id.clone());
+            let mode = if mutable { ScalarReferenceMutability::Mutable } else { ScalarReferenceMutability::Shared };
+            assert!(matches!(&owner.fields[field_number].ty, ScalarType::RuntimeArray { element, .. } if **element == slot_ty));
             assert_eq!(slot.copy_policy, CopyPolicy::Copy);
-            assert_eq!(row.take_place_type(deref), Some(ScalarType::Struct(owner.id.clone())));
-            assert_eq!(row.take_place_type(base), Some(owner.fields[field_number].ty.clone()));
-            assert_eq!(row.take_expression_type(index), Some(ScalarType::U64));
-            assert_eq!(row.take_place_type(&target.place), Some(ScalarType::Struct(slot.id.clone())));
+            assert!(matches!(parameters.as_slice(),
+                [ScalarType::CheckedReference { mutability, inner }, ScalarType::U64, rhs] if *mutability == mode && **inner == owner_ty && rhs == &slot_ty));
+            // Names below describe the single assignment; they do not establish a loan.
             let [rhs] = group.values.as_slice() else { panic!("one Copy input") };
-            assert_eq!(row.take_expression_type(rhs), Some(parameters[2].clone()));
+            for (expr, formal) in [pointer.as_ref(), index.as_ref(), rhs].into_iter().zip(&f.parameters) {
+                assert!(matches!(expr, ScalarExpression::Name { name, .. } if name == formal));
+            }
             // Current L1 boundary, not a language rule for a future qualified leaf.
-            assert!(inspection.diagnostics.iter().any(|d| d.code == "B0003" && d.message == "assignment place requires a scalar leaf type"), "{:?}", inspection.diagnostics);
+            let expected = if mutable { "assignment place requires a scalar leaf type" }
+                else { "assignment dereference requires a mutable checked reference" };
+            assert!(inspection.diagnostics.iter().any(|d| d.code == "B0003" && d.message == expected), "{:?}", inspection.diagnostics);
         }
     }
 }
