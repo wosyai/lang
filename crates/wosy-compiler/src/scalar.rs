@@ -435,6 +435,7 @@ pub enum CoreOperationId {
     Store,
     GlobalRegion,
     FreeAll,
+    CompParam,
 }
 
 impl CoreOperationId {
@@ -482,6 +483,7 @@ impl CoreOperationId {
             "store" => Self::Store,
             "global_region" => Self::GlobalRegion,
             "free_all" => Self::FreeAll,
+            "comp_param" => Self::CompParam,
             "pointer_cast" => Self::PointerCast,
             "add_wrapping" => Self::AddWrapping,
             "sub_wrapping" => Self::SubWrapping,
@@ -2916,7 +2918,7 @@ use resolution::{
     resolve_program_places, resolve_program_types,
 };
 mod typecheck;
-pub use typecheck::{contextual_i32_parameter, I32ParameterError, I32ParameterInput};
+pub use typecheck::{contextual_i32_parameter, I32ParameterError, I32ParameterInput, I32ParameterSource};
 mod relocate;
 pub use relocate::relocate_scalar_item;
 use typecheck::{
@@ -3039,6 +3041,7 @@ fn infer_module_storage_headers(
     declarations: &ScalarDeclarationEnvironment,
     overloads: &ScalarOverloadEnvironment,
     owners: &[ScalarAssignmentOwners],
+    parameters: Option<&dyn I32ParameterSource>,
 ) -> Vec<InferredModuleStorage> {
     let mut result: Vec<_> = (0..project.modules.len()).map(|_| InferredModuleStorage::new()).collect();
     if !project.modules.iter().any(|m| m.items.iter().any(|item|
@@ -3079,6 +3082,7 @@ fn infer_module_storage_headers(
                 .map(|name| (name.to_ascii_lowercase(), (name.clone(), ByteSpan::new(0, 0))))
                 .collect();
             let mut inference = ScalarInferenceBuilder::new(&owners[ordinal]);
+            inference.parameters = parameters;
             let _ = typecheck::assignment_type_in_module(assignment, &mut scope,
                 &visible, &folded, module, &modules, &mut Vec::new(), false,
                 &overload, &mut inference, false);
@@ -3119,6 +3123,13 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
 
 fn typecheck_scalar_project_with_occurrences(
     project: ScalarProject,
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
+    typecheck_scalar_project_with_parameters(project, None)
+}
+
+fn typecheck_scalar_project_with_parameters(
+    project: ScalarProject,
+    parameters: Option<&dyn I32ParameterSource>,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
     let mut project = project;
     let mut diagnostics = Vec::new();
@@ -3167,7 +3178,7 @@ fn typecheck_scalar_project_with_occurrences(
         .collect::<Vec<_>>();
     // Infer module storage after the module's namespace dependencies have
     // obtained stable types, without changing the project/module ordinals.
-    let root_typings = infer_module_storage_headers(&mut project, &resolution_declarations, &overloads, &owners);
+    let root_typings = infer_module_storage_headers(&mut project, &resolution_declarations, &overloads, &owners, parameters);
     for (module, storage) in project.modules.iter_mut().zip(root_typings) {
         module.inferred_storage = storage;
     }
@@ -3177,6 +3188,7 @@ fn typecheck_scalar_project_with_occurrences(
         let items: &mut [ScalarItem] = module_items[ordinal];
         let overloads = overloads.typing(ordinal);
         let mut inference = ScalarInferenceBuilder::for_validation(&owners[ordinal]);
+        inference.parameters = parameters;
         validate_unit_if_positions_in_module(items, module.source, &mut diagnostics);
         for structure in module.structs {
             if structure.name == "_" {
@@ -3655,6 +3667,24 @@ pub fn prepare_scalar_project(
     initialization_order: Vec<SourceIdentity>,
     inputs: ScalarPreparationInputs,
 ) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    prepare_scalar_project_inputs(declarations, initialization_order, inputs, None)
+}
+
+pub fn prepare_scalar_project_with_parameters(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+    parameters: &dyn I32ParameterSource,
+) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    prepare_scalar_project_inputs(declarations, initialization_order, inputs, Some(parameters))
+}
+
+fn prepare_scalar_project_inputs(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+    parameters: Option<&dyn I32ParameterSource>,
+) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
     let mut modules = Vec::with_capacity(declarations.len());
     let mut diagnostics = Vec::new();
     for (declarations, namespace_bindings) in declarations {
@@ -3682,7 +3712,7 @@ pub fn prepare_scalar_project(
             },
         ));
     }
-    PreparedScalarProject::new(project)
+    PreparedScalarProject::new_with_parameters(project, parameters)
 }
 
 pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidation {

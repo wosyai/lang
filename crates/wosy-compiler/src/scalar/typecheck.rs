@@ -4283,6 +4283,12 @@ pub enum I32ParameterInput<'a> {
     OtherConfiguredType,
 }
 
+/// Read an authored value for the exact source participating in Prepare.
+/// A failed lookup is not an observed absence and cannot enable a default.
+pub trait I32ParameterSource {
+    fn lookup(&self, source: &SourceIdentity, name: &str) -> Result<I32ParameterInput<'_>, String>;
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum I32ParameterError {
     InvalidInteger,

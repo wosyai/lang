@@ -1054,6 +1054,7 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         SystemPanic => "system_panic",
         ThisArtifactId => "this_artifact_id",
         DeclareArtifact => "declare_artifact",
+        CompParam => "comp_param",
         IntTrunc => "int_trunc",
         IntExtend => "int_extend",
         UintToFloat => "uint_to_float",

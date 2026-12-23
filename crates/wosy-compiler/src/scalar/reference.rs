@@ -8755,7 +8755,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             parent,
             edge,
         );
-        if let Some(value) = SemanticConstant::from_expression(expression) {
+        if let Some(value) = self.occurrence_typing.take_parameter_constant(expression)
+            .or_else(|| SemanticConstant::from_expression(expression))
+        {
             self.structure.constants.insert(ordinal, value);
         }
         if let ScalarExpression::Block(block) = expression {

@@ -78,6 +78,7 @@ impl ScalarAssignmentTyping {
 // AST nodes; intervening ownership moves preserve their Vec buffers, and overload selections
 // update fields in place. Keys are compared only and never dereferenced or published.
 pub(super) struct PreparationOccurrenceTyping {
+    parameter_constants: HashMap<*const ScalarExpression, SemanticConstant>,
     module_assignments: HashMap<*const ScalarAssignment, Vec<ScalarType>>,
     // Source spans order observations within this one module invocation.
     // They are not stable occurrence identities.
@@ -107,6 +108,9 @@ pub(super) enum CheckedMember {
 }
 
 impl PreparationOccurrenceTyping {
+    pub(super) fn take_parameter_constant(&mut self, expression: &ScalarExpression) -> Option<SemanticConstant> {
+        self.parameter_constants.remove(&std::ptr::from_ref(expression))
+    }
     pub(super) fn take_comptime_types(&mut self) -> impl Iterator<Item = ComptimeTypeObservation> {
         std::mem::take(&mut self.comptime_types).into_values().flatten()
     }
@@ -203,6 +207,7 @@ fn contains_error_type(ty: &ScalarType) -> bool {
 }
 
 pub(super) struct ScalarInferenceBuilder<'a> {
+    pub(super) parameters: Option<&'a dyn I32ParameterSource>,
     owners: &'a ScalarAssignmentOwners,
     assignments: HashMap<ResolvedAssignmentOutputId, ScalarType>,
     occurrences: PreparationOccurrenceTyping,
@@ -216,6 +221,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
 impl<'a> ScalarInferenceBuilder<'a> {
     pub(super) fn new(owners: &'a ScalarAssignmentOwners) -> Self {
         Self {
+            parameters: None,
             owners,
             assignments: HashMap::new(),
             occurrences: PreparationOccurrenceTyping::default(),
@@ -231,6 +237,12 @@ impl<'a> ScalarInferenceBuilder<'a> {
         Self {
             suppress_checked_occurrences: false,
             ..Self::new(owners)
+        }
+    }
+
+    pub(super) fn record_parameter_constant(&mut self, expression: &ScalarExpression, value: SemanticConstant) {
+        if !self.suppress_checked_occurrences {
+            self.occurrences.parameter_constants.insert(std::ptr::from_ref(expression), value);
         }
     }
 

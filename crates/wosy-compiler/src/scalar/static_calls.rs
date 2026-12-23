@@ -298,7 +298,13 @@ impl PreparedScalarProject {
     }
 
     pub(crate) fn new(project: ScalarProject) -> Result<Self, ScalarProjectPreparationRejection> {
-        let (validation, mut occurrence_typing) = typecheck_scalar_project_with_occurrences(project);
+        Self::new_with_parameters(project, None)
+    }
+
+    pub(super) fn new_with_parameters(
+        project: ScalarProject, parameters: Option<&dyn I32ParameterSource>,
+    ) -> Result<Self, ScalarProjectPreparationRejection> {
+        let (validation, mut occurrence_typing) = typecheck_scalar_project_with_parameters(project, parameters);
         let pending_comptime = !validation.diagnostics.is_empty();
         let mut comptime_types = Vec::new();
         if pending_comptime {

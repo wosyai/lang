@@ -344,6 +344,7 @@ impl SemanticOccurrence<'_> {
                 C::SystemPanic => Some(E::Panic),
                 C::ThisArtifactId => Some(E::ObserveArtifact),
                 C::DeclareArtifact => Some(E::DeclareArtifact),
+                C::CompParam => None,
                 C::ArrayLen => Some(E::ObserveExtent),
                 C::SizeOf | C::AlignOf => Some(E::ObserveLayout),
                 C::GlobalRegion => Some(E::ObserveRegion),
