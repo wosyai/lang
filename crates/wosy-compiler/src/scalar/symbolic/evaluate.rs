@@ -8725,7 +8725,7 @@ ensures (false) {}
         let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
         let parsed = parse_source(source.clone(), r#"%%start
 generic T;
-bool(T) observed = fn(input) { true };
+bool(T) observed = fn(_) { true };
 proof chosen for observed(input) -> (out) forall (bool flag)
 ensures (exists (bool w where w == flag) { w == flag }) {
     core.witness(if (flag) { out } else { false });
