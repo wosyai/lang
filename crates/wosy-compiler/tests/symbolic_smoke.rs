@@ -1709,12 +1709,38 @@ fn a_fixed_value_field_guard_precedes_the_next_real_index_call() {
             assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
                 && matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(3))));
         }
-        // Build freezes the first source index once, even when its guard
-        // returns to the same point. A failing guard never reaches index two.
-        let id = SemanticBodyId { module: (&source).into(), name: "probe".into() };
-        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("probe"); };
-        let root = Root::Callable(body.template_id().unwrap().clone());
-        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("probe flow"); };
+    }
+}
+
+#[test]
+fn build_freezes_a_value_field_index_once_across_its_real_guard() {
+    use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
+    use wosy_compiler::symbolic::RuntimeIndexRelation;
+    for (first, outside) in [(0, false), (5, true)] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "initialized-indices.w".into(), "r1".into());
+        let text = format!(r#"%%start
+            struct copy Matrix {{ u8[2][2] cells; }}
+            Matrix() make = fn {{ {{.cells = [[2, 3], [5, 7]];}} }};
+            u64() next_index = fn {{ 1 }};
+            make().cells[{first}][next_index()];
+        %%end"#);
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "r1".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w").into(),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("real std guard");
+        // This root initializes both function-valued bindings before the read;
+        // there is no synthetic module or previously populated store.
+        let root = Root::ModuleInitialization((&source).into());
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("module flow"); };
+        let mut queries = prepared.semantic_queries();
         let mut indices = [None; 2];
         for edge in &flow.edges {
             let SemanticFlowPoint::Leave(node @ SemanticNode::Expression(occurrence)) = edge.to else { continue; };
@@ -1727,7 +1753,6 @@ fn a_fixed_value_field_guard_precedes_the_next_real_index_call() {
         }
         let capture = indices[0].expect("first field index");
         let at = indices[1].expect("second field index").0;
-        use wosy_compiler::symbolic::RuntimeIndexRelation;
         let exact = engine.runtime_exact_index(&root, None, at, capture);
         let compared = engine.compare_runtime_index_with_literal(&root, None, at, capture, &first.into());
         assert_eq!((exact, compared), if outside { (None, RuntimeIndexRelation::Unknown) }
