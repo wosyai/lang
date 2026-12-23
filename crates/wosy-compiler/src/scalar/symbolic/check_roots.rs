@@ -712,6 +712,93 @@ mod selected_target_tests {
     use wosy_syntax::SourceIdentity;
 
     #[test]
+    fn selected_ordinary_entry_retains_its_already_prepared_proof_at_root_completion() {
+        use super::super::{ActivationId, Condition, RegionDemand, RegionInputOutcome, RootCall, Value};
+        use crate::scalar::proof::PreparedProofInstantiationError;
+
+        struct Observe<'a> {
+            selected: &'a SemanticInstanceId,
+            seen: Vec<ActivationId>,
+        }
+
+        impl RegionInputs for Observe<'_> {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+
+            fn root_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                root: &RootCall, _: &mut EvaluationIds)
+            {
+                if root.activation.target.nominal() != Some(self.selected) { return; }
+                assert!(eval.is_check_policy_scope() && part.matches_prepared(eval.prepared));
+                assert!(part.pending.is_empty() && part.contract_failures.is_empty());
+                assert_eq!(part.returns.len(), 1);
+                let row = part.root_return(0).expect("selected activation returned");
+                assert_eq!(&row.activation, root.activation.id());
+                assert!(matches!(row.outputs.as_slice(), [Value::Bool(Condition::Constant(true))]));
+                assert!(row.trace.newest_first().any(|step| matches!(step,
+                    TraceStep::TargetEntry { startup, target }
+                        if startup == &self.selected.template.function.module && target == self.selected)));
+
+                let member = &self.selected.template.function;
+                let attached = eval.prepared.proof_attachments(&member.module, &member.name)
+                    .expect("selected ordinary declaration has a proof");
+                let [declaration] = attached.as_ref() else { panic!("one exact attachment"); };
+                let proof = &eval.prepared.proof_declarations()[*declaration];
+                assert_eq!(proof.name, "entry_law");
+                assert!(matches!(eval.prepared.materialize_proof_instance(*declaration, self.selected),
+                    Err(PreparedProofInstantiationError::AlreadyPrepared)));
+                let [binding] = eval.prepared.proof_plans(*declaration) else { panic!("ordinary binding"); };
+                assert_eq!(binding.instance.as_ref(), Some(self.selected));
+                let conclusion = binding.plan.as_ref().expect("typed plan").conclusion;
+                let address = SemanticExecutionAddress::ProofTerm { module: (&proof.source).into(),
+                    proof: proof.name.clone(), ordinal: binding.region_ordinal(conclusion) };
+                assert!(matches!(eval.flow(&address), SemanticLookup::Found(_)));
+                self.seen.push(row.activation);
+            }
+        }
+
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "ordinary.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool() other = fn { false };
+            proof other_law for other() -> (out) ensures (!out) {}
+            bool() entry = fn { true };
+            proof entry_law for entry() -> (out) ensures (out) {}
+            unit(bool) policy = fn(outcome) {
+                core.require(outcome, {.stdout = ""; .stderr = "entry failed"; .code = 1; .files = [];});
+            };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let module = SemanticModuleId::from(&source);
+        let select = |name: &str| {
+            let id = SemanticBodyId { module: module.clone(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+            body.template_id().unwrap().instance(vec![]).unwrap()
+        };
+        let entry = select("entry");
+        let policy = select("policy");
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(graph) = eval.flow(&SemanticExecutionAddress::Callable(policy.template.clone()))
+            else { panic!("prepared policy"); };
+        let require_ordinal = graph.edges.iter().find_map(|edge| match edge.from {
+            SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
+        }).expect("authored final require");
+        let mut observer = Observe { selected: &entry, seen: Vec::new() };
+        let SemanticLookup::Found(run) = eval.run_selected_check(&module, RootCoverage::MainFlowOnly, "Fixture",
+            TargetMainSelection::Lowered { entry: &entry, final_policy: Some(TargetFinalPolicy {
+                instance: &policy, require_ordinal,
+            }) }, &mut observer).expect("target check") else { panic!("selected target"); };
+        let [ctx] = run.roots.target_main.as_ref().expect("target flow").entry.as_slice() else { panic!("one entry"); };
+        let SemanticLookup::Found(part) = &ctx.execution else { panic!("entry executed"); };
+        assert_eq!(observer.seen.as_slice(), std::slice::from_ref(part.root_call.as_ref().unwrap().activation.id()));
+        assert!(run.roots.is_closed());
+        assert!(run.verdict.is_none(), "observing the prepared term does not verify an obligation");
+    }
+
+    #[test]
     fn target_policies_receive_only_the_return_of_their_selected_prepared_producer() {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "target.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
