@@ -2843,7 +2843,9 @@ impl PreparedExecution<'_> {
                     }
                     *verified = state.memory.clone();
                 }
-                if frame.returns_to.is_none() {
+                // A checked access resumes its caller at the point that parked it,
+                // not at a second CFG arrival. Do not recapture that source operand.
+                if frame.returns_to.is_none() && frame.checked_access_after != Some(point) {
                     match runtime_probe.as_mut().filter(|_| !purpose.static_parameter()) {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
@@ -2861,10 +2863,7 @@ impl PreparedExecution<'_> {
                         Some(RuntimeProbe::CallContinuations { desired, reached }) if desired.contains(&point) => {
                             reached.insert(point);
                         },
-                        // The implicit access helper parks the caller at this point and
-                        // resumes it there. Its return is not a second caller CFG edge.
-                        Some(RuntimeProbe::Corridor { start, edges, reached })
-                            if !**reached && frame.checked_access_after != Some(point) => {
+                        Some(RuntimeProbe::Corridor { start, edges, reached }) if !**reached => {
                             let cursor = frame.corridor.get_or_insert_with(|| Box::new(CorridorFrame::default()));
                             **reached = cursor.visit(*start, edges, point);
                         }
