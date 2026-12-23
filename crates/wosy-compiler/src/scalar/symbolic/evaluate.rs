@@ -1640,6 +1640,8 @@ pub struct ObservationEffect {
 
 pub struct ExecutionPartition {
     entry_root: Root,
+    // Only borrowed by the observer while this scheduler completion is live.
+    drained_observation: Option<super::scheduler::DrainedCall>,
     pub root_call: Option<RootCall>,
     pub returns: Vec<ClosedReturn>,
     /// Entry snapshots are drawn from actual calls reached in this
@@ -1685,6 +1687,7 @@ impl ExecutionIsland {
         parent: Option<DefaultIsland>, prepared: Arc<()>,
     ) -> Self {
         let result = ExecutionPartition {
+            drained_observation: None,
             entry_root: first.frames.last().expect("island frame").graph.root().clone(),
             root_call,
             returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), allocator_slots: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
@@ -2420,12 +2423,23 @@ impl PreparedExecution<'_> {
         activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
         path: Option<&PathCondition>, universals: &[Value], witness: Option<&super::proof_root::RootWitness>, ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
-        use crate::ProofReadPhase;
-
         if !self.closed_root_proof_rows(execution, owner, activation).is_some_and(|rows| rows.contains(&row)) {
             return SemanticLookup::Unavailable;
         }
         let Some(call) = execution.root_call.as_ref() else { return SemanticLookup::Unavailable; };
+        let Some(returned) = execution.root_return(row) else { return SemanticLookup::Unavailable; };
+        self.partition_observed_proof_term(owner, &call.activation, &call.observations, &returned,
+            term, phase, path, universals, witness, ids)
+    }
+
+    pub(super) fn partition_observed_proof_term(
+        &mut self, owner: &crate::PreparedProofInstance, activation: &CallActivation<Value, ()>,
+        entry_observations: &PlaceObservations, returned: &ReturningState<Value>,
+        term: usize, phase: crate::ProofReadPhase, path: Option<&PathCondition>, universals: &[Value],
+        witness: Option<&super::proof_root::RootWitness>, ids: &mut EvaluationIds,
+    ) -> SemanticLookup<ExecutionPartition> {
+        use crate::ProofReadPhase;
+        if activation.id() != &returned.activation { return SemanticLookup::Unavailable; }
         let binding = owner.binding();
         let Some(plan) = binding.plan.as_ref() else { return SemanticLookup::Unavailable; };
         // Appraisal of the entry domain uses the entry store; rule terms
@@ -2435,22 +2449,21 @@ impl PreparedExecution<'_> {
             ProofReadPhase::CallReturn if plan.applicability != Some(term) && !plan.decreases.contains(&term) => false,
             _ => return SemanticLookup::Unavailable,
         };
-        let Some(returned) = execution.root_return(row) else { return SemanticLookup::Unavailable; };
         let (memory, observations, outputs) = if entry {
             // Share immutable initial observations without substituting
             // the return's module bindings for the captured entry's.
-            let Some(observations) = call.entry_observations_at_return(&returned)
+            let Some(observations) = entry_observations.merge_initial_observations(&returned.observations)
                 else { return SemanticLookup::Unavailable; };
-            (call.activation.entry_memory(), observations, None)
+            (activation.entry_memory(), observations, None)
         } else {
-            (&returned.memory, returned.observations, Some(returned.outputs.as_slice()))
+            (&returned.memory, returned.observations.clone(), Some(returned.outputs.as_slice()))
         };
         // The proof term sees the original return path even when it reads
         // the entry snapshot. Its domain cannot change the program path.
         let path = match path {
             Some(path) if returned.path.covers(path) => path.clone(),
             Some(_) => return SemanticLookup::Unavailable,
-            None => returned.path,
+            None => returned.path.clone(),
         };
         let observations = match witness {
             Some(selected) if !entry => match observations.merge_initial_observations(&selected.observations) {
@@ -2460,8 +2473,46 @@ impl PreparedExecution<'_> {
             Some(_) => return SemanticLookup::Unavailable,
             None => observations,
         };
-        self.partition_bound_proof_region(owner, term, &call.activation.arguments, outputs, universals, witness,
-            path, memory, observations, returned.trace, ids)
+        self.partition_bound_proof_region(owner, term, &activation.arguments, outputs, universals, witness,
+            path, memory, observations, returned.trace.clone(), ids)
+    }
+
+    pub(super) fn drained_leaf_observation<'a>(
+        &mut self, execution: &'a ExecutionPartition, done: &CallCompletion,
+        owner: &crate::PreparedProofInstance, ids: &EvaluationIds,
+    ) -> Option<&'a ObservedCall> {
+        if !execution.drained_observation.as_ref()?.matches(done) || !execution.has_direct_check_purpose()
+            || !execution.matches_prepared(self.prepared) || !owner.matches_prepared(self.prepared)
+            || !self.is_check_policy_scope() || !ids.owns_activation(&done.activation)
+            || !std::ptr::eq(execution.completed_call(done.observation, &done.activation)?, done)
+            || done.open || done.terminating != 0 || done.returning == 0 || done.returning != done.return_rows.len()
+            || !done.return_rows.windows(2).all(|w| w[0] < w[1])
+            || !execution.pending.is_empty() || !execution.terminal_paths.is_empty()
+            || !execution.contract_failures.is_empty() || !execution.narrow_discards.is_empty()
+            || !execution.parameter_diagnostics.is_empty() || !execution.observation_effects.is_empty()
+            || !execution.deferred_cycles.is_empty() || !execution.conditional_returns.is_empty()
+            || !execution.represented_generators.is_empty() || execution.observed_children(&done.activation).next().is_some()
+        { return None; }
+        let (index, call) = execution.observed_call(&done.activation)?;
+        let instance = call.activation.target.nominal()?;
+        let ObservedCallSite::Expression(site) = call.site else { return None; };
+        let SemanticLookup::Found(invoked) = self.invocation(&call.caller, site) else { return None; };
+        if index != done.observation || call.selector != SemanticInvocationTarget::Instance(instance.clone())
+            || invoked.target != call.selector || instance.template.generic_arity != 0
+            || owner.binding().instance.as_ref() != Some(instance) || owner.binding().external.is_some()
+            || !self.mechanically_readonly_instance(instance)
+        { return None; }
+        let root = Root::Callable(instance.template.clone());
+        let SemanticLookup::Found(graph) = self.graph(&root) else { return None; };
+        if !graph.entry_points().all(|pt| !matches!(pt, Point::AnalysisGate { .. } | Point::AnalysisReport { .. })
+            && self.flow_point_stays_in_frame(&root, pt)) { return None; }
+        let mut paths = Vec::new();
+        for &row in &done.return_rows {
+            let returned = execution.call_returns.get(row)?;
+            if returned.activation != done.activation || !call.activation.entry_path.covers(&returned.path) { return None; }
+            paths.push(&returned.path);
+        }
+        call.activation.entry_path.uncovered_by(paths).is_empty().then_some(call)
     }
 
     /// Observe a measure coordinate at the two real call entries. This
@@ -5594,6 +5645,7 @@ impl PreparedExecution<'_> {
                 let open = group.completion.open;
                 let terminating = group.completion.terminating;
                 let placement = result.register_completion(group.completion);
+                result.drained_observation = group.drained;
                 let completion = &result.call_completions[placement];
                 let boundary = ids.input_boundary();
                 let refinements = if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot | EvalPurpose::ProofConditioned) {
@@ -5601,6 +5653,7 @@ impl PreparedExecution<'_> {
                 } else {
                     Vec::new()
                 };
+                result.drained_observation = None;
                 // Discard the whole request on a wrong row ID or duplicate;
                 // partial work must not remove a continuation by accident.
                 let mut by_row = HashMap::new();

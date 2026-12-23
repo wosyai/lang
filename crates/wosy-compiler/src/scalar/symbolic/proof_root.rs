@@ -47,6 +47,7 @@ struct RootProofEngine<'a, 'p> {
     execution: &'a ExecutionPartition,
     owner: &'a PreparedProofInstance,
     activation: &'a ActivationId,
+    drained_child: Option<&'a super::ObservedCall>,
     ids: &'a mut EvaluationIds,
 }
 
@@ -55,10 +56,16 @@ impl RootProofEngine<'_, '_> {
         -> Result<Vec<(PathCondition, Value, PlaceObservations)>, RootProofReadFailure>
     {
         use RootProofReadFailure as Failure;
-        let SemanticLookup::Found(read) = self.evaluator.partition_root_proof_term_in_domain(
-            self.execution, self.owner, self.activation, row.index, term, phase, Some(&row.path), &row.universals,
-            row.witness.as_ref(), self.ids,
-        ) else { return Err(Failure::Unavailable); };
+        let read = match self.drained_child {
+            Some(call) => {
+                let returned = self.execution.call_returns.get(row.index).ok_or(Failure::Unavailable)?;
+                self.evaluator.partition_observed_proof_term(self.owner, &call.activation, &call.observations,
+                    returned, term, phase, Some(&row.path), &row.universals, row.witness.as_ref(), self.ids)
+            }
+            None => self.evaluator.partition_root_proof_term_in_domain(self.execution, self.owner,
+                self.activation, row.index, term, phase, Some(&row.path), &row.universals, row.witness.as_ref(), self.ids),
+        };
+        let SemanticLookup::Found(read) = read else { return Err(Failure::Unavailable); };
         if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.observation_effects.is_empty()
             || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty() || !read.contract_failures.is_empty()
             || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty()
@@ -241,20 +248,65 @@ impl PreparedExecution<'_> {
     ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>>
     {
         use PreparedProofFailure as Failure;
-        let binding = owner.binding();
-        let plan = binding.plan.as_ref().ok_or(Failure::NotPrepared)?;
+        owner.binding().plan.as_ref().ok_or(Failure::NotPrepared)?;
         let rows = self.closed_root_proof_rows(execution, owner, activation)
             .ok_or(Failure::OpenSymbolicPartition)?;
+        self.verify_direct_rows(execution, owner, activation, None,
+            rows.map(|index| (index, execution.returns[index].path.clone())), ids)
+    }
+
+    /// Admits one authored ordinary declaration during its scheduler callback,
+    /// not a proof that the child's declaration universe is complete.
+    pub(super) fn verify_drained_leaf_proof(
+        &mut self, execution: &ExecutionPartition, done: &super::CallCompletion,
+        owner: &PreparedProofInstance, ids: &mut EvaluationIds,
+    ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>> {
+        use PreparedProofFailure as Failure;
+        let call = self.drained_leaf_observation(execution, done, owner, ids).ok_or(Failure::OpenSymbolicPartition)?;
+        let member = &call.activation.target.nominal().ok_or(Failure::NotPrepared)?.template.function;
+        let prepared = self.prepared;
+        let SemanticLookup::Found(module) = prepared.semantic_modules().module(prepared.project(), &member.module)
+            else { return Err(Failure::NotPrepared); };
+        if prepared.check_integer_policies().and_then(|scope| scope.lookup(&member.module)).is_some()
+            || prepared.is_runtime_policy_companion(&module.source) || owner.binding().module != module.source
+            || owner.binding().member != member.name { return Err(Failure::NotPrepared); }
+        let SemanticLookup::Found(facts) = self.proof_attachment_facts(member) else { return Err(Failure::NotPrepared); };
+        let indexed = prepared.proof_attachments(&member.module, &member.name).ok_or(Failure::NotPrepared)?;
+        if facts.len() != indexed.len() { return Err(Failure::NotPrepared); }
+        let mut matches = 0;
+        for (&ordinal, fact) in indexed.iter().zip(&facts) {
+            let decl = prepared.proof_declarations().get(ordinal).ok_or(Failure::NotPrepared)?;
+            let selector = prepared.proof_binding_selector(ordinal).ok_or(Failure::NotPrepared)?;
+            if selector.module != module.source || selector.member != member.name
+                || crate::scalar::proof::SemanticProofAttachment::from_prepared(decl, selector) != *fact {
+                return Err(Failure::NotPrepared);
+            }
+            if selector.external.is_none() && decl.source == owner.source && decl.name == owner.proof
+                && owner.module == crate::SemanticModuleId::from(&decl.source) { matches += 1; }
+        }
+        if matches != 1 { return Err(Failure::NotPrepared); }
+        self.verify_direct_rows(execution, owner, &done.activation, Some(call),
+            done.return_rows.iter().map(|&index| (index, execution.call_returns[index].path.clone())), ids)
+    }
+
+    fn verify_direct_rows(
+        &mut self, execution: &ExecutionPartition, owner: &PreparedProofInstance,
+        activation: &ActivationId, drained_child: Option<&super::ObservedCall>,
+        rows: impl Iterator<Item=(usize, PathCondition)>, ids: &mut EvaluationIds,
+    ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>> {
+        use PreparedProofFailure as Failure;
+        let binding = owner.binding();
+        let plan = binding.plan.as_ref().ok_or(Failure::NotPrepared)?;
         if !plan.decreases.is_empty()
             || !(plan.steps.iter().all(|step| matches!(step.rule, PreparedProofRule::Show(_)))
                 || matches!(plan.steps.as_slice(), [step] if matches!(step.rule, PreparedProofRule::Witness(_))))
         {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));
         }
-        let mut engine = RootProofEngine { evaluator: self, execution, owner, activation, ids };
-        let rows = rows.map(|index| ObservedReturn {
+        let mut engine = RootProofEngine { evaluator: self, execution, owner, activation, drained_child, ids };
+        let rows = rows.map(|(index, path)| ObservedReturn {
             activation: activation.clone(), state: RootProofRow {
-                index, path: execution.returns[index].path.clone(), universals: Vec::new(), witness: None,
+                index, path, universals: Vec::new(), witness: None,
             },
         });
         verify_prepared_returning(&mut engine, binding, activation, ReturnClosure::Closed, rows)

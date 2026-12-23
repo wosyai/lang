@@ -21,8 +21,19 @@ struct Progress<W> {
 
 pub(super) struct Settled<W> {
     pub completion: CallCompletion,
+    pub drained: Option<DrainedCall>,
     pub parent: Option<ActivationId>,
     pub parked: Vec<(usize, W)>,
+}
+
+/// A scheduler-started activation whose counted flights were all retired.
+/// Immediate boundaries have no such authority.
+pub(super) struct DrainedCall(ActivationId, usize);
+
+impl DrainedCall {
+    pub(super) fn matches(&self, completion: &CallCompletion) -> bool {
+        self.0 == completion.activation && self.1 == completion.observation
+    }
 }
 
 impl<W> CallScheduler<W> {
@@ -73,6 +84,7 @@ impl<W> CallScheduler<W> {
     ) -> Settled<W> {
         self.retain(parent);
         Settled {
+            drained: None,
             completion: CallCompletion {
                 activation, observation, returning: parked.len(),
                 return_rows: parked.iter().map(|(row, _)| *row).collect(),
@@ -100,6 +112,7 @@ impl<W> CallScheduler<W> {
         if call.flights != 0 { return None; }
         let call = self.calls.remove(&activation).expect("finished activation");
         Some(Settled {
+            drained: Some(DrainedCall(activation.clone(), call.observation)),
             completion: CallCompletion {
                 activation, observation: call.observation, returning: call.parked.len(),
                 return_rows: call.parked.iter().map(|(row, _)| *row).collect(),
@@ -129,6 +142,9 @@ mod tests {
         assert_eq!(scheduler.next(), Some("resume original expression"));
         scheduler.returned(&child, 3, "actual continuation");
         let settled = scheduler.finish(Some(child.clone()), false, 0).unwrap();
+        assert!(settled.drained.as_ref().is_some_and(|origin| origin.matches(&settled.completion)));
+        let boundary = scheduler.classified_boundary(ids.activation(), None, 8, vec![(4, "external return")], 0, false);
+        assert!(boundary.drained.is_none());
         assert_eq!(settled.completion.activation, child);
         assert_eq!(settled.completion.return_rows, [3]);
         assert_eq!(settled.parked, [(3, "actual continuation")]);

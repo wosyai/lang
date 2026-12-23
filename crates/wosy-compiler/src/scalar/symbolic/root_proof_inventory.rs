@@ -146,6 +146,66 @@ mod tests {
     }
 
     #[test]
+    fn drained_leaf_observes_two_real_declarations_only_during_its_ordinary_completion() {
+        use super::super::{CallCompletion, ReturnRefinement};
+        struct ChildObserver {
+            owners: [std::sync::Arc<crate::PreparedProofInstance>; 2],
+            seen: Option<ActivationId>,
+            stream: Option<EvaluationIds>,
+        }
+        impl RegionInputs for ChildObserver {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+            fn call_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+                done: &CallCompletion, ids: &mut EvaluationIds) -> Vec<ReturnRefinement>
+            {
+                let (_, call) = part.observed_call(&done.activation).unwrap();
+                if call.activation.target.nominal() != self.owners[0].binding().instance.as_ref() { return vec![]; }
+                assert!(self.seen.replace(done.activation.clone()).is_none());
+                self.stream = Some(ids.share_source());
+                assert!(matches!(eval.verify_drained_leaf_proof(part, done, &self.owners[0], ids),
+                    Ok(Some(ref d)) if d.dependencies().is_empty()));
+                assert!(matches!(eval.verify_drained_leaf_proof(part, done, &self.owners[1], ids),
+                    Err(PreparedProofFailure::Step(ref s))
+                        if s.reason == ProofFailureKind::Goal(RootProofReadFailure::Inconclusive)));
+                vec![]
+            }
+        }
+        let source = SourceIdentity::new("p".into(), "fixture".into(), "ordinary-leaf.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool() helper = fn { true };
+            proof law for helper() -> (out) ensures (out) {}
+            proof opposite for helper() -> (out) ensures (out) { core.show(!out); }
+            bool initialized = helper();
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let module = SemanticModuleId::from(&source);
+        let member = SemanticBodyId { module: module.clone(), name: "helper".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&member).result else { panic!("helper"); };
+        let helper = body.template_id().unwrap().instance(vec![]).unwrap();
+        let owners = ["law", "opposite"].map(|name| {
+            let ordinal = prepared.proof_declarations().iter().position(|decl| decl.name == name).unwrap();
+            prepared.materialize_proof_instance(ordinal, &helper).unwrap()
+        });
+        let mut observer = ChildObserver { owners, seen: None, stream: None };
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = eval.check_roots(&module, RootCoverage::MainFlowOnly, &mut observer)
+            else { panic!("ordinary startup"); };
+        let SemanticLookup::Found(startup) = roots.main else { panic!("startup ran"); };
+        let id = observer.seen.unwrap();
+        let (index, _) = startup.observed_call(&id).unwrap();
+        let done = startup.completed_call(index, &id).unwrap();
+        let mut same_stream = observer.stream.unwrap();
+        assert!(same_stream.owns_activation(&id));
+        assert!(matches!(eval.verify_drained_leaf_proof(&startup, done, &observer.owners[0], &mut same_stream),
+            Err(PreparedProofFailure::OpenSymbolicPartition)));
+    }
+
+    #[test]
     fn package_root_and_startup_call_have_distinct_live_proof_authorities() {
         use super::super::{CallCompletion, ReturnRefinement};
         use crate::SemanticInvocationTarget;
