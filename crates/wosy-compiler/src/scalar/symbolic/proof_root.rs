@@ -115,6 +115,12 @@ impl RootProofEngine<'_, '_> {
                         todo.extend([left, right]);
                     }
                     (Op::Unary(crate::UnaryOperator::LogicalNot), [value]) => todo.push(value),
+                    (Op::Binary(crate::BinaryOperator::And | crate::BinaryOperator::Or), [left, right]) if context => {
+                        // Classify both operands, but never read the right operand
+                        // here: only the executable short-circuit edge demands it.
+                        *partial = true;
+                        todo.extend([left, right]);
+                    }
                     _ => return false,
                 },
                 F::Bound(I::CallInput(_) | I::CallOutput(_) | I::Universal(_) | I::RewriteHole)

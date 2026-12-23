@@ -9279,6 +9279,11 @@ mod tests {
             proof above for signed_echo(v) -> (out) ensures (0 > out) { core.rewrite(out == v, 0 > _); }
             proof at_least for signed_echo(v) -> (out) ensures (0 >= out) { core.rewrite(out == v, 0 >= _); }
             proof nonzero for signed_echo(v) -> (out) ensures (out != 0) { core.rewrite(out == v, _ != 0); }
+            proof either for echo(v) -> (out) ensures (out || false) { core.rewrite(out == v, _ || false); }
+            proof both for echo(v) -> (out) ensures (true && out) { core.rewrite(out == v, true && _); }
+            proof skipped for echo(v) -> (out) ensures (true || (out && (core.div_trunc<u8>(1, 0) == 0))) {
+                core.rewrite(out == v, true || (_ && (core.div_trunc<u8>(1, 0) == 0)));
+            }
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
@@ -9289,8 +9294,8 @@ mod tests {
         let mut ids = EvaluationIds::default();
         for (name, args, expected) in [
             ("select", vec![Value::Integer(Term::constant(7)), Value::Integer(Term::constant(11))], vec![(0,true),(1,true),(2,false)]),
-            ("echo", vec![Value::Bool(Condition::Constant(false))], vec![(3,true)]),
-            ("echo", vec![Value::Bool(Condition::Constant(true))], vec![(3,false)]),
+            ("echo", vec![Value::Bool(Condition::Constant(false))], vec![(3,true),(9,false),(10,false),(11,true)]),
+            ("echo", vec![Value::Bool(Condition::Constant(true))], vec![(3,false),(9,true),(10,true),(11,true)]),
             ("signed_echo", vec![Value::Integer(Term::constant(-128))], vec![(4,true),(5,true),(6,true),(7,true),(8,true)]),
             ("signed_echo", vec![Value::Integer(Term::constant(0))], vec![(4,false),(5,true),(6,false),(7,true),(8,false)]),
             ("signed_echo", vec![Value::Integer(Term::constant(127))], vec![(4,false),(5,false),(6,false),(7,false),(8,true)]),
