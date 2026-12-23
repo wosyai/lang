@@ -272,20 +272,73 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct LeafCollector(Vec<LocalChildEvidence>);
+    impl RegionInputs for LeafCollector {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn call_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
+            done: &super::super::CallCompletion, ids: &mut EvaluationIds) -> Vec<super::super::ReturnRefinement> {
+            self.0.push(eval.drained_leaf_evidence(part, done, ids).expect("direct completed leaf"));
+            vec![]
+        }
+    }
+
     #[test]
-    fn completed_overload_calls_use_the_selected_eager_arm() {
-        use super::super::{CallCompletion, ReturnRefinement, Term, Value};
-        #[derive(Default)]
-        struct Collector(Vec<LocalChildEvidence>);
-        impl RegionInputs for Collector {
-            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
-                -> Option<Vec<RegionInputOutcome>> { None }
-            fn call_completed(&mut self, eval: &mut PreparedExecution<'_>, part: &ExecutionPartition,
-                done: &CallCompletion, ids: &mut EvaluationIds) -> Vec<ReturnRefinement> {
-                self.0.push(eval.drained_leaf_evidence(part, done, ids).expect("direct completed overload arm"));
-                vec![]
+    fn completed_child_retains_the_established_slice_of_its_own_header() {
+        use super::super::{Term, Value};
+        let source = SourceIdentity::new("p".into(), "fixture".into(), "child-header.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(bool) leaf = fn(flag) { flag; 1 };
+            u8(bool) relay = fn(flag) { leaf(flag) };
+            proof wrong for leaf(flag) -> (out)
+                where (if (flag) { true } else { core.div_trunc<u8>(1,0) == 1 })
+                ensures (exists (u8 w) { w == 0 }) { core.witness(out); }
+            proof matching for leaf(flag) -> (out)
+                where (if (flag) { true } else { core.div_trunc<u8>(1,0) == 1 })
+                ensures (exists (u8 w) { w == out }) { core.witness(out); }
+            proof excluded for leaf(flag) -> (out)
+                where (if (flag) { false } else { core.div_trunc<u8>(1,0) == 1 })
+                ensures (false) {}
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let mut eval = PreparedExecution::new(&prepared);
+        let mut observer = LeafCollector::default();
+        let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::Package, &mut observer)
+            else { panic!("executed package"); };
+        let [leaf] = observer.0.as_slice() else { panic!("one relay call"); };
+        let relay = roots.additional.iter().find(|r| r.template.function.name == "relay").unwrap();
+        let [ctx] = relay.contexts.as_slice() else { panic!("bool context"); };
+        let SemanticLookup::Found(run) = &ctx.execution else { panic!("relay ran"); };
+        let (_, call) = run.observed_call(&leaf.activation).unwrap();
+        assert_eq!(call.parent_activation.as_ref(), Some(run.root_call.as_ref().unwrap().activation.id()));
+        let done = run.completed_call(leaf.observation, &leaf.activation).unwrap();
+        let [row] = done.return_rows.as_slice() else { panic!("one actual child return"); };
+
+        assert!(matches!(run.call_returns[*row].outputs.as_slice(), [Value::Integer(n)] if n == &Term::constant(1)));
+        assert_eq!(leaf.declarations.len(), 3);
+        for item in &leaf.declarations {
+            assert_eq!(item.source, source);
+            match item.name.as_str() {
+                "wrong" => {
+                    let step = &prepared.proof_plans(item.ordinal)[0].plan.as_ref().unwrap().steps[0];
+                    assert!(matches!(&item.outcome, LocalObligation::Pending(PreparedProofFailure::Step(s))
+                        if s.span == step.span && s.reason == ProofFailureKind::Goal(RootProofReadFailure::WitnessPredicateNotEstablished)), "{item:?}");
+                }
+                "matching" | "excluded" => assert!(matches!(&item.outcome,
+                    LocalObligation::Pending(PreparedProofFailure::Domain(RootProofReadFailure::Inconclusive))), "{item:?}"),
+                _ => panic!("{item:?}"),
             }
         }
+    }
+
+    #[test]
+    fn completed_overload_calls_use_the_selected_eager_arm() {
+        use super::super::{Term, Value};
         let source = SourceIdentity::new("p".into(), "fixture".into(), "family-calls.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
             choose = overload {
@@ -304,7 +357,7 @@ mod tests {
             ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
         ).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
         let mut eval = PreparedExecution::new(&prepared);
-        let mut observer = Collector::default();
+        let mut observer = LeafCollector::default();
         let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut observer)
             else { panic!("startup roots"); };
         let SemanticLookup::Found(startup) = roots.main else { panic!("executed startup"); };

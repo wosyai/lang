@@ -246,9 +246,10 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
     fn restrict_partition(&mut self, row: RootProofRow, term: usize, phase: ProofReadPhase)
         -> Result<(Vec<Self::State>, Option<Self::Failure>), Self::Failure>
     {
-        // Only a direct root header may keep results of one partly drained
-        // term. A disjoint pending path is still an unclosed obligation.
-        let retain = self.drained_child.is_none() && self.owner.binding().plan.as_ref().is_some_and(|plan| {
+        // Both direct roots and scheduler-drained leaves read the authored
+        // header on the selected activation's entry/return snapshots. A
+        // disjoint pending path is still an unclosed obligation for either.
+        let retain = self.owner.binding().plan.as_ref().is_some_and(|plan| {
             match phase {
                 ProofReadPhase::CallEntry => plan.applicability == Some(term),
                 ProofReadPhase::CallReturn => plan.universal_domains.contains(&Some(term)),
