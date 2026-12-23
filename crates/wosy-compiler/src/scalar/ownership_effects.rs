@@ -161,6 +161,7 @@ pub(super) fn summarize(
     while let Some((callee, effect)) = pending.pop_front() {
         for (caller, invocation) in reverse.get(&callee).into_iter().flatten() {
             let (facts, observed) = bodies[caller];
+            let mut capture_open = false;
             let mut actuals = match &effect.referent {
                 EffectSource::Formal { position, suffix } if suffix.is_empty() => Some(
                     observed.grant_ports.arguments[*invocation].get(position)
@@ -172,6 +173,7 @@ pub(super) fn summarize(
                         .flat_map(|(_, loans)| loans.iter().copied()).collect(),
                 ),
                 EffectSource::Captured(loan) => {
+                    capture_open = foreign_environments.contains(&(caller.clone(), *invocation, callee.clone()));
                     let (selected, _) = bodies[&callee];
                     let cell = selected.incoming_loans.iter().find_map(|port| match &port.source {
                         IncomingSource::Capture(cell) if port.loan == *loan => Some(cell),
@@ -180,15 +182,18 @@ pub(super) fn summarize(
                     Some(observed.captured_call_values.iter().filter(|row| row.invocation == *invocation
                         && cell == Some(&row.source)
                         && facts.closures[row.construction].construction.invocation_root == callee.scope)
-                        .flat_map(|row| row.possible_grants.iter().copied()).collect())
+                        .flat_map(|row| {
+                            // A possible local grant remains useful, but is
+                            // not exhaustive after a prior shared-cell call.
+                            capture_open |= row.possible_grants.is_empty() || topology.preceding_capture_may_write(caller, row);
+                            row.possible_grants.iter().copied()
+                        }).collect())
                 }
                 EffectSource::Module(_) | EffectSource::Open => None,
             };
             if actuals.as_ref().is_some_and(Vec::is_empty) {
                 actuals = None;
             }
-            let capture_open = matches!(effect.referent, EffectSource::Captured(_))
-                && foreign_environments.contains(&(caller.clone(), *invocation, callee.clone()));
             let applied = summaries.applied.entry((caller.clone(), *invocation)).or_default();
             match &actuals {
                 Some(loans) => applied.extend(loans.iter().map(|&grant| AppliedEffect { mode: effect.mode, grant: Some(grant) })),

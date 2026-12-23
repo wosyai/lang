@@ -206,6 +206,11 @@ impl SummaryTopology {
         let (targets, open) = self.targets.get(body)?.get(&invocation)?;
         Some((targets.as_slice(), *open))
     }
+
+    pub(super) fn preceding_capture_may_write(&self, caller: &Context, row: &super::ownership_flow::CapturedCallValue) -> bool {
+        row.preceding_shared_calls.iter().any(|&prior| self.targets_at(caller, prior).is_none_or(|(targets, open)|
+            open || targets.is_empty() || targets.iter().any(|target| !self.read_only_leaves.contains(target))))
+    }
 }
 
 pub(super) fn summary_topology(
@@ -249,7 +254,7 @@ pub(super) fn summarize_calls(
     topology: &SummaryTopology,
     lens: PortLens,
 ) -> SummaryReturns {
-    let SummaryTopology { size, base, targets, read_only_leaves } = topology;
+    let SummaryTopology { size, base, targets, .. } = topology;
     let mut state = SummaryWorklist::new(*size);
     let mut outputs = BTreeMap::<Output, Vec<Port>>::new();
     for (body, (facts, observed)) in bodies {
@@ -314,9 +319,7 @@ pub(super) fn summarize_calls(
                         for port in &callee.incoming_loans {
                             if matches!(&port.source, IncomingSource::Capture(cell) if *cell == row.source) {
                                 captured.entry(port.loan).or_default().extend(lens.captures(row).iter().map(|loan| start + loan.0));
-                                if row.preceding_shared_calls.iter().any(|prior| call_targets.get(prior).is_none_or(|(targets, open)|
-                                    *open || targets.is_empty() || targets.iter().any(|target| !read_only_leaves.contains(target))))
-                                {
+                                if topology.preceding_capture_may_write(body, row) {
                                     partial_captures.insert(port.loan);
                                 }
                             }

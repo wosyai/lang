@@ -1048,7 +1048,8 @@ pub(super) struct CapturedCallValue {
     pub(super) possible_loans: Vec<Loan>,
     pub(super) possible_grants: Vec<Loan>,
     /// Reachable earlier invocations sharing this cell, not proof that they
-    /// wrote it. Used only when substituting an actual return port.
+    /// wrote it. Consulted when substituting the selected capture in
+    /// a returned-reference port or an observed referent effect.
     pub(super) preceding_shared_calls: Vec<usize>,
     /// Exact empty substitution at this invocation only, not a nullness
     /// verdict about an unknown cell or evidence that an allocation died.
@@ -1086,7 +1087,10 @@ fn captured_call_values(
         if let Some(origin) = value.origin {
             value.possible_loans = reaching_loans(solver, value.point, origin);
             value.possible_grants = reaching_grants(solver, value.point, origin);
-            if !facts.call_loans.iter().any(|port| port.invocation == value.invocation) { continue; }
+            let returns_reference = facts.call_loans.iter().any(|port| port.invocation == value.invocation);
+            // Empty grants already map to an open referent effect; only a
+            // concrete candidate could otherwise be mistaken for exhaustive.
+            if !returns_reference && value.possible_grants.is_empty() { continue; }
             let cell = cells.iter().find(|cell| cell.cell == value.source);
             if let Some(cell) = cell {
                 for row in descriptors {
@@ -1101,7 +1105,7 @@ fn captured_call_values(
                     }
                 }
             }
-            if !facts.authored_null_values.is_empty() && value.possible_loans.is_empty()
+            if returns_reference && !facts.authored_null_values.is_empty() && value.possible_loans.is_empty()
                 && value.possible_grants.is_empty() && matches!(value.source.storage, SemanticStorageFact::Local(_))
                 && !solver.can_reissue(value.point)
             {
