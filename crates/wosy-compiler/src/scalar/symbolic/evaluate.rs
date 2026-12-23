@@ -9056,6 +9056,87 @@ decreases (n, core.div_trunc<u8>(a ^ b,0)) { core.use(nestedPartial(tag,0,b,c,a)
     }
 
     #[test]
+    fn a_child_outside_the_proof_domain_is_distinct_from_an_unresolved_where() {
+        use crate::proof_kernel::{InductionMeasureFailure, ProofAuthority, ProofAuthorityError, ProofContext, ProofUse};
+        use super::super::proof_root::{ConcreteProofDeclaration, RootMeasureAuthorityFailure, RootMeasureFailure};
+        struct Probe {
+            owners: Vec<Arc<crate::PreparedProofInstance>>,
+            results: Vec<Result<(), RootMeasureAuthorityFailure>>,
+        }
+        impl RegionInputs for Probe {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+
+            fn conditional_cycle(&mut self, evaluator: &mut PreparedExecution<'_>, run: &ExecutionPartition,
+                cycle: &DeferredCycle, seed: &ConditionalReturnSeed, ids: &mut EvaluationIds,
+            ) -> Option<Vec<ReturnFacts>> {
+                let index = run.deferred_cycles.len().checked_sub(1)?;
+                let parent = run.root_call.as_ref()?.activation.id();
+                assert!(seed.matches(run, index, cycle));
+                for owner in &self.owners {
+                    let context = ProofContext {
+                        declaration: ConcreteProofDeclaration::from_prepared(owner)?, observation: parent.clone(),
+                    };
+                    let mut authority = ProofAuthority::default();
+                    let probe = authority.verify_returning_induction(context.clone(), |active| {
+                        evaluator.check_deferred_root_descent(active, run, owner, parent,
+                            cycle.activation.id(), index, cycle.occurrence, ids).expect("valid strict edge");
+                        self.results.push(evaluator.authorize_deferred_root_self_use(
+                            active, run, owner, index, 0, seed, ids,
+                        ).map(|usage| {
+                            let ProofUse::Induction(hypothesis) = usage else { panic!("not a local hypothesis"); };
+                            let assumption = hypothesis.into_returning_assumption();
+                            assert_eq!(&assumption.activation, cycle.activation.id());
+                            assert!(!assumption.rows.is_empty());
+                        }));
+                        Ok::<_, ()>(None)
+                    });
+                    assert!(matches!(probe, Ok(None)));
+                    assert!(authority.verified(&context).unwrap().is_none());
+                }
+                None // Probe only: not even a conditioned continuation is scheduled.
+            }
+        }
+        let source = SourceIdentity::new("project".into(), "p".into(), "where_edge.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
+        let parsed = parse_source(source.clone(), r#"%%start
+generic T;
+u8(T,u8) walk = fn(tag,n) { if (n == 0) { 7 } else { walk<T>(tag,0) } };
+proof inside for walk(tag,n) -> (out) where (n <= 1) ensures (out == 7) decreases (n) { core.use(inside(tag,0)); }
+proof outside for walk(tag,n) -> (out) where (n == 1) ensures (out == 7) decreases (n) { core.use(outside(tag,0)); }
+proof partial for walk(tag,n) -> (out) where (core.div_trunc<u8>(1,n) == 1) ensures (out == 7) decreases (n) { core.use(partial(tag,0)); }
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
+        let SemanticLookup::Found(crate::SemanticFact::CallableTemplates(templates)) =
+            prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id)) else { panic!("walk"); };
+        let [template] = templates.as_slice() else { panic!("one template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let mut probe = Probe { owners: (0..3).map(|i| prepared.materialize_proof_instance(i, &instance).unwrap()).collect(),
+            results: Vec::new() };
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let args = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1))];
+        let SemanticLookup::Found(ordinary) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(template.clone()),
+            PathCondition::default(), ready_inputs(&args), &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("ordinary root"); };
+        assert!(ordinary.returns.is_empty() && ordinary.call_returns.is_empty() && ordinary.conditional_returns.is_empty());
+        let SemanticLookup::Found(conditioned) = evaluator.partition_proof_context_instance(
+            &ordinary, &instance, PathCondition::default(), ready_inputs(&args), &Memory::default(),
+            &PlaceObservations::default(), &mut ids, &mut probe,
+        ) else { panic!("conditioned root"); };
+        assert!(conditioned.is_proof_conditioned() && conditioned.returns.is_empty()
+            && conditioned.call_returns.is_empty() && conditioned.conditional_returns.is_empty());
+        assert!(matches!(probe.results.as_slice(), [
+            Ok(()), Err(ProofAuthorityError::OutsideApplicability),
+            Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(RootMeasureFailure::OpenCoordinate))),
+        ]), "where true/false/partial: {:?}", probe.results);
+    }
+
+    #[test]
     fn conditioned_self_use_requires_exact_citation_and_constrains_only_the_child_seed() {
         use crate::proof_kernel::{ProofAuthority, ProofAuthorityError, ProofContext, ProofUse};
         use super::super::proof_root::ConcreteProofDeclaration;
