@@ -1613,6 +1613,30 @@ struct Packet { u8 value; }
     }
 
     #[test]
+    fn captured_reference_reset_to_authored_null_has_no_possible_return_backing() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+*u8(*u8) inspect = fn(input) {
+    *u8 current = input;
+    *u8() read = fn { current };
+    current = null;
+    read()
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("prepared lexical invocation");
+        let BodyDerivation::Observed { local, observed, .. } = &closed.analysis.bodies[&caller]
+            else { panic!("expected caller"); };
+        let [capture] = observed.captured_call_values.as_slice() else { panic!("one lexical cell"); };
+        assert!(capture.possible_loans.is_empty() && capture.possible_grants.is_empty());
+        let solver = Origins::new(&local.graph);
+        assert!(solver.always_resolved_by(capture.point, capture.origin.expect("caller-local cell"),
+            &HashSet::new(), Some(&local.authored_null_values)));
+        assert!(closed.analysis.returns[&(caller, 0)].is_empty());
+    }
+
+    #[test]
     fn nullable_call_result_keeps_its_receipt_separate_from_its_address() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation, ReleaseGuard};
         use super::super::ownership_resources::Placement;
