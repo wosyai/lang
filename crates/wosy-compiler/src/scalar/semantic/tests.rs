@@ -40,6 +40,44 @@ fn callable_members_preserve_enum_and_raw_field_projection() {
 }
 
 #[test]
+fn field_and_variant_projections_keep_their_owners_after_declarations_move() {
+    let selected = "struct Selected { u8 item; } enum Tone { quiet; bright; }";
+    let other = "struct Other { u8 item; } enum OtherTone { quiet; bright; }";
+    let functions = "u8(Selected) read = fn(x) { x.item }; Tone() choose = fn { Tone.bright };";
+    let observe = |revision: &str, text: String| {
+        let from = source("nominal_projections", revision);
+        let module = SemanticModuleId::from(&from);
+        let prepared = prepare(from, &text, ScalarTargetLayout::NATIVE64);
+        let source_row = &prepared.project().modules[0];
+        let declaration_positions = (
+            source_row.structs.iter().find(|s| s.name == "Selected").unwrap().id.index,
+            source_row.enums.iter().find(|e| e.name == "Tone").unwrap().id.index,
+        );
+        let select = |name: &str| {
+            let id = SemanticBodyId { module: module.clone(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("{name}"); };
+            let projections: Vec<_> = body.occurrences().filter_map(|row| body.projection(row.ordinal)).collect();
+            projections
+        };
+        let fields = select("read");
+        assert_eq!(prepared.semantic_nominal_kinds_indexed(), (1, 0));
+        let variants = select("choose");
+        assert_eq!(prepared.semantic_nominal_kinds_indexed(), (1, 1));
+        (declaration_positions, fields, variants)
+    };
+    let (old_positions, fields, variants) = observe("one", format!("{selected} {other} {functions}"));
+    let (new_positions, new_fields, new_variants) = observe("two", format!("{other} {selected} {functions}"));
+    assert_ne!(old_positions.0, new_positions.0);
+    assert_ne!(old_positions.1, new_positions.1);
+    assert!(!fields.is_empty() && fields.iter().all(|field| matches!(field,
+        SemanticProjection::Field { owner, name, raw_receiver: false, .. } if owner.name == "Selected" && name == "item")));
+    assert!(!variants.is_empty() && variants.iter().all(|variant| matches!(variant,
+        SemanticProjection::Variant { owner, name, tag: 1 } if owner.name == "Tone" && name == "bright")));
+    assert_eq!(fields, new_fields);
+    assert_eq!(variants, new_variants);
+}
+
+#[test]
 fn implicit_callable_field_receiver_is_not_anonymous() {
     let a = source("p", "implicit_receiver");
     let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };

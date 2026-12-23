@@ -333,6 +333,14 @@ impl SemanticModuleIndex {
         self.directory.exact_source(project, source)
     }
 
+    pub(super) fn struct_declaration<'a>(&self, project: &'a ScalarProject, id: &ScalarStructId) -> Option<&'a ScalarStruct> {
+        self.directory.struct_declaration(project, id)
+    }
+
+    pub(super) fn enum_declaration<'a>(&self, project: &'a ScalarProject, id: &ScalarEnumId) -> Option<&'a ScalarEnum> {
+        self.directory.enum_declaration(project, id)
+    }
+
     pub(super) fn resolved_type(&self, project: &ScalarProject, ty: &ScalarType) -> Option<SemanticType> {
         self.directory.resolved_type(project, ty)
     }

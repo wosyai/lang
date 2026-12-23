@@ -9,12 +9,11 @@ pub enum SemanticProjection {
 pub(super) fn field(
     index: &SemanticModuleIndex, project: &ScalarProject, id: &ScalarStructFieldId,
 ) -> Option<SemanticProjection> {
-    let module = index.exact_source(project, &id.structure.source)?;
-    let structure = module.structs.iter().find(|row| row.id == id.structure)?;
+    let structure = index.struct_declaration(project, &id.structure)?;
     let field = structure.fields.iter().find(|row| row.id == *id)?;
     Some(SemanticProjection::Field {
         owner: SemanticNominalId {
-            module: (&module.source).into(),
+            module: (&structure.id.source).into(),
             name: structure.name.clone(),
             kind: SemanticNominalKind::Struct,
         },
@@ -25,12 +24,11 @@ pub(super) fn field(
 fn variant(
     index: &SemanticModuleIndex, project: &ScalarProject, id: &ScalarEnumId, tag: u32,
 ) -> Option<SemanticProjection> {
-    let module = index.exact_source(project, &id.source)?;
-    let enumeration = module.enums.iter().find(|row| row.id == *id)?;
+    let enumeration = index.enum_declaration(project, id)?;
     let variant = enumeration.variants.iter().find(|row| row.tag == tag)?;
     Some(SemanticProjection::Variant {
         owner: SemanticNominalId {
-            module: (&module.source).into(),
+            module: (&enumeration.id.source).into(),
             name: enumeration.name.clone(),
             kind: SemanticNominalKind::Enum,
         },
