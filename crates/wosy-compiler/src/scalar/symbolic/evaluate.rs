@@ -8855,6 +8855,7 @@ u8(T, u8) walk = fn(value, level) {
 };
 proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (level) {
     core.use(measure(input, 0));
+    core.use(measure(input, 1));
 }
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -8869,6 +8870,7 @@ proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (leve
         let [template] = templates.as_slice() else { panic!("one template"); };
         let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
         let owner = prepared.materialize_proof_instance(0, &instance).unwrap();
+        assert_eq!(owner.binding().uses.len(), 2);
         let mut evaluator = PreparedExecution::new(&prepared);
         let mut ids = EvaluationIds::default();
         let arguments = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1))];
