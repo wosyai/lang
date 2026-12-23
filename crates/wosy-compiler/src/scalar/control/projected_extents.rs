@@ -3747,6 +3747,9 @@ impl<'a> ProjectedExtents<'a> {
                     if live.carried.contains_key(&key) || live.vacant.contains_key(&key)
                         || !live.owners.remove(&key)
                     { return None; }
+                    if record.movements.len() == 1
+                        && !live.pending.insert((movement.moved, Some(field)))
+                    { return None; }
                     if let Some((complement, _)) = record.complementary_cleanup(movement.ordinal) {
                         if let Some(owner) = complement {
                             let lane = (owner, Some(field));
@@ -3757,7 +3760,23 @@ impl<'a> ProjectedExtents<'a> {
                         if !live.selected_cleanup.insert((record.output, Some(field))) { return None; }
                     }
                 }
-                live.transferred_result = true;
+                // Conditional arms already carry the selected result through
+                // their join. A direct move instead has an exact output edge.
+                if record.movements.len() != 1 {
+                    live.transferred_result = true;
+                }
+            }
+            if let Some(record) = returning_record.filter(|record| record.output == point.id) {
+                if let [movement] = record.movements.as_slice() {
+                    self.exact_unchecked_root_output(record.output, movement.read)?;
+                    if live.transferred_result || live.pending.len() != record.fields.len() {
+                        return None;
+                    }
+                    for field in &record.fields {
+                        if !live.pending.remove(&(movement.moved, Some(field))) { return None; }
+                    }
+                    live.transferred_result = true;
+                }
             }
             if let Some(result) = returning.filter(|result| result.moved == point.id) {
                 // The existing result descriptor transfers one allocation.
