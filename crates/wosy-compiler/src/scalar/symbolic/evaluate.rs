@@ -2937,7 +2937,7 @@ impl PreparedExecution<'_> {
             self.prepared.live_snapshot_token().clone());
         let mut suspended = Vec::<ExecutionIsland>::new();
         let mut default_sites = BTreeMap::<DefaultKey, Vec<usize>>::new();
-        let mut checked_cycle_purity = HashMap::<SemanticTemplateId, bool>::new();
+        let mut checked_cycle_purity = HashMap::<SemanticInstanceId, bool>::new();
         // Only a static recipe is memoized within this live execution.
         // Its semantic reads use this run's ledger; permission from the
         // proof resolver is never memoized and is checked per activation.
@@ -5092,8 +5092,8 @@ impl PreparedExecution<'_> {
                             result.deferred_cycles.push(cycle);
                             if let Some(callee) = selected_target.nominal().filter(|callee|
                                 purpose == EvalPurpose::ProofConditioned
-                                    && *checked_cycle_purity.entry(callee.template.clone())
-                                        .or_insert_with(|| self.mechanically_readonly_callable(&callee.template)))
+                                    && *checked_cycle_purity.entry((*callee).clone())
+                                        .or_insert_with(|| self.readonly_instances((*callee).clone(), false).is_some()))
                             {
                                 let cycle = result.deferred_cycles.last().expect("recorded cycle observation");
                                 if let Some((path, outputs)) = arbitrary_scalars(&cycle.output_types, &state.path, ids) {
@@ -5699,7 +5699,11 @@ impl PreparedExecution<'_> {
                         match call.target {
                             SemanticInvocationTarget::Instance(instance) =>
                                 work.push(Visit::Enter(instance.template, instance.type_arguments)),
-                            SemanticInvocationTarget::Template { target, arguments: selected } if observation || parametric || observed_repeat => {
+                            // A concrete generic caller may itself invoke a generic
+                            // callee. Resolve it with this instance's actual types;
+                            // admission still checks every effect on every branch.
+                            SemanticInvocationTarget::Template { target, arguments: selected }
+                                if observation || parametric || observed_repeat || !arguments.is_empty() => {
                                 let selected = selected.iter().map(|ty| ty.substitute_arguments(arguments))
                                     .collect::<Option<Vec<_>>>()?;
                                 if selected.len() != target.generic_arity
@@ -8709,7 +8713,7 @@ u8(T, u8, u8, bool) walk = fn(value, level, invariant, flag) {
     }
 };
 proof measure for walk(input, level, invariant, flag) -> (out) ensures (out == 7)
-decreases (if (flag) { invariant } else { 0 }, level) {}
+decreases (if (flag) { invariant } else { core.sub_wrapping<u8>(invariant, invariant) }, level) {}
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
