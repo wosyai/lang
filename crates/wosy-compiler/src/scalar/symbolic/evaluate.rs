@@ -2363,6 +2363,71 @@ impl PreparedExecution<'_> {
             memory.clone(), observations.clone(), resolver)
     }
 
+    /// Read one prepared concrete proof term on an exact returning root row.
+    /// This does not run the executable callable or certify any proof rule.
+    /// Logical slots, lexical captures, and rewrite observations require a
+    /// separate binding context; this narrow entry must not invent them.
+    pub(crate) fn partition_root_proof_term(
+        &mut self, execution: &ExecutionPartition, owner: &crate::PreparedProofInstance,
+        activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
+        ids: &mut EvaluationIds,
+    ) -> SemanticLookup<ExecutionPartition> {
+        use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation, ProofReadPhase};
+
+        if !execution.matches_prepared(self.prepared) || !owner.matches_prepared(self.prepared)
+            || execution.purpose != EvalPurpose::Check || !execution.pending.is_empty()
+            || !execution.deferred_cycles.is_empty() || !execution.conditional_returns.is_empty()
+        {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(call) = execution.root_call.as_ref().filter(|call| call.activation.id() == activation)
+            else { return SemanticLookup::Unavailable; };
+        let binding = owner.binding();
+        let Some(target) = call.activation.target.nominal()
+            .filter(|target| binding.instance.as_ref() == Some(*target))
+            else { return SemanticLookup::Unavailable; };
+        if execution.entry_root != Root::Callable(target.template.clone()) {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(plan) = binding.plan.as_ref() else { return SemanticLookup::Unavailable; };
+        // Appraisal of the entry domain uses the entry store; rule terms
+        // use the return store. Decreases need a separate comparison API.
+        let entry = match phase {
+            ProofReadPhase::CallEntry if plan.applicability == Some(term) => true,
+            ProofReadPhase::CallReturn if plan.applicability != Some(term) && !plan.decreases.contains(&term) => false,
+            _ => return SemanticLookup::Unavailable,
+        };
+        if !binding.terms.get(term).is_some_and(|typed| typed.evaluation == PreparedProofTermEvaluation::Value) {
+            return SemanticLookup::Unavailable;
+        }
+        let ordinal = binding.region_ordinal(term);
+        let Some(root @ Root::InstantiatedProofTerm { .. }) = owner.address(ordinal)
+            else { return SemanticLookup::Unavailable; };
+        let Some(region) = owner.regions.get(ordinal).and_then(Option::as_ref)
+            .filter(|region| region.captures.is_none())
+            else { return SemanticLookup::Unavailable; };
+        let Some(returned) = execution.root_return(row) else { return SemanticLookup::Unavailable; };
+        let Some(arguments) = region.parameters.iter().map(|slot| match slot {
+            Input::CallInput(position) => call.activation.arguments.get(*position).cloned(),
+            Input::CallOutput(position) if !entry => returned.outputs.get(*position).cloned(),
+            _ => None,
+        }).collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
+        let (memory, observations) = if entry {
+            (call.activation.entry_memory(), call.observations.clone())
+        } else {
+            let Some(observations) = call.entry_observations_at_return(&returned)
+                else { return SemanticLookup::Unavailable; };
+            (&returned.memory, observations)
+        };
+        // The proof term sees the original return path even when it reads
+        // the entry snapshot. Its domain cannot change the program path.
+        // A lookup is a partition, including unresolved or terminal rows,
+        // never a Bool assertion or permission to reuse ordinary returns.
+        self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, returned.path, ready_inputs(&arguments),
+            ids, memory.clone(), observations, &mut NoDemands, None, None, Arc::from([]), None,
+            returned.trace, None)
+    }
+
     /// Observe an independently resolved concrete callable using the
     /// captured entry memory. The template's generic slots are replaced
     /// only by this real Prepare specialization, not by a family name or
@@ -8390,6 +8455,61 @@ mod tests {
         let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(), arguments)
             else { panic!("missing flow"); };
         result
+    }
+
+    #[test]
+    fn prepared_proof_term_reads_its_exact_root_return_without_reentering_callable() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "identity".into() };
+        let parsed = parse_source(source.clone(), r#"%%start
+generic T;
+T(T) identity = fn(n) { n };
+proof reflexive for identity(input) -> (out) ensures (input == out) {}
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare failed: {:?}", error.diagnostics));
+        let SemanticLookup::Found(crate::SemanticFact::CallableTemplates(templates)) =
+            prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id))
+            else { panic!("missing callable"); };
+        let [template] = templates.as_slice() else { panic!("one template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let owner = prepared.materialize_proof_instance(0, &instance).unwrap();
+        let term = owner.binding().plan.as_ref().unwrap().conclusion;
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let args = [Value::Integer(Term::constant(17))];
+        let start = |evaluator: &mut PreparedExecution<'_>, ids: &mut EvaluationIds| {
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(
+                EvalPurpose::Check, &Root::Callable(template.clone()), PathCondition::default(),
+                ready_inputs(&args), ids, Memory::default(), PlaceObservations::default(),
+                &mut NoDemands, Some(&instance), None, Arc::from([]), None,
+            ) else { panic!("missing executable root"); };
+            run
+        };
+        let run = start(&mut evaluator, &mut ids);
+        let other = start(&mut evaluator, &mut ids);
+        let activation = run.root_call.as_ref().unwrap().activation.id();
+        let other_activation = other.root_call.as_ref().unwrap().activation.id();
+        let SemanticLookup::Found(read) = evaluator.partition_root_proof_term(
+            &run, &owner, activation, 0, term, crate::ProofReadPhase::CallReturn, &mut ids,
+        ) else { panic!("missing proof-term partition"); };
+        assert!(matches!(read.entry_root, Root::InstantiatedProofTerm { .. }));
+        assert!(read.calls.is_empty() && read.pending.is_empty() && read.observation_effects.is_empty());
+        let [outcome] = read.returns.as_slice() else { panic!("one proof-term result"); };
+        assert!(matches!(outcome.outputs.as_slice(), [Value::Bool(Condition::Constant(true))]));
+        for (activation, row, phase) in [
+            (other_activation, 0, crate::ProofReadPhase::CallReturn),
+            (activation, 1, crate::ProofReadPhase::CallReturn),
+            (activation, 0, crate::ProofReadPhase::CallEntry),
+        ] {
+            assert!(matches!(evaluator.partition_root_proof_term(
+                &run, &owner, activation, row, term, phase, &mut ids,
+            ), SemanticLookup::Unavailable));
+        }
     }
 
     #[test]
