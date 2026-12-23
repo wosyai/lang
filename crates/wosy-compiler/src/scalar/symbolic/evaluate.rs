@@ -2570,9 +2570,11 @@ impl PreparedExecution<'_> {
             Memory::default(), PlaceObservations::default(), &mut NoDemands, instance, None, Arc::from([]),
             Some(RuntimeProbe::Corridor { start, edges, reached: &mut reached }),
         ) else { return Evidence::Unknown; };
-        // A generated family may compress actual intermediate edges.
-        if !execution.represented_generators.is_empty() { return Evidence::Unknown; }
+        // A direct witness belongs to its own path prefix. A family
+        // represented later or on a sibling path cannot undo that visit.
         if reached { return Evidence::Observed; }
+        // Do not exclude any corridor on the strength of compressed steps.
+        if !execution.represented_generators.is_empty() { return Evidence::Unknown; }
         let SemanticLookup::Found(graph) = self.graph(root) else { return Evidence::Unknown; };
         let Some(future) = execution.unfinished_runtime_future(&graph) else { return Evidence::Unknown; };
         // A suffix may already have a feasible prefix at the pending
@@ -2893,7 +2895,12 @@ impl PreparedExecution<'_> {
                         },
                         Some(RuntimeProbe::Corridor { start, edges, reached }) if !**reached => {
                             let cursor = frame.corridor.get_or_insert_with(|| Box::new(CorridorFrame::default()));
-                            **reached = cursor.visit(*start, edges, point);
+                            // Only visits on an uncompressed path witness adjacency.
+                            // An exact generator can skip intermediate caller points.
+                            if cursor.visit(*start, edges, point) {
+                                **reached = result.represented_generators.is_empty()
+                                    || !state.trace.newest_first().any(|step| matches!(step, TraceStep::ExactGenerator { .. }));
+                            }
                         }
                         _ => (),
                     }
