@@ -4273,6 +4273,46 @@ fn integer_literal_fits_type(value: &BigInt, ty: &ScalarType) -> bool {
     value >= &minimum && value <= &maximum
 }
 
+/// The integer consumer receives authored inputs, not an integer chosen by the
+/// project resolver. Missing is evidence of a successful lookup. Transport or
+/// integrity errors must stay outside this enum; they cannot select a default.
+pub enum I32ParameterInput<'a> {
+    Missing,
+    Integer(i64),
+    Override(&'a str),
+    OtherConfiguredType,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum I32ParameterError {
+    InvalidInteger,
+    WrongConfiguredType,
+    OutOfRange,
+}
+
+pub fn contextual_i32_parameter(
+    input: I32ParameterInput<'_>,
+) -> Result<Option<SemanticConstant>, I32ParameterError> {
+    let value = match input {
+        I32ParameterInput::Missing => return Ok(None),
+        I32ParameterInput::Integer(value) => BigInt::from(value),
+        I32ParameterInput::OtherConfiguredType => return Err(I32ParameterError::WrongConfiguredType),
+        I32ParameterInput::Override(raw) => {
+            // Unary minus is an ordinary source operation, not part of the
+            // radix spelling consumed by the compiler's integer literal reader.
+            if let Some(magnitude) = raw.strip_prefix('-') {
+                -parse_integer(magnitude).ok_or(I32ParameterError::InvalidInteger)?
+            } else {
+                parse_integer(raw).ok_or(I32ParameterError::InvalidInteger)?
+            }
+        }
+    };
+    if !integer_literal_fits_type(&value, &ScalarType::I32) {
+        return Err(I32ParameterError::OutOfRange);
+    }
+    Ok(Some(SemanticConstant::Integer(value)))
+}
+
 pub(super) fn expression_type_in_module(
     expression: &ScalarExpression,
     scope: &BTreeMap<String, ScalarType>,

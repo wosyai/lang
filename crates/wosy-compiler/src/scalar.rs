@@ -2916,6 +2916,7 @@ use resolution::{
     resolve_program_places, resolve_program_types,
 };
 mod typecheck;
+pub use typecheck::{contextual_i32_parameter, I32ParameterError, I32ParameterInput};
 mod relocate;
 pub use relocate::relocate_scalar_item;
 use typecheck::{

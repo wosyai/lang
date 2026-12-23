@@ -129,7 +129,8 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
                 serde_json::from_slice(found.dependency.data()).unwrap();
             assert_eq!(owner_key, pkg);
             assert_eq!((target.as_str(), profile.as_str(), key.as_str()), ("tool", "dev", name));
-            (found.value.cloned(), found.dependency.id().unwrap())
+            (found.value.cloned(), found.dependency.id().unwrap(),
+                wosy_compiler::contextual_i32_parameter(found.i32_input()))
         };
         [
             get("app", "quota", package), get("library", "quota", library_package),
@@ -138,10 +139,12 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     };
     let before = rows(&plan, &prepared).await;
     assert_eq!(before[0].0, Some(Integer(7)));
+    assert_eq!(before[0].2, Ok(Some(wosy_compiler::SemanticConstant::Integer(7.into()))));
     assert_eq!(before[1].0, Some(Integer(19)));
     assert_ne!(before[0].1, before[1].1);
     assert_eq!(before[2].0, None); // sibling namespace cannot be read as a root-owned key
     assert_eq!(before[3].0, None);
+    assert_eq!(before[3].2, Ok(None));
 
     let mut changed_profile = request();
     changed_profile.revision.parameter_overrides.insert("amount".into(), "02".into());
@@ -163,6 +166,7 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert_ne!(revised.snapshot, prepared.snapshot);
     let after = rows(&revised_plan, &revised).await;
     assert_eq!(after[0].0, Some(Override("01".into())));
+    assert_eq!(after[0].2, Ok(Some(wosy_compiler::SemanticConstant::Integer(1.into()))));
     assert_ne!(after[0].1, before[0].1);
     assert_eq!(after[1], before[1]);
     assert_eq!(after[2], before[2]);

@@ -32,6 +32,22 @@ pub struct ConfiguredParameter<'plan> {
     pub dependency: crate::graph::Node,
 }
 
+impl ConfiguredParameter<'_> {
+    /// Expose the authored input of this authorized lookup to the integer
+    /// consumer. In particular a configured string is not a numeric override.
+    pub fn i32_input(&self) -> wosy_compiler::I32ParameterInput<'_> {
+        use wosy_compiler::I32ParameterInput as Input;
+        use wosy_project::compile_parameters::ConfiguredValue as Value;
+        match self.value {
+            None => Input::Missing,
+            Some(Value::Integer(value)) => Input::Integer(*value),
+            Some(Value::Override(raw)) => Input::Override(raw),
+            Some(Value::String(_) | Value::Bool(_) | Value::FloatLiteral(_) | Value::Array(_)) =>
+                Input::OtherConfiguredType,
+        }
+    }
+}
+
 /// Build inputs established by the actual compiler and client comptime
 /// phase. These nodes cannot come directly from a transport message.
 pub struct BuildEnvironment<'a> {
