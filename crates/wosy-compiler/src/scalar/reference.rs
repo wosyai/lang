@@ -16397,6 +16397,32 @@ impl SharedScalarReadEffect {
         if scalar.is_some_and(|scalar| &scalar.ty != inner.as_ref() || !aggregate::ordinary_value(&scalar.ty)) {
             return None;
         }
+        if let (None, ScalarExpression::Binary { operator: BinaryOperator::Add, left, right, .. }) =
+            (scalar, expression)
+        {
+            if !descriptor && calls.call_occurrences.is_empty()
+                && matches!((left.as_ref(), right.as_ref()),
+                    (ScalarExpression::Dereference { place: ScalarPlace::Dereference { .. }, .. },
+                     ScalarExpression::Dereference { place: ScalarPlace::Dereference { .. }, .. }))
+                && structure.checked_types.expressions.get(&output) == Some(&result.ty)
+            {
+                let child = |edge| match structure.edges.get(&(OccurrenceParent::Expression(output), edge))? {
+                    OccurrenceNode::Expression(child) => Some(*child),
+                    _ => None,
+                };
+                let lhs = child(OccurrenceEdge::BinaryLeft)?;
+                let rhs = child(OccurrenceEdge::BinaryRight)?;
+                if lhs == rhs { return None; }
+                // Both loads stay in the expression. At the caller they have one
+                // read effect, but each operand must resolve to the same formal.
+                for (operand, occurrence) in [(left.as_ref(), lhs), (right.as_ref(), rhs)] {
+                    exact_joined_conditional_reader(operand, occurrence, structure, parameter,
+                        None, inner, &formal_name)?;
+                }
+                return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: false,
+                    bool_prefix: false, returns_formal: false, staged_certified_reader: false });
+            }
+        }
         let (expression, read) = match (scalar, expression) {
             (Some(scalar), ScalarExpression::Binary { operator: BinaryOperator::Add, left, right, .. })
                 if !descriptor && calls.call_occurrences.is_empty() =>

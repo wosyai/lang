@@ -1276,7 +1276,7 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
     let terminal = source("src/terminal.w");
     let decoy = source("src/decoy.w");
     let certified = "%%start\nu8(*u8) read = fn(view) { *view };\n%%end";
-    let uncertified = certified.replace("{ *view }", "{ *view + *view }");
+    let double = certified.replace("{ *view }", "{ *view + *view }");
     let wrapper = "%%start\nend_reader = namespace package \"src/terminal.w\";\n\
         u8(*u8) read = fn(view) { end_reader.read(view) };\n%%end";
     let program = joined("parent = &!second;", true, "",
@@ -1289,8 +1289,8 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
         derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
     };
     for (target, target_layout) in [("native64", ScalarTargetLayout::NATIVE64), ("wasm32", ScalarTargetLayout::WASM32)] {
-        let prepare = |terminal_body: &str| {
-            let root = declarations(&app, &program);
+        let prepare = |program: &str, terminal_body: &str| {
+            let root = declarations(&app, program);
             let relay_module = declarations(&relay, wrapper);
             let ns = root.namespaces().next().unwrap();
             let root_bindings = vec![ScalarNamespaceBinding {
@@ -1305,19 +1305,34 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
                 vec![app.clone(), relay.clone(), terminal.clone(), decoy.clone()],
                 ScalarPreparationInputs { target_layout }).unwrap()
         };
-        let prepared = prepare(certified);
+        let prepared = prepare(&program, certified);
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{target}: {:?}", build.diagnostics());
         let ir = emit_scalar_build_project_llvm(&build).expect("cross-module joined reader LLVM").to_text();
         if let Some(out) = std::env::var_os("WOSY_JOINED_MODULE_WRAPPER_IR_DIR") {
             std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-project.ll")), ir).unwrap();
         }
-        let prepared = prepare(&uncertified);
+        let doubled = program.replace("observed == seen", "observed == seen + seen")
+            .replace("inspect(true) != 7 || inspect(false) != 9", "inspect(true) != 14 || inspect(false) != 18");
+        let prepared = prepare(&doubled, &double);
         let build = analyze_scalar_build(&prepared);
-        let reborrow = program.find("&(*parent)").unwrap() as u32;
+        assert!(build.diagnostics().is_empty(), "{target}/double: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("cross-module double shared read LLVM").to_text();
+        if let Some(out) = std::env::var_os("WOSY_JOINED_MODULE_WRAPPER_IR_DIR") {
+            std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-project-double.ll")), ir).unwrap();
+        }
+        let live = doubled.replace("u8 observed = relay.read(child); first = 3;",
+            "first = 3; u8 observed = relay.read(child);");
+        assert_ne!(live, doubled);
+        let prepared = prepare(&live, &double);
+        let build = analyze_scalar_build(&prepared);
+        let write = live.find("first = 3").unwrap() as u32;
+        let reborrow = live.find("&(*parent)").unwrap() as u32;
         assert!(build.diagnostics().iter().any(|d| d.code == "B0003"
-            && d.message == "missing required dereference origin" && d.labels.first()
-                .is_some_and(|label| label.span.range.start == reborrow)), "{target}: {:?}", build.diagnostics());
+            && d.message == "read or move of unavailable place"
+            && d.labels.first().is_some_and(|label| label.span.range.start == write)
+            && d.labels.iter().skip(1).any(|label| label.span.range.start == reborrow)),
+            "{target}/double: {:?}", build.diagnostics());
     }
 }
 
