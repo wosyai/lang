@@ -515,13 +515,17 @@ pub(in crate::scalar) struct FormalRecordMoveReceipt {
     endpoint: RecordCallEndpoint,
 }
 
-// A fresh result receipt has no preceding caller-owned lane. Keep this
-// separate from a formal transfer, which must discharge an existing move.
-struct FreshRecordInput {
+enum RecordInputOrigin {
+    Fresh,
+    Formal(FormalRecordMoveReceipt),
+}
+
+struct RecordInputReceipt {
     destination: ReferenceBindingId,
     caller: CfgPointId,
     ordinal: OccurrenceOrdinal,
     fields: BTreeMap<ScalarStructFieldId, ScalarType>,
+    origin: RecordInputOrigin,
 }
 
 // Construct only at a requested private preparation query. The ordinary builder
@@ -533,7 +537,7 @@ pub(in crate::scalar) struct ProjectedExtents<'a> {
     initialized: HashMap<CfgPointId, Option<CfgPointId>>,
     expression_at: HashMap<CfgPointId, Option<OccurrenceOrdinal>>,
     installed: HashMap<CfgPointId, Option<(OccurrenceOrdinal, CfgPointId)>>,
-    record_inputs: BTreeMap<CfgPointId, FreshRecordInput>,
+    record_inputs: BTreeMap<CfgPointId, RecordInputReceipt>,
     #[cfg(test)]
     authored_accesses: HashMap<OccurrenceOrdinal, Option<CfgPointId>>,
     #[cfg(test)]
@@ -1120,11 +1124,28 @@ impl<'a> ProjectedExtents<'a> {
         let fields = proof.fields.iter().map(|field| {
             (&field.structure == structure).then_some((field.clone(), returned.elements.get(field)?.clone()))
         }).collect::<Option<BTreeMap<_, _>>>()?;
-        if fields.is_empty() || self.record_inputs.insert(bind, FreshRecordInput {
-            destination: owner.clone(), caller: call, ordinal, fields,
+        if fields.is_empty() || self.record_inputs.insert(bind, RecordInputReceipt {
+            destination: owner.clone(), caller: call, ordinal, fields, origin: RecordInputOrigin::Fresh,
         }).is_some() {
             return None;
         }
+        Some(self)
+    }
+
+    pub(in crate::scalar) fn with_formal_record_bind(
+        mut self, receipt: &FormalRecordMoveReceipt, nominal: &ScalarStructId,
+        lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
+    ) -> Option<Self> {
+        let RecordCallEndpoint::Bind { destination, point } = &receipt.endpoint else { return None; };
+        if &self.formal_record_call_receipt(receipt.call, receipt.ordinal, nominal)? != receipt {
+            return None;
+        }
+        let fields = lanes.iter().filter(|(field, _)| &field.structure == nominal)
+            .map(|(field, element)| (field.clone(), element.clone())).collect::<BTreeMap<_, _>>();
+        if fields.is_empty() || self.record_inputs.insert(*point, RecordInputReceipt {
+            destination: destination.clone(), caller: receipt.call, ordinal: receipt.ordinal,
+            fields, origin: RecordInputOrigin::Formal(receipt.clone()),
+        }).is_some() { return None; }
         Some(self)
     }
 
@@ -3190,8 +3211,21 @@ impl<'a> ProjectedExtents<'a> {
         for loan in borrows.values().filter(|loan| loan.indexed.is_none()) {
             roots.push(Probe::Before(loan.issuance, &loan.owner, std::slice::from_ref(&loan.field)));
         }
+        for input in self.record_inputs.values() {
+            if let RecordInputOrigin::Formal(receipt) = &input.origin {
+                let K::Call { argument_points, .. } = &self.cfg.points.get(receipt.call.0)?.kind else { return None; };
+                let [read] = argument_points.as_slice() else { return None; };
+                if !transfers.insert(receipt.moved) { return None; }
+                for field in input.fields.keys() {
+                    roots.push(Probe::Before(*read, &receipt.source, std::slice::from_ref(field)));
+                }
+            }
+        }
         for (structure, terminal) in terminals {
             for &field in groups.get(structure)? {
+                if self.record_inputs.values().any(|input| input.fields.contains_key(field)
+                    && matches!(&input.origin, RecordInputOrigin::Formal(receipt) if &receipt.source == terminal))
+                { continue; }
                 let path = std::slice::from_ref(field);
                 let mut moved_here = false;
                 for movement in returning_record.iter().filter(|record| record.fields.contains(field))
@@ -3779,15 +3813,33 @@ impl<'a> ProjectedExtents<'a> {
             loan_regions.insert(loan.issuance, needed);
         }
         let mut record_results = BTreeMap::new();
+        let mut formal_record_moves = BTreeMap::new();
         for receipt in self.record_inputs.values() {
             if record_results.insert(receipt.caller, receipt).is_some() { return None; }
+            if let RecordInputOrigin::Formal(formal) = &receipt.origin {
+                if formal_record_moves.insert(formal.moved, (formal, &receipt.fields)).is_some() { return None; }
+            }
         }
         let mut entries = vec![None; self.cfg.points.len()];
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
+            if let Some(&(formal, fields)) = formal_record_moves.get(&point.id) {
+                if !live.loans.is_empty() || !live.indexed_loans.is_empty() || !live.pending.is_empty() {
+                    return None;
+                }
+                for field in fields.keys() {
+                    let lane = (&formal.source, Some(field));
+                    if live.carried.contains_key(&lane) || live.vacant.contains_key(&lane)
+                        || !live.owners.remove(&lane) || !live.pending.insert((formal.moved, Some(field)))
+                    { return None; }
+                }
+            }
             if let Some(receipt) = record_results.get(&point.id) {
                 for field in receipt.fields.keys() {
+                    if let RecordInputOrigin::Formal(formal) = &receipt.origin {
+                        if !live.pending.remove(&(formal.moved, Some(field))) { return None; }
+                    }
                     if !live.pending.insert((receipt.caller, Some(field))) { return None; }
                 }
             }

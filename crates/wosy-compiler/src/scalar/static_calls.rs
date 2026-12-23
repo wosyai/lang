@@ -736,7 +736,29 @@ impl<'a> ScalarBuildValidation<'a> {
                             }
                         }
                     }
-                    query.closed_formal_record_tail(&lanes, formal, nominal)
+                    // Try the source-level Bind route only if the candidate isn't
+                    // the already separately authenticated exact tail.
+                    if let Some(tail) = query.closed_formal_record_tail(&lanes, formal, nominal) {
+                        return Some(tail);
+                    }
+                    let query = query.with_formal_record_bind(formal, nominal, &lanes)?;
+                    let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)?
+                        else { return None; };
+                    let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+                    let [output] = outputs.outputs.as_slice() else { return None; };
+                    match &output.ty {
+                        ScalarType::Unit => query.closed_owners(&lanes, HashMap::new()),
+                        ScalarType::Struct(structure) => {
+                            let sites = self.prepared.calls.function_body(module, item, arm)?;
+                            let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
+                            let output = outputs.next()?;
+                            if output.output != 0 || outputs.next().is_some() { return None; }
+                            query.closed_owning_record_return(&lanes, output.expression, structure)
+                        }
+                        ty if reference::aggregate::ordinary_value(ty) =>
+                            query.closed_plain_scalar_owner(&lanes, &BTreeSet::new()),
+                        _ => None,
+                    }
                 },
                 |(module, item, arm), receipts| {
                     let mut query = self.results.projected_array_extents(module, item, arm)?;
