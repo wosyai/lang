@@ -8826,9 +8826,9 @@ mod tests {
     fn rewrite_observes_both_sides_of_only_the_published_equality_on_each_path() {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "pairs.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
-            u8(bool, u8) keep = fn(flag, n) { if (flag) { n } else { n } };
-            proof pairs for keep(flag, n) -> (out) ensures ((if (flag) { out } else { 11 }) == n) {
-                core.rewrite((if (flag) { out } else { 11 }) == n, _ == n);
+            u8(bool, u8, u8) keep = fn(flag, n, other) { if (flag) { n } else { other } };
+            proof pairs for keep(flag, n, other) -> (out) ensures ((if (flag) { out } else { other }) == n) {
+                core.rewrite((if (flag) { out } else { other }) == n, _ == n);
             }
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -8845,7 +8845,7 @@ mod tests {
         evaluator.use_check_policy_scope();
         let mut ids = EvaluationIds::default();
         let flag = Value::input_bool(BooleanInput(0));
-        let arguments = ready_inputs(&[flag.clone(), Value::Integer(Term::constant(7))]);
+        let arguments = ready_inputs(&[flag.clone(), Value::Integer(Term::constant(7)), Value::Integer(Term::constant(11))]);
         let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
             PathCondition::default(), arguments, &mut ids, Memory::default(), PlaceObservations::default(),
             &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("actual root"); };
