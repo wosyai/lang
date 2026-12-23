@@ -8472,7 +8472,8 @@ mod tests {
         let parsed = parse_source(source.clone(), r#"%%start
 generic T;
 T(T) identity = fn(n) { n };
-proof reflexive for identity(input) -> (out) ensures (input == out) {}
+proof reflexive for identity(input) -> (out) where (input == input) ensures (input == out) {}
+proof contradictory for identity(input) -> (out) ensures (input != out) {}
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -8511,8 +8512,18 @@ proof reflexive for identity(input) -> (out) ensures (input == out) {}
         let [Value::Bool(result)] = outcome.outputs.as_slice() else { panic!("boolean proof term"); };
         assert!(!outcome.path.refine(result, true).is_empty());
         assert!(outcome.path.refine(result, false).is_empty());
+        let entry = owner.binding().plan.as_ref().unwrap().applicability.unwrap();
+        let SemanticLookup::Found(entry_read) = evaluator.partition_root_proof_term(
+            &run, &owner, activation, 0, entry, crate::ProofReadPhase::CallEntry, &mut ids,
+        ) else { panic!("missing entry-domain partition"); };
+        let [entry_outcome] = entry_read.returns.as_slice() else { panic!("one entry result"); };
+        let [Value::Bool(entry_result)] = entry_outcome.outputs.as_slice() else { panic!("boolean entry term"); };
+        assert!(entry_outcome.path.refine(entry_result, false).is_empty());
         assert!(matches!(evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids),
             Ok(Some(verified)) if verified.dependencies().is_empty()));
+        let opposite = prepared.materialize_proof_instance(1, &instance).unwrap();
+        assert!(matches!(evaluator.verify_direct_root_proof(&run, &opposite, activation, &mut ids),
+            Err(crate::PreparedProofFailure::Step(_))));
         assert!(matches!(evaluator.verify_direct_root_proof(&run, &owner, other_activation, &mut ids),
             Err(crate::PreparedProofFailure::OpenSymbolicPartition)));
         for (activation, row, phase) in [
