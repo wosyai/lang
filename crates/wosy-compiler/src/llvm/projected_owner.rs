@@ -301,8 +301,10 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
                 _ => {}
             }
         }
-        let record_calls = plan.received_record_fields.values()
+        let mut record_calls: BTreeMap<_, BTreeSet<_>> = plan.received_record_fields.values()
             .map(|(_, call, fields)| (*call, fields.keys().cloned().collect())).collect();
+        record_calls.extend(plan.formal_record_calls.iter().filter(|(_, formal)| formal.tail)
+            .map(|(&call, formal)| (call, formal.stamp.lanes.keys().cloned().collect())));
         let mut selected_record_arms: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for event in plan.bindings.values().flatten() {
             if let EmittableProjectedBinding::SelectRecord { field, arms, cleanup_block } = &event.kind {
@@ -1510,15 +1512,26 @@ pub(super) fn publish_record_return<'ctx>(
         || returned.fields.is_empty() || returned.fields.iter().any(|field| &field.structure != structure)
     { return Err("owning record return changed its exact output".into()); }
     if let [movement] = returned.movements.as_slice() {
-        if movement.formal_call.is_some() {
-            return Err("owning record formal return lacks an authorized descriptor emission".into());
-        }
         if movement.scope_exit.is_some() || !frame.record_return_arms.is_empty() {
             return Err("direct record return changed its exact scope".into());
         }
-        let owner = movement.owner.clone();
-        let fields = returned.fields.clone();
-        write_record_return_sidecar(context, state, &mut frame, expression, result, sidecar, &owner, &fields)?;
+        if movement.formal_call.is_some() {
+            let formal = frame.plan.formal_record_calls.get(&returned.ordinal)
+                .ok_or("owning record formal return lacks authorized descriptor emission")?;
+            let (physical, incoming) = frame.pending_records.remove(&returned.ordinal)
+                .ok_or("owning record formal tail lost its staged result")?;
+            if !formal.tail || &formal.stamp != stamp || formal.owner != movement.owner
+                || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(actual)) if *actual == physical)
+                || !frame.received_records.insert(returned.ordinal)
+            { return Err("owning record formal tail changed its exact receipt".into()); }
+            let packed = state.builder.build_load(record_return_sidecar_type(context, &returned.fields),
+                incoming, "formal_record_result").map_err(builder_error)?;
+            state.builder.build_store(sidecar, packed).map_err(builder_error)?;
+        } else {
+            let owner = movement.owner.clone();
+            let fields = returned.fields.clone();
+            write_record_return_sidecar(context, state, &mut frame, expression, result, sidecar, &owner, &fields)?;
+        }
     } else if !matches!(expression, ScalarExpression::If { .. })
         || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(_)))
         || returned.movements.len() != 2 || frame.record_return_arms.len() != 2
@@ -1684,6 +1697,31 @@ fn take_record_descriptors<'ctx>(
             .map_err(builder_error)?.into_struct_value();
     }
     Ok(packed)
+}
+
+pub(super) fn formal_record_stamp(
+    state: &EmitState<'_, '_>, expression: &ScalarExpression,
+) -> Option<crate::scalar::control::projected_extents::RecordDescriptorStamp> {
+    let ordinal = state.body_call_nodes?.expression_ordinal(expression)?;
+    Some(state.projected_owner.as_ref()?.plan.formal_record_calls.get(&ordinal)?.stamp.clone())
+}
+
+pub(super) fn take_formal_record_argument<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, call: usize,
+    argument: &ScalarExpression, value: BasicValueEnum<'ctx>,
+) -> Result<StructValue<'ctx>, String> {
+    let nodes = state.body_call_nodes.ok_or("owning record formal lacks authored nodes")?;
+    let mut frame = state.projected_owner.take().ok_or("owning record formal lacks caller frame")?;
+    let formal = frame.plan.formal_record_calls.get(&call).ok_or("owning record formal is not sealed")?.clone();
+    let ScalarExpression::Name { name, .. } = argument else { return Err("owning record argument is not a whole name".into()); };
+    if nodes.lexical_expression_binding(argument) != Some(&formal.owner)
+        || !matches!(state.storage.get(name), Some((base, ScalarType::Struct(actual))) if actual == &formal.stamp.nominal
+            && matches!(value, BasicValueEnum::PointerValue(pointer) if pointer == *base))
+    { return Err("owning record formal changed the moved binding".into()); }
+    let fields = formal.stamp.lanes.keys().cloned().collect();
+    let descriptors = take_record_descriptors(context, state, &mut frame, &formal.owner, &fields)?;
+    state.projected_owner = Some(frame);
+    Ok(descriptors)
 }
 
 pub(super) fn reserve_record_input<'ctx>(

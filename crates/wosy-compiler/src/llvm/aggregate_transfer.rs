@@ -1978,7 +1978,8 @@ pub(super) fn scope_composes_with_projected_record(plan: &ClosedBody) -> bool {
         return false;
     }
     let expected: BTreeSet<_> = plan.projected_record_receiver.iter()
-        .flat_map(|receiver| receiver.received_record_fields.values().map(|(_, call, _)| *call)).collect();
+        .flat_map(|receiver| receiver.received_record_fields.values().map(|(_, call, _)| *call)
+            .chain(receiver.formal_record_calls.keys().copied())).collect();
     expected.iter().eq(plan.ordinary_calls.keys())
 }
 
@@ -2700,9 +2701,17 @@ fn emit_ordinary_result_call<'ctx, 'module>(
     let [output] = outputs.outputs.as_slice() else {
         return Err("invalid ordinary aggregate output sequence".into());
     };
+    let formal_stamp = super::projected_owner::formal_record_stamp(state, expression);
+    if let Some(stamp) = &formal_stamp {
+        if parameters.as_slice() != [ScalarType::Struct(stamp.nominal.clone())]
+            || output.ty != parameters[0]
+            || function.get_type().get_param_types().last().copied()
+                != Some(projected_record_identity_abi(context, state.target_layout, stamp)?.into())
+        { return Err("owning record caller changed its by-value descriptor ABI".into()); }
+    }
     let record_input = super::projected_owner::reserve_record_input(context, state, expression, &output.ty)?;
     if !matches!(output.ty, ScalarType::Struct(_)) || parameters.len() != arguments.len()
-        || function.count_params() as usize != parameters.len() + 1 + usize::from(record_input.is_some())
+        || function.count_params() as usize != parameters.len() + 1 + usize::from(record_input.is_some()) + usize::from(formal_stamp.is_some())
         || function.get_type().get_return_type().is_some()
         || function.get_linkage() != Linkage::Internal
         || state.dynamic_owner_outputs.get(symbol).is_some_and(|owners| !owners.is_empty())
@@ -2720,6 +2729,15 @@ fn emit_ordinary_result_call<'ctx, 'module>(
     }
     operands.push(destination.into());
     if let Some((_, sidecar)) = record_input { operands.push(sidecar.into()); }
+    if formal_stamp.is_some() {
+        let [argument] = arguments else { return Err("owning record formal call has the wrong arity".into()); };
+        let (call, _) = record_input.ok_or("owning record formal lacks the output sidecar")?;
+        let value = match operands.first() {
+            Some(BasicMetadataValueEnum::PointerValue(pointer)) => BasicValueEnum::PointerValue(*pointer),
+            _ => return Err("owning record formal lacks the nominal argument".into()),
+        };
+        operands.push(super::projected_owner::take_formal_record_argument(context, state, call, argument, value)?.into());
+    }
     state.builder.build_call(function, &operands, "").map_err(builder_error)?;
     if let Some((call, sidecar)) = record_input {
         super::projected_owner::stage_record_input(state, call, destination, sidecar)?;

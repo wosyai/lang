@@ -364,6 +364,13 @@ pub(crate) struct RecordDescriptorStamp {
     pub(crate) lanes: BTreeMap<ScalarStructFieldId, ScalarType>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ClosedFormalRecordCall {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) stamp: RecordDescriptorStamp,
+    pub(crate) tail: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
@@ -394,6 +401,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) returning_record: Option<EmittableProjectedRecordReturn>,
     pub(crate) record_return_stamp: Option<RecordDescriptorStamp>,
+    pub(crate) formal_record_calls: BTreeMap<usize, ClosedFormalRecordCall>,
     pub(crate) record_call_stamps: BTreeMap<usize, RecordDescriptorStamp>,
     pub(crate) received_record_fields: BTreeMap<(usize, usize, usize),
         (ReferenceBindingId, usize, BTreeMap<ScalarStructFieldId, ScalarType>)>,
@@ -3607,7 +3615,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, root_replacements, accesses, borrows,
-            elements: lanes.clone(), releases, record_block_releases, returning, returning_record, record_return_stamp: None, record_call_stamps: BTreeMap::new(), received_record_fields, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, record_block_releases, returning, returning_record, record_return_stamp: None, formal_record_calls: BTreeMap::new(), record_call_stamps: BTreeMap::new(), received_record_fields, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(
