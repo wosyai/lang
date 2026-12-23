@@ -3636,6 +3636,38 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn replacement_call_preserves_the_saved_null_separately_from_the_live_result() {
+        use super::super::{CoreOperationId, SemanticInvocationTarget};
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 pad; u8 value; }
+*u8() make = fn {
+    Packet packet = { .pad = 2; .value = 7; };
+    &packet.value
+};
+u8() inspect = fn {
+    *u8 item = null;
+    *u8 before = (item = make());
+    if (before != null) { core.system_panic(); };
+    if (item != null) { *item } else { 0 }
+};
+"#);
+        let facts = lower_local_origins(&mut prepared.semantic_queries(), &root).expect("prepared receiver");
+        let [current, previous] = facts.bindings.as_slice() else { panic!("expected both reference slots"); };
+        let [received] = facts.call_loans.as_slice() else { panic!("one reference from make"); };
+        let panic_site = facts.calls.iter().find(|row|
+            row.invocation.call.target == SemanticInvocationTarget::Core(CoreOperationId::SystemPanic))
+            .expect("authored nonreturn branch");
+        let solver = Origins::new(&facts.graph);
+        let at = panic_site.point;
+        assert!(solver.is_reachable(at), "without a runtime edge receipt this branch is still in the graph");
+        let origin = |site: &BindingSite| facts.keys[&OriginKey::Slot(site.storage.clone())];
+        assert!(solver.always_resolved_by(at, origin(previous), &HashSet::new(), Some(&facts.authored_null_values)));
+        assert!(solver.always_carried_by(at, origin(current), &HashSet::from([received.loan])));
+        let terminal = facts.terminal.expect("panic terminal");
+        assert!(facts.topology().reachable_avoiding(at, terminal, &[current.lexical_exit.unwrap()]));
+    }
+
+    #[test]
     fn assignment_expression_result_keeps_the_previous_reference() {
         let (facts, point, origin) = borrow_probe(r#"
 u8() inspect = fn {
