@@ -1298,6 +1298,14 @@ impl Frame {
         self.captures = captures;
     }
 
+    fn resumes_observed_access(&self, point: Point) -> bool {
+        // Both transfers park the caller at the same CFG point. A borrowed
+        // scrutinee gets its tag view on resume; re-executing the expression
+        // clears that view before any subsequent real arrival.
+        self.checked_access_after == Some(point) || matches!(point,
+            Point::Leave(Node::Expression(ordinal)) if self.match_views.contains_key(&ordinal))
+    }
+
     /// Exact lexical re-entry of a static slice. Other in-flight transfer
     /// state is conservatively ineligible, not discarded or called equal.
     fn repeats_default_frame(&self, earlier: &Self, path: &PathCondition) -> bool {
@@ -2843,9 +2851,7 @@ impl PreparedExecution<'_> {
                     }
                     *verified = state.memory.clone();
                 }
-                // A checked access resumes its caller at the point that parked it,
-                // not at a second CFG arrival. Do not recapture that source operand.
-                if frame.returns_to.is_none() && frame.checked_access_after != Some(point) {
+                if runtime_probe.is_some() && frame.returns_to.is_none() && !frame.resumes_observed_access(point) {
                     match runtime_probe.as_mut().filter(|_| !purpose.static_parameter()) {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
