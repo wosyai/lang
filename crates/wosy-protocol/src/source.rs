@@ -72,22 +72,27 @@ impl FileStructure {
             let mut boundary: BTreeSet<_> = std::iter::once(self.executable).chain([self.annotations])
                 .chain(additions.iter().flat_map(|row| children(&row.element).iter().copied()))
                 .filter(|id| !added.contains(id)).collect();
-            let mut pending = vec![
-                (old.executable, SourcePlane::Executable, Vec::new()),
-                (old.annotations, SourcePlane::Annotation, Vec::new()),
-            ];
             let mut seen = BTreeSet::new();
-            while let Some((id, plane, path)) = pending.pop() {
-                if !seen.insert(id) { continue; }
-                if boundary.remove(&id) {
-                    reused.push(CstReference { id, plane, path: path.clone() });
-                    if boundary.is_empty() { break; }
-                }
-                let element = old.elements.get(&id).ok_or_else(|| invalid("incomplete local CST base"))?;
-                for (slot, &child) in children(element).iter().enumerate().rev() {
-                    let mut child_path = path.clone();
-                    child_path.push(u32::try_from(slot).map_err(io::Error::other)?);
-                    pending.push((child, plane, child_path));
+            // Keep the original annotation-first, left-to-right DFS: the
+            // first occurrence is the wire witness when a subtree repeats.
+            for (root, plane) in [(old.annotations, SourcePlane::Annotation), (old.executable, SourcePlane::Executable)] {
+                if boundary.is_empty() { break; }
+                let mut path = Vec::new();
+                let mut pending = vec![(root, None)];
+                while let Some((id, position)) = pending.pop() {
+                    if let Some((depth, slot)) = position {
+                        path.truncate(depth);
+                        path.push(slot);
+                    }
+                    if !seen.insert(id) { continue; }
+                    if boundary.remove(&id) {
+                        reused.push(CstReference { id, plane, path: path.clone() });
+                        if boundary.is_empty() { break; }
+                    }
+                    let element = old.elements.get(&id).ok_or_else(|| invalid("incomplete local CST base"))?;
+                    for (slot, &child) in children(element).iter().enumerate().rev() {
+                        pending.push((child, Some((path.len(), u32::try_from(slot).map_err(io::Error::other)?))));
+                    }
                 }
             }
             if !boundary.is_empty() { return Err(invalid("required base CST path not found")); }
@@ -332,6 +337,45 @@ mod tests {
         let restored = wosy_syntax::CanonicalCstRoot::from_snapshot(wosy_syntax::CanonicalCstSnapshot { source, root });
         assert_eq!(restored.root.text().to_string(), text);
         assert_eq!(node_reads, expected);
+    }
+
+    #[test]
+    fn delta_witnesses_use_the_first_old_position_for_shared_syntax_after_sibling_edits() {
+        let old_text = "%%start\n#WHY: old\ni32() first = fn { 7 };\n#WHY: stable\ni32() second = fn { 7 };\n%%end\n";
+        let new_text = old_text.replace("first", "left").replace("second", "right").replace("WHY: old", "WHY: new");
+        let parse = |text: &str| {
+            let source = wosy_syntax::SourceIdentity::new("project".into(), "main".into(), "src/test.w".into(), String::new());
+            let parsed = wosy_syntax::parse(source, text.to_owned(), &["WHY".into()]);
+            assert!(parsed.errors.is_empty());
+            FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
+        };
+        let old = parse(old_text);
+        let new = parse(&new_text);
+        let delta = new.delta(Identity([7; 32]), "src/test.w".into(), Some(&old)).unwrap();
+        // Independent oracle for this small source: enumerate every old
+        // occurrence, including repeated subtrees, in lexical child order.
+        type Positions = BTreeMap<Identity, Vec<(SourcePlane, Vec<u32>)>>;
+        fn collect_positions(old: &FileStructure, id: Identity, plane: SourcePlane,
+            path: &mut Vec<u32>, index: &mut Positions) {
+            index.entry(id).or_default().push((plane, path.clone()));
+            for (slot, &child) in children(&old.elements[&id]).iter().enumerate() {
+                path.push(slot.try_into().unwrap());
+                collect_positions(old, child, plane, path, index);
+                path.pop();
+            }
+        }
+        let mut positions = Positions::new();
+        collect_positions(&old, old.annotations, SourcePlane::Annotation, &mut Vec::new(), &mut positions);
+        collect_positions(&old, old.executable, SourcePlane::Executable, &mut Vec::new(), &mut positions);
+        assert!(delta.reused.iter().any(|r| r.plane == SourcePlane::Annotation && !r.path.is_empty()));
+        assert!(delta.reused.iter().any(|r| r.plane == SourcePlane::Executable && positions[&r.id].len() > 1));
+        assert!(delta.reused.windows(2).all(|pair| pair[0].id < pair[1].id));
+        for reference in &delta.reused {
+            let (plane, path) = &positions[&reference.id][0];
+            assert_eq!((&reference.plane, &reference.path), (plane, path));
+        }
+        assert_eq!(validated_additions(&delta, Some(old.executable),
+            |id| Ok(old.elements.get(&id).cloned())).unwrap(), delta.additions);
     }
 
     #[test]
