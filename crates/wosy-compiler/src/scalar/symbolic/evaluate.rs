@@ -1094,7 +1094,14 @@ fn scalar_snapshot_expression(node: &crate::ProofTypedNode) -> bool {
     if !matches!(node.ty, Some(T::Bool | T::Char | T::I8 | T::I16 | T::I32 | T::I64 | T::I128
         | T::U8 | T::U16 | T::U32 | T::U64 | T::U128 | T::F32 | T::F64)) { return false; }
     match &node.form {
-        Form::Bound(Input::CallInput(_)) | Form::Constant(_) => true,
+        Form::Bound(Input::CallInput(_) | Input::Universal(_)) | Form::Constant(_) => true,
+        // Read one scalar in the captured input array, not the array
+        // itself as a supposedly frozen value. The prepared index operation
+        // supplies its own bounds, storage and initial-cell observations.
+        Form::Index { array, index } =>
+            matches!(array.form, Form::Bound(Input::CallInput(_))) &&
+            matches!(array.ty, Some(T::Array { .. } | T::RuntimeArray { .. })) &&
+            scalar_snapshot_expression(index),
         Form::Dereference { pointer, raw_explicit: false } =>
             matches!(pointer.form, Form::Bound(Input::CallInput(_))) && matches!(pointer.ty, Some(T::CheckedReference { .. })),
         Form::Apply { operation: Op::Unary(UnaryOperator::LogicalNot), operands } =>
@@ -8803,6 +8810,55 @@ mod tests {
         let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(), arguments)
             else { panic!("missing flow"); };
         result
+    }
+
+    #[test]
+    fn old_index_reads_the_quantified_cell_before_the_values_are_reordered() {
+        use super::super::proof_root::RootProofReadFailure;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "reverse.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool[2](bool[2]) reverse = fn(a) { [a[1], a[0]] };
+            proof swapped for reverse(a) -> (out) forall (u64 i where i < 2)
+                ensures (core.old(a[i]) == (if (i == 0) { out[1] } else { out[0] })) {}
+            proof wrong for reverse(a) -> (out) forall (u64 i where i == 0)
+                ensures (true) { core.show(core.old(a[i]) == out[0]); }
+            proof outside for reverse(a) -> (out) forall (u64 i where i == 2)
+                ensures (true) { core.show(core.old(a[i]) == out[1]); }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "reverse".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed reverse"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let ty = SemanticType::Array { element: Box::new(SemanticType::Primitive(SemanticPrimitive::Bool)), length: 2 };
+        let [(path, input)] = <[_; 1]>::try_from(evaluator.typed_value_partitions(&ty, &PathCondition::default(), &mut ids)
+            .unwrap()).ok().unwrap();
+        let Value::SparseArray(ref supplied) = input else { panic!("supplied array"); };
+        let identity = supplied.cells.instance.clone();
+        let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+            path, ready_inputs(&[input]), &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("actual reverse"); };
+        let [returned] = run.returns.as_slice() else { panic!("one return"); };
+        assert_eq!(returned.observations.report_initial_reads(&identity).count(), 2);
+        let activation = run.root_call.as_ref().unwrap().activation.id();
+        for ordinal in 0..3 {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            let result = evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids);
+            if ordinal == 0 {
+                assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{result:?}");
+            } else {
+                assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s))
+                    if s.span == owner.binding().plan.as_ref().unwrap().steps[0].span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(RootProofReadFailure::Inconclusive)),
+                    "proof {ordinal}: {result:?}");
+            }
+        }
+        assert_eq!(returned.observations.report_initial_reads(&identity).count(), 2);
     }
 
     #[test]
