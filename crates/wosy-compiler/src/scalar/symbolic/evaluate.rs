@@ -2413,11 +2413,13 @@ impl PreparedExecution<'_> {
             _ => None,
         }).collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
         let (memory, observations) = if entry {
-            (call.activation.entry_memory(), call.observations.clone())
-        } else {
+            // Share immutable initial observations without substituting
+            // the return's module bindings for the captured entry's.
             let Some(observations) = call.entry_observations_at_return(&returned)
                 else { return SemanticLookup::Unavailable; };
-            (&returned.memory, observations)
+            (call.activation.entry_memory(), observations)
+        } else {
+            (&returned.memory, returned.observations)
         };
         // The proof term sees the original return path even when it reads
         // the entry snapshot. Its domain cannot change the program path.
@@ -8500,7 +8502,9 @@ proof reflexive for identity(input) -> (out) ensures (input == out) {}
         assert!(matches!(read.entry_root, Root::InstantiatedProofTerm { .. }));
         assert!(read.calls.is_empty() && read.pending.is_empty() && read.observation_effects.is_empty());
         let [outcome] = read.returns.as_slice() else { panic!("one proof-term result"); };
-        assert!(matches!(outcome.outputs.as_slice(), [Value::Bool(Condition::Constant(true))]));
+        let [Value::Bool(result)] = outcome.outputs.as_slice() else { panic!("boolean proof term"); };
+        assert!(!outcome.path.refine(result, true).is_empty());
+        assert!(outcome.path.refine(result, false).is_empty());
         for (activation, row, phase) in [
             (other_activation, 0, crate::ProofReadPhase::CallReturn),
             (activation, 1, crate::ProofReadPhase::CallReturn),
