@@ -52,6 +52,13 @@ impl GraphRead<'_> {
         project_name: String,
         package_name: String,
     ) -> Result<Option<(NodeId, wosy_syntax::SourceIdentity)>, Error> {
+        Ok(self.selected_executable(package, path, project_name, package_name)?
+            .map(|header| (header.id, header.source)))
+    }
+
+    pub(crate) fn selected_executable(
+        &self, package: Identity, path: &str, project_name: String, package_name: String,
+    ) -> Result<Option<super::sources::SelectedExecutable<'_>>, Error> {
         let slots = file_slots(file_key(package, path));
         let chain = std::iter::once(EXECUTABLE_SLOT).chain(slots).chain([FILE])
             .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>();

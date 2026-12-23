@@ -110,16 +110,16 @@ impl GraphRead<'_> {
         project_name: String,
         package_name: String,
         producer: [u8; 32],
-    ) -> Result<Option<(NodeId, SourceIdentity, Option<Node>)>, Error> {
-        let Some((file, source)) = self.selected_file_provenance(package, path, project_name, package_name)?
+    ) -> Result<Option<(super::sources::SelectedExecutable<'_>, Option<Node>)>, Error> {
+        let Some(file) = self.selected_executable(package, path, project_name, package_name)?
             else { return Ok(None); };
-        let address = key(file, &source, producer)?;
-        let Some(bytes) = self.tx.get(&address)? else { return Ok(Some((file, source, None))); };
+        let address = key(file.id, &file.source, producer)?;
+        let Some(bytes) = self.tx.get(&address)? else { return Ok(Some((file, None))); };
         let node = load(&self.tx, NodeId(bytes.try_into().map_err(|_| Error::Invalid("invalid AST index"))?))?;
         if entry(&node)?.as_ref() != Some(&address) {
             return Err(Error::Invalid("AST index does not match the selected file and producer"));
         }
-        Ok(Some((file, source, Some(node))))
+        Ok(Some((file, Some(node))))
     }
 }
 

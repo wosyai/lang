@@ -107,7 +107,15 @@ fn item_stamp(source: &SourceIdentity, producer: [u8; 32], syntax: &wosy_syntax:
 pub fn derive_file(
     file: &KnownFile, source: SourceIdentity, producer: [u8; 32], selected: &crate::graph::GraphRead<'_>,
 ) -> Result<LoweredFile, Error> {
-    let executable = file.canonical_cst(source.clone(), false)?;
+    let executable = file.canonical_cst(source, false)?;
+    derive_executable(file.executable_file(), executable, producer, selected)
+}
+
+fn derive_executable(
+    file: crate::graph::NodeId, executable: wosy_syntax::CanonicalCstRoot, producer: [u8; 32],
+    selected: &crate::graph::GraphRead<'_>,
+) -> Result<LoweredFile, Error> {
+    let source = executable.source.clone();
     let mut items = Vec::new();
     let mut index_failure = None;
     let ast = derive_scalar_declarations_reusing_items(&executable, |syntax, derive| {
@@ -137,7 +145,7 @@ pub fn derive_file(
     let changed_items_derived = items.len() - changed_items_reused;
     let mut items = items.into_iter();
     let mut additions = Vec::new();
-    let mut edges = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file.executable_file() }];
+    let mut edges = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file }];
     let mut item_offsets = BTreeMap::new();
     for (slot, value) in ast.fragments().enumerate() {
         let slot = u32::try_from(slot).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?;
@@ -313,16 +321,14 @@ impl SourceCatalog<'_, '_> {
         let output = match self.files.entry(Self::key(selected)) {
             Entry::Occupied(ready) => ready.into_mut(),
             Entry::Vacant(open) => {
-                let Some((file_id, source, candidate)) = self.current.selected_file_ast(
+                let Some((file, candidate)) = self.current.selected_file_ast(
                     selected.package, &selected.path, selected.project_name.clone(), selected.package_name.clone(),
                     self.producer,
                 )? else { return Ok(None); };
-                let ast = if let Some(cached) = retained_file(file_id, &source, self.producer, candidate.as_ref(), self.current)? {
+                let ast = if let Some(cached) = retained_file(file.id, &file.source, self.producer, candidate.as_ref(), self.current)? {
                     cached
                 } else {
-                    let file = self.current.selected_file(selected.package, &selected.path)?
-                        .ok_or(Error::Invalid("accepted source header has no complete file"))?;
-                    derive_file(&file, source, self.producer, self.current)?
+                    derive_executable(file.id, file.restore()?, self.producer, self.current)?
                 };
                 open.insert(ast)
             }

@@ -189,7 +189,13 @@ mod tests {
         let selected = graph.read(root).await.unwrap().unwrap();
         let found = selected.selected_file(package, "main.w").unwrap().unwrap();
         let executable = found.executable_provenance("test".into(), "main".into());
-        let plain = found.canonical_cst(executable.clone(), false).unwrap().root.text().to_string();
+        let plain_cst = found.canonical_cst(executable.clone(), false).unwrap();
+        let header = selected.selected_executable(package, "main.w", "test".into(), "main".into()).unwrap().unwrap();
+        assert_eq!(header.id, found.executable_file());
+        assert_eq!(header.restore().unwrap().snapshot(), plain_cst.snapshot());
+        assert!(selected.selected_executable(Identity([15; 32]), "main.w", "test".into(), "main".into()).unwrap().is_none());
+        assert_eq!(found.canonical_cst(executable.clone(), true).unwrap().root.text().to_string(), text);
+        let plain = plain_cst.root.text().to_string();
         let start = u32::try_from(plain.find("count").unwrap()).unwrap();
         let original = u32::try_from(text.find("count").unwrap()).unwrap();
         let authority = LanguageAuthority::new(schema, "fixture-language".into()).unwrap();

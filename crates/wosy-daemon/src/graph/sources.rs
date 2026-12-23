@@ -20,6 +20,23 @@ struct CstRecord {
     element: StructuralElement,
 }
 
+/// Executable input selected through the file index of a live graph read.
+/// The child address stays private and cannot outlive that read transaction.
+pub(crate) struct SelectedExecutable<'a> {
+    tx: &'a surrealkv::Transaction,
+    pub(crate) id: NodeId,
+    pub(crate) source: wosy_syntax::SourceIdentity,
+    root: (Identity, NodeId),
+}
+
+impl SelectedExecutable<'_> {
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn restore(&self) -> Result<wosy_syntax::CanonicalCstRoot, Error> {
+        let members = complete_members(self.tx, vec![self.root])?;
+        restore_cst(self.source.clone(), self.root.0, None, &members)
+    }
+}
+
 /// Derived only from the previous accepted file and annotation nodes, not
 /// from a global hash lookup or client-supplied graph node.
 pub struct KnownFile {
@@ -47,15 +64,16 @@ impl GraphRead<'_> {
         expected_path: &str,
         project_name: String,
         package_name: String,
-    ) -> Result<Option<(NodeId, wosy_syntax::SourceIdentity)>, Error> {
+    ) -> Result<Option<SelectedExecutable<'_>>, Error> {
         let Some(node) = self.follow(source_path)? else { return Ok(None); };
         let id = node.id()?;
-        let (header, _) = typed_header(node, NodeKind::File)?;
+        let (header, child) = typed_header(node, NodeKind::File)?;
         if header.package != expected_package || header.path != expected_path {
             return Err(Error::Invalid("source header differs from selected package and path"));
         }
         let digest = blake3::Hash::from_bytes(header.element.0).to_hex().to_string();
-        Ok(Some((id, wosy_syntax::SourceIdentity::new(project_name, package_name, header.path, digest))))
+        Ok(Some(SelectedExecutable { tx: &self.tx, id, root: (header.element, child),
+            source: wosy_syntax::SourceIdentity::new(project_name, package_name, header.path, digest) }))
     }
 
     pub fn known_file(
@@ -84,32 +102,7 @@ impl GraphRead<'_> {
                     )?;
                     return Ok(Some(KnownFile { source, source_node: source_file_id, annotations, annotation_file, members }));
                 }
-                let mut members = BTreeMap::new();
-                let mut visited = BTreeSet::new();
-                let mut pending = vec![(source.element, source_node), (annotations.element, annotation_node)];
-                while let Some((expected, id)) = pending.pop() {
-                    if !visited.insert((expected, id)) { continue; }
-                    let node = load(&self.tx, id)?;
-                    let record: CstRecord = serde_json::from_slice(node.data())?;
-                    if record.wire != expected || identity(&record.element)? != expected
-                        || node.kind() != node_kind(&record.element)
-                    {
-                        return Err(Error::Invalid("stored CST identity mismatch"));
-                    }
-                    let children = children(&record.element);
-                    if node.edges.len() != children.len() {
-                        return Err(Error::Invalid("stored CST children mismatch"));
-                    }
-                    for (slot, (&wire, edge)) in children.iter().zip(&node.edges).enumerate() {
-                        if edge.kind != EdgeKind::Contains || edge.slot as usize != slot {
-                            return Err(Error::Invalid("stored CST edge order mismatch"));
-                        }
-                        pending.push((wire, edge.to));
-                    }
-                    if members.insert(record.wire, (id, record.element)).is_some_and(|old| old.0 != id) {
-                        return Err(Error::Invalid("inconsistent stored CST mapping"));
-                    }
-                }
+                let members = complete_members(&self.tx, vec![(source.element, source_node), (annotations.element, annotation_node)])?;
                 Ok(Some(KnownFile { source, source_node: source_file_id, annotations, annotation_file, members }))
             }
             _ => Err(Error::Invalid("only one prior source plane exists")),
@@ -164,6 +157,37 @@ impl GraphRead<'_> {
     }
 }
 
+fn complete_members(tx: &surrealkv::Transaction, mut pending: Vec<(Identity, NodeId)>)
+    -> Result<BTreeMap<Identity, (NodeId, StructuralElement)>, Error>
+{
+    let mut members = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    while let Some((expected, id)) = pending.pop() {
+        if !visited.insert((expected, id)) { continue; }
+        let node = load(tx, id)?;
+        let record: CstRecord = serde_json::from_slice(node.data())?;
+        if record.wire != expected || identity(&record.element)? != expected
+            || node.kind() != node_kind(&record.element)
+        {
+            return Err(Error::Invalid("stored CST identity mismatch"));
+        }
+        let children = children(&record.element);
+        if node.edges.len() != children.len() {
+            return Err(Error::Invalid("stored CST children mismatch"));
+        }
+        for (slot, (&wire, edge)) in children.iter().zip(&node.edges).enumerate() {
+            if edge.kind != EdgeKind::Contains || edge.slot as usize != slot {
+                return Err(Error::Invalid("stored CST edge order mismatch"));
+            }
+            pending.push((wire, edge.to));
+        }
+        if members.insert(record.wire, (id, record.element)).is_some_and(|old| old.0 != id) {
+            return Err(Error::Invalid("inconsistent stored CST mapping"));
+        }
+    }
+    Ok(members)
+}
+
 impl KnownFile {
     pub fn executable_file(&self) -> NodeId { self.source_node }
     pub fn annotation_file(&self) -> NodeId { self.annotation_file }
@@ -181,14 +205,16 @@ impl KnownFile {
         if self.source.path != source.path {
             return Err(Error::Invalid("provenance path does not match selected file"));
         }
-        let root = wosy_protocol::source::restore_lowered(
-            self.source.element,
-            include_annotations.then_some(self.annotations.element),
-            |id| self.members.get(&id).map(|(_, element)| element.clone()),
-        )?;
-        Ok(wosy_syntax::CanonicalCstRoot::from_snapshot(
-            wosy_syntax::CanonicalCstSnapshot { source, root }))
+        restore_cst(source, self.source.element, include_annotations.then_some(self.annotations.element), &self.members)
     }
+}
+
+fn restore_cst(source: wosy_syntax::SourceIdentity, executable: Identity, annotations: Option<Identity>,
+    members: &BTreeMap<Identity, (NodeId, StructuralElement)>) -> Result<wosy_syntax::CanonicalCstRoot, Error>
+{
+    let root = wosy_protocol::source::restore_lowered(executable, annotations,
+        |id| members.get(&id).map(|(_, element)| element.clone()))?;
+    Ok(wosy_syntax::CanonicalCstRoot::from_snapshot(wosy_syntax::CanonicalCstSnapshot { source, root }))
 }
 
 fn typed_header(node: Node, expected: NodeKind) -> Result<(FileHeader, NodeId), Error> {
