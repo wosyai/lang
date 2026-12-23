@@ -142,3 +142,110 @@ impl PreparedExecution<'_> {
         verify_prepared_returning(&mut engine, binding, activation, ReturnClosure::Closed, rows)
     }
 }
+
+/// Declaration identity is exact, not a display name or only a source span.
+/// The authority must remain local to this live Prepare.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ConcreteProofDeclaration {
+    module: crate::SemanticModuleId,
+    member: String,
+    instance: crate::SemanticInstanceId,
+}
+
+impl ConcreteProofDeclaration {
+    pub(crate) fn from_prepared(owner: &PreparedProofInstance) -> Option<Self> {
+        Some(Self {
+            module: owner.module.clone(),
+            member: owner.proof.clone(),
+            instance: owner.binding().instance.clone()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RootMeasureFailure {
+    WrongObservation,
+    OpenCoordinate,
+}
+
+pub(crate) type RootMeasureAuthorityFailure = crate::proof_kernel::ProofAuthorityError<
+    crate::proof_kernel::InductionMeasureFailure<super::PathCondition, RootMeasureFailure>
+>;
+
+fn whole_corridor_value(partition: ExecutionPartition, incoming: &super::PathCondition)
+    -> Result<Value, RootMeasureFailure>
+{
+    if !partition.pending.is_empty() || !partition.terminal_paths.is_empty()
+        || !partition.observation_effects.is_empty() || !partition.parameter_diagnostics.is_empty()
+        || !partition.narrow_discards.is_empty() || !partition.contract_failures.is_empty()
+        || !partition.deferred_cycles.is_empty() || !partition.conditional_returns.is_empty()
+    {
+        return Err(RootMeasureFailure::OpenCoordinate);
+    }
+    let Ok([row]) = <[_; 1]>::try_from(partition.returns) else { return Err(RootMeasureFailure::OpenCoordinate); };
+    if !row.path.covers(incoming) || !incoming.covers(&row.path) {
+        return Err(RootMeasureFailure::OpenCoordinate);
+    }
+    let Ok([value]) = <[_; 1]>::try_from(row.outputs) else { return Err(RootMeasureFailure::OpenCoordinate); };
+    Ok(value)
+}
+
+impl PreparedExecution<'_> {
+    /// Check only the decrease prerequisite in the current active authority.
+    /// No logical self-use is issued here: the caller still owes applicability,
+    /// citation arguments, and the exact conditioned conclusion and coverage.
+    pub(crate) fn check_deferred_root_descent(
+        &mut self, authority: &crate::proof_kernel::ProofAuthority<ConcreteProofDeclaration, ActivationId>,
+        execution: &ExecutionPartition, owner: &PreparedProofInstance,
+        parent: &ActivationId, child: &ActivationId, deferred_index: usize, occurrence: usize,
+        ids: &mut EvaluationIds,
+    ) -> Result<(), RootMeasureAuthorityFailure> {
+        use crate::proof_kernel::{InductionMeasureFailure, MeasureComparison, ProofAuthorityError};
+        use super::{Condition, FiniteOrder, PureOp, Relation};
+
+        let wrong = || ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(
+            RootMeasureFailure::WrongObservation,
+        ));
+        let declaration = ConcreteProofDeclaration::from_prepared(owner).ok_or_else(wrong)?;
+        let plan = owner.binding().plan.as_ref().ok_or_else(wrong)?;
+        if !execution.matches_prepared(self.prepared) || !owner.matches_prepared(self.prepared) {
+            return Err(wrong());
+        }
+        let cycle = execution.deferred_cycles.get(deferred_index)
+            .filter(|cycle| cycle.activation.id() == child && cycle.occurrence == occurrence
+                && cycle.caller_activation.as_ref() == Some(parent) && cycle.previous.as_ref() == Some(parent))
+            .ok_or_else(wrong)?;
+        let path = &cycle.activation.entry_path;
+        // The unit payload grants no fact. Discard the kernel's local
+        // hypothesis and expose only the strict-decrease precondition.
+        authority.induct_lexicographic(
+            &declaration, (), path.clone(),
+            |active| {
+                if &active.observation != parent { return Err(RootMeasureFailure::WrongObservation); }
+                let mut next = Vec::with_capacity(plan.decreases.len());
+                let mut current = Vec::with_capacity(plan.decreases.len());
+                for coordinate in 0..plan.decreases.len() {
+                    let SemanticLookup::Found((before, after)) = self.partition_deferred_root_decrease(
+                        execution, owner, parent, child, deferred_index, occurrence, coordinate, ids,
+                    ) else { return Err(RootMeasureFailure::OpenCoordinate); };
+                    current.push(whole_corridor_value(before, path)?);
+                    next.push(whole_corridor_value(after, path)?);
+                }
+                Ok((next, current))
+            },
+            |path, comparison, next, current| -> Option<Condition> {
+                let relation = match comparison { MeasureComparison::Less => Relation::Lt, MeasureComparison::Equal => Relation::Eq };
+                let operation = if next.is_integer() && current.is_integer() {
+                    PureOp::CompareIntegers(relation)
+                } else if FiniteOrder::of(next).is_some() && FiniteOrder::of(next) == FiniteOrder::of(current) {
+                    PureOp::CompareScalars(relation)
+                } else { return None; };
+                let reduced = operation.transfer(path, &[next.clone(), current.clone()])?;
+                if !reduced.arithmetic_violation.is_empty() { return None; }
+                let [(compared, Value::Bool(condition))] = reduced.values.as_slice() else { return None; };
+                (compared.covers(path) && path.covers(compared)).then(|| condition.clone())
+            },
+            |path, condition, sense| path.refine(condition, sense),
+        ).map(|_| ())
+    }
+}
