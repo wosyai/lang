@@ -943,6 +943,57 @@ fn runtime_evidence_keeps_the_actual_caller_cone_of_an_open_child() {
 }
 
 #[test]
+fn an_open_allocator_limits_uncertainty_to_the_real_caller_continuation() {
+    use wosy_compiler::{SemanticFlowGuard, symbolic::{ObservedCallSite, RuntimeCorridorEvidence}};
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "open-allocator.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Boxed { u8 value; }
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        bool() probe = fn {
+            Allocator heap = {
+                .alloc = fn(bytes, alignment) {
+                    bytes; alignment;
+                    u8[2] values = [3, 7]; values[1]; null
+                };
+                .free_all = fn {};
+            };
+            if (true) {
+                $heap Boxed item =? {.value = 42;};
+                if (&item == null) { true } else { false }
+            } else { false }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "probe".into(),
+    }).result else { panic!("typed allocation caller"); };
+    let root = Root::Callable(body.template_id().unwrap().clone());
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("caller partition"); };
+    let [call] = run.calls.as_slice() else { panic!("actual allocator callback only"); };
+    assert!(matches!(call.site, ObservedCallSite::Allocation { .. }));
+    assert!(run.completed_call(0, call.activation.id()).is_some_and(|summary| summary.open && summary.returning == 0));
+    assert!(!run.pending.is_empty() && run.returns.is_empty());
+
+    let mut runtime = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(flow) = runtime.flow(&root) else { panic!("caller flow"); };
+    let mut alternatives: Vec<_> = flow.edges.iter().filter_map(|edge| match edge.guard {
+        SemanticFlowGuard::Boolean { condition, value: false } => Some((condition, *edge)),
+        _ => None,
+    }).collect();
+    alternatives.sort_by_key(|(condition, _)| *condition);
+    let [(_, before), (_, after)] = alternatives.as_slice() else { panic!("two caller branches"); };
+    assert_eq!(runtime.observe_runtime_corridor(&root, None, after.from, &[*after]), RuntimeCorridorEvidence::Unknown);
+    assert_eq!(runtime.observe_runtime_corridor(&root, None, before.from, &[*before]), RuntimeCorridorEvidence::Impossible);
+    assert_eq!(runtime.prove_runtime_edges_dead_at(&root, None, &[*before, *after]), [true, false]);
+}
+
+#[test]
 fn a_nested_checked_write_and_address_share_the_same_observed_parent_lane() {
     use wosy_compiler::StdlibPolicySource;
     for variant in ["dense", "written", "observed"] {
