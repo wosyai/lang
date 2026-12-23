@@ -31,7 +31,7 @@ pub use query::{
 pub use roots::{SemanticClosureSnapshot, SemanticInitializationSnapshot};
 pub use storage::{SemanticLocalSlot, SemanticStorage};
 
-pub(super) use index::SemanticModuleIndex;
+pub(super) use index::{SemanticModuleDirectory, SemanticModuleIndex};
 
 /// A module instance within a resolved package graph, independent of its file
 /// content revision. Package identity is retained even for equal source bytes.

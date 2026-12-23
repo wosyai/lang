@@ -47,7 +47,7 @@ enum Declaration<'a> {
 }
 
 fn find<'a>(
-    index: &SemanticModuleIndex, project: &'a ScalarProject, id: &SemanticNominalId,
+    index: &SemanticModuleDirectory, project: &'a ScalarProject, id: &SemanticNominalId,
 ) -> SemanticLookup<Nominal<'a>> {
     let module = match index.module(project, &id.module) {
         SemanticLookup::Found(module) => module,
@@ -73,7 +73,7 @@ fn find<'a>(
 }
 
 pub(in crate::scalar) fn definition(
-    index: &SemanticModuleIndex, project: &ScalarProject, id: &SemanticNominalId,
+    index: &SemanticModuleDirectory, project: &ScalarProject, id: &SemanticNominalId,
 ) -> SemanticLookup<SemanticDefinition> {
     find(index, project, id).and_then(|found| {
         let normalize = |ty| index.resolved_type(project, ty);
@@ -100,7 +100,7 @@ pub(in crate::scalar) fn definition(
 }
 
 pub(in crate::scalar) fn layout(
-    index: &SemanticModuleIndex, project: &ScalarProject, id: &SemanticNominalId,
+    index: &SemanticModuleDirectory, project: &ScalarProject, id: &SemanticNominalId,
 ) -> SemanticLookup<SemanticLayout> {
     find(index, project, id).and_then(|found| match found.declaration {
         Declaration::Struct(row) => {

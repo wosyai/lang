@@ -1,13 +1,19 @@
 use super::*;
 
-#[derive(Default)]
-pub(in crate::scalar) struct SemanticModuleIndex {
+/// Module and nominal reads need only the resolver's module slots. Callable
+/// and symbol reads additionally build their declaration index, sharing these
+/// same slots rather than constructing a second directory.
+pub(in crate::scalar) struct SemanticModuleDirectory {
     rows: BTreeMap<SemanticModuleId, Option<usize>>,
+}
+
+pub(in crate::scalar) struct SemanticModuleIndex {
+    directory: std::sync::Arc<SemanticModuleDirectory>,
     symbols: HashMap<SourceIdentity, HashMap<ByteSpan, Option<SemanticSymbolId>>>,
     functions: BTreeMap<SemanticBodyId, Option<(usize, usize)>>,
 }
 
-impl SemanticModuleIndex {
+impl SemanticModuleDirectory {
     pub(in crate::scalar) fn new(project: &ScalarProject) -> Self {
         let mut rows = BTreeMap::new();
         for (ordinal, module) in project.modules.iter().enumerate() {
@@ -15,11 +21,17 @@ impl SemanticModuleIndex {
                 .and_modify(|row| *row = None)
                 .or_insert(Some(ordinal));
         }
+        Self { rows }
+    }
+}
+
+impl SemanticModuleIndex {
+    pub(in crate::scalar) fn new(project: &ScalarProject, directory: std::sync::Arc<SemanticModuleDirectory>) -> Self {
         let mut symbols = HashMap::new();
         let mut functions = BTreeMap::new();
         for (module_index, module) in project.modules.iter().enumerate() {
             let id = SemanticModuleId::from(&module.source);
-            if !rows.get(&id).is_some_and(Option::is_some) {
+            if !directory.rows.get(&id).is_some_and(Option::is_some) {
                 continue;
             }
             let mut names = HashMap::new();
@@ -58,7 +70,7 @@ impl SemanticModuleIndex {
             }
             symbols.insert(module.source.clone(), names);
         }
-        Self { rows, symbols, functions }
+        Self { directory, symbols, functions }
     }
 
     pub(super) fn symbol(&self, source: &SourceIdentity, span: ByteSpan) -> Option<&SemanticSymbolId> {
@@ -73,7 +85,7 @@ impl SemanticModuleIndex {
     }
 
     fn function_slot(&self, id: &SemanticBodyId) -> SemanticLookup<(usize, usize)> {
-        match self.rows.get(&id.module) {
+        match self.directory.rows.get(&id.module) {
             None => SemanticLookup::Absent,
             Some(None) => SemanticLookup::AmbiguousModule,
             Some(Some(_)) => match self.functions.get(id) {
@@ -94,6 +106,9 @@ impl SemanticModuleIndex {
         })
     }
 
+}
+
+impl SemanticModuleDirectory {
     pub(in crate::scalar) fn module<'a>(
         &self, project: &'a ScalarProject, id: &SemanticModuleId,
     ) -> SemanticLookup<&'a ScalarModule> {
@@ -126,10 +141,13 @@ impl SemanticModuleIndex {
         }
     }
 
+}
+
+impl SemanticModuleIndex {
     pub(in crate::scalar) fn initialization<'a>(
         &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults, module: &SemanticModuleId,
     ) -> SemanticInitializationRead<'a> {
-        let result = match self.rows.get(module) {
+        let result = match self.directory.rows.get(module) {
             None => SemanticLookup::Absent,
             Some(None) => SemanticLookup::AmbiguousModule,
             Some(Some(ordinal)) => {
@@ -148,6 +166,9 @@ impl SemanticModuleIndex {
         SemanticInitializationRead { query: SemanticQuery::ModuleInitialization(module.clone()), result }
     }
 
+}
+
+impl SemanticModuleDirectory {
     pub(in crate::scalar) fn member(
         &self, project: &ScalarProject, module: &SemanticModuleId, name: &str,
     ) -> SemanticRead<SemanticType> {
@@ -168,6 +189,9 @@ impl SemanticModuleIndex {
         }
     }
 
+}
+
+impl SemanticModuleIndex {
     pub(in crate::scalar) fn body<'a>(
         &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
         id: &SemanticBodyId,
@@ -235,6 +259,22 @@ impl SemanticModuleIndex {
         SemanticLookup::Found(templates)
     }
 
+    pub(super) fn exact_source<'a>(&self, project: &'a ScalarProject, source: &SourceIdentity) -> Option<&'a ScalarModule> {
+        self.directory.exact_source(project, source)
+    }
+
+    pub(super) fn resolved_type(&self, project: &ScalarProject, ty: &ScalarType) -> Option<SemanticType> {
+        self.directory.resolved_type(project, ty)
+    }
+
+    pub(super) fn resolve_bound_type(
+        &self, project: &ScalarProject, ty: &ScalarType, parameters: &[ScalarGenericParameter],
+    ) -> Option<SemanticType> {
+        self.directory.resolve_bound_type(project, ty, parameters)
+    }
+}
+
+impl SemanticModuleDirectory {
     pub(super) fn exact_source<'a>(
         &self, project: &'a ScalarProject, source: &SourceIdentity,
     ) -> Option<&'a ScalarModule> {

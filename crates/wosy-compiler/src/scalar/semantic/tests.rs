@@ -227,12 +227,15 @@ fn layout_is_read_only_by_consumers_that_ask_for_it() {
     let text = "struct Reading { *?u8 data; }";
     let native = prepare(from.clone(), text, ScalarTargetLayout::NATIVE64);
     let wasm = prepare(from, text, ScalarTargetLayout::WASM32);
+    assert_eq!(native.semantic_indexes_initialized(), (false, false));
     let mut reads = native.semantic_queries();
     let definition = SemanticQuery::NominalDefinition(id.clone());
     let layout = SemanticQuery::NominalLayout(id);
     assert!(matches!(reads.read(definition), SemanticLookup::Found(SemanticFact::Definition(_))));
     assert!(matches!(reads.read(layout.clone()), SemanticLookup::Found(SemanticFact::Layout(_))));
     assert_eq!(reads.finish().changed(&wasm), vec![layout]);
+    assert_eq!(native.semantic_indexes_initialized(), (true, false));
+    assert_eq!(wasm.semantic_indexes_initialized(), (true, false));
 }
 
 #[test]
@@ -461,6 +464,7 @@ fn observes_named_scope_including_absence_without_build() {
         let module = SemanticModuleId::from(&original);
         let before = prepare(original, "u8 first = 3;", layout);
         let after = prepare(source("package", "r2"), "\n\nu8 first = 4;\nu16 second = 5;", layout);
+        assert_eq!(before.semantic_indexes_initialized(), (false, false));
         let first = before.semantic_module_member(&module, "first");
         assert_eq!(first.result, SemanticLookup::Found(SemanticType::Primitive(SemanticPrimitive::U8)));
         assert_eq!(first, after.semantic_module_member(&module, "first"));
@@ -474,11 +478,14 @@ fn observes_named_scope_including_absence_without_build() {
         assert_eq!(session.read(missing.query.clone()), SemanticLookup::Absent);
         assert_eq!(session.read(missing.query.clone()), SemanticLookup::Absent);
         assert_eq!(session.comparisons, 2); // first and second; no duplicate absent lookup.
+        assert_eq!(before.semantic_indexes_initialized(), (true, false));
         let missing_template = SemanticQuery::CallableTemplates(SemanticBodyId {
             module: module.clone(), name: "not_a_function".to_owned(),
         });
-        assert_eq!(session.read(missing_template), SemanticLookup::Absent);
         assert_eq!(session.namespace_member(&module, "absent_namespace", "unread"), SemanticLookup::Absent);
+        assert_eq!(before.semantic_indexes_initialized(), (true, false));
+        assert_eq!(session.read(missing_template), SemanticLookup::Absent);
+        assert_eq!(before.semantic_indexes_initialized(), (true, true));
         let reads = session.finish();
         assert_eq!(reads.reads().count(), 4);
         for receipt in reads.receipts() {
