@@ -94,6 +94,57 @@ mod tests {
     }
 
     #[test]
+    fn an_unused_callable_checks_both_authored_if_arms_on_its_symbolic_return() {
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "cases.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool(bool) echo = fn(input) { input };
+            proof keep for echo(flag) -> (out) ensures (flag == out) {
+                if (flag) { core.show(out); } else { core.show(!out); }
+            }
+            proof bad_then for echo(flag) -> (out) ensures (flag == out) {
+                if (flag) { core.show(!out); } else { core.show(!out); }
+            }
+            proof bad_else for echo(flag) -> (out) ensures (flag == out) {
+                if (flag) { core.show(out); } else { core.show(out); }
+            }
+            proof partial for echo(flag) -> (out) ensures (flag == out) {
+                if (core.div_trunc<u8>(1,0) == 0) { core.show(true); } else { core.show(true); }
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut observer = Observer::default();
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::Package, &mut observer)
+            else { panic!("package"); };
+        let [additional] = roots.additional.as_slice() else { panic!("unused function"); };
+        let [ctx] = additional.contexts.as_slice() else { panic!("one symbolic bool context"); };
+        let SemanticLookup::Found(part) = &ctx.execution else { panic!("executed root"); };
+        let root = part.root_call.as_ref().unwrap();
+        let [evidence] = observer.0.as_slice() else { panic!("one root receipt"); };
+        assert_eq!(&evidence.activation, root.activation.id());
+        assert_eq!(evidence.declarations.len(), 4);
+        for item in &evidence.declarations {
+            let plan = prepared.proof_plans(item.ordinal)[0].plan.as_ref().unwrap();
+            let [split] = plan.steps.as_slice() else { panic!("authored if"); };
+            let crate::PreparedProofRule::If { then_steps, else_steps, .. } = &split.rule else { panic!("not if"); };
+            let span = match (item.name.as_str(), &item.outcome) {
+                ("keep", LocalObligation::Verified(d)) if d.dependencies().is_empty() => continue,
+                ("bad_then", _) => then_steps[0].span,
+                ("bad_else", _) => else_steps[0].span,
+                ("partial", _) => split.span,
+                _ => panic!("unexpected obligation {item:?}"),
+            };
+            assert!(matches!(&item.outcome, LocalObligation::Pending(PreparedProofFailure::Step(f))
+                if f.span == span && f.reason == ProofFailureKind::Goal(RootProofReadFailure::Inconclusive)),
+                "{item:?}");
+        }
+    }
+
+    #[test]
     fn child_inventory_distinguishes_observed_empty_expired_and_four_authored_outcomes() {
         use super::super::{CallCompletion, ReturnRefinement};
         #[derive(Default)]

@@ -31,6 +31,7 @@ pub(super) struct RootWitness {
 #[derive(Clone)]
 enum RootGoal {
     Term(usize),
+    NegatedCase(usize),
     WitnessDomain(Option<usize>),
     WitnessPredicate(usize),
     Unsupported,
@@ -216,8 +217,17 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         Ok(established)
     }
 
-    fn partition(&mut self, _: RootProofRow, _: &[Self::Goal]) -> Result<Vec<(usize, RootProofRow)>, RootProofReadFailure> {
-        Err(RootProofReadFailure::Unsupported)
+    fn partition(&mut self, row: RootProofRow, cases: &[Self::Goal]) -> Result<Vec<(usize, RootProofRow)>, RootProofReadFailure> {
+        let [RootGoal::Term(condition), RootGoal::NegatedCase(other)] = cases
+            else { return Err(RootProofReadFailure::Unsupported); };
+        if condition != other { return Err(RootProofReadFailure::Unsupported); }
+        // bind_rules constructs these alternatives from the same authored
+        // condition. Read once on this return, never once per alternative.
+        let (yes, no) = self.predicate_paths(&row, *condition, ProofReadPhase::CallReturn)?;
+        Ok([yes, no].into_iter().enumerate().flat_map(|(arm, paths)| {
+            let row = &row;
+            paths.into_iter().map(move |path| (arm, RootProofRow { path, ..row.clone() }))
+        }).collect())
     }
 }
 
@@ -225,7 +235,7 @@ impl PreparedProofEngine for RootProofEngine<'_, '_> {
     type Activation = ActivationId;
 
     fn term(&self, index: usize) -> Self::Goal { RootGoal::Term(index) }
-    fn not_term(&self, _: usize) -> Self::Goal { RootGoal::Unsupported }
+    fn not_term(&self, term: usize) -> Self::Goal { RootGoal::NegatedCase(term) }
     fn variant(&self, _: usize, _: &PreparedProofArm) -> Self::Goal { RootGoal::Unsupported }
     fn use_at(&self, index: usize) -> usize { index }
     fn context(&self, index: usize) -> usize { index }
@@ -265,8 +275,15 @@ impl PreparedExecution<'_> {
         use PreparedProofFailure as Failure;
         let binding = owner.binding();
         let plan = binding.plan.as_ref().ok_or(Failure::NotPrepared)?;
+        fn direct_cases(steps: &[crate::PreparedProofStep]) -> bool {
+            steps.iter().all(|step| match &step.rule {
+                PreparedProofRule::Show(_) => true,
+                PreparedProofRule::If { then_steps, else_steps, .. } => direct_cases(then_steps) && direct_cases(else_steps),
+                _ => false,
+            })
+        }
         if !plan.decreases.is_empty()
-            || !(plan.steps.iter().all(|step| matches!(step.rule, PreparedProofRule::Show(_)))
+            || !(direct_cases(&plan.steps)
                 || matches!(plan.steps.as_slice(), [step] if matches!(step.rule, PreparedProofRule::Witness(_))))
         {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));
