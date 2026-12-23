@@ -97,6 +97,66 @@ fn run_linked_ownership_fixture(name: &str, target: ScalarTargetLayout, ir: &str
     println!("linked ownership fixture {name}: {suffix} ran successfully");
 }
 
+fn postjoin_host_source(write_current: bool) -> String {
+    let mut source = String::from(r#"%%start
+u8(bool) inspect = fn(choose) {
+    u8 old = 4;
+    u8 intermediate = 5;
+    u8 current = 6;
+    *!u8 parent = &!old;
+    if (choose) { parent = &!intermediate; };
+    parent = &!current;
+    *u8 reader = &(*parent);
+    old = 7;
+"#);
+    if write_current { source.push_str("    current = 8;\n"); }
+    source.push_str(r#"    *reader
+};
+if (inspect(true) != 6) { core.system_panic(); };
+if (inspect(false) != 6) { core.system_panic(); };
+%%end
+"#);
+    source
+}
+
+#[test]
+fn prepared_host_emits_write_to_replaced_parent_after_join() {
+    let target = ScalarTargetLayout::NATIVE64;
+    let prepared = prepare_initializer_test(&postjoin_host_source(false), target);
+    let admitted = crate::scalar::PreparedOwnerBuild::derive(&prepared)
+        .unwrap_or_else(|failure| panic!("prepared host admission: {failure:?}"));
+    let (checked_access, integer_modes) = super::test_stdlib_policies();
+    let partition = super::emit_admitted_owner_build(admitted, super::ResolvedStdlibPolicies {
+        checked_access: Some(checked_access), integer_modes: Some(integer_modes),
+    }, None).unwrap_or_else(|failure| panic!("prepared host emission: {failure}"));
+    run_linked_ownership_fixture("postjoin-replaced-parent", target, &partition.into_text());
+}
+
+#[test]
+fn prepared_host_rejects_write_to_current_parent_after_join() {
+    let source = postjoin_host_source(true);
+    let prepared = prepare_initializer_test(&source, ScalarTargetLayout::NATIVE64);
+    let diagnostics = match crate::scalar::PreparedOwnerBuild::derive(&prepared) {
+        Err(crate::scalar::PreparedOwnerBuildFailure::OwnershipDiagnostics(rows)) => rows,
+        Err(other) => panic!("expected an ownership finding, not a bridge failure: {other:?}"),
+        Ok(_) => panic!("accepted the write to the borrowed current slot"),
+    };
+    eprintln!("prepared host ownership diagnostics: {diagnostics:?}");
+    let file = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let primary_in = |row: &crate::Diagnostic, statement: &str| {
+        let start = source.find(statement).unwrap();
+        assert_eq!(source.matches(statement).count(), 1);
+        row.labels.iter().any(|label| {
+            let range = &label.span.range;
+            label.kind == crate::DiagnosticLabelKind::Primary && label.span.source == file &&
+                range.start < range.end && start <= range.start as usize && range.end as usize <= start + statement.len()
+        })
+    };
+    assert!(diagnostics.iter().any(|row| row.code == "B0003" && row.message == "access conflicts with a live loan"
+        && primary_in(row, "current = 8;")), "{diagnostics:?}");
+    assert!(!diagnostics.iter().any(|row| primary_in(row, "old = 7;")), "{diagnostics:?}");
+}
+
 #[test]
 fn prepared_projected_inventory_drives_the_real_emitter_without_fixture_abi_rows() {
     let source = r#"%%start
