@@ -79,6 +79,16 @@ pub struct PreparedProofPlan {
     pub steps: Vec<PreparedProofStep>,
 }
 
+impl PreparedProofPlan {
+    /// Prefix shows keep the original outstanding goal. Neither a second
+    /// rewrite nor a nested context is selected by this narrow reader.
+    pub(in crate::scalar) fn final_rewrite_after_shows(&self) -> Option<(usize, usize)> {
+        let (last, prefix) = self.steps.split_last()?;
+        let PreparedProofRule::Rewrite { equality, context } = last.rule else { return None; };
+        prefix.iter().all(|s| matches!(s.rule, PreparedProofRule::Show(_))).then_some((equality, context))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedProofStep {
     pub span: ByteSpan,

@@ -75,8 +75,8 @@ impl PreparedExecution<'_> {
         &mut self, execution: &ExecutionPartition, owner: &PreparedProofInstance, activation: &ActivationId,
         term: usize, row: &RootProofRow, hole: &Value, ids: &mut EvaluationIds,
     ) -> Option<ExecutionPartition> {
-        let [step] = owner.binding().plan.as_ref()?.steps.as_slice() else { return None; };
-        if !matches!(step.rule, crate::PreparedProofRule::Rewrite { context, .. } if context == term) { return None; }
+        let (_, context) = owner.binding().plan.as_ref()?.final_rewrite_after_shows()?;
+        if context != term { return None; }
         self.read_rewrite_region(execution, owner, activation, row.region_domain().0, term, Some(row), ids,
             ProofReadMode::RewriteHole(hole)).map(|(_, read)| read)
     }

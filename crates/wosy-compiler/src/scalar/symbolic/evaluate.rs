@@ -9316,6 +9316,15 @@ mod tests {
             proof backwards for echo(v) -> (out) ensures (v) { core.rewrite(out == v, _); }
             proof unequal for echo(v) -> (out) ensures (out) { core.rewrite(out == false, _); }
             proof unmatched for echo(v) -> (out) ensures (true) { core.rewrite(out == v, _); }
+            proof preceded for echo(v) -> (out) ensures (out) {
+                core.show(v == out); core.show(out); core.rewrite(out == v, _);
+            }
+            proof failing_prefix for echo(v) -> (out) ensures (out) {
+                core.show(!v); core.rewrite(out == v, _);
+            }
+            proof failing_equality for echo(v) -> (out) ensures (out) {
+                core.show(v == out); core.rewrite(out == false, _);
+            }
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
@@ -9333,16 +9342,19 @@ mod tests {
                 Memory::default(), PlaceObservations::default(), &mut NoDemands, Some(&instance), None, Arc::from([]), None)
                 else { panic!("real root"); };
             let activation = run.root_call.as_ref().unwrap().activation.id();
-            for ordinal in 0..4 {
+            for ordinal in 0..7 {
                 let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
                 let binding = owner.binding();
                 let plan = binding.plan.as_ref().unwrap();
                 let result = evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids);
-                if ordinal < 2 && bit { assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{result:?}"); }
+                if matches!(ordinal, 0 | 1 | 4) && bit { assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{result:?}"); }
                 else {
                     let (span, reason) = match (ordinal, bit) {
                         (3, _) => (plan.steps[0].span, F::Unsupported),
                         (2, true) => (plan.steps[0].span, F::Inconclusive),
+                        (4, false) => (plan.steps[1].span, F::Inconclusive),
+                        (5, true) => (plan.steps[0].span, F::Inconclusive),
+                        (6, true) => (plan.steps[1].span, F::Inconclusive),
                         _ => (binding.terms[plan.conclusion].span, F::Inconclusive),
                     };
                     assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span == span &&

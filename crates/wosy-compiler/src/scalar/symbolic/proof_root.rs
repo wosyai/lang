@@ -526,8 +526,7 @@ impl PreparedExecution<'_> {
                 _ => false,
             })
         }
-        let single_root_rewrite = drained_child.is_none()
-            && matches!(plan.steps.as_slice(), [crate::PreparedProofStep { rule: PreparedProofRule::Rewrite { .. }, .. }]);
+        let single_root_rewrite = drained_child.is_none() && plan.final_rewrite_after_shows().is_some();
         if !plan.decreases.is_empty() || !(direct_cases(&plan.steps) || single_root_rewrite) {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));
         }
