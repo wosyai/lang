@@ -1,6 +1,8 @@
 //! Evidence for one direct nominal root in a live Check session. Neither an
 //! empty inventory nor a local derivation is a job-wide coverage decision.
 
+pub(super) mod samples;
+
 use super::ActivationId;
 #[cfg(test)]
 use super::{EvaluationIds, ExecutionPartition, PreparedExecution};
