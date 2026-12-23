@@ -4470,23 +4470,38 @@ fn a_symbolic_raw_index_reads_the_selected_lane_of_a_typed_array_store() {
         bool(i64, bool) observed = fn(i, replace) {
             if (i >= 0 && i < 2) {
                 unsafe {
-                    *?u8 raw = core.alloc(8, 4, core.global_region());
+                    *?u8 raw = core.alloc(16, 4, core.global_region());
                     if (raw == null) { true } else {
                         u32[2] values = [17, 23];
                         store_array<u32[2]>(raw, values);
                         *?u32 scalar = core.pointer_cast<*?u32>(raw);
                         *?u32 lane = core.offset<u32>(scalar, i);
-                        if (replace) {
+                        bool original = if (replace) {
                             core.store<u32>(lane, 41);
                             u32[2] restored = load_array<u32[2]>(raw);
-                            core.free(raw, core.global_region());
                             if (i == 0) { restored[0] == 41 && restored[1] == 23 }
                             else { restored[0] == 17 && restored[1] == 41 }
                         } else {
                             u32 value = core.load<u32>(lane);
-                            core.free(raw, core.global_region());
                             (i == 0 && value == 17) || (i == 1 && value == 23)
-                        }
+                        };
+                        u32[4] baseline = [17, 23, 29, 31];
+                        store_array<u32[4]>(raw, baseline);
+                        u32[4] before = load_array<u32[4]>(raw);
+                        if (replace) {
+                            u32[2] middle = [41, 43];
+                            store_array<u32[2]>(core.offset<u8>(raw, 4), middle);
+                        };
+                        u32 first = core.load<u32>(scalar);
+                        u32 second = core.load<u32>(core.offset<u32>(scalar, 1));
+                        u32 third = core.load<u32>(core.offset<u32>(scalar, 2));
+                        u32 last = core.load<u32>(core.offset<u32>(scalar, 3));
+                        u32[4] after = load_array<u32[4]>(raw);
+                        core.free(raw, core.global_region());
+                        original && before[0] == 17 && before[1] == 23 && before[2] == 29 && before[3] == 31
+                            && first == 17 && last == 31
+                            && ((replace && second == 41 && third == 43) || (!replace && second == 23 && third == 29))
+                            && after[0] == first && after[1] == second && after[2] == third && after[3] == last
                     }
                 }
             } else { true }
@@ -4505,6 +4520,7 @@ fn a_symbolic_raw_index_reads_the_selected_lane_of_a_typed_array_store() {
     assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+    assert!(!run.returns.is_empty() && run.terminal_paths.is_empty());
 }
 
 #[test]
