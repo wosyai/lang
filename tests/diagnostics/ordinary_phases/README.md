@@ -55,3 +55,14 @@ Input SHA-256 in the same order as the table:
 3e2cb6c775d08227e9b871ac264881379a40400fe30382c4b5850bbe3f70d687
 d8aa7647c388cb716afaf43e54b2ec01c634066d3c2c6b415d4051ee5d10da16
 ```
+
+### Optional internal preparation markers
+
+In a disposable checkout at `0f0471ea`, apply
+`git apply --unidiff-zero tests/diagnostics/ordinary_phases/prepare-markers.patch`
+using the patch from this evidence branch. Rebuild the same probe with the
+same settings and inputs. The patch adds only diagnostic marker calls at
+existing phase boundaries. It does not ship in the compiler, change its
+stack configuration, or identify a failing phase without an actual run.
+Its SHA-256 is
+`71d793d30a82176b8c2d7aa7ce0b46d02e00a85de1fab0205315d0bec52ed764`.

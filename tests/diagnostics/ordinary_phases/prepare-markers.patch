@@ -1,0 +1,44 @@
+diff --git a/crates/wosy-compiler/src/scalar/declarations.rs b/crates/wosy-compiler/src/scalar/declarations.rs
+index 11e9bb47..3ad8ed9e 100644
+--- a/crates/wosy-compiler/src/scalar/declarations.rs
++++ b/crates/wosy-compiler/src/scalar/declarations.rs
+@@ -16,0 +17 @@ pub(super) fn resolve_project_types(modules: &mut [ScalarModule]) -> ScalarDecla
++    super::static_calls::phase_marker("declaration environment");
+@@ -17,0 +19 @@ pub(super) fn resolve_project_types(modules: &mut [ScalarModule]) -> ScalarDecla
++    super::static_calls::phase_marker("resolve declared project types");
+@@ -20,0 +23 @@ pub(super) fn resolve_project_types(modules: &mut [ScalarModule]) -> ScalarDecla
++    super::static_calls::phase_marker("resolved project types");
+diff --git a/crates/wosy-compiler/src/scalar/inference.rs b/crates/wosy-compiler/src/scalar/inference.rs
+index b7a486d5..68b298a9 100644
+--- a/crates/wosy-compiler/src/scalar/inference.rs
++++ b/crates/wosy-compiler/src/scalar/inference.rs
+@@ -248,0 +249 @@ impl<'a> ScalarInferenceBuilder<'a> {
++        super::static_calls::phase_marker("module validation inference");
+diff --git a/crates/wosy-compiler/src/scalar/resolution.rs b/crates/wosy-compiler/src/scalar/resolution.rs
+index 304b73ec..af5b1641 100644
+--- a/crates/wosy-compiler/src/scalar/resolution.rs
++++ b/crates/wosy-compiler/src/scalar/resolution.rs
+@@ -1138,0 +1139 @@ pub(super) fn resolve_module_places(
++    super::static_calls::phase_marker("resolve module places");
+@@ -1236,0 +1238 @@ pub(super) fn resolve_module_places(
++    super::static_calls::phase_marker("resolved module places");
+diff --git a/crates/wosy-compiler/src/scalar/static_calls.rs b/crates/wosy-compiler/src/scalar/static_calls.rs
+index 0f74acd9..396752f6 100644
+--- a/crates/wosy-compiler/src/scalar/static_calls.rs
++++ b/crates/wosy-compiler/src/scalar/static_calls.rs
+@@ -2,0 +3,3 @@ use super::*;
++#[inline(never)]
++pub(super) fn phase_marker(label: &str) { eprintln!("prepare: {label}"); }
++
+@@ -270,0 +274 @@ impl PreparedScalarProject {
++        phase_marker("typecheck entry");
+@@ -272,0 +277 @@ impl PreparedScalarProject {
++        phase_marker("typecheck returned");
+@@ -328,0 +334 @@ impl PreparedScalarProject {
++        phase_marker("resolve call sites");
+@@ -333,0 +340 @@ impl PreparedScalarProject {
++        phase_marker("call sites returned");
+@@ -399,0 +407 @@ impl PreparedScalarProject {
++        phase_marker("close root array uses");
+@@ -400,0 +409 @@ impl PreparedScalarProject {
++        phase_marker("prepare returned");
