@@ -2363,6 +2363,22 @@ impl PreparedExecution<'_> {
             memory.clone(), observations.clone(), resolver)
     }
 
+    pub(super) fn closed_root_proof_rows(
+        &self, execution: &ExecutionPartition, owner: &crate::PreparedProofInstance,
+        activation: &ActivationId,
+    ) -> Option<std::ops::Range<usize>> {
+        if !execution.matches_prepared(self.prepared) || !owner.matches_prepared(self.prepared)
+            || execution.purpose != EvalPurpose::Check || !execution.pending.is_empty()
+            || !execution.deferred_cycles.is_empty() || !execution.conditional_returns.is_empty()
+            || !execution.narrow_discards.is_empty() || !execution.parameter_diagnostics.is_empty()
+        {
+            return None;
+        }
+        let call = execution.root_call.as_ref().filter(|call| call.activation.id() == activation)?;
+        let target = call.activation.target.nominal().filter(|target| owner.binding().instance.as_ref() == Some(*target))?;
+        (execution.entry_root == Root::Callable(target.template.clone())).then_some(0..execution.returns.len())
+    }
+
     /// Read one prepared concrete proof term on an exact returning root row.
     /// This does not run the executable callable or certify any proof rule.
     /// Logical slots, lexical captures, and rewrite observations require a
@@ -2374,21 +2390,11 @@ impl PreparedExecution<'_> {
     ) -> SemanticLookup<ExecutionPartition> {
         use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation, ProofReadPhase};
 
-        if !execution.matches_prepared(self.prepared) || !owner.matches_prepared(self.prepared)
-            || execution.purpose != EvalPurpose::Check || !execution.pending.is_empty()
-            || !execution.deferred_cycles.is_empty() || !execution.conditional_returns.is_empty()
-        {
+        if !self.closed_root_proof_rows(execution, owner, activation).is_some_and(|rows| rows.contains(&row)) {
             return SemanticLookup::Unavailable;
         }
-        let Some(call) = execution.root_call.as_ref().filter(|call| call.activation.id() == activation)
-            else { return SemanticLookup::Unavailable; };
+        let Some(call) = execution.root_call.as_ref() else { return SemanticLookup::Unavailable; };
         let binding = owner.binding();
-        let Some(target) = call.activation.target.nominal()
-            .filter(|target| binding.instance.as_ref() == Some(*target))
-            else { return SemanticLookup::Unavailable; };
-        if execution.entry_root != Root::Callable(target.template.clone()) {
-            return SemanticLookup::Unavailable;
-        }
         let Some(plan) = binding.plan.as_ref() else { return SemanticLookup::Unavailable; };
         // Appraisal of the entry domain uses the entry store; rule terms
         // use the return store. Decreases need a separate comparison API.
@@ -8505,6 +8511,10 @@ proof reflexive for identity(input) -> (out) ensures (input == out) {}
         let [Value::Bool(result)] = outcome.outputs.as_slice() else { panic!("boolean proof term"); };
         assert!(!outcome.path.refine(result, true).is_empty());
         assert!(outcome.path.refine(result, false).is_empty());
+        assert!(matches!(evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids),
+            Ok(Some(verified)) if verified.dependencies().is_empty()));
+        assert!(matches!(evaluator.verify_direct_root_proof(&run, &owner, other_activation, &mut ids),
+            Err(crate::PreparedProofFailure::OpenSymbolicPartition)));
         for (activation, row, phase) in [
             (other_activation, 0, crate::ProofReadPhase::CallReturn),
             (activation, 1, crate::ProofReadPhase::CallReturn),
