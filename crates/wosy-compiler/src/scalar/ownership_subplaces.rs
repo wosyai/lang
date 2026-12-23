@@ -427,6 +427,18 @@ fn projected_formal_type(
     let SemanticType::Callable { parameters, .. } = &template.signature else { return None; };
     let mut ty = parameters.get(position)?.clone();
     context.instantiate(&mut ty).ok()?;
+    projected_checked_type(session, context, ty, suffix)
+}
+
+/// The selected signature has already been instantiated. Walk the same
+/// Prepare declarations for input and result leaves, recording nominal
+/// reads in this body's session. No alias or backing is inferred here.
+pub(super) fn projected_checked_type(
+    session: &mut SemanticQuerySession<'_>,
+    context: &Context,
+    mut ty: SemanticType,
+    suffix: &[Segment],
+) -> Option<SemanticType> {
     for segment in suffix {
         ty = match (segment, ty) {
             (Segment::Field { owner, name }, SemanticType::Struct { module, name: nominal })

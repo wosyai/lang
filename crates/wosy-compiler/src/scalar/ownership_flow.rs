@@ -56,6 +56,7 @@ pub(super) struct CallLoan {
     pub(super) output: usize,
     pub(super) invocation: usize,
     pub(super) projection: Option<Vec<super::ownership_subplaces::Segment>>,
+    pub(super) mode: Option<ScalarReferenceMutability>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -427,15 +428,13 @@ pub(super) fn lower_origins_with_demand(
         // Represent the selected call's checked outputs as unresolved ports,
         // not local issuances that would authorize a use or an escape.
         for (output, ty) in call.call.signature.outputs.iter().enumerate() {
-            if !matches!(ty, SemanticType::CheckedReference { .. }) {
-                continue;
-            }
+            let SemanticType::CheckedReference { mutability, .. } = ty else { continue; };
             let loan = Loan(sites.len() + call_loans.len());
             let key = OriginKey::Value { occurrence, output };
             let origin = lower.origin(key.clone());
             lower.assignment(call.execution, key, vec![])?;
             lower.effects.entry(call.execution).or_default().issues.push(Issuance { origin, loan });
-            call_loans.push(CallLoan { loan, output, invocation, projection: None });
+            call_loans.push(CallLoan { loan, output, invocation, projection: None, mode: Some(*mutability) });
         }
     }
 
@@ -517,8 +516,14 @@ pub(super) fn lower_origins_with_demand(
         lower.assignment(at, port.origin.clone(), Vec::new())?;
         let loan = Loan(sites.len() + call_loans.len());
         lower.effects.entry(at).or_default().issues.push(Issuance { origin, loan });
+        let output_type = calls[port.invocation].invocation.call.signature.outputs.get(port.output)
+            .ok_or(LoweringError::InvalidPoint)?;
+        let mode = match super::ownership_subplaces::projected_checked_type(session, &context, output_type.clone(), &port.suffix) {
+            Some(SemanticType::CheckedReference { mutability, .. }) => Some(mutability),
+            _ => None,
+        };
         call_loans.push(CallLoan { loan, output: port.output, invocation: port.invocation,
-            projection: Some(port.suffix.clone()) });
+            projection: Some(port.suffix.clone()), mode });
     }
     let mut index_ports = Vec::new();
     let dynamic_reads = dynamic_references.iter().map(|row| row.occurrence).collect::<HashSet<_>>();
