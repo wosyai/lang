@@ -683,12 +683,17 @@ ensures (if (true) { u16 saved = out; exists (u16 i where i == saved) { i == sav
         let owned = prepared.materialize_proof_instance(0, &instance).unwrap();
         let repeated = prepared.materialize_proof_instance(0, &instance).unwrap();
         assert!(std::sync::Arc::ptr_eq(&owned, &repeated));
+        assert!(owned.matches_prepared(&prepared));
+        assert!(!owned.matches_prepared(&other));
         assert_eq!(owned.binding().inputs, [ScalarType::U16]);
         let root = owned.address(owned.binding().plan.as_ref().unwrap().conclusion).unwrap();
         assert!(matches!(root, SemanticExecutionAddress::InstantiatedProofTerm { .. }));
         assert!(matches!(prepared.semantic_queries().read(SemanticQuery::Flow(root.clone())),
             SemanticLookup::Found(SemanticFact::Flow(_))));
         assert!(matches!(other.semantic_queries().read(SemanticQuery::Flow(root.clone())), SemanticLookup::Unavailable));
+        let independently_prepared = other.materialize_proof_instance(0, &instance).unwrap();
+        assert!(owned != independently_prepared);
+        assert!(independently_prepared.matches_prepared(&other));
         let captures = (0..owned.binding().terms.len()).filter_map(|ordinal| {
             let address = owned.address(ordinal)?;
             match prepared.semantic_queries().read(SemanticQuery::Capture { root: address, slot: 0 }) {
