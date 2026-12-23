@@ -3345,6 +3345,47 @@ u8(bool) inspect = fn(choose) {
     }
 
     #[test]
+    fn direct_write_with_live_reborrow_uses_the_replaced_parent_at_the_join() {
+        use super::super::ownership_analysis::{derive, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+u8(bool) inspect = fn(choose) {
+    u8 old = 4;
+    u8 intermediate = 5;
+    u8 current = 6;
+    *!u8 parent = &!old;
+    if (choose) { parent = &!intermediate; };
+    parent = &!current;
+    *u8 reader = &(*parent);
+    old = 7;
+    current = 8;
+    *reader
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context]
+            else { panic!("missing prepared inspect body"); };
+        let [old, _, current, reader] = local.sites.as_slice() else { panic!("expected four loan sites"); };
+        assert_eq!(observed.reborrow_grants.get(&reader.loan), Some(&vec![current.loan]));
+        let direct_write = |site: &PreparedPlace| {
+            let points = local.places.iter()
+                .filter(|row| row.intent == AccessIntent::Write && row.place == *site)
+                .map(|row| row.point).collect::<Vec<_>>();
+            let [point] = points.as_slice() else { panic!("expected one direct write, got {points:?}"); };
+            *point
+        };
+        let old_write = direct_write(&old.place);
+        let current_write = direct_write(&current.place);
+        let findings = analysis.structural_findings()
+            .filter(|(actual, _)| *actual == &context)
+            .map(|(_, finding)| (finding.issue, finding.kind)).collect::<Vec<_>>();
+        assert!(findings.iter().any(|(point, _)| *point == current_write),
+            "the control write to the live referent must remain unqualified: {findings:?}");
+        assert!(findings.iter().all(|(point, _)| *point != old_write),
+            "the replaced, disjoint storage must not retain a conflict: {findings:?}");
+    }
+
+    #[test]
     fn independently_borrowed_direct_scalars_avoid_precise_conflict_analysis() {
         let (facts, _, _) = borrow_probe(r#"
 u8() inspect = fn {
