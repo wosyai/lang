@@ -28,7 +28,9 @@ subprocess.run([
     f"-DCHECKPOINT={extern_symbol('checkpoint')}", f"-DWRITE_BYTE={extern_symbol('write_byte')}",
     "scripts/observer.c", "-o", observer_object,
 ], check=True)
-subprocess.run([
-    "clang", "-fuse-ld=lld", main_object, runtime_object, observer_object,
-    "-Xlinker", "/stack:1048576,65536", "-o", output_dir + "/main",
-], check=True)
+link = ["clang", "-fuse-ld=lld", main_object, runtime_object, observer_object]
+if sys.platform == "win32":
+    link.extend(["-Xlinker", "/stack:1048576,65536"])
+elif sys.platform.startswith("linux"):
+    link.extend(["-Wl,-z,stack-size=1048576"])
+subprocess.run([*link, "-o", output_dir + "/main"], check=True)
