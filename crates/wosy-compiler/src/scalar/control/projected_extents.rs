@@ -567,11 +567,14 @@ impl<'a> ProjectedExtents<'a> {
     pub(in crate::scalar) fn with_record_markers(&mut self, receipts:Vec<crate::scalar::reference::record_marker::RecordCall>) -> Option<()> {
         let mut used=BTreeSet::new();
         for r in &receipts {
-            if ![r.issue,r.argument,r.invoke].into_iter().all(|p|used.insert(p))
-                || self.predecessors.get(r.argument.0)?.as_slice()!=[r.issue]
-                || self.predecessors.get(r.invoke.0)?.as_slice()!=[r.argument]
-                || !self.facts.module_field_installs.values().any(|i| i.owner==r.owner
-                    && i.field.structure==r.field.structure && i.field!=r.field)
+            let mut previous=r.issue;
+            if let Some(a)=r.argument {
+                if !used.insert(a) || self.predecessors.get(a.0)?.as_slice()!=[r.issue]{return None}
+                previous=a;
+            }
+            if !used.insert(r.issue) || !used.insert(r.invoke)
+                || self.predecessors.get(r.invoke.0)?.as_slice()!=[previous]
+                || !self.facts.module_field_installs.values().any(|i| i.owner==r.owner && r.keeps(&i.field))
             {return None}
         }
         self.record_markers=receipts;
@@ -3692,7 +3695,7 @@ impl<'a> ProjectedExtents<'a> {
             // with no branch, alternate entry or other owner use. Custody is
             // never removed; check the same live lanes before and at the call.
             for m in self.record_markers.iter().filter(|m| point.id==m.issue || point.id==m.invoke) {
-                let mut fields=lanes.keys().filter(|f|f.structure==m.field.structure).peekable();
+                let mut fields=lanes.keys().filter(|f|m.keeps(f)).peekable();
                 if fields.peek().is_none() || !live.pending.is_empty()
                     || fields.any(|f| !live.owners.contains(&(&m.owner,Some(f)))
                         || live.vacant.contains_key(&(&m.owner,Some(f))))
@@ -4744,8 +4747,8 @@ impl<'a> ProjectedExtents<'a> {
             Probe::After(point, owner, fields) => {
                 let kind = &self.cfg.points.get(point.0)?.kind;
                 if self.record_markers.iter().any(|r| (point==r.issue || point==r.invoke)
-                    && owner==&r.owner && matches!(fields,[field] if field.structure==r.field.structure
-                        && field!=&r.field)) {return one(Probe::Before(point,owner,fields))}
+                    && owner==&r.owner && matches!(fields,[field] if r.keeps(field)))
+                    {return one(Probe::Before(point,owner,fields))}
                 match kind {
                     K::Bind { binding } if binding == owner => {
                         let value = self.initialized.get(&point).copied().flatten()?;

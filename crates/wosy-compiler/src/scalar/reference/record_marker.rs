@@ -1,5 +1,5 @@
-//! A complete, closed effect of a direct unit-returning callable. This is
-//! not a field loan and is not itself authority to access any array.
+//! Closed effects of direct calls on a nominal reference. These receipts
+//! preserve custody and are not authority to access any array.
 use super::*;
 
 #[derive(Debug)]
@@ -71,18 +71,101 @@ impl MarkerEffect {
     }
 }
 
-/// Short, closed synchronous loan. The intervening argument is an integer
-/// literal, so this first shape cannot access the reserved owner in flight.
+/// An observation of an ordinary checked address, not access to its erased
+/// field. Keep its proof distinct from a mutation of a materialized field.
+struct Observation { callee: SourceSpan, lane: ScalarStructFieldId }
+
+impl Observation {
+    fn certify(m:&ScalarModule, f:&ScalarFunction, cfg:&ScalarReferenceCfg, s:&FunctionCallSites)->Option<Self> {
+        use CfgPointKind as K;
+        let [formal]=s.boundary.parameters.as_slice() else {return None};
+        let ScalarType::CheckedReference {mutability:ScalarReferenceMutability::Mutable,inner}=&formal.ty else {return None};
+        let ScalarType::Struct(id)=inner.as_ref() else {return None};
+        let [lane]=m.structs.iter().find(|row| &row.id==id)?.fields.as_slice() else {return None};
+        if !matches!(&lane.ty,ScalarType::RuntimeArray{..}) || m.layouts.aggregate(id)?.layout.as_ref()?.size!=0
+            || f.body.unsafe_context || !f.generic_parameters.is_empty() || !f.overload_arms.is_empty()
+            || !s.sites.is_empty() || !s.callable_escapes.is_empty() || !s.declared_unsafe_calls.is_empty()
+            || f.body.terminated_items.as_slice()!=[true,false]
+            || !matches!(&f.signature,ScalarType::Callable{parameters,outputs}
+                if parameters.as_slice()==[formal.ty.clone()] && matches!(outputs.outputs.as_slice(),[v] if v.ty==ScalarType::Bool))
+        {return None}
+        let [ScalarBlockItem::LocalBinding(child),ScalarBlockItem::Expression(compare)]=f.body.items.as_slice() else {return None};
+        if child.is_allocation || child.fallible_assignment.is_some() || child.receivers.len()!=1
+            || !matches!(&child.declared_type,ScalarType::CheckedReference{mutability:ScalarReferenceMutability::Shared,inner:ty} if ty==inner)
+        {return None}
+        let ScalarExpression::CheckedAddress{mutability:ScalarReferenceMutability::Shared,place:ScalarPlace::Dereference{pointer,..},span}=&child.value else {return None};
+        let ScalarExpression::Name{span:parent_use,..}=pointer.as_ref() else {return None};
+        let ScalarExpression::Binary{operator:BinaryOperator::NotEqual,left,right,..}=compare else {return None};
+        let ScalarExpression::Name{span:child_use,..}=left.as_ref() else {return None};
+        let ScalarExpression::Name{span:null_use,..}=right.as_ref() else {return None};
+        if !s.occurrences.iter().enumerate().any(|(n,occ)| occ.span==*null_use
+            && matches!(s.prepared_plain_name(OccurrenceOrdinal(n)),Some(PlainNameIdentity::Null))) {return None}
+        let read=|at,decl| cfg.points.iter().find(|p| p.source_span.range==at
+            && matches!(&p.kind,K::Read{binding} if binding.kind==ReferenceBindingKind::Declared
+                && binding.source==m.source && binding.declaration_span==decl));
+        let one=|p:&ReferenceFlowPoint| {let ids=p.possible_origins.as_ref()?; (ids.len()==1).then_some(*ids.first()?)};
+        let before=read(*parent_use,formal.span)?;
+        let ReferenceOrigin::BorrowedFrom{parameter:0,loan:parent}=cfg.facts.get(one(before)?.0)? else {return None};
+        let [birth]=before.successors.as_slice() else {return None};
+        let birth=cfg.points.get(birth.0)?;
+        let K::Borrow{loan,place}=&birth.kind else {return None};
+        let after=read(*child_use,child.name_span)?;
+        if parent.mode!=ScalarReferenceMutability::Mutable || parent.parent.is_some()
+            || !parent.origin_place.projections.is_empty()
+            || !matches!(&before.kind,K::Read{binding} if binding==&parent.origin_place.binding)
+            || birth.source_span.range!=*span || loan.creation_span!=*span
+            || loan.mode!=ScalarReferenceMutability::Shared || loan.parent.as_deref()!=Some(parent)
+            || place!=&loan.origin_place || place.binding!=parent.origin_place.binding
+            || !matches!(place.projections.as_slice(),[ReferencePlaceProjection::Dereference(p)] if p.as_ref()==parent)
+            || !matches!(cfg.facts.get(one(birth)?.0)?,ReferenceOrigin::BorrowedFrom{parameter:0,loan:l} if l==loan)
+            || one(after)?!=one(birth)? || after.id<=birth.id
+        {return None}
+        Some(Self{callee:SourceSpan::new(m.source.clone(),f.name_span),lane:lane.id.clone()})
+    }
+    fn bind(&self,cfg:&ScalarReferenceCfg,s:&FunctionCallSites,ordinal:OccurrenceOrdinal)->Option<RecordCall>{
+        use CfgPointKind as K;
+        let invoke=cfg.points.get(cfg.primary_call_points.get(&ordinal)?.0)?;
+        let K::Call{expression:ScalarExpression::Call{arguments,..},argument_points,target:ResolvedCallTarget::ModuleCallable{
+            source,declaration_span,concrete:ConcreteCallSelection::Declaration},output:0}=&invoke.kind else{return None};
+        let [p]=argument_points.as_slice() else{return None};
+        let [ScalarExpression::CheckedAddress{mutability:ScalarReferenceMutability::Mutable,place:ScalarPlace::Name{..},span}]=arguments.as_slice() else{return None};
+        let issue=cfg.points.get(p.0)?;
+        let K::Borrow{loan,place}=&issue.kind else{return None};
+        let sig=s.checked_call_signatures.get(&ordinal)?;
+        if source!=&self.callee.source || *declaration_span!=self.callee.range || issue.source_span.range!=*span
+            || loan.creation_span!=*span || loan.mode!=ScalarReferenceMutability::Mutable || loan.parent.is_some()
+            || &loan.origin_place!=place || !place.projections.is_empty() || place.binding.kind!=ReferenceBindingKind::Declared
+            || issue.successors.as_slice()!=[invoke.id] || invoke.successors.len()!=1 || issue.id>=invoke.id
+            || !matches!(sig.parameters.as_slice(),[ScalarType::CheckedReference{mutability:ScalarReferenceMutability::Mutable,inner}]
+                if inner.as_ref()==&ScalarType::Struct(self.lane.structure.clone()))
+            || !matches!(sig.outputs.outputs.as_slice(),[v] if v.ty==ScalarType::Bool)
+        {return None}
+        Some(RecordCall{owner:place.binding.clone(),lane:PreservedLane::Observed(self.lane.clone()),
+            issue:issue.id,argument:None,invoke:invoke.id})
+    }
+}
+
+#[derive(Debug)]
+enum PreservedLane { OtherThanMarker(ScalarStructFieldId), Observed(ScalarStructFieldId) }
+
+/// Short, closed synchronous loan. The only possible intervening argument
+/// is a scalar literal with no owner effect.
 #[derive(Debug)]
 pub(in crate::scalar) struct RecordCall {
     pub(in crate::scalar) owner: ReferenceBindingId,
-    pub(in crate::scalar) field: ScalarStructFieldId,
+    lane: PreservedLane,
     pub(in crate::scalar) issue: CfgPointId,
-    pub(in crate::scalar) argument: CfgPointId,
+    pub(in crate::scalar) argument: Option<CfgPointId>,
     pub(in crate::scalar) invoke: CfgPointId,
 }
 
 impl RecordCall {
+    pub(in crate::scalar) fn keeps(&self,field:&ScalarStructFieldId)->bool {
+        match &self.lane {
+            PreservedLane::OtherThanMarker(written)=>written.structure==field.structure && written!=field,
+            PreservedLane::Observed(observed)=>observed==field,
+        }
+    }
     fn bind(cfg: &ScalarReferenceCfg, sites: &FunctionCallSites, ordinal: OccurrenceOrdinal,
         effect: &MarkerEffect) -> Option<Self> {
         use CfgPointKind as K;
@@ -107,7 +190,7 @@ impl RecordCall {
         if !matches!(sig.parameters.as_slice(), [ScalarType::CheckedReference {mutability:ScalarReferenceMutability::Mutable,inner},
             ScalarType::I32] if matches!(inner.as_ref(),ScalarType::Struct(id) if id == &effect.field.structure))
             || !matches!(sig.outputs.outputs.as_slice(),[out] if out.ty == ScalarType::Unit) {return None}
-        Some(Self{owner:place.binding.clone(),field:effect.field.clone(),issue:*p,argument:*i,invoke:point.id})
+        Some(Self{owner:place.binding.clone(),lane:PreservedLane::OtherThanMarker(effect.field.clone()),issue:*p,argument:Some(*i),invoke:point.id})
     }
 }
 
@@ -129,25 +212,37 @@ pub(in crate::scalar) fn cohort(
             if source == &row.source && *declaration_span == f.name_span);
         if !sites.sites.iter().any(|s| is(&s.target)){continue}
         let Some(receipts) = (|| {
-            let effect = MarkerEffect::certify(row,f,results.reference_cfg(keys.0,callee_index,None)?,
-                calls.function_body(keys.0,callee_index,None)?)?;
+            let other_cfg=results.reference_cfg(keys.0,callee_index,None)?;
+            let other_sites=calls.function_body(keys.0,callee_index,None)?;
+            enum Effect { Mark(MarkerEffect), Observe(Observation) }
+            let (target,effect)=if let Some(e)=MarkerEffect::certify(row,f,other_cfg,other_sites){
+                (e.callee.clone(),Effect::Mark(e))
+            }else{
+                let e=Observation::certify(row,f,other_cfg,other_sites)?;
+                (e.callee.clone(),Effect::Observe(e))
+            };
             let mut receipts=Vec::new();
             for (m,other) in project.modules.iter().enumerate() {
                 let table=calls.modules.get(m)?.as_ref().ok()?;
                 let ModuleInitializationDetail::Occurrences(init)=&table.initialization.detail else {return None};
-                if init.callable_escapes.contains(&effect.callee) || init.call_targets.values().any(|t|matches!(t,
-                    ModuleInitializationCallTarget::Direct{declaration,..}|ModuleInitializationCallTarget::Generic{declaration,..} if declaration==&effect.callee)){return None}
+                if init.callable_escapes.contains(&target) || init.structure.exposed_module_callables.contains(&target)
+                    || init.structure.module_callable_writes.contains_key(&target) || init.call_targets.values().any(|t|matches!(t,
+                    ModuleInitializationCallTarget::Direct{declaration,..}|ModuleInitializationCallTarget::Generic{declaration,..} if declaration==&target)){return None}
                 for (k,item) in other.items.iter().enumerate(){
                     let ScalarItem::Function(_)=item else {continue};
                     let body=table.function_body(k,None)?;
                     for s in std::iter::once(body).chain(body.arms.iter()){
-                        if s.callable_escapes.contains(&effect.callee)||s.allocation_length_call_targets.values().any(&is){return None}
+                        if s.callable_escapes.contains(&target) || s.structure.exposed_module_callables.contains(&target)
+                            || s.structure.module_callable_writes.contains_key(&target) || s.allocation_length_call_targets.values().any(&is){return None}
                         let relevant=s.sites.iter().filter(|site|is(&site.target)).count();
                         let mut seen=BTreeSet::new();
                         for call in &s.call_occurrences{
                             if !is(&s.sites.get(call.site)?.target){continue}
                             if (m,k)!=keys || !std::ptr::eq(s,sites) || !seen.insert(call.site){return None}
-                            receipts.push(RecordCall::bind(cfg,s,call.ordinal,&effect)?);
+                            receipts.push(match &effect {
+                                Effect::Mark(e)=>RecordCall::bind(cfg,s,call.ordinal,e)?,
+                                Effect::Observe(e)=>e.bind(cfg,s,call.ordinal)?,
+                            });
                         }
                         if seen.len()!=relevant{return None}
                     }
@@ -158,6 +253,36 @@ pub(in crate::scalar) fn cohort(
         out.extend(receipts);
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn nominal_observation_requires_a_nonescaping_shared_child_and_only_its_null_comparison() {
+    let source=SourceIdentity::new("test".into(),"observe".into(),"src/main.w".into(),"1".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (body,expected) in [
+            ("*Buffer child=&(*parent); child!=null",true),
+            ("*Buffer child=&(*parent); if(child==null){core.system_panic();}; child!=null",false),
+            ("parent!=null",false),
+        ] {
+            let text=format!("%%start\nstruct Buffer {{ i32[] entries; }}\nbool(*!Buffer) present=fn(parent){{ {body} }};\n%%end");
+            let parsed=crate::parse_source(source.clone(),text,&[]);
+            let prepared=crate::prepare_scalar_project_with_access(
+                vec![(crate::scalar::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()),Vec::new())],
+                vec![source.clone()],crate::scalar::ScalarPreparationInputs{target_layout:layout},
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked())).unwrap();
+            let analysis=crate::scalar::analyze_scalar_build(&prepared);
+            let module=&prepared.project().modules[0];
+            let ScalarItem::Function(f)=&module.items[0] else {panic!("present")};
+            let cfg=analysis.reference_cfg(0,0,None).unwrap();
+            let receipt=Observation::certify(module,f,cfg,prepared.function_calls(0,0));
+            assert_eq!(receipt.is_some(),expected,"{body}: {cfg:#?}");
+            if let Some(receipt)=receipt {
+                assert_eq!(receipt.lane,module.structs[0].fields[0].id);
+                assert_eq!(receipt.callee,SourceSpan::new(source.clone(),f.name_span));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
