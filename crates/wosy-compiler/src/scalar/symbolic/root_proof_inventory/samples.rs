@@ -112,7 +112,7 @@ mod tests {
                 // The host elects not to sample one real invocation. Its presence in
                 // the finished partition still matters; it must not become Found([]).
                 let (_, call) = part.observed_call(&done.activation).expect("actual completion");
-                if !call.activation.target.nominal().is_some_and(|i| i.template.function.name == "notSampled") {
+                if !call.activation.target.nominal().is_some_and(|i| i.template.function.name == "not_sampled") {
                     self.samples.observe_call(eval, part, done, ids);
                 }
                 vec![]
@@ -124,8 +124,8 @@ mod tests {
             proof law for helper() -> (out) ensures (out) {}
             bool first = helper();
             bool second = helper();
-            bool() notSampled = fn { true };
-            bool() wrapper = fn { notSampled() };
+            bool() not_sampled = fn { true };
+            bool() wrapper = fn { not_sampled() };
             bool nested = wrapper();
             bool() extra = fn { true };
             proof extraLaw for extra() -> (out) ensures (out) {}
@@ -171,7 +171,7 @@ mod tests {
                     assert_eq!((law.name.as_str(), &law.source, &e.activation), ("law", &source, call.activation.id()));
                     helpers.push((law.ordinal, e.activation.clone(), e.site, e.observation));
                 }
-                (Some("notSampled"), Sample::Unobserved) => unobserved = true,
+                (Some("not_sampled"), Sample::Unobserved) => unobserved = true,
                 (Some("wrapper"), Sample::Observed(Err(InventoryUnknown::UnsupportedChild))) => rejected = true,
                 _ => panic!("unexpected startup call/sample: {:?}", call.activation.target),
             }
