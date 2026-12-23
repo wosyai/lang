@@ -2722,6 +2722,20 @@ impl<'a> ProjectedExtents<'a> {
                 &point.kind else { continue; };
             let [argument] = argument_points.as_slice() else { continue; };
             let Some(issued) = self.cfg.points.get(argument.0) else { continue; };
+            // The reference walk records the evaluated address only for an
+            // array declaration in module storage. This intrinsic observes
+            // its extent; it does not expose an address or move a local lane.
+            if self.facts.fixed_module_extent_arguments.contains(argument)
+                && matches!(&issued.kind, K::Evaluate(ScalarExpression::CheckedAddress {
+                    mutability: crate::scalar::ScalarReferenceMutability::Shared, ..
+                }))
+                && matches!(&point.kind, K::Call { output: 0, .. })
+                && issued.successors.as_slice() == [point.id]
+                && self.predecessors.get(point.id.0)?.as_slice() == [*argument]
+            {
+                typed_effects.insert(point.id);
+                continue;
+            }
             let K::Borrow { place, loan } = &issued.kind else { continue; };
             if issued.successors.as_slice() == [point.id] && place.projections.is_empty()
                 && loan.origin_place == *place

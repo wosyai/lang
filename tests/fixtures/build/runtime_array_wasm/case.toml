@@ -22,6 +22,14 @@ stderr = "expected/empty"
 exact = true
 
 [[assert]]
+source = "project/src/observe_module_length_between_field_moves.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
 source = "project/src/allocation_failure.w"
 command = ["wosy", "run", "app"]
 exit = 1
