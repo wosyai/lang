@@ -77,6 +77,9 @@ pub(super) struct LocalOriginFacts {
     pub(super) graph: Graph,
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) authored_null_values: HashSet<(Point, Origin)>,
+    // A committed whole-local assignment whose sole RHS is the actual null
+    // expression. This is not a predicate for interpreting copies or kills.
+    direct_null_installs: HashSet<(Point, Origin)>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
     pub(super) point_anchors: Vec<SemanticFlowPoint>,
     pub(super) edge_guards: Vec<SemanticFlowGuard>,
@@ -628,6 +631,16 @@ pub(super) fn lower_origins_with_demand(
         }
     }
 
+    let mut direct_null_installs = HashSet::new();
+    let mut install_reference = |lower: &mut LocalLowering, at, slot: OriginKey, producer, output, single: bool| {
+        let value = lower.value(producer, output);
+        if single && matches!(&slot, OriginKey::Slot(SemanticStorageFact::Local(_)))
+            && lower.authored_null_values.contains(&(Flow::Execute(SemanticNode::Expression(producer)), value))
+        {
+            direct_null_installs.insert((points[&at], lower.origin(slot.clone())));
+        }
+        lower.assignment(at, slot, vec![value])
+    };
     for group in &access.block_assignments {
         if group.evaluations.outputs.len() != group.destinations.len() {
             return Err(LoweringError::InvalidPoint);
@@ -647,8 +660,7 @@ pub(super) fn lower_origins_with_demand(
                 // including complete snapshots across aggregate replacements.
                 continue;
             }
-            let value = lower.value(occurrence, output);
-            lower.assignment(group.install, path.origin(), vec![value])?;
+            install_reference(&mut lower, group.install, path.origin(), occurrence, output, group.destinations.len() == 1)?;
         }
     }
 
@@ -671,8 +683,7 @@ pub(super) fn lower_origins_with_demand(
             lower.assignment(group.previous, OriginKey::Value { occurrence: group.occurrence, output },
                 vec![previous])?;
             if place.steps.is_empty() {
-                let replacement = lower.value(producer, projection);
-                lower.assignment(group.install, slot, vec![replacement])?;
+                install_reference(&mut lower, group.install, slot, producer, projection, group.destinations.len() == 1)?;
             }
         }
     }
@@ -832,7 +843,7 @@ pub(super) fn lower_origins_with_demand(
         .chain(access.expression_assignments.into_iter().map(|group| (group.previous, group.destinations)))
         .filter(|(_, places)| places.len() > 1)
         .collect();
-    Ok(LocalOriginFacts { formal_types,
+    Ok(LocalOriginFacts { formal_types, direct_null_installs,
         root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, authored_null_values, points, point_anchors: ordered_points, edge_guards, allocation_address_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, assignment_destinations, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
@@ -1089,10 +1100,11 @@ fn captured_call_values(
                     }
                     // A sibling can invalidate the slot only if its execution can
                     // precede this observation in the same nonescaping activation.
-                    // Do not rely on authored occurrence order or assume a write
-                    // was restored; retain the blocker on any incoming path.
+                    // Retain the blocker on any path without an actual whole-slot
+                    // null replacement. The previous-value snapshot is not a commit.
                     let sibling = facts.calls[index].point;
-                    sibling == value.point || solver.reaches_after_without_edge(sibling, value.point, |_, _| false)
+                    sibling == value.point || solver.reaches_after_without_edge(sibling, value.point,
+                        |_, prior| prior != sibling && facts.direct_null_installs.contains(&(prior, origin)))
                 }));
                 let exposed = || facts.places.iter().any(|row|
                     matches!(row.intent, AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress)
@@ -1750,6 +1762,41 @@ struct Packet { u8 value; }
         assert!(capture.possible_loans.is_empty() && capture.possible_grants.is_empty());
         assert!(capture.authored_null);
         assert!(closed.analysis.returns[&(caller, 0)].is_empty());
+    }
+
+    #[test]
+    fn a_possible_reset_a_different_slot_or_a_copy_does_not_erase_a_capture_writer() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        for intervening in [
+            "if (input != null) { current = null; };",
+            "*u8 other = input; other = null; other != null;",
+            "current = current;",
+        ] {
+            let source = format!(r#"
+*u8(*u8) inspect = fn(input) {{
+    *u8 current = input;
+    unit() replace = fn {{ current = input; }};
+    *u8() read = fn {{ current }};
+    current = null;
+    replace();
+    {intervening}
+    read()
+}};
+"#);
+            let (prepared, root) = prepare(&source);
+            let caller = Context::validated(&root, None).unwrap();
+            let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+            let BodyDerivation::Observed { local, observed, .. } = &closed.analysis.bodies[&caller]
+                else { panic!("expected caller: {intervening}"); };
+            let [port] = local.call_loans.as_slice() else { panic!("one reader result"); };
+            let capture = observed.captured_call_values.iter().find(|row| row.invocation == port.invocation).unwrap();
+            // Ignoring the writer, local origins alone see an authored null.
+            let origin = capture.origin.expect("same local cell");
+            assert!(Origins::new(&local.graph).always_resolved_by(capture.point, origin,
+                &HashSet::new(), Some(&local.authored_null_values)), "{intervening}");
+            assert!(!capture.authored_null, "{intervening}");
+            assert!(!closed.analysis.returns[&(caller, 0)].is_empty(), "{intervening}");
+        }
     }
 
     #[test]
