@@ -3101,6 +3101,37 @@ u8() inspect = fn {{
     }
 
     #[test]
+    fn unknown_array_index_keeps_its_obligation_but_not_a_fictitious_exclusive_mode() {
+        for (ty, borrow, shared) in [("*u8", "&", true), ("*!u8", "&!", false)] {
+            let (prepared, root) = prepare(&format!(r#"
+u8(u64) inspect = fn(i) {{
+    u8 x = 4;
+    u8 y = 5;
+    ({ty})[2] refs = [{borrow}x, {borrow}y];
+    {ty} selected = refs[i];
+    x = 6;
+    *selected
+}};
+"#));
+            let facts = lower_local_origins(&mut prepared.semantic_queries(), &root).expect("prepared array read");
+            let [demand] = facts.dynamic_references.as_slice() else { panic!("expected one dynamic read"); };
+            let [(occurrence, loan)] = facts.index_ports.as_slice() else { panic!("expected its unresolved port"); };
+            assert_eq!(*occurrence, demand.occurrence);
+            let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+            assert_eq!(observed.reachable_dynamic_reads, [demand.at]);
+            let candidates = observed.access_candidates.iter().filter(|row| row.active == *loan);
+            assert!(candidates.clone().any(|row| facts.places[row.observation].intent == AccessIntent::Write));
+            let checked_read = |row: &PotentialAccessConflict| {
+                let place = &facts.places[row.observation];
+                place.intent == AccessIntent::Observe && matches!(place.place.root, PlaceRoot::CheckedReference { .. })
+            };
+            assert_eq!(candidates.clone().any(checked_read), !shared, "{ty}");
+            assert!(candidates.into_iter().all(|row| row.checked.as_ref().is_none_or(|checked|
+                checked.direct_authority.is_none() && checked.reborrow_authority.is_none())));
+        }
+    }
+
+    #[test]
     fn an_aggregate_join_transfers_only_the_selected_reference_fields() {
         let (facts, point, origin) = borrow_probe(r#"
 struct Pair {
