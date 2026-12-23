@@ -8880,6 +8880,78 @@ decreases (if (flag) { invariant } else { core.sub_wrapping<u8>(invariant, invar
     }
 
     #[test]
+    fn lexicographic_descent_does_not_conflate_total_suffixes_with_partial_operations() {
+        use crate::proof_kernel::{InductionMeasureFailure, ProofAuthority, ProofAuthorityError, ProofContext};
+        use super::super::proof_root::{ConcreteProofDeclaration, RootMeasureFailure};
+        let source = SourceIdentity::new("project".into(), "p".into(), "lex_suffix.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
+        let parsed = parse_source(source.clone(), r#"%%start
+generic T;
+u8(T,u8,u8,u8,u8) walk = fn(tag,n,a,b,c) {
+    if (n == 0) { 7 } else { walk<T>(tag,0,b,c,a) }
+};
+proof productStrict for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
+decreases (n, core.mul_wrapping<u8>(a,b)) { core.use(productStrict(tag,0,b,c,a)); }
+proof productEqual for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
+decreases (core.sub_wrapping<u8>(n,n), core.mul_wrapping<u8>(a,b)) { core.use(productEqual(tag,0,b,c,a)); }
+proof invalidSuffix for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
+decreases (n, core.div_trunc<u8>(a,0)) { core.use(invalidSuffix(tag,0,b,c,a)); }
+proof xorStrict for walk(tag,n,a,b,c) -> (out) ensures (out == 7)
+decreases (n, a ^ b) { core.use(xorStrict(tag,0,b,c,a)); }
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
+        let SemanticLookup::Found(crate::SemanticFact::CallableTemplates(templates)) =
+            prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id)) else { panic!("walk"); };
+        let [template] = templates.as_slice() else { panic!("one template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let byte = SemanticType::Primitive(SemanticPrimitive::U8);
+        let (path, a) = fresh_typed(&byte, &PathCondition::default(), &mut ids).unwrap();
+        let (path, b) = fresh_typed(&byte, &path, &mut ids).unwrap();
+        let (path, c) = fresh_typed(&byte, &path, &mut ids).unwrap();
+        let args = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1)), a,b,c];
+        let SemanticLookup::Found(run) = evaluator.evaluate_core(
+            EvalPurpose::Check, &Root::Callable(template.clone()), path, ready_inputs(&args), &mut ids,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands,
+            Some(&instance), None, Arc::from([]), None,
+        ) else { panic!("ordinary root"); };
+        assert!(run.returns.is_empty() && run.call_returns.is_empty() && run.conditional_returns.is_empty());
+        let parent = run.root_call.as_ref().unwrap().activation.id();
+        let [cycle] = run.deferred_cycles.as_slice() else { panic!("one actual deferred edge"); };
+        let mut check = |ordinal| {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            let context = ProofContext {
+                declaration: ConcreteProofDeclaration::from_prepared(&owner).unwrap(), observation: parent.clone(),
+            };
+            let mut authority = ProofAuthority::default();
+            let mut observed = None;
+            assert!(matches!(authority.verify(context.clone(), |active| {
+                observed = Some(evaluator.check_deferred_root_descent(
+                    active, &run, &owner, parent, cycle.activation.id(), 0, cycle.occurrence, &mut ids,
+                ));
+                Err(())
+            }), Err(ProofAuthorityError::Derivation(()))));
+            assert!(authority.verified(&context).unwrap().is_none());
+            observed.unwrap()
+        };
+        let strict_product = check(0);
+        let equal_product = check(1);
+        let partial_division = check(2);
+        let strict_xor = check(3);
+        assert!(strict_product.is_ok()
+            && matches!(equal_product, Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Open)))
+            && matches!(partial_division, Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(
+                RootMeasureFailure::OpenCoordinate))))
+            && strict_xor.is_ok(),
+            "strict product={strict_product:?}; equal products={equal_product:?}; partial division={partial_division:?}; strict xor={strict_xor:?}");
+    }
+
+    #[test]
     fn conditioned_self_use_requires_exact_citation_and_constrains_only_the_child_seed() {
         use crate::proof_kernel::{ProofAuthority, ProofAuthorityError, ProofContext, ProofUse};
         use super::super::proof_root::ConcreteProofDeclaration;
