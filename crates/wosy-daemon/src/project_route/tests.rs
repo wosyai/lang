@@ -280,9 +280,15 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
         .find(|m| m.source.package == "app").unwrap().source.clone();
     let authored = app_source(&prepared);
     assert_eq!(authored, app_source(&revised));
-    for (wrong_plan, snapshot) in [(&plan, revised.snapshot), (&revised_plan, prepared.snapshot)] {
+    for (matching, wrong_plan, snapshot) in [
+        (&revised_plan, &plan, revised.snapshot), (&plan, &revised_plan, prepared.snapshot),
+    ] {
         let (_, read) = store.read_authorized(snapshot.wire(), lease(1).principal, 500)
             .await.unwrap().unwrap();
+        // This package declares no std dependency. That is a valid
+        // resolution for its own plan, not evidence for the other profile.
+        matching.policy_sources(&read).unwrap();
+        assert!(matches!(wrong_plan.policy_sources(&read), Err(Error::ObservationChanged)));
         for key in ["quota", "later"] {
             assert!(matches!(wrong_plan.configured_parameter(&read, &authored, key), Err(Error::ObservationChanged)));
         }
@@ -328,8 +334,9 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     let mut changed_dependency = request();
     assert!(matches!(CommandPlan::load(&root, &changed_dependency), Err(Error::ObservationChanged)));
     changed_dependency.revision.dependencies = Identity(other.dependency_inputs);
-    CommandPlan::load(&root, &changed_dependency).unwrap();
+    let new_dependency_plan = CommandPlan::load(&root, &changed_dependency).unwrap();
     let (_, prior) = store.read_authorized(syntax.wire(), lease(30).principal, 500).await.unwrap().unwrap();
+    assert!(matches!(new_dependency_plan.policy_sources(&prior), Err(Error::ObservationChanged)));
     assert!(matches!(crate::source_revision::SourcePublication::syntax(Some(&prior), &changed_dependency.revision, &[], schema),
         Err(Error::Invalid("one exact revision event cannot have two dependency input identities"))));
     drop(prior);
@@ -346,6 +353,7 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     let dependency = read.component(RootKind::Dependencies).unwrap().unwrap();
     assert_eq!(dependency.data(), changed_dependency.revision.dependencies.0);
     assert!(dependency.edges().is_empty());
+    new_dependency_plan.policy_sources(&read).unwrap();
     drop(read);
     store.close().await.unwrap();
 }

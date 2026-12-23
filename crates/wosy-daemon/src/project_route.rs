@@ -380,6 +380,9 @@ impl CommandPlan {
     }
 
     pub fn policy_sources(&self, read: &crate::graph::GraphRead<'_>) -> Result<crate::canonical_build::PolicySources, Error> {
+        if !crate::source_revision::matches_resolution(read, &self.identities())? {
+            return Err(Error::ObservationChanged);
+        }
         crate::canonical_build::PolicySources::resolve(read, &self.packages(), self.project_name()?, &self.package_sources)
     }
 
@@ -395,6 +398,7 @@ impl CommandPlan {
         use crate::graph::RootKind;
         let read = store.read(ready.inputs).await?
             .ok_or(Error::Invalid("selected Build input snapshot is unavailable"))?;
+        let stdlib = self.policy_sources(&read)?;
         let snapshot = read.selected_snapshot()?;
         let component = |role| snapshot.roots.get(&role).copied()
             .ok_or(Error::Invalid("selected Build input component is unavailable"));
@@ -414,7 +418,6 @@ impl CommandPlan {
             Identity(self.selection.local_package), &portable_entry,
             self.project_name()?.to_owned(), project.package.clone(),
         )?.ok_or(Error::Invalid("entry source is not in the selected Build graph"))?;
-        let stdlib = self.policy_sources(&read)?;
         let target_profile = target.profiles.get(&self.selection.profile)
             .ok_or(Error::Invalid("selected Build target has no profile"))?;
         if !environment.reachable_artifacts.contains(&target_profile.main_artifact) {
