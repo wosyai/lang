@@ -100,17 +100,27 @@ impl RootProofEngine<'_, '_> {
         Ok(rows)
     }
 
-    fn predicate_paths(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
-        -> Result<(Vec<PathCondition>, Vec<PathCondition>), RootProofReadFailure>
+    fn predicate_rows(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
+        -> Result<(Vec<RootProofRow>, Vec<RootProofRow>), RootProofReadFailure>
     {
         let mut yes = Vec::new();
         let mut no = Vec::new();
-        for (path, value, _) in self.observed_values(row, term, phase)? {
+        for (path, value, observations) in self.observed_values(row, term, phase)? {
             let Value::Bool(value) = value else { return Err(RootProofReadFailure::Inconclusive); };
-            yes.extend(path.refine(&value, true));
-            no.extend(path.refine(&value, false));
+            // The path can mention the symbolic identity of a lazy initial
+            // cell. Keep the memo that gave that read its identity; a later
+            // term imports only initial observations into its own snapshot.
+            let successor = |path| RootProofRow {
+                path, locals: Some(ObservedProofLocals {
+                    witness: row.locals.as_ref().and_then(|l| l.witness.clone()),
+                    arms: row.locals.as_ref().map_or_else(Vec::new, |l| l.arms.clone()),
+                    observations: observations.clone(),
+                }), ..row.clone()
+            };
+            yes.extend(path.refine(&value, true).into_iter().map(successor));
+            no.extend(path.refine(&value, false).into_iter().map(successor));
         }
-        if !row.path.uncovered_by(yes.iter().chain(&no)).is_empty() { return Err(RootProofReadFailure::Inconclusive); }
+        if !row.path.uncovered_by(yes.iter().chain(&no).map(|r| &r.path)).is_empty() { return Err(RootProofReadFailure::Inconclusive); }
         Ok((yes, no))
     }
 }
@@ -133,15 +143,14 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
         Ok(values.into_iter().map(|(path, value)| {
             let mut universals = row.universals.clone();
             universals.push(value);
-            RootProofRow { index: row.index, path, universals, locals: None }
+            RootProofRow { path, universals, ..row.clone() }
         }).collect())
     }
 
     fn restrict(&mut self, row: RootProofRow, term: usize, phase: ProofReadPhase)
         -> Result<Vec<RootProofRow>, RootProofReadFailure>
     {
-        let (paths, _) = self.predicate_paths(&row, term, phase)?;
-        Ok(paths.into_iter().map(|path| RootProofRow { path, ..row.clone() }).collect())
+        Ok(self.predicate_rows(&row, term, phase)?.0)
     }
 }
 
@@ -159,13 +168,12 @@ impl ProofEngine for RootProofEngine<'_, '_> {
 
     fn establish(&mut self, row: &RootProofRow, term: &Self::Goal) -> Result<(), RootProofReadFailure> {
         let RootGoal::Term(term) = *term else { return Err(RootProofReadFailure::Unsupported); };
-        let (_, no) = self.predicate_paths(row, term, ProofReadPhase::CallReturn)?;
+        let (_, no) = self.predicate_rows(row, term, ProofReadPhase::CallReturn)?;
         no.is_empty().then_some(()).ok_or(RootProofReadFailure::Inconclusive)
     }
 
     fn with_established(&mut self, row: RootProofRow, _: &Self::Goal) -> RootProofRow {
-        // A later term must have its own exact snapshot observation. In this
-        // slice a previous Show neither mutates the row nor seeds a hypothesis.
+        // establish_states already carried the actual successful evaluations.
         row
     }
 
@@ -213,6 +221,10 @@ impl ProofEngine for RootProofEngine<'_, '_> {
     fn establish_states(&mut self, row: RootProofRow, goal: &RootGoal) -> Result<Vec<RootProofRow>, RootProofReadFailure> {
         use RootProofReadFailure as F;
         let (term, failure) = match *goal {
+            RootGoal::Term(term) => {
+                let (yes, no) = self.predicate_rows(&row, term, ProofReadPhase::CallReturn)?;
+                return no.is_empty().then_some(yes).ok_or(F::Inconclusive);
+            }
             RootGoal::WitnessDomain(None) if row.locals.as_ref().is_some_and(|l| l.witness.is_some()) => return Ok(vec![row]),
             RootGoal::WitnessDomain(Some(term)) => (term, F::WitnessDomainNotEstablished),
             RootGoal::WitnessPredicate(term) => (term, F::WitnessPredicateNotEstablished),
@@ -262,10 +274,9 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         if condition != other { return Err(RootProofReadFailure::Unsupported); }
         // bind_rules constructs these alternatives from the same authored
         // condition. Read once on this return, never once per alternative.
-        let (yes, no) = self.predicate_paths(&row, *condition, ProofReadPhase::CallReturn)?;
+        let (yes, no) = self.predicate_rows(&row, *condition, ProofReadPhase::CallReturn)?;
         Ok([yes, no].into_iter().enumerate().flat_map(|(arm, paths)| {
-            let row = &row;
-            paths.into_iter().map(move |path| (arm, RootProofRow { path, ..row.clone() }))
+            paths.into_iter().map(move |row| (arm, row))
         }).collect())
     }
 }

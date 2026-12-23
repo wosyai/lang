@@ -8806,6 +8806,57 @@ mod tests {
     }
 
     #[test]
+    fn proof_predicates_retain_the_initial_cell_they_actually_observed() {
+        use super::super::proof_root::RootProofReadFailure;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "cells.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool[2](bool[2]) echo = fn(a) { a };
+            proof guarded for echo(a) -> (out) where (a[0]) forall (bool flag)
+                ensures (out[0] || flag) { core.show(out[0]); }
+            proof split for echo(a) -> (out) ensures (true) {
+                if (out[0]) { core.show(a[0]); } else { core.show(!a[0]); }
+            }
+            proof different for echo(a) -> (out) where (a[0]) ensures (true) {
+                core.show(out[1]);
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "echo".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed echo"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let array = SemanticType::Array { element: Box::new(SemanticType::Primitive(SemanticPrimitive::Bool)), length: 2 };
+        let [(path, input)] = <[_; 1]>::try_from(evaluator.typed_value_partitions(&array,
+            &PathCondition::default(), &mut ids).unwrap()).ok().unwrap();
+        let Value::SparseArray(ref initial) = input else { panic!("lazy supplied input"); };
+        let array_id = initial.cells.instance.clone();
+        let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+            path, ready_inputs(&[input]), &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("ordinary call"); };
+        let [returned] = run.returns.as_slice() else { panic!("one executable return"); };
+        assert!(matches!(returned.outputs.as_slice(), [Value::SparseArray(a)] if a.cells.instance == array_id));
+        assert_eq!(returned.observations.report_initial_reads(&array_id).count(), 0);
+        let activation = run.root_call.as_ref().unwrap().activation.id();
+        for ordinal in 0..3 {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            let result = evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids);
+            if ordinal < 2 {
+                assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "proof {ordinal}: {result:?}");
+            } else {
+                assert!(matches!(result, Err(crate::PreparedProofFailure::Step(ref s))
+                    if s.span == owner.binding().plan.as_ref().unwrap().steps[0].span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(RootProofReadFailure::Inconclusive)), "{result:?}");
+            }
+        }
+        assert_eq!(returned.observations.report_initial_reads(&array_id).count(), 0);
+    }
+
+    #[test]
     fn old_scalar_dereference_uses_each_activations_entry_store_after_an_actual_write() {
         check_old_entry_expressions(false);
     }
