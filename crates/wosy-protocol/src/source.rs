@@ -306,6 +306,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restoring_nested_cst_resolves_each_executable_node_occurrence_once() {
+        let text = "%%start\n#WHY: café\ni32() first = fn { 7 };\ni32() second = fn { 7 };\n%%end\n";
+        let source = wosy_syntax::SourceIdentity::new("project".into(), "main".into(), "test.w".into(), String::new());
+        let parsed = wosy_syntax::parse(source.clone(), text.to_owned(), &["WHY".into()]);
+        assert!(parsed.errors.is_empty());
+        let original = parsed.canonical_cst().snapshot();
+        fn executable_nodes(node: &CanonicalCstSnapshotNode) -> usize {
+            if node.kind == SyntaxKind::TypedComment { return 0; }
+            1 + node.children.iter().map(|child| match child {
+                CanonicalCstSnapshotElement::Node(node) => executable_nodes(node),
+                CanonicalCstSnapshotElement::Token { .. } => 0,
+            }).sum::<usize>()
+        }
+        let expected = executable_nodes(&original.root);
+        assert!(expected > 1);
+        let file = FileStructure::from_lowered(&original.root).unwrap();
+        let mut node_reads = 0;
+        let root = restore_lowered(file.executable, Some(file.annotations), |id| {
+            let row = file.elements.get(&id)?;
+            if matches!(row, StructuralElement::Node { .. }) { node_reads += 1; }
+            Some(row.clone())
+        }).unwrap();
+        let restored = wosy_syntax::CanonicalCstRoot::from_snapshot(wosy_syntax::CanonicalCstSnapshot { source, root });
+        assert_eq!(restored.root.text().to_string(), text);
+        assert_eq!(node_reads, expected);
+    }
+
+    #[test]
     fn annotation_only_edit_keeps_executable_root_and_only_sends_annotation_nodes() {
         let make = |s: &str| CanonicalCstSnapshotNode {
             kind: SyntaxKind::Root,
