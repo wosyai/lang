@@ -3056,7 +3056,10 @@ u8(Pair) inspect = fn(input) {
     fn projected_result_read_preserves_its_declared_reference_mode() {
         // Both fields have the same pointee type. It is the selected field
         // of this invocation result, not its sibling, which sets the mode.
-        for (selected, shared) in [("reader", true), ("writer", false)] {
+        for (selected, shared, write) in [
+            ("reader", true, ""), ("writer", false, ""),
+            ("reader", true, "\n    x = 6;"), ("writer", false, "\n    x = 6;"),
+        ] {
             let source = format!(r#"
 struct Pair {{
     *u8 reader;
@@ -3067,8 +3070,7 @@ u8() inspect = fn {{
     u8 x = 4;
     u8 y = 5;
     Pair before = {{.reader = &x, .writer = &!y}};
-    Pair after = carry(before);
-    x = 6;
+    Pair after = carry(before);{write}
     *after.{selected}
 }};
 "#);
@@ -3084,8 +3086,10 @@ u8() inspect = fn {{
             let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
             // Even the shared port is not evidence that a write is safe:
             // the backing is not established by the field declaration.
-            assert!(observed.access_candidates.iter().any(|candidate|
-                candidate.active == result.loan && facts.places[candidate.observation].intent == AccessIntent::Write));
+            if !write.is_empty() {
+                assert!(observed.access_candidates.iter().any(|candidate|
+                    candidate.active == result.loan && facts.places[candidate.observation].intent == AccessIntent::Write));
+            }
             let still_requires_refinement = observed.access_candidates.iter().any(|candidate|
                 candidate.active == result.loan && candidate.observation == *read);
             assert_eq!(still_requires_refinement, !shared, "checking *after.{selected}");
