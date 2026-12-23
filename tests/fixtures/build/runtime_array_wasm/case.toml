@@ -1,3 +1,11 @@
+[[assert]]
+source = "project/src/install_sibling_fields_in_modules.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
 [[steps]]
 command = ["wosy", "build", "app"]
 exit = 0
