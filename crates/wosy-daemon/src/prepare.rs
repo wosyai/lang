@@ -341,20 +341,23 @@ pub struct PrepareBatch {
     source: crate::graph::Snapshot,
     producer: [u8; 32],
     inputs: Vec<(LoweredFile, Vec<ScalarNamespaceBinding>)>,
+    prior_preparation: Option<Node>,
 }
 
 impl PrepareBatch {
     pub fn new(source: crate::graph::Snapshot, producer: [u8; 32]) -> Self {
-        Self { source, producer, inputs: Vec::new() }
+        Self { source, producer, inputs: Vec::new(), prior_preparation: None }
     }
 
     /// Every file is selected through a source capability; candidates in
     /// the global store are valid only for the exact file and AST producer.
     fn from_source(
         mut catalog: SourceCatalog<'_, '_>,
-            files: impl IntoIterator<Item = SelectedSource>,
+        files: impl IntoIterator<Item = SelectedSource>,
+        prior_preparation: Option<Node>,
     ) -> Result<Self, Error> {
         let mut batch = Self::new(catalog.current.selected_snapshot()?, catalog.producer);
+        batch.prior_preparation = prior_preparation;
         let mut routed = std::collections::BTreeSet::new();
         for entry in files {
             if !routed.insert((entry.package, entry.path.clone())) {
@@ -425,9 +428,22 @@ impl PrepareBatch {
         let data = serde_json::to_vec(&record).map_err(Error::from)?;
         let root = Node::new(NodeKind::Lowered, data, edges)?;
         let root_id = root.id()?;
-        let typed = match prepare_scalar_project(declarations, initialization_order, options) {
-            Ok(typed) => typed,
-            Err(rejection) if !rejection.comptime_type_observations().is_empty() => {
+        // The ordinary resolver has traversed this revision. An edit in an
+        // unreachable file changes the workspace tree, not the kernel inputs.
+        // Compare the full routed record (including alias targets and order)
+        // and every edge, except the destination of the workspace source edge.
+        // Do not transplant the old root, occurrence context or projections.
+        let same_kernel = self.prior_preparation.as_ref().is_some_and(|prior| {
+            prior.kind() == root.kind() && prior.data() == root.data() && prior.blobs() == root.blobs()
+                && prior.edges().len() == root.edges().len()
+                && prior.edges().iter().zip(root.edges()).all(|(a, b)| {
+                    a == b || (a.kind == EdgeKind::DerivedFrom && a.slot == 1 && a.kind == b.kind && a.slot == b.slot)
+                })
+        });
+        let prepared = match (!same_kernel).then(|| prepare_scalar_project(declarations, initialization_order, options)) {
+            None => OnceLock::new(),
+            Some(Ok(typed)) => OnceLock::from(Ok(typed)),
+            Some(Err(rejection)) if !rejection.comptime_type_observations().is_empty() => {
                 let sources: std::collections::HashMap<_, _> = record.routing.iter().map(|(source, _)| source)
                     .zip(root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| edge.to)).collect();
                 let mut facts = vec![Edge { to: root_id, kind: EdgeKind::DerivedFrom, slot: 0 }];
@@ -450,9 +466,8 @@ impl PrepareBatch {
                 let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
                 return Err(PrepareError::Draft { snapshot, rejection });
             }
-            Err(rejection) => return Err(PrepareError::User(rejection)),
+            Some(Err(rejection)) => return Err(PrepareError::User(rejection)),
         };
-        let prepared = OnceLock::from(Ok(typed));
         source.roots.insert(RootKind::Preparation, root_id);
         ast_nodes.push(root);
         let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
@@ -665,7 +680,7 @@ pub async fn prepare_revision(
                 source_snapshot: current, diagnostics,
             }),
         };
-        let batch = PrepareBatch::from_source(catalog, routing.selected_files)?;
+        let batch = PrepareBatch::from_source(catalog, routing.selected_files, previous_preparation)?;
         (batch, (routing.initialization_order, routing.target))
     };
     match batch.finish(store, prepared, routing.0, routing.1, occurrence_context).await {
@@ -1181,7 +1196,53 @@ mod tests {
             ],
         }, configuration(), route).await.unwrap() else { panic!("canonical namespace route rejected reachable code"); };
         assert_eq!((reachable.files_rederived, reachable.files_reused), (1, 1));
+        assert!(reachable.typed_is_resident());
+        let old_snapshot = reachable.snapshot;
+        let old_context = reachable.occurrence_context;
+        drop(reachable);
+        store.close().await.unwrap();
+        drop(store);
 
+        // A different executable tree still needs actual namespace resolution.
+        // After restart the target can, however, select exactly the accepted
+        // kernel without rerunning its compiler until a consumer asks for it.
+        let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
+        let changed_unused = declared("c.w", "%%start\nmissing = namespace main \"still-missing.w\";\n%%end");
+        let PreparationResponse::Prepared(unused_edit) = prepare_revision(&store, scope(8), PreparationRequest {
+            projection: Projection::Build, base: Some(old_snapshot.wire()), revision: revision(8),
+            deltas: vec![changed_unused.delta(package, "c.w".into(), Some(&unreachable)).unwrap()],
+        }, configuration(), route).await.unwrap() else { panic!("an unreachable edit changed the accepted route"); };
+        assert!(!unused_edit.typed_is_resident());
+        assert_eq!((unused_edit.files_rederived, unused_edit.files_reused), (0, 2));
+        assert_ne!(old_context, unused_edit.occurrence_context);
+        let old = store.snapshot(old_snapshot).unwrap().unwrap();
+        let new = store.snapshot(unused_edit.snapshot).unwrap().unwrap();
+        assert_ne!(old.roots[&RootKind::ExecutableSource], new.roots[&RootKind::ExecutableSource]);
+        assert_ne!(old.roots[&RootKind::Preparation], new.roots[&RootKind::Preparation]);
+        assert!(!new.roots.contains_key(&RootKind::Build) && !new.roots.contains_key(&RootKind::Check));
+        {
+            let read = store.read(unused_edit.snapshot).await.unwrap().unwrap();
+            let prepare = read.component(RootKind::Preparation).unwrap().unwrap();
+            assert_eq!(prepare.edge(EdgeKind::DerivedFrom, 1).unwrap().to, new.roots[&RootKind::ExecutableSource]);
+        }
+        let entry = SemanticModuleId { project: "worktree".into(), package: "main".into(), path: "a.w".into() };
+        let member = |prepared: &PreparedRevision, name: &str| {
+            prepared.typed(&store).unwrap().semantic_queries().namespace_member(&entry, "imported", name)
+        };
+        assert!(matches!(member(&unused_edit, "g"), SemanticLookup::Found(SemanticFact::MemberType(_))));
+        assert!(unused_edit.typed_is_resident());
+
+        // The same routing topology is not enough: different reachable AST
+        // inputs must run the compiler before publishing a successful Prepare.
+        let changed_used = file("b.w", "replacement", 17);
+        let PreparationResponse::Prepared(used_edit) = prepare_revision(&store, scope(9), PreparationRequest {
+            projection: Projection::Build, base: Some(unused_edit.snapshot.wire()), revision: revision(9),
+            deltas: vec![changed_used.delta(package, "b.w".into(), Some(&edited)).unwrap()],
+        }, configuration(), route).await.unwrap() else { panic!("reachable edit was not prepared"); };
+        assert!(used_edit.typed_is_resident());
+        assert_eq!((used_edit.files_rederived, used_edit.files_reused), (1, 1));
+        assert!(matches!(member(&used_edit, "g"), SemanticLookup::Absent));
+        assert!(matches!(member(&used_edit, "replacement"), SemanticLookup::Found(SemanticFact::MemberType(_))));
 
         store.close().await.unwrap();
     }
