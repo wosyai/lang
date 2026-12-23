@@ -460,14 +460,7 @@ impl PrepareBatch {
         let mut validated = same_kernel;
         if !validated && files_rederived == 0 && files_reused != 0 {
             if let Some(now) = observed_at {
-                for (parent, _) in store.parents(root_id)? {
-                    if let Some((_, read)) = store.read_authorized(parent.wire(), grant.principal, now).await? {
-                        if read.selected_snapshot()?.roots.get(&RootKind::Preparation) == Some(&root_id) {
-                            validated = true;
-                            break;
-                        }
-                    }
-                }
+                validated = store.has_retained_preparation(root_id, grant.principal, now).await?;
             }
         }
         let prepared = match (!validated).then(|| prepare_scalar_project(declarations, initialization_order, options)) {

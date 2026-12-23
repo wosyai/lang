@@ -431,6 +431,23 @@ impl GraphStore {
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
         reverse(&tx, to)
     }
+
+    /// Verify a kernel reconstructed from routed inputs, not a client-supplied
+    /// address. All parent, authority and role reads use one retention view.
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) async fn has_retained_preparation(
+        &self, kernel: NodeId, principal: Retainer, now: u64,
+    ) -> Result<bool, Error> {
+        let _access = self.publication.read().await;
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        any_parent(&tx, kernel, Some(EdgeKind::Contains), |parent, _| {
+            let id = SnapshotId(parent);
+            if !retention::has_authority(&tx, id, principal, now)? { return Ok(false); }
+            let Some(node) = read_root(&tx, id)? else { return Ok(false); };
+            let snapshot: Snapshot = serde_json::from_slice(node.data())?;
+            Ok(snapshot.roots.get(&RootKind::Preparation) == Some(&kernel))
+        })
+    }
 }
 
 async fn initialize_store(tree: &Tree, path: &Path) -> Result<StoreHeader, Error> {
@@ -722,10 +739,21 @@ fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 }
 
 fn reverse(tx: &Transaction, to: NodeId) -> Result<Vec<(NodeId, u32)>, Error> {
-    let prefix = key(IN, to);
+    let mut result = Vec::new();
+    any_parent(tx, to, None, |id, slot| {
+        result.push((id, slot));
+        Ok(false)
+    })?;
+    Ok(result)
+}
+
+fn any_parent(tx: &Transaction, to: NodeId, kind: Option<EdgeKind>,
+    mut matches: impl FnMut(NodeId, u32) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    let mut prefix = key(IN, to);
+    if let Some(kind) = kind { prefix.push(kind as u8); }
     let end = prefix_end(&prefix);
     let mut iter = tx.range(prefix, end)?;
-    let mut result = Vec::new();
     iter.seek_first()?;
     while iter.valid() {
         let k = iter.key().user_key();
@@ -734,10 +762,10 @@ fn reverse(tx: &Transaction, to: NodeId) -> Result<Vec<(NodeId, u32)>, Error> {
         id.copy_from_slice(&k[34..66]);
         let mut slot = [0; 4];
         slot.copy_from_slice(&k[66..]);
-        result.push((NodeId(id), u32::from_be_bytes(slot)));
+        if matches(NodeId(id), u32::from_be_bytes(slot))? { return Ok(true); }
         iter.next()?;
     }
-    Ok(result)
+    Ok(false)
 }
 
 fn closed_batch(root: NodeId, batch: &BTreeMap<NodeId, (Node, Vec<u8>)>) -> Result<Vec<NodeId>, Error> {

@@ -182,6 +182,17 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert!(!after_parse.typed_is_resident());
     assert_eq!(after_parse.occurrence_context, prepared.occurrence_context);
     assert_eq!(store.snapshot(after_parse.snapshot).unwrap().unwrap().roots[&RootKind::Preparation], build_inputs.roots[&RootKind::Preparation]);
+    let kernel = build_inputs.roots[&RootKind::Preparation];
+    let owner = lease(1).principal;
+    let other = Retainer::from_authenticated([8; 32]);
+    let cas = crate::graph::CasStore::open(&root.join("cas"), &store).unwrap();
+    assert!(store.has_retained_preparation(kernel, owner, 999).await.unwrap());
+    assert!(!store.has_retained_preparation(kernel, owner, 1000).await.unwrap());
+    assert!(store.pin_selected(owner, "retained-prepare", prepared.snapshot.wire(), &cas, 999).await.unwrap());
+    assert!(store.has_retained_preparation(kernel, owner, 1000).await.unwrap());
+    assert!(!store.has_retained_preparation(kernel, other, 1000).await.unwrap());
+    store.unpin(owner, "retained-prepare").await.unwrap();
+    assert!(!store.has_retained_preparation(kernel, owner, 1000).await.unwrap());
     let entry_module = SemanticModuleId { project: entry.project, package: entry.package, path: "sources/tool.w".into() };
     let typed = prepared.typed(&store).unwrap();
     assert_eq!(typed.project().modules.len(), 2);
