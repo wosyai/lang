@@ -144,6 +144,13 @@ impl RootProofEngine<'_, '_> {
     fn observed_values(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
         -> Result<Vec<(PathCondition, Value, PlaceObservations)>, RootProofReadFailure>
     {
+        self.observed_partition(row, term, phase, false).map(|(closed, _)| closed)
+    }
+
+    fn observed_partition(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase,
+        retain_pending: bool)
+        -> Result<(Vec<(PathCondition, Value, PlaceObservations)>, Vec<PathCondition>), RootProofReadFailure>
+    {
         use RootProofReadFailure as Failure;
         let read = match self.drained_child {
             Some(call) => {
@@ -155,7 +162,7 @@ impl RootProofEngine<'_, '_> {
                 self.activation, row.index, term, phase, Some(&row.path), &row.universals, row.locals.as_ref(), self.ids),
         };
         let SemanticLookup::Found(read) = read else { return Err(Failure::Unavailable); };
-        if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.observation_effects.is_empty()
+        if (!read.pending.is_empty() && (!retain_pending || !read.calls.is_empty())) || !read.terminal_paths.is_empty() || !read.observation_effects.is_empty()
             || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty() || !read.contract_failures.is_empty()
             || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty()
         {
@@ -167,18 +174,28 @@ impl RootProofEngine<'_, '_> {
             if !row.path.covers(&returned.path) { return Err(Failure::Inconclusive); }
             rows.push((returned.path, value, returned.observations));
         }
-        if !row.path.uncovered_by(rows.iter().map(|(path, _, _)| path)).is_empty() {
+        let pending: Vec<_> = read.pending.into_iter().map(|r| r.path).collect();
+        if pending.iter().any(|p| !row.path.covers(p) || rows.iter().any(|(r, _, _)| r.intersection(p).is_some()))
+            || !row.path.uncovered_by(rows.iter().map(|(path, _, _)| path).chain(&pending)).is_empty() {
             return Err(Failure::Inconclusive);
         }
-        Ok(rows)
+        Ok((rows, pending))
     }
 
     fn predicate_rows(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
         -> Result<(Vec<RootProofRow>, Vec<RootProofRow>), RootProofReadFailure>
     {
+        self.predicate_partition(row, term, phase, false).map(|(yes, no, _)| (yes, no))
+    }
+
+    fn predicate_partition(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase,
+        retain_pending: bool)
+        -> Result<(Vec<RootProofRow>, Vec<RootProofRow>, bool), RootProofReadFailure>
+    {
         let mut yes = Vec::new();
         let mut no = Vec::new();
-        for (path, value, observations) in self.observed_values(row, term, phase)? {
+        let (closed, pending) = self.observed_partition(row, term, phase, retain_pending)?;
+        for (path, value, observations) in closed {
             let Value::Bool(value) = value else { return Err(RootProofReadFailure::Inconclusive); };
             // The path can mention the symbolic identity of a lazy initial
             // cell. Keep the memo that gave that read its identity; a later
@@ -193,8 +210,8 @@ impl RootProofEngine<'_, '_> {
             yes.extend(path.refine(&value, true).into_iter().map(successor));
             no.extend(path.refine(&value, false).into_iter().map(successor));
         }
-        if !row.path.uncovered_by(yes.iter().chain(&no).map(|r| &r.path)).is_empty() { return Err(RootProofReadFailure::Inconclusive); }
-        Ok((yes, no))
+        if !row.path.uncovered_by(yes.iter().chain(&no).map(|r| &r.path).chain(&pending)).is_empty() { return Err(RootProofReadFailure::Inconclusive); }
+        Ok((yes, no, !pending.is_empty()))
     }
 }
 
@@ -224,6 +241,16 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
         -> Result<Vec<RootProofRow>, RootProofReadFailure>
     {
         Ok(self.predicate_rows(&row, term, phase)?.0)
+    }
+
+    fn restrict_partition(&mut self, row: RootProofRow, term: usize, phase: ProofReadPhase)
+        -> Result<(Vec<Self::State>, Option<Self::Failure>), Self::Failure>
+    {
+        // Only a direct root header may keep results of one partly drained
+        // term. A disjoint pending path is still an unclosed obligation.
+        let retain = self.drained_child.is_none() && phase == ProofReadPhase::CallEntry;
+        let (yes, _, open) = self.predicate_partition(&row, term, phase, retain)?;
+        Ok((yes, open.then_some(RootProofReadFailure::Inconclusive)))
     }
 }
 

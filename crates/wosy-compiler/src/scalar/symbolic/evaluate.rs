@@ -8829,10 +8829,24 @@ mod tests {
 
     #[test]
     fn unresolved_domain_on_one_return_does_not_erase_the_sibling_obligation() {
+        check_domain_siblings(false);
+    }
+
+    #[test]
+    fn one_root_return_retains_the_defined_part_of_its_entry_guard() {
+        check_domain_siblings(true);
+    }
+
+    fn check_domain_siblings(single: bool) {
         use super::super::proof_root::RootProofReadFailure as F;
         let source = SourceIdentity::new("p".into(), "pkg".into(), "siblings.w".into(), "r1".into());
-        let parsed = parse_source(source.clone(), r#"%%start
-            u8(bool) choose = fn(flag) { if (flag) { 1 } else { 2 } };
+        let callable = if single {
+            "u8(bool) choose = fn(flag) { flag; 1 };"
+        } else {
+            "u8(bool) choose = fn(flag) { if (flag) { 1 } else { 2 } };"
+        };
+        let parsed = parse_source(source.clone(), [r#"%%start
+"#, callable, r#"
             proof forward for choose(flag) -> (out)
                 where (if (flag) { true } else { core.div_trunc<u8>(1,0) == 1 })
                 ensures (exists (u8 w) { w == 0 }) { core.witness(out); }
@@ -8845,7 +8859,7 @@ mod tests {
             proof excluded for choose(flag) -> (out)
                 where (if (flag) { false } else { core.div_trunc<u8>(1,0) == 1 })
                 ensures (false) {}
-        %%end"#.into(), &[]);
+        %%end"#].concat(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
             vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
@@ -8861,14 +8875,32 @@ mod tests {
             PathCondition::default(), ready_inputs(&[flag.clone()]), &mut ids, Memory::default(), PlaceObservations::default(),
             &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("real root"); };
         let activation = run.root_call.as_ref().unwrap().activation.id();
-        assert_eq!(run.returns.len(), 2);
-        for (b, n) in [(true,1),(false,2)] {
-            assert!(run.returns.iter().any(|r| r.path.fact(flag.as_bool().unwrap()) ==
-                if b { ConditionFact::AlwaysTrue } else { ConditionFact::AlwaysFalse } &&
-                matches!(r.outputs.as_slice(), [Value::Integer(t)] if t == &Term::constant(n))));
+        if single {
+            assert!(matches!(run.returns.as_slice(), [r] if r.path.fact(flag.as_bool().unwrap()) ==
+                ConditionFact::BothPossible && matches!(r.outputs.as_slice(), [Value::Integer(t)] if t == &Term::constant(1))));
+        } else {
+            assert_eq!(run.returns.len(), 2);
+            for (b, n) in [(true,1),(false,2)] {
+                assert!(run.returns.iter().any(|r| r.path.fact(flag.as_bool().unwrap()) ==
+                    if b { ConditionFact::AlwaysTrue } else { ConditionFact::AlwaysFalse } &&
+                    matches!(r.outputs.as_slice(), [Value::Integer(t)] if t == &Term::constant(n))));
+            }
         }
         for ordinal in 0..4 {
             let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            if single {
+                let term = owner.binding().plan.as_ref().unwrap().applicability.unwrap();
+                let SemanticLookup::Found(read) = eval.partition_root_proof_term(&run, &owner, activation, 0,
+                    term, crate::ProofReadPhase::CallEntry, &mut ids) else { panic!("missing entry guard"); };
+                let (closed, open) = if ordinal == 1 {
+                    (ConditionFact::AlwaysFalse, ConditionFact::AlwaysTrue)
+                } else {
+                    (ConditionFact::AlwaysTrue, ConditionFact::AlwaysFalse)
+                };
+                assert!(matches!(read.returns.as_slice(), [r] if r.path.fact(flag.as_bool().unwrap()) == closed
+                    && matches!(r.outputs.as_slice(), [Value::Bool(Condition::Constant(b))] if *b == (ordinal != 3))));
+                assert!(matches!(read.pending.as_slice(), [r] if r.path.fact(flag.as_bool().unwrap()) == open));
+            }
             let result = eval.verify_direct_root_proof(&run, &owner, activation, &mut ids);
             if ordinal < 2 {
                 assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span ==
