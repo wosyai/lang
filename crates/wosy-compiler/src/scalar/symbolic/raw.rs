@@ -397,6 +397,12 @@ impl RawAllocation {
                             super::machine_scalar::bitcast_numeric(&path, write.ty, ty, write.value)
                         {
                             exact.push((path, value));
+                        } else if matches!(write.ty, SemanticType::Array { element, .. }
+                            if **element == SemanticType::Primitive(SemanticPrimitive::U8))
+                            && super::machine_scalar::byte_width(ty).is_some() {
+                            // A full-width byte-array store is also an image of
+                            // this scalar. Decode it from the same write history.
+                            partial.push(path);
                         } else {
                             open.push(path);
                         }
@@ -471,17 +477,37 @@ impl RawAllocation {
             let left = usize::try_from(start.max(0)).ok()?;
             let right = usize::try_from((start + i128::from(write.width)).min(width as i128)).ok()?;
             if seen[left..right].iter().all(|covered| *covered) { continue; }
-            let writer_width = super::machine_scalar::byte_width(write.ty)?;
-            if u64::try_from(writer_width).ok()? != write.width { return None; }
-            let bits = super::machine_scalar::observed_bits(path, write.ty, write.value)?;
+            let scalar = match super::machine_scalar::byte_width(write.ty) {
+                Some(width) if u64::try_from(width).ok()? == write.width =>
+                    Some((width, super::machine_scalar::observed_bits(path, write.ty, write.value)?)),
+                Some(_) => return None,
+                None => None,
+            };
             for target in left..right {
                 if seen[target] { continue; }
-                let writer = usize::try_from(target as i128 - start).ok()?;
-                let shift = match self.target.byte_order {
-                    ScalarByteOrder::Little => writer,
-                    ScalarByteOrder::Big => writer_width - writer - 1,
+                let writer = u64::try_from(target as i128 - start).ok()?;
+                bytes[target] = if let Some((width, bits)) = scalar {
+                    let writer = usize::try_from(writer).ok()?;
+                    let shift = match self.target.byte_order {
+                        ScalarByteOrder::Little => writer,
+                        ScalarByteOrder::Big => width - writer - 1,
+                    };
+                    (bits >> (shift * 8)) as u8
+                } else {
+                    // Use the owning array's actual byte lane, including its
+                    // value overlays. Never substitute an older byte for an
+                    // unknown lane, or expand the whole array into storage.
+                    let byte = SemanticType::Primitive(SemanticPrimitive::U8);
+                    let layout = ScalarLayout { size: 1, alignment: 1 };
+                    let lanes = project_stored_array_element(&write, &byte, &layout,
+                        &write.offset.translated(writer), path)?;
+                    if !lanes.outside.is_empty() || !lanes.unresolved.is_empty() { return None; }
+                    let mut values = lanes.values.iter().map(|(lane, value)|
+                        super::machine_scalar::observed_bits(lane, &byte, value).and_then(|n| u8::try_from(n).ok()));
+                    let first = values.next()??;
+                    if !values.all(|value| value == Some(first)) { return None; }
+                    first
                 };
-                bytes[target] = (bits >> (shift * 8)) as u8;
                 seen[target] = true;
                 remaining -= 1;
             }
