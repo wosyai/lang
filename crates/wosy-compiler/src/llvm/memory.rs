@@ -745,8 +745,12 @@ fn capture_module_index_extent<'ctx>(
         return Ok(None);
     }
     check_module_array_available(state, name, slot.as_pointer_value())?;
-    state.builder.build_load(context.i64_type(), count.as_pointer_value(), "module_index_extent")
-        .map(|count| Some(count.into_int_value())).map_err(builder_error)
+    let pointer = state.builder.build_load(context.i64_type(), count.as_pointer_value(), "module_index_extent")
+        .map_err(builder_error)?.into_int_value();
+    let absent = state.builder.build_is_null(backing, "module_index_absent")
+        .map_err(builder_error)?;
+    state.builder.build_select(absent, context.i64_type().const_zero(), pointer, "checked_module_index_extent")
+        .map(|length| Some(length.into_int_value())).map_err(builder_error)
 }
 
 fn capture_root_module_runtime_extent<'ctx>(
@@ -768,8 +772,12 @@ fn capture_root_module_runtime_extent<'ctx>(
         || nodes.module_place_declaration(base) != Some(owner)
         || !state.globals.get(name).is_some_and(|(global, _)| *global == paired.backing)
     { return Err("root-owned runtime index changed its checked owner or backing".into()); }
-    state.builder.build_load(context.i64_type(), paired.count.as_pointer_value(), "root_runtime_extent")
-        .map(|count| Some(count.into_int_value())).map_err(builder_error)
+    let pointer = state.builder.build_load(context.i64_type(), paired.count.as_pointer_value(), "root_runtime_extent")
+        .map_err(builder_error)?.into_int_value();
+    let absent = state.builder.build_is_null(backing, "module_index_absent")
+        .map_err(builder_error)?;
+    state.builder.build_select(absent, context.i64_type().const_zero(), pointer, "checked_module_index_extent")
+        .map(|length| Some(length.into_int_value())).map_err(builder_error)
 }
 
 fn require_runtime_field_extent(
@@ -951,12 +959,19 @@ pub(super) fn emit_array_len<'ctx>(
                 let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()),
                     backing.as_pointer_value(), "module_array_backing")
                     .map_err(builder_error)?.into_pointer_value();
-                let absent = state.builder.build_is_null(pointer, "module_array_uninitialized")
+                let count = state.builder.build_load(context.i64_type(), count.as_pointer_value(),
+                    "module_array_extent").map_err(builder_error)?.into_int_value();
+                let null = state.builder.build_is_null(pointer, "module_array_null")
+                    .map_err(builder_error)?;
+                let unmarked = state.builder.build_int_compare(IntPredicate::NE, count,
+                    context.i64_type().const_int(EMPTY_MODULE_ARRAY_EXTENT, false),
+                    "module_array_not_empty_literal").map_err(builder_error)?;
+                let absent = state.builder.build_and(null, unmarked, "module_array_uninitialized")
                     .map_err(builder_error)?;
                 super::emit_checked_place_guard(context, state, absent,
                     "module_array_extent_panic", "module_array_extent_continue")?;
-                let length = state.builder.build_load(context.i64_type(), count.as_pointer_value(),
-                    "module_array_extent").map_err(builder_error)?;
+                let length = state.builder.build_select(null, context.i64_type().const_zero(), count,
+                    "module_array_length").map_err(builder_error)?;
                 return Ok(EmitValue::Basic(length));
             }
             _ => {}

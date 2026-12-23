@@ -174,6 +174,10 @@ fn publish_module_return_extent<'ctx>(
     Ok(())
 }
 
+// Only a null backing with this exact marker denotes an initialized empty
+// module array. A non-null backing always carries its ordinary extent.
+const EMPTY_MODULE_ARRAY_EXTENT: u64 = u64::MAX;
+
 fn declare_module_runtime_extent<'ctx>(context: &'ctx Context, module: &Module<'ctx>, name: &str) -> GlobalValue<'ctx> {
     let count = module.add_global(context.i64_type(), None, name);
     count.set_initializer(&context.i64_type().const_zero());
@@ -4611,9 +4615,14 @@ fn initialize_empty_runtime_array_global<'ctx, 'module>(
         return Err("empty runtime array initializer lost its exact global type".into());
     }
 
-    // An empty backing uses the same cleared pointer as a moved-out slot;
-    // any paired extent is initialized to zero by declare_module_runtime_extent.
+    // Publish the empty marker at initialization, not at global declaration:
+    // an earlier observation of the null/zero slot remains unavailable.
     // No allocator or user callback is invoked to produce this value.
+    if let Some(count) = state.globals.runtime_extent(*global) {
+        state.builder.build_store(count.as_pointer_value(),
+            context.i64_type().const_int(EMPTY_MODULE_ARRAY_EXTENT, false))
+            .map_err(builder_error)?;
+    }
     let slot = global.as_pointer_value();
     state.builder.build_store(slot, context.ptr_type(AddressSpace::default()).const_null())
         .map_err(builder_error)?;
