@@ -714,7 +714,7 @@ mod selected_target_tests {
     #[test]
     fn selected_target_accesses_observe_the_prepared_extent_and_live_byte() {
         use crate::{SemanticFact, SemanticQuery, StdlibPolicySource};
-        use super::super::ObservedCallSite;
+        use super::super::{ConditionFact, ObservedCallSite, Value};
 
         for (index, pointer, install_access, failure) in [
             (1, "&selected", true, None),
@@ -785,6 +785,7 @@ mod selected_target_tests {
                 && matches!(value, SemanticLookup::Found(SemanticFact::EffectiveCheckedAccessPolicy(_))) == install_access));
             if !install_access {
                 assert!(calls.is_empty() && !run.pending.is_empty() && flow.completion.is_empty());
+                assert!(!result.roots.is_closed());
                 assert_eq!(result.verdict, None);
                 continue;
             }
@@ -796,8 +797,13 @@ mod selected_target_tests {
                 let Some(CheckVerdict::Failure(CheckFailure::Authored(output))) = result.verdict else { panic!("selected helper failure"); };
                 assert_eq!(output.stderr, expected);
             } else {
-                assert_eq!(flow.completion.len(), 1);
-                assert_eq!(result.verdict, Some(CheckVerdict::Success));
+                let [row] = run.returns.as_slice() else { panic!("one return from the live read"); };
+                assert!(matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue));
+                let [ctx] = flow.completion.as_slice() else { panic!("one selected final-policy execution"); };
+                assert!(matches!(&ctx.execution, SemanticLookup::Found(final_run) if final_run.target_policy_is_closed()));
+                assert!(result.roots.is_closed());
+                // NoDemands supplies no authority over proof obligations, even for closed local execution.
+                assert_eq!(result.verdict, None);
             }
         }
     }
