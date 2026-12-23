@@ -506,12 +506,18 @@ impl PreparedExecution<'_> {
                 cycle.activation.entry_memory(), cycle.observations.clone(), cycle.trace.clone(), ids,
             ) else { return Err(open()); };
             let (rows, incomplete) = covered_measure_rows(domain, corridor);
-            if incomplete || rows.iter().any(|(path, result)| match result {
-                Value::Bool(condition) => !path.refine(condition, false).is_empty(),
-                _ => true,
-            }) {
-                return Err(ProofAuthorityError::OutsideApplicability);
+            if incomplete { return Err(open()); }
+            let mut outside = false;
+            for (path, result) in rows {
+                let Value::Bool(condition) = result else { return Err(open()); };
+                let yes = path.refine(&condition, true);
+                let no = path.refine(&condition, false);
+                if !path.uncovered_by(yes.iter().chain(&no)).is_empty() { return Err(open()); }
+                outside |= !no.is_empty();
             }
+            // This single citation must apply throughout its corridor. Only
+            // a covered false arm rules it out; lack of a value is not false.
+            if outside { return Err(ProofAuthorityError::OutsideApplicability); }
         }
 
         let seed = seed.outcome();

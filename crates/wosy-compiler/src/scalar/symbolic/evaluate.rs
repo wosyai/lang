@@ -9101,10 +9101,12 @@ decreases (n, core.div_trunc<u8>(a ^ b,0)) { core.use(nestedPartial(tag,0,b,c,a)
         let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
         let parsed = parse_source(source.clone(), r#"%%start
 generic T;
-u8(T,u8) walk = fn(tag,n) { if (n == 0) { 7 } else { walk<T>(tag,0) } };
-proof inside for walk(tag,n) -> (out) where (n <= 1) ensures (out == 7) decreases (n) { core.use(inside(tag,0)); }
-proof outside for walk(tag,n) -> (out) where (n == 1) ensures (out == 7) decreases (n) { core.use(outside(tag,0)); }
-proof partial for walk(tag,n) -> (out) where (core.div_trunc<u8>(1,n) == 1) ensures (out == 7) decreases (n) { core.use(partial(tag,0)); }
+u8(T,u8,bool) walk = fn(tag,n,flag) { if (n == 0) { 7 } else { walk<T>(tag,0,flag) } };
+proof inside for walk(tag,n,flag) -> (out) where (n <= 1) ensures (out == 7) decreases (n) { core.use(inside(tag,0,flag)); }
+proof outside for walk(tag,n,flag) -> (out) where (n == 1) ensures (out == 7) decreases (n) { core.use(outside(tag,0,flag)); }
+proof partial for walk(tag,n,flag) -> (out) where (core.div_trunc<u8>(1,n) == 1) ensures (out == 7) decreases (n) { core.use(partial(tag,0,flag)); }
+proof split for walk(tag,n,flag) -> (out) where (if (flag) { true } else { core.div_trunc<u8>(1,n) == 1 })
+ensures (out == 7) decreases (n) { core.use(split(tag,0,flag)); }
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -9115,11 +9117,11 @@ proof partial for walk(tag,n) -> (out) where (core.div_trunc<u8>(1,n) == 1) ensu
             prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id)) else { panic!("walk"); };
         let [template] = templates.as_slice() else { panic!("one template"); };
         let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
-        let mut probe = Probe { owners: (0..3).map(|i| prepared.materialize_proof_instance(i, &instance).unwrap()).collect(),
+        let mut probe = Probe { owners: (0..4).map(|i| prepared.materialize_proof_instance(i, &instance).unwrap()).collect(),
             results: Vec::new() };
         let mut evaluator = PreparedExecution::new(&prepared);
         let mut ids = EvaluationIds::default();
-        let args = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1))];
+        let args = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1)), Value::input_bool(BooleanInput(43))];
         let SemanticLookup::Found(ordinary) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(template.clone()),
             PathCondition::default(), ready_inputs(&args), &mut ids, Memory::default(), PlaceObservations::default(),
             &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("ordinary root"); };
@@ -9133,7 +9135,8 @@ proof partial for walk(tag,n) -> (out) where (core.div_trunc<u8>(1,n) == 1) ensu
         assert!(matches!(probe.results.as_slice(), [
             Ok(()), Err(ProofAuthorityError::OutsideApplicability),
             Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(RootMeasureFailure::OpenCoordinate))),
-        ]), "where true/false/partial: {:?}", probe.results);
+            Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(RootMeasureFailure::OpenCoordinate))),
+        ]), "where true/false/partial/true-plus-partial: {:?}", probe.results);
     }
 
     #[test]
