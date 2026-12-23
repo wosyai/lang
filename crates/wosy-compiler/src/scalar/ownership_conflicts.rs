@@ -232,6 +232,7 @@ pub(super) fn refine_conflicts(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
     probe: Probe<'_>,
+    direct_read: Option<Loan>,
     compare_indexes: &mut impl FnMut(IndexComparison<Point>) -> IndexRelation,
 ) -> Vec<ObservedConflict> {
     let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
@@ -264,6 +265,24 @@ pub(super) fn refine_conflicts(
             return None;
         }
         if let Some(operand) = checked {
+            if let (Some(grant), [carrier], Some(active)) = (direct_read, origins.as_slice(), facts.sites.get(loan.0)) {
+                let site = &facts.sites[grant.0];
+                if !solver.can_reissue(probe.point) && !solver.can_reissue(site.creation)
+                    && !solver.can_reissue(active.creation)
+                    && matches!(active.place.root, PlaceRoot::Storage(super::SemanticStorageFact::Local(super::SemanticLocalSlot::Item { .. })))
+                    && active.place.steps.is_empty() && matches!(active.place.ty, SemanticType::Primitive(_))
+                {
+                    // The exact grant designates this slot. A different
+                    // direct slot cannot interfere, even if its loan is live.
+                    let relation = ownership_prepare::relate_direct_places(&site.place, &active.place, |_, _| IndexRelation::Unknown);
+                    if relation == PlaceRelation::Disjoint { return None; }
+                    if loan == grant && *carrier == operand && !probe.needs_exclusive && relation == PlaceRelation::Equal {
+                        return Some(ObservedConflict { loan, carrier: operand, overlap: relation,
+                            checked: Some(CheckedCooccurrence { operand, accompanying: vec![grant], grants: vec![grant],
+                                direct_authority: Some(grant), reborrow_authority: None }) });
+                    }
+                }
+            }
             // One candidate can be carried by several aliases. Keep each
             // witness through joint refinement, avoiding independent
             // branch-union inference when checking authority later.

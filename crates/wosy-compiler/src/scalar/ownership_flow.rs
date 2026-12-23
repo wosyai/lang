@@ -1319,6 +1319,8 @@ pub(super) struct BodyObservations {
     pub(super) scalar_placements: Vec<super::ownership_resources::ScalarPlacement>,
     pub(super) frame_slots: std::sync::OnceLock<Vec<bool>>,
     pub(super) stats: PrecisionStats,
+    #[cfg(test)]
+    pub(super) direct_read_work: super::ownership_direct_receipt::Work,
 }
 
 /// Share one coarse/liveness index across the requests for a prepared
@@ -1369,9 +1371,19 @@ pub(super) fn observe_body_anchored(
 pub(super) fn observe_body_with_descriptors(
     facts: &LocalOriginFacts,
     descriptors: Vec<super::ownership_closures::DescriptorObservation>,
-    mut compare_indexes: impl FnMut(IndexComparison<Point>) -> IndexRelation,
+    compare_indexes: impl FnMut(IndexComparison<Point>) -> IndexRelation,
 ) -> BodyObservations {
-    let mut solver = Origins::new(&facts.graph);
+    let (solver, direct_reads) = super::ownership_direct_receipt::DirectReads::observe(facts);
+    observe_body_from_origins(facts, descriptors, compare_indexes, solver, direct_reads)
+}
+
+fn observe_body_from_origins(
+    facts: &LocalOriginFacts,
+    descriptors: Vec<super::ownership_closures::DescriptorObservation>,
+    mut compare_indexes: impl FnMut(IndexComparison<Point>) -> IndexRelation,
+    mut solver: Origins<'_>,
+    direct_reads: super::ownership_direct_receipt::DirectReads,
+) -> BodyObservations {
     let captured_call_values = captured_call_values(facts, &descriptors, &mut solver);
     let captured_publications = captured_publications(facts, &descriptors, &mut solver);
     let environment_cells = super::ownership_closures::environment_cells(facts, &descriptors, |point| solver.is_reachable(point));
@@ -1379,7 +1391,7 @@ pub(super) fn observe_body_with_descriptors(
     for issued in &facts.sites {
         let probe = Probe { point: issued.creation, place: &issued.place,
             excludes: Some(issued.loan), needs_exclusive: issued.mode == ScalarReferenceMutability::Mutable };
-        let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
+        let candidates = refine_conflicts(facts, &mut solver, probe, None, &mut compare_indexes);
         borrow_candidates.extend(candidates.into_iter().map(|row| PotentialBorrowConflict {
             issuer: issued.loan, existing: row.loan, carrier: row.carrier,
             location: issued.creation, overlap: row.overlap,
@@ -1395,7 +1407,13 @@ pub(super) fn observe_body_with_descriptors(
             AccessIntent::Snapshot | AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress => continue,
         };
         let probe = Probe { point: facts.points[&row.point], place: &row.place, excludes: None, needs_exclusive };
-        let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
+        let receipt = match (&row.intent, &row.place.root) {
+            (AccessIntent::Observe, PlaceRoot::CheckedReference { value: SemanticNode::Expression(id), .. })
+                if row.place.steps.is_empty() => facts.keys.get(&OriginKey::Value { occurrence: *id, output: 0 })
+                    .and_then(|&origin| direct_reads.at(probe.point, origin)),
+            _ => None,
+        };
+        let candidates = refine_conflicts(facts, &mut solver, probe, receipt, &mut compare_indexes);
         access_candidates.extend(candidates.into_iter().map(|row| PotentialAccessConflict {
             observation, active: row.loan, carrier: row.carrier, overlap: row.overlap, checked: row.checked,
         }));
@@ -1431,6 +1449,8 @@ pub(super) fn observe_body_with_descriptors(
         facts, &mut solver, &mut compare_indexes);
     let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver, &reborrow_grants);
     BodyObservations { call_ports, grant_ports, resources, borrow_candidates, access_candidates, assignment_concerns, descriptors,
+        #[cfg(test)]
+        direct_read_work: direct_reads.work,
         captured_call_values, captured_publications, confined_passes: HashMap::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, frame_slots: std::sync::OnceLock::new(), stats: solver.stats() }
 }
 
@@ -3396,10 +3416,51 @@ u8() inspect = fn {
     *left + *right
 };
 "#);
-        let BodyObservations { borrow_candidates: candidates, stats, .. } =
+        let full = observe_body_from_origins(&facts, super::super::ownership_closures::observe_descriptors(&facts),
+            |_| IndexRelation::Unknown, Origins::new(&facts.graph), Default::default());
+        let BodyObservations { borrow_candidates: candidates, access_candidates, stats, direct_read_work, .. } =
             observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert_eq!(access_candidates, full.access_candidates);
+        assert_eq!(candidates, full.borrow_candidates);
+        eprintln!("direct reads: baseline {:?}, receipt {:?}, construction {:?}", full.stats, stats, direct_read_work);
+        let new_states = stats.point_origins_examined + stats.joint_point_origins_examined
+            + direct_read_work.preparation_rows + direct_read_work.visited_points + direct_read_work.assignment_rows
+            + direct_read_work.issuance_rows + direct_read_work.checked_reads;
+        assert!(new_states < full.stats.point_origins_examined + full.stats.joint_point_origins_examined,
+            "no aggregate state-visit improvement");
         assert!(candidates.is_empty());
         assert_eq!(stats.candidates_refined, 0);
+    }
+
+    #[test]
+    fn direct_read_receipts_preserve_candidates_outside_single_owned_origin() {
+        for (source, read_count) in [
+            ("u8() inspect = fn { u8 x = 2; *!u8 a = &!x; *!u8 b = &!x; *a + *b };", 2),
+            ("u8() inspect = fn { u8 x = 2; *u8 a = &x; *u8 b = &x; *a + *b };", 2),
+            ("u8() inspect = fn { u8 x = 2; *!u8 a = &!x; *u8 b = &(*a); *b };", 0),
+            ("u8(bool) inspect = fn(c) { u8 x = 2; u8 y = 3; *u8 r = &x; if (c) { r = &y; }; *r };", 0),
+            ("u8() inspect = fn { u8 x = 2; u8 y = 3; *u8 r = &x; r = &y; *r };", 0),
+            ("u8(bool) inspect = fn(c) { u8 x = 2; *u8 r = &x; if (c) { r = null; }; if (r == null) { 0 } else { *r } };", 0),
+            ("u8(*!u8) inspect = fn(input) { *input };", 0),
+            ("u8(u64) inspect = fn(i) { u8[2] x = [2, 3]; *u8 a = &x[i]; *a };", 0),
+        ] {
+            let (prepared, root) = prepare(source);
+            let facts = lower_local_origins(&mut prepared.semantic_queries(), &root).unwrap();
+            let (solver, receipts) = super::super::ownership_direct_receipt::DirectReads::observe(&facts);
+            let count = facts.places.iter().filter(|row| matches!(row.intent, AccessIntent::Observe))
+                .filter_map(|row| {
+                    let PlaceRoot::CheckedReference { value: SemanticNode::Expression(id), .. } = row.place.root else { return None; };
+                    let origin = *facts.keys.get(&OriginKey::Value { occurrence: id, output: 0 })?;
+                    receipts.at(facts.points[&row.point], origin)
+                }).count();
+            assert_eq!(count, read_count, "{source}");
+            let descriptors = || super::super::ownership_closures::observe_descriptors(&facts);
+            let full = observe_body_from_origins(&facts, descriptors(), |_| IndexRelation::Unknown,
+                Origins::new(&facts.graph), Default::default());
+            let fast = observe_body_from_origins(&facts, descriptors(), |_| IndexRelation::Unknown, solver, receipts);
+            assert_eq!(fast.borrow_candidates, full.borrow_candidates, "{source}");
+            assert_eq!(fast.access_candidates, full.access_candidates, "{source}");
+        }
     }
 
     #[test]

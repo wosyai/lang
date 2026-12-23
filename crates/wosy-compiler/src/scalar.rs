@@ -4310,6 +4310,7 @@ mod ownership_analysis;
 mod ownership_closures;
 mod ownership_call_effects;
 mod ownership_conflicts;
+mod ownership_direct_receipt;
 mod ownership_descriptor_summary;
 mod ownership_index;
 pub(crate) mod specialization_graph;

@@ -304,6 +304,12 @@ impl<'a> Origins<'a> {
     }
 
     pub(super) fn new(graph: &'a Graph) -> Self {
+        Self::with_linear_steps(graph, |_, _| {})
+    }
+
+    /// On the existing reachability walk, expose only edges with a unique
+    /// predecessor and successor. None starts a fresh local segment.
+    pub(super) fn with_linear_steps(graph: &'a Graph, mut visit: impl FnMut(Point, Option<&Edge>)) -> Self {
         assert!(graph.entry.0 < graph.points);
         let mut incoming = vec![Vec::new(); graph.points];
         let mut outgoing = vec![Vec::new(); graph.points];
@@ -314,12 +320,14 @@ impl<'a> Origins<'a> {
         }
         let mut reachable = vec![false; graph.points];
         reachable[graph.entry.0] = true;
-        let mut points = vec![graph.entry];
-        while let Some(point) = points.pop() {
+        let mut points = vec![(graph.entry, None)];
+        while let Some((point, prior)) = points.pop() {
+            visit(point, prior.map(|i: usize| &graph.edges[i]));
             for &index in &outgoing[point.0] {
                 let target = graph.edges[index].to;
                 if !std::mem::replace(&mut reachable[target.0], true) {
-                    points.push(target);
+                    points.push((target, (outgoing[point.0].len() == 1 && incoming[target.0].len() == 1)
+                        .then_some(index)));
                 }
             }
         }
