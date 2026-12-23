@@ -96,6 +96,12 @@ impl ScalarTargetLayouts {
         self.aggregates.get(id)
     }
 
+    /// One enum read does not need an index of every aggregate. As in the
+    /// full program index, the final entry for an exact declaration ID wins.
+    pub(in crate::scalar) fn enumeration(&self, id: &ScalarEnumId) -> Option<&ScalarEnumLayout> {
+        self.tagged_unions.iter().rev().find(|(candidate, _)| candidate == id).map(|(_, row)| row)
+    }
+
     pub fn field(&self, id: &ScalarStructFieldId) -> Option<&ScalarFieldLayout> {
         self.aggregate(&id.structure)?.fields.get(id.index)
     }

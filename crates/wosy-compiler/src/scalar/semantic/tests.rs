@@ -245,6 +245,34 @@ fn layout_is_read_only_by_consumers_that_ask_for_it() {
 }
 
 #[test]
+fn single_enum_layout_reads_the_prepared_row_without_indexing_unrelated_aggregates() {
+    use crate::scalar::layout::{observations::Scope, ScalarLayoutIndex};
+    let declarations = (0..24).map(|i| format!("struct Ignore{i} {{ u32 number; }}"))
+        .collect::<Vec<_>>().join(" ");
+    let text = format!("{declarations} enum First {{ value(u8); }} enum Payload {{ none; item(u64, u8); }}");
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let from = source("enum_rows", "layout");
+        let wanted = SemanticNominalId { module: (&from).into(), name: "Payload".into(), kind: SemanticNominalKind::Enum };
+        let prepared = prepare(from, &text, target);
+        let module = &prepared.project().modules[0];
+        let enumeration = module.enums.iter().find(|row| row.name == wanted.name).unwrap();
+        let expected = {
+            let build_index = Scope::new();
+            let layouts = ScalarLayoutIndex::program(&module.layouts);
+            let row = layouts.enumeration(&enumeration.id).unwrap();
+            assert_eq!((build_index.counts().lookups, build_index.counts().lookup_entries), (1, 24));
+            SemanticLayout::Enum { target, layout: row.layout.clone(),
+                payload_offset: row.payload_offset, fields: row.variant_fields.clone() }
+        };
+        let lookup = Scope::new();
+        assert_eq!(prepared.semantic_layout(&wanted), SemanticLookup::Found(expected));
+        let missing = SemanticNominalId { name: "NotDeclared".into(), ..wanted };
+        assert_eq!(prepared.semantic_layout(&missing), SemanticLookup::Absent);
+        assert_eq!((lookup.counts().lookups, lookup.counts().lookup_entries), (0, 0));
+    }
+}
+
+#[test]
 fn previous_values_are_observed_after_all_places_and_before_first_write() {
     let from = source("p", "assignment");
     let id = SemanticBodyId { module: (&from).into(), name: "f".into() };

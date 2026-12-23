@@ -111,8 +111,7 @@ pub(in crate::scalar) fn layout(
             })
         }
         Declaration::Enum(row) => {
-            let layouts = super::super::layout::ScalarLayoutIndex::program(&found.module.layouts);
-            let current = layouts.enumeration(&row.id)?;
+            let current = found.module.layouts.enumeration(&row.id)?;
             Some(SemanticLayout::Enum {
                 target: found.module.layouts.target, layout: current.layout.clone(),
                 payload_offset: current.payload_offset, fields: current.variant_fields.clone(),
