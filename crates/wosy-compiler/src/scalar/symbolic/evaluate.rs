@@ -2560,15 +2560,21 @@ impl PreparedExecution<'_> {
         let Some(region) = owner.regions.get(ordinal).and_then(Option::as_ref)
             .filter(|region| region.captures.is_none())
             else { return SemanticLookup::Unavailable; };
-        let Some(arguments) = region.parameters.iter().map(|slot| match slot {
-            Input::CallInput(position) => inputs.get(*position).cloned(),
-            Input::CallOutput(position) => outputs?.get(*position).cloned(),
-            Input::Universal(position) => universals.get(*position).cloned(),
+        let Some(arguments) = region.parameters.iter().enumerate().map(|(ordinal, slot)| match slot {
+            Input::CallInput(position) => inputs.get(*position).cloned().map(RegionInput::Ready),
+            Input::CallOutput(position) => match outputs {
+                Some(values) => values.get(*position).cloned().map(RegionInput::Ready),
+                // A citation's prepared lexical scope includes the parent's outputs
+                // even at a recursive edge with no parent return. NoDemands leaves
+                // an actual read open, without blocking unrelated input-only terms.
+                None => Some(RegionInput::Demand(ordinal)),
+            },
+            Input::Universal(position) => universals.get(*position).cloned().map(RegionInput::Ready),
             _ => None,
-        }).collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
+        }).collect::<Option<Arc<[_]>>>() else { return SemanticLookup::Unavailable; };
         // This is an analysis partition, including unresolved or terminal
         // rows, never permission to reuse ordinary returns.
-        self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, path, ready_inputs(&arguments),
+        self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, path, arguments,
             ids, memory.clone(), observations, &mut NoDemands, None, None, Arc::from([]), None, trace, None)
     }
 
@@ -8834,6 +8840,9 @@ decreases (if (flag) { invariant } else { core.sub_wrapping<u8>(invariant, invar
                         assert!(evaluator.authorize_deferred_root_self_use(
                             active, execution, self.proof, index, 1, seed, ids,
                         ).is_err());
+                        assert!(evaluator.authorize_deferred_root_self_use(
+                            active, execution, self.proof, index, 2, seed, ids,
+                        ).is_err(), "a read of the still-absent parent output cannot justify the child");
                         let result = evaluator.authorize_deferred_root_self_use(
                             active, execution, self.proof, index, 0, seed, ids,
                         )?;
@@ -8843,7 +8852,7 @@ decreases (if (flag) { invariant } else { core.sub_wrapping<u8>(invariant, invar
                         facts = Some(returning.rows);
                         Ok(None)
                     });
-                assert!(matches!(probe, Ok(None)));
+                assert!(matches!(probe, Ok(None)), "{probe:?}");
                 assert!(authority.verified(&context).ok()?.is_none());
                 self.accepted = true;
                 facts
@@ -8860,6 +8869,7 @@ u8(T, u8) walk = fn(value, level) {
 proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (level) {
     core.use(measure(input, 0));
     core.use(measure(input, 1));
+    core.use(measure(input, out));
 }
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -8874,7 +8884,7 @@ proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (leve
         let [template] = templates.as_slice() else { panic!("one template"); };
         let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
         let owner = prepared.materialize_proof_instance(0, &instance).unwrap();
-        assert_eq!(owner.binding().uses.len(), 2);
+        assert_eq!(owner.binding().uses.len(), 3);
         let mut evaluator = PreparedExecution::new(&prepared);
         let mut ids = EvaluationIds::default();
         let arguments = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1))];
@@ -9425,7 +9435,7 @@ proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (leve
         let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
         let parse = parse_source(source.clone(), r#"%%start
             u8(u8) count_down = fn(n) {
-                if (n == 0) { 0 } else { count_down(core.sub_wrapping(n, 1)) }
+                if (n == 0) { 0 } else { count_down(core.sub_wrapping<u8>(n, 1)) }
             };
         %%end"#.into(), &[]);
         assert!(parse.diagnostics.is_empty());
