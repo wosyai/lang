@@ -1135,14 +1135,17 @@ fn conditional_arm_types(
     // One call can supply the complete ordered sequence. Resolve the call in
     // this arm's lexical scope (including its prefix), not a tuple of copies
     // of its first result. Owning, borrowed and indirect results are separate.
-    if let Some((call @ ScalarExpression::Call { receiver: None, name, type_arguments, .. }, value)) =
-        block.final_expression(0).filter(|_| block.final_output_values.len() == 1)
-        && type_arguments.is_empty()
-        && matches!(scope.types.get(name), Some(ScalarType::Callable { outputs, parameters })
-            if parameters.iter().all(super::reference::aggregate::ordinary_value)
-                && outputs.outputs.iter().all(|o| super::reference::aggregate::ordinary_value(&o.ty)))
-        && expected.iter().all(|o| super::reference::aggregate::ordinary_value(&o.ty))
-    {
+    let ordinary = super::reference::aggregate::ordinary_value;
+    let sole_call = block.final_expression(0).filter(|(call, _)| {
+        let ScalarExpression::Call { receiver: None, name, type_arguments, .. } = call else {
+            return false;
+        };
+        block.final_output_values.len() == 1 && type_arguments.is_empty()
+            && matches!(scope.types.get(name), Some(ScalarType::Callable { outputs, parameters })
+                if parameters.iter().all(ordinary) && outputs.outputs.iter().all(|o| ordinary(&o.ty)))
+            && expected.iter().all(|o| ordinary(&o.ty))
+    });
+    if let Some((call, value)) = sole_call {
         let before = diagnostics.len();
         typing.expression_type(
             call, None, &scope.types, &scope.names, &scope.folded_names, diagnostics,
@@ -1154,8 +1157,8 @@ fn conditional_arm_types(
                 call_output_sequence_in_module(call, &scope.types, module, modules, overloads),
         };
         if let Some(outputs) = inference.checked_non_core_call_outputs(call).or(signature.as_ref())
-            && outputs.outputs.len() == expected.len()
-            && outputs.outputs.iter().all(|o| super::reference::aggregate::ordinary_value(&o.ty))
+            .filter(|outputs| outputs.outputs.len() == expected.len()
+                && outputs.outputs.iter().all(|o| ordinary(&o.ty)))
         {
             let types: Vec<_> = outputs.outputs.iter().map(|o| o.ty.clone()).collect();
             if diagnostics.len() == before {
