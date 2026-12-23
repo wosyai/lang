@@ -3729,9 +3729,19 @@ pub(crate) struct ClosedInitializer {
     pub(crate) inputs: HashMap<usize, ClosedInitializerInput>,
 }
 
+// A semantic leaf proves that the record comes from this formal, not
+// that every caller is authorized to use the owning descriptor ABI.
+#[derive(Debug, Clone)]
+struct ExactRecordIdentityLeaf {
+    slot: usize,
+    parameter: ByteSpan,
+    nominal: ScalarStructId,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ClosedAggregates {
     bodies: BTreeMap<BodyKey, ClosedBody>,
+    exact_record_identity_leaves: BTreeMap<BodyKey, ExactRecordIdentityLeaf>,
     private_runtime_pair_members: Vec<BodyKey>,
     initializers: HashMap<SourceIdentity, ClosedInitializer>,
 }
@@ -6969,6 +6979,17 @@ impl ClosedAggregates {
         let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializer_regions.into_iter())?;
         let identities: HashMap<_, _> = declarations.iter().map(|(&(source, span), &(module, item))|
             ((module, item, None), SourceSpan::new(source.clone(), span))).collect();
+        for (&key, leaf) in &self.exact_record_identity_leaves {
+            if let Some(fresh) = producers.get(&key) {
+                let result = fresh.returning_record.as_ref()
+                    .ok_or("owning record producer lost its return receipt")?;
+                if leaf.slot == 0 && result.fields.iter().any(|field| field.structure == leaf.nominal)
+                    && result.movements.iter().any(|movement| movement.owner.declaration_span == leaf.parameter)
+                {
+                    return Err("owning record formal cannot be admitted as a fresh producer".into());
+                }
+            }
+        }
         let mut proved = producers.clone();
         let mut to_propagate: BTreeSet<_> = proved.keys().copied().collect();
         let mut by_receiver = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
@@ -9784,10 +9805,18 @@ fn closed_aggregates<'a>(
     let mut identity_relays = BTreeMap::<BodyKey, usize>::new();
     let mut identity_waiters = BTreeMap::<(BodyKey, usize), Vec<(BodyKey, usize)>>::new();
     let mut identity_pending = Vec::new();
+    let mut exact_record_identity_leaves = BTreeMap::new();
     for (&key, body) in &bodies {
         if key.2.is_some() { continue; }
         if let Some(slot) = body.exact_identity_relay_slot() {
             identity_pending.push((key, slot));
+            let [parameter] = body.sites.boundary.parameters.as_slice() else { continue; };
+            let ScalarType::Struct(nominal) = &parameter.ty else { continue; };
+            if slot == parameter.ordinal {
+                exact_record_identity_leaves.insert(key, ExactRecordIdentityLeaf {
+                    slot, parameter: parameter.span, nominal: nominal.clone(),
+                });
+            }
         } else if let Some((slot, point, target_slot)) = body.exact_identity_relay_dependency() {
             if let Some(target) = target_body(&declarations, body.cfg, point) {
                 identity_waiters.entry((target, target_slot)).or_default().push((key, slot));
@@ -10584,7 +10613,9 @@ fn closed_aggregates<'a>(
     let mut returned_index_requirements = Vec::new();
     let mut array_leaves = BTreeSet::new();
     let mut array_neighbors = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
-    let mut result = ClosedAggregates::default();
+    let mut result = ClosedAggregates {
+        exact_record_identity_leaves, ..ClosedAggregates::default()
+    };
 
     for (&key, body) in &bodies {
         if let Some(facts) = body.facts {
