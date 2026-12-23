@@ -448,6 +448,11 @@ impl PreparedExecution<'_> {
     ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>>
     {
         use PreparedProofFailure as Failure;
+        // The returning activation owns the namespace for fresh logical
+        // binders and initial-cell observations. Matching the Prepare,
+        // template and the row's activation is not enough if the caller
+        // supplied an independent stream for evaluating the proof.
+        if !ids.owns_activation(activation) { return Err(Failure::OpenSymbolicPartition); }
         owner.binding().plan.as_ref().ok_or(Failure::NotPrepared)?;
         let rows = self.closed_root_proof_rows(execution, owner, activation)
             .ok_or(Failure::OpenSymbolicPartition)?;

@@ -8828,6 +8828,50 @@ mod tests {
     }
 
     #[test]
+    fn direct_proof_binds_its_logical_evaluation_to_the_returning_id_source() {
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "stream.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool(bool) echo = fn(v) { v };
+            proof scoped for echo(v) -> (out) forall (bool b where b == v) ensures (out == b) {}
+            proof nowhere for echo(v) -> (out) where (false) ensures (false) {}
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "echo".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("echo"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut eval = PreparedExecution::new(&prepared);
+        eval.use_check_policy_scope();
+        let mut launch = |ids: &mut EvaluationIds| {
+            let SemanticLookup::Found(run) = eval.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+                PathCondition::default(), ready_inputs(&[Value::Bool(Condition::Constant(true))]), ids, Memory::default(),
+                PlaceObservations::default(), &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("real root"); };
+            assert!(matches!(run.returns.as_slice(), [r] if matches!(r.outputs.as_slice(), [Value::Bool(Condition::Constant(true))])));
+            run
+        };
+        let (mut a, mut b) = (EvaluationIds::default(), EvaluationIds::default());
+        let (first, second) = (launch(&mut a), launch(&mut b));
+        let first_id = first.root_call.as_ref().unwrap().activation.id();
+        let second_id = second.root_call.as_ref().unwrap().activation.id();
+        assert_ne!(first_id, second_id);
+        for ordinal in 0..2 {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            // Each run retains its own real activation. Swap only the source
+            // used for proof reads, not the activation or the captured return.
+            assert!(matches!(eval.verify_direct_root_proof(&first, &owner, first_id, &mut b),
+                Err(crate::PreparedProofFailure::OpenSymbolicPartition)));
+            assert!(matches!(eval.verify_direct_root_proof(&second, &owner, second_id, &mut a),
+                Err(crate::PreparedProofFailure::OpenSymbolicPartition)));
+            for (run, id, mut shared) in [(&first, first_id, a.share_source()), (&second, second_id, b.share_source())] {
+                let result = eval.verify_direct_root_proof(run, &owner, id, &mut shared).unwrap();
+                assert_eq!(result.is_some(), ordinal == 0);
+            }
+        }
+    }
+
+    #[test]
     fn rewrite_needs_both_operands_of_its_own_executed_equality() {
         use super::super::proof_root::RootProofReadFailure as F;
         let source = SourceIdentity::new("p".into(), "pkg".into(), "operands.w".into(), "r1".into());
