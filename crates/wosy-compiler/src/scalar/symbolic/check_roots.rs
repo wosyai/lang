@@ -729,6 +729,7 @@ mod selected_target_tests {
                     u64 coordinate = {index};
                     u8[2] values = [3, 7];
                     u8 selected = values[coordinate];
+                    selected;
                     *u8 pointer = {pointer};
                     *pointer == 7
                 }};
