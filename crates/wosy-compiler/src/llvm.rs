@@ -2215,6 +2215,8 @@ fn finish_partition<'ctx>(
     if cfg!(test) || !matches!(metadata, PartitionMetadata::CliExternsOnly(_)) {
         module.verify().map_err(|error| error.to_string())?;
     }
+    #[cfg(test)]
+    sealed_partition_tests::observe_if_selected(&module, metadata);
     let text = module.print_to_string().to_string();
     let metadata = match metadata {
         PartitionMetadata::ExternsOnly | PartitionMetadata::VerifiedPolicyText
@@ -7953,3 +7955,5 @@ fn project_module_names<'ctx, 'module>(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod sealed_partition_tests;

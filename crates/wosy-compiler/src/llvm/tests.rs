@@ -19,7 +19,7 @@ use crate::{
 };
 use wosy_syntax::{ByteSpan, SourceIdentity};
 
-fn prepare_initializer_test(
+pub(super) fn prepare_initializer_test(
     text: &str,
     target_layout: ScalarTargetLayout,
 ) -> crate::PreparedScalarProject {
