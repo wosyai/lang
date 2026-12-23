@@ -49,6 +49,12 @@ pub struct InductiveApplication<G> {
     conclusion: G,
 }
 
+impl<G> InductiveApplication<G> {
+    /// Consume the local returning hypothesis; this does not publish an
+    /// ordinary summary or allow the payload to outlive its proof context.
+    pub(crate) fn into_returning_assumption(self) -> G { self.conclusion }
+}
+
 /// Evidence for a returning-only derivation. This is deliberately
 /// distinct from an ordinary verified call: it authorizes no assumption
 /// about termination or about the outputs of a different context.

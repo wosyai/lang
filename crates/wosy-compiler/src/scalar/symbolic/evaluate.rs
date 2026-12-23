@@ -8794,6 +8794,103 @@ decreases (if (flag) { invariant } else { 0 }, level) {}
     }
 
     #[test]
+    fn conditioned_self_use_requires_exact_citation_and_constrains_only_the_child_seed() {
+        use crate::proof_kernel::{ProofAuthority, ProofAuthorityError, ProofContext, ProofUse};
+        use super::super::proof_root::ConcreteProofDeclaration;
+        use super::super::proof_root::RootMeasureAuthorityFailure;
+
+        struct ObserveCitation<'a> {
+            proof: &'a crate::PreparedProofInstance,
+            accepted: bool,
+        }
+        impl RegionInputs for ObserveCitation<'_> {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+
+            fn conditional_cycle(
+                &mut self, evaluator: &mut PreparedExecution<'_>, execution: &ExecutionPartition,
+                cycle: &DeferredCycle, seed: &ConditionalReturnSeed, ids: &mut EvaluationIds,
+            ) -> Option<Vec<ReturnFacts>> {
+                let parent = &execution.root_call.as_ref()?.activation;
+                let index = execution.deferred_cycles.len().checked_sub(1)?;
+                assert!(!seed.matches(execution, index + 1, cycle));
+                let mut authority = ProofAuthority::default();
+                assert!(matches!(evaluator.authorize_deferred_root_self_use(
+                    &authority, execution, self.proof, index, 0, seed, ids,
+                ), Err(ProofAuthorityError::NotVerifyingCurrentProof)));
+                let context = ProofContext {
+                    declaration: ConcreteProofDeclaration::from_prepared(self.proof)?,
+                    observation: parent.id().clone(),
+                };
+                // This harness checks only the local hypothesis. It never
+                // claims a complete derivation or installs a proof summary.
+                let mut facts = None;
+                let probe: Result<_, ProofAuthorityError<RootMeasureAuthorityFailure>> =
+                    authority.verify_returning_induction(context.clone(), |active| {
+                        assert!(evaluator.authorize_deferred_root_self_use(
+                            active, execution, self.proof, index, 1, seed, ids,
+                        ).is_err());
+                        let result = evaluator.authorize_deferred_root_self_use(
+                            active, execution, self.proof, index, 0, seed, ids,
+                        )?;
+                        let ProofUse::Induction(hypothesis) = result else { panic!("not a local hypothesis"); };
+                        let returning = hypothesis.into_returning_assumption();
+                        assert_eq!(&returning.activation, cycle.activation.id());
+                        facts = Some(returning.rows);
+                        Ok(None)
+                    });
+                assert!(matches!(probe, Ok(None)));
+                assert!(authority.verified(&context).ok()?.is_none());
+                self.accepted = true;
+                facts
+            }
+        }
+
+        let source = SourceIdentity::new("project".into(), "p".into(), "cite.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "walk".into() };
+        let parsed = parse_source(source.clone(), r#"%%start
+generic T;
+u8(T, u8) walk = fn(value, level) {
+    if (level == 0) { 7 } else { walk<T>(value, 0) }
+};
+proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (level) {
+    core.use(measure(input, 0));
+}
+%%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare failed: {:?}", error.diagnostics));
+        let SemanticLookup::Found(crate::SemanticFact::CallableTemplates(templates)) =
+            prepared.semantic_queries().read(SemanticQuery::CallableTemplates(id))
+            else { panic!("missing callable"); };
+        let [template] = templates.as_slice() else { panic!("one template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let owner = prepared.materialize_proof_instance(0, &instance).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let arguments = [Value::Integer(Term::constant(17)), Value::Integer(Term::constant(1))];
+        let SemanticLookup::Found(ordinary) = evaluator.evaluate_core(
+            EvalPurpose::Check, &Root::Callable(template.clone()), PathCondition::default(),
+            ready_inputs(&arguments), &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None,
+        ) else { panic!("missing ordinary root"); };
+        assert!(ordinary.call_returns.is_empty() && ordinary.conditional_returns.is_empty());
+        let mut resolver = ObserveCitation { proof: &owner, accepted: false };
+        let SemanticLookup::Found(conditioned) = evaluator.partition_proof_context_instance(
+            &ordinary, &instance, PathCondition::default(), ready_inputs(&arguments),
+            &Memory::default(), &PlaceObservations::default(), &mut ids, &mut resolver,
+        ) else { panic!("missing conditioned root"); };
+        assert!(resolver.accepted && conditioned.is_proof_conditioned());
+        assert!(conditioned.call_returns.is_empty());
+        let [outcome] = conditioned.conditional_returns.as_slice() else { panic!("one conditional child"); };
+        let [output] = outcome.outcome.outputs.as_slice() else { panic!("one conditional result"); };
+        assert!(outcome.outcome.path.same_observed_value(output, &Value::Integer(Term::constant(7))));
+    }
+
+    #[test]
     fn closure_demands_the_same_captured_value_only_at_first_actual_read() {
         #[derive(Default)]
         struct DeferredReads(usize);
