@@ -250,6 +250,10 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert!(matches!(CommandPlan::load(&root, &changed_profile), Err(Error::ObservationChanged)));
     changed_profile.revision.profile = Identity(other.profile_inputs);
     changed_profile.base = Some(prepared.snapshot.wire());
+    let (_, read) = store.read_authorized(prepared.snapshot.wire(), lease(1).principal, 500).await.unwrap().unwrap();
+    assert!(matches!(crate::source_revision::SourcePublication::syntax(Some(&read), &changed_profile.revision, &[], schema),
+        Err(Error::Invalid("one exact revision event cannot have two compiler configurations"))));
+    drop(read);
     changed_profile.revision.previous_observation = Some(changed_profile.revision.event);
     changed_profile.revision.event = Identity([2; 32]);
     let configured_revision = changed_profile.revision.clone();
@@ -325,6 +329,10 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert!(matches!(CommandPlan::load(&root, &changed_dependency), Err(Error::ObservationChanged)));
     changed_dependency.revision.dependencies = Identity(other.dependency_inputs);
     CommandPlan::load(&root, &changed_dependency).unwrap();
+    let (_, prior) = store.read_authorized(syntax.wire(), lease(30).principal, 500).await.unwrap().unwrap();
+    assert!(matches!(crate::source_revision::SourcePublication::syntax(Some(&prior), &changed_dependency.revision, &[], schema),
+        Err(Error::Invalid("one exact revision event cannot have two dependency input identities"))));
+    drop(prior);
     // No resolver runs during Parse. A changed real dependency input cannot
     // inherit the previous closure while awaiting its own Prepare.
     changed_dependency.revision.previous_observation = Some(changed_dependency.revision.event);

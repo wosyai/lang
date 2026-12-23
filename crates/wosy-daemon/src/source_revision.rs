@@ -112,6 +112,13 @@ impl SourcePublication {
         if revision.grammar != producer.grammar || revision.lowering != producer.lowering {
             return Err(Error::Invalid("incompatible grammar or lowering producer"));
         }
+        let configuration = Node::new(NodeKind::ProjectConfig, serde_json::to_vec(&Configuration {
+            project_config: revision.project_config,
+            profile: revision.profile,
+            grammar: revision.grammar,
+            lowering: revision.lowering,
+        })?, Vec::new())?;
+        let config = configuration.id()?;
         let event = RevisionEvent::from_producer_event(revision.event.0);
         let mut adjacent_epoch = None;
         let mut prior_event_source = None;
@@ -124,6 +131,16 @@ impl SourcePublication {
                 let observed = source_provenance(read)?.ok_or(Error::Invalid("revision event lacks source provenance"))?;
                 if observed.effective_inputs != revision.executable_inputs {
                     return Err(Error::Invalid("one exact revision event cannot have two observed input identities"));
+                }
+                if prior.roots.get(&RootKind::ProjectConfig) != Some(&config) {
+                    return Err(Error::Invalid("one exact revision event cannot have two compiler configurations"));
+                }
+                // Parse and Prepare may ground different edges. Those edges
+                // enrich one observed dependency identity; they cannot replace it.
+                let selected = read.component(RootKind::Dependencies)?
+                    .ok_or(Error::Invalid("revision event lacks dependency inputs"))?;
+                if selected.data() != revision.dependencies.0 {
+                    return Err(Error::Invalid("one exact revision event cannot have two dependency input identities"));
                 }
                 adjacent_epoch = observed.file_epoch;
                 prior_event_source = prior.roots.get(&RootKind::ExecutableSource).copied();
@@ -143,13 +160,6 @@ impl SourcePublication {
             return Err(Error::Invalid("one exact revision event cannot have two annotation roots"));
         }
         let mut nodes = source.nodes;
-        let configuration = Node::new(NodeKind::ProjectConfig, serde_json::to_vec(&Configuration {
-            project_config: revision.project_config,
-            profile: revision.profile,
-            grammar: revision.grammar,
-            lowering: revision.lowering,
-        })?, Vec::new())?;
-        let config = configuration.id()?;
         nodes.push(configuration);
 
         let (dependencies, dependency_nodes) = dependencies(config)?;
