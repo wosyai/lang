@@ -502,7 +502,7 @@ fn instantiated_owner(
     prepared: &PreparedScalarProject, root: &SemanticExecutionAddress,
 ) -> Option<std::sync::Arc<PreparedProofInstance>> {
     use SemanticExecutionAddress as Address;
-    match root {
+    let owner = match root {
         Address::InstantiatedProofTerm { module, proof, instance, .. } |
         Address::Closure { root: SemanticLexicalRoot::InstantiatedProofTerm { module, proof, instance, .. }, .. } =>
             prepared.instantiated_proof_region_owner(module, proof, instance),
@@ -510,7 +510,8 @@ fn instantiated_owner(
         | Address::Closure { root: SemanticLexicalRoot::ParametricProofTerm { module, proof, template, .. }, .. } =>
             prepared.parametric_proof_region_owner(module, proof, template),
         _ => None,
-    }
+    }?;
+    owner.matches_prepared(prepared).then_some(owner)
 }
 
 fn instantiated_region(

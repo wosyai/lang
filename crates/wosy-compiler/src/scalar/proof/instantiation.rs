@@ -32,17 +32,31 @@ enum ProofTypingSubject {
     ParametricTemplate(SemanticTemplateId),
 }
 
-#[derive(PartialEq)]
 pub struct PreparedProofInstance {
     pub(in crate::scalar) module: SemanticModuleId,
     pub(in crate::scalar) proof: String,
     pub(in crate::scalar) source: SourceIdentity,
+    snapshot: Arc<()>,
     binding: TypedProofForBinding,
     typing_subject: ProofTypingSubject,
     pub(in crate::scalar) regions: Vec<Option<PreparedProofRegion>>,
 }
 
+impl PartialEq for PreparedProofInstance {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot)
+            && self.module == other.module && self.proof == other.proof && self.source == other.source
+            && self.binding == other.binding && self.typing_subject == other.typing_subject
+            && self.regions == other.regions
+    }
+}
+
 impl PreparedProofInstance {
+    pub(in crate::scalar) fn matches_prepared(&self, prepared: &PreparedScalarProject) -> bool {
+        Arc::ptr_eq(&self.snapshot, prepared.live_snapshot_token())
+    }
+
+
     pub fn binding(&self) -> &TypedProofForBinding { &self.binding }
     pub fn address(&self, ordinal: usize) -> Option<SemanticExecutionAddress> {
         self.regions.get(ordinal)?.as_ref()?;
@@ -81,6 +95,12 @@ impl ProofInstantiations {
         declarations: ScalarDeclarationEnvironment, overloads: ScalarOverloadEnvironment,
     ) -> Self {
         Self { declarations, overloads, entries: Mutex::new(HashMap::new()), namespace: OnceLock::new(), attachments: OnceLock::new() }
+    }
+
+    pub(in crate::scalar) fn invalidate_snapshot(&mut self) {
+        self.entries.get_mut().expect("proof instance registry").clear();
+        self.namespace.take();
+        self.attachments.take();
     }
 
     pub(in crate::scalar) fn attachments(
@@ -156,7 +176,8 @@ impl ProofInstantiations {
             let regions = reference::resolve_instantiated_proof_regions(&project.modules, proof, seeds, &[])
                 .map_err(Error::Diagnostics)?;
             Ok(Arc::new(PreparedProofInstance {
-                module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(), binding,
+                module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(),
+                snapshot: Arc::clone(prepared.live_snapshot_token()), binding,
                 typing_subject: ProofTypingSubject::Instance, regions,
             }))
         }).clone()
@@ -206,7 +227,8 @@ impl ProofInstantiations {
                 &project.modules, proof, seeds, &arm.generic_parameters,
             ).map_err(Error::Diagnostics)?;
             Ok(Arc::new(PreparedProofInstance {
-                module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(), binding,
+                module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(),
+                snapshot: Arc::clone(prepared.live_snapshot_token()), binding,
                 typing_subject: ProofTypingSubject::ParametricTemplate(template.clone()), regions,
             }))
         }).clone()

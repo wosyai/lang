@@ -456,7 +456,7 @@ impl PreparedScalarProject {
             return Err("effective checked-access policy already selected for this Prepare".into());
         }
         self.checked_access_policy = Some(super::checked_access_policy::CheckedAccessPolicy::bind(&self, source)?);
-        self.live_snapshot = std::sync::Arc::new(());
+        self.refresh_live_snapshot();
         Ok(self)
     }
 
@@ -483,7 +483,7 @@ impl PreparedScalarProject {
         let modes = self.calls.integer_mode_requests()?;
         if modes.is_empty() {
             self.install_integer_mode_bindings(BTreeMap::new());
-            self.live_snapshot = std::sync::Arc::new(());
+            self.refresh_live_snapshot();
             return Ok(self);
         }
         let selected = SemanticModuleId::from(&generated_policy_source(&source.identity));
@@ -499,7 +499,7 @@ impl PreparedScalarProject {
         self.project.modules.extend(policy_project.modules);
         self.project.initialization_order.extend(policy_project.initialization_order);
         self.semantic_modules.take();
-        self.live_snapshot = std::sync::Arc::new(());
+        self.refresh_live_snapshot();
         self.install_integer_mode_bindings(bindings);
         // Retention by the host must include the actual selected source.
         source.used.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -545,6 +545,13 @@ impl PreparedScalarProject {
 
     pub(super) fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
         self.semantic_modules.get_or_init(|| semantic::SemanticModuleIndex::new(&self.project))
+    }
+
+    fn refresh_live_snapshot(&mut self) {
+        if let Some(instances) = self.proof_instances.as_mut() {
+            instances.invalidate_snapshot();
+        }
+        self.live_snapshot = std::sync::Arc::new(());
     }
 
     /// Live in-process identity, never a serializable dependency key.
