@@ -398,6 +398,11 @@ impl PreparedScalarProject {
         self.semantic_modules.get().map_or(0, semantic::SemanticModuleIndex::indexed_modules)
     }
 
+    #[cfg(test)]
+    pub(super) fn semantic_nominal_kinds_indexed(&self) -> (usize, usize) {
+        self.semantic_directory.get().map_or((0, 0), |directory| directory.indexed_nominal_kinds())
+    }
+
     /// Start independent semantic reads scoped to exactly this snapshot.
     pub fn semantic_queries(&self) -> SemanticQuerySession<'_> {
         SemanticQuerySession::new(self)

@@ -5,6 +5,13 @@ use super::*;
 /// same slots rather than constructing a second directory.
 pub(in crate::scalar) struct SemanticModuleDirectory {
     rows: BTreeMap<SemanticModuleId, Option<usize>>,
+    nominal_slots: std::sync::OnceLock<Vec<NominalSlots>>,
+}
+
+#[derive(Default)]
+struct NominalSlots {
+    structs: std::sync::OnceLock<Box<HashMap<usize, usize>>>,
+    enums: std::sync::OnceLock<Box<HashMap<usize, usize>>>,
 }
 
 pub(in crate::scalar) struct SemanticModuleIndex {
@@ -26,7 +33,50 @@ impl SemanticModuleDirectory {
                 .and_modify(|row| *row = None)
                 .or_insert(Some(ordinal));
         }
-        Self { rows }
+        Self { rows, nominal_slots: std::sync::OnceLock::new() }
+    }
+
+    /// A declaration's identity index need not be its position in a retained
+    /// collection. Keep the first exact match, as in the declaration scan.
+    fn nominal_slots_for<'p>(&self, project: &'p ScalarProject, source: &SourceIdentity)
+        -> Option<(&'p ScalarModule, &NominalSlots)> {
+        let ordinal = self.rows.get(&SemanticModuleId::from(source)).copied().flatten()?;
+        let module = &project.modules[ordinal];
+        if module.source != *source { return None; }
+        let slots = self.nominal_slots.get_or_init(||
+            (0..project.modules.len()).map(|_| NominalSlots::default()).collect());
+        Some((module, &slots[ordinal]))
+    }
+
+    fn struct_declaration<'a>(&self, project: &'a ScalarProject, id: &ScalarStructId) -> Option<&'a ScalarStruct> {
+        let (module, slots) = self.nominal_slots_for(project, &id.source)?;
+        let slots = slots.structs.get_or_init(|| {
+            let mut slots = HashMap::new();
+            for (i, row) in module.structs.iter().enumerate().filter(|(_, row)| row.id.source == module.source) {
+                slots.entry(row.id.index).or_insert(i);
+            }
+            Box::new(slots)
+        });
+        module.structs.get(*slots.get(&id.index)?)
+    }
+
+    fn enum_declaration<'a>(&self, project: &'a ScalarProject, id: &ScalarEnumId) -> Option<&'a ScalarEnum> {
+        let (module, slots) = self.nominal_slots_for(project, &id.source)?;
+        let slots = slots.enums.get_or_init(|| {
+            let mut slots = HashMap::new();
+            for (i, row) in module.enums.iter().enumerate().filter(|(_, row)| row.id.source == module.source) {
+                slots.entry(row.id.index).or_insert(i);
+            }
+            Box::new(slots)
+        });
+        module.enums.get(*slots.get(&id.index)?)
+    }
+
+    #[cfg(test)]
+    pub(in crate::scalar) fn indexed_nominal_kinds(&self) -> (usize, usize) {
+        let slots = self.nominal_slots.get().map_or(&[][..], Vec::as_slice);
+        (slots.iter().filter(|slot| slot.structs.get().is_some()).count(),
+         slots.iter().filter(|slot| slot.enums.get().is_some()).count())
     }
 }
 
@@ -341,13 +391,11 @@ impl SemanticModuleDirectory {
                 parameters: inputs.iter().map(|p| self.resolve_bound_type(project, p, parameters)).collect::<Option<_>>()?,
             }),
             T::Struct(id) => {
-                let source = self.exact_source(project, &id.source)?;
-                let declaration = source.structs.iter().find(|decl| decl.id == *id)?;
+                let declaration = self.struct_declaration(project, id)?;
                 return Some(S::Struct { module: (&id.source).into(), name: declaration.name.clone() });
             }
             T::Enum(id) => {
-                let source = self.exact_source(project, &id.source)?;
-                let declaration = source.enums.iter().find(|decl| decl.id == *id)?;
+                let declaration = self.enum_declaration(project, id)?;
                 return Some(S::Enum { module: (&id.source).into(), name: declaration.name.clone() });
             }
             T::Array { element, length, .. } => return Some(S::Array {

@@ -445,11 +445,15 @@ fn overload_family_preserves_authored_order_and_nominal_signatures_after_reorder
     let declarations = (0..24).map(|i| format!("struct Case{i} {{ u8 value; }}"))
         .collect::<Vec<_>>().join(" ");
     let arms: Vec<_> = (0..24).map(|i| format!("Case{i}(Case{i}) => fn(x) {{ x }};")).collect();
-    let code = |arms: Vec<&str>| format!("{declarations} pick = overload {{ {} }};", arms.join(" "));
+    let code = |arms: Vec<&str>| format!(
+        "{declarations} enum Kind {{ plain; detail(u16); }} Kind(Kind) echo = fn(x) {{ x }}; pick = overload {{ {} }};",
+        arms.join(" "));
     let before = prepare(from, &code(arms.iter().map(String::as_str).collect()), ScalarTargetLayout::NATIVE64);
     let after = prepare(source("p", "nominal_arms_reverse"),
         &code(arms.iter().rev().map(String::as_str).collect()), ScalarTargetLayout::NATIVE64);
+    assert_eq!(before.semantic_nominal_kinds_indexed(), (0, 0));
     let SemanticLookup::Found(left) = before.semantic_templates(&id).result else { panic!("forward"); };
+    assert_eq!(before.semantic_nominal_kinds_indexed(), (1, 0));
     let SemanticLookup::Found(right) = after.semantic_templates(&id).result else { panic!("reverse"); };
     assert_eq!((left.len(), right.len()), (24, 24));
     for (i, (forward, reverse)) in left.iter().zip(right.iter().rev()).enumerate() {
@@ -460,6 +464,12 @@ fn overload_family_preserves_authored_order_and_nominal_signatures_after_reorder
     let mut reads = before.semantic_queries();
     assert!(matches!(reads.read(SemanticQuery::CallableTemplates(id)), SemanticLookup::Found(_)));
     assert!(reads.finish().changed(&after).is_empty());
+    assert_eq!(before.semantic_nominal_kinds_indexed(), (1, 0));
+    let echo = SemanticBodyId { module: module.clone(), name: "echo".into() };
+    let SemanticLookup::Found(echo) = before.semantic_templates(&echo).result else { panic!("enum identity"); };
+    let ty = SemanticType::Enum { module, name: "Kind".into() };
+    assert_eq!(echo[0].id.signature, SemanticType::Callable { outputs: vec![ty.clone()], parameters: vec![ty] });
+    assert_eq!(before.semantic_nominal_kinds_indexed(), (1, 1));
 }
 
 #[test]
