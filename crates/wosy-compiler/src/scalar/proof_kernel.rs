@@ -889,6 +889,11 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         Ok(ProofUse::Induction(InductiveApplication { conclusion }))
     }
 
+    pub(crate) fn active_observation_for(&self, declaration: &P) -> Option<&C> {
+        self.stack.last().filter(|active| &active.declaration == declaration)
+            .map(|active| &active.observation)
+    }
+
     /// Check the descent side condition without constructing a hypothesis.
     /// Eligibility of the conclusion and the call's proof-domain coverage
     /// belong to the separate return/citation checks.

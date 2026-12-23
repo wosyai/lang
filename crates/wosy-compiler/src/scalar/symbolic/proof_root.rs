@@ -172,22 +172,29 @@ pub(crate) type RootMeasureAuthorityFailure = crate::proof_kernel::ProofAuthorit
     crate::proof_kernel::InductionMeasureFailure<super::PathCondition, RootMeasureFailure>
 >;
 
-fn whole_corridor_value(partition: ExecutionPartition, incoming: &super::PathCondition)
-    -> Result<Value, RootMeasureFailure>
+struct MeasureVectorRow {
+    path: super::PathCondition,
+    next: Vec<Value>,
+    current: Vec<Value>,
+}
+
+fn covered_measure_rows(partition: ExecutionPartition, incoming: &super::PathCondition)
+    -> (Vec<(super::PathCondition, Value)>, bool)
 {
-    if !partition.pending.is_empty() || !partition.terminal_paths.is_empty()
+    let mut open = !partition.pending.is_empty() || !partition.terminal_paths.is_empty()
         || !partition.observation_effects.is_empty() || !partition.parameter_diagnostics.is_empty()
         || !partition.narrow_discards.is_empty() || !partition.contract_failures.is_empty()
-        || !partition.deferred_cycles.is_empty() || !partition.conditional_returns.is_empty()
-    {
-        return Err(RootMeasureFailure::OpenCoordinate);
-    }
-    let Ok([row]) = <[_; 1]>::try_from(partition.returns) else { return Err(RootMeasureFailure::OpenCoordinate); };
-    if !row.path.covers(incoming) || !incoming.covers(&row.path) {
-        return Err(RootMeasureFailure::OpenCoordinate);
-    }
-    let Ok([value]) = <[_; 1]>::try_from(row.outputs) else { return Err(RootMeasureFailure::OpenCoordinate); };
-    Ok(value)
+        || !partition.deferred_cycles.is_empty() || !partition.conditional_returns.is_empty();
+    // A mutable or unresolved partition is not an observation source. In
+    // particular don't use its remaining rows to manufacture a counterexample.
+    if open { return (Vec::new(), true); }
+    let rows = partition.returns.into_iter().filter_map(|row| {
+        let Ok([value]) = <[_; 1]>::try_from(row.outputs) else { open = true; return None; };
+        if !incoming.covers(&row.path) { open = true; return None; }
+        Some((row.path, value))
+    }).collect::<Vec<_>>();
+    open |= !incoming.uncovered_by(rows.iter().map(|(path, _)| path)).is_empty();
+    (rows, open)
 }
 
 impl PreparedExecution<'_> {
@@ -216,34 +223,73 @@ impl PreparedExecution<'_> {
                 && cycle.caller_activation.as_ref() == Some(parent) && cycle.previous.as_ref() == Some(parent))
             .ok_or_else(wrong)?;
         let path = &cycle.activation.entry_path;
-        authority.check_lexicographic_descent(
-            &declaration, path.clone(),
-            |active| {
-                if &active.observation != parent { return Err(RootMeasureFailure::WrongObservation); }
-                let mut next = Vec::with_capacity(plan.decreases.len());
-                let mut current = Vec::with_capacity(plan.decreases.len());
-                for coordinate in 0..plan.decreases.len() {
-                    let SemanticLookup::Found((before, after)) = self.partition_deferred_root_decrease(
-                        execution, owner, parent, child, deferred_index, occurrence, coordinate, ids,
-                    ) else { return Err(RootMeasureFailure::OpenCoordinate); };
-                    current.push(whole_corridor_value(before, path)?);
-                    next.push(whole_corridor_value(after, path)?);
+        let Some(active) = authority.active_observation_for(&declaration)
+            else { return Err(ProofAuthorityError::NotVerifyingCurrentProof); };
+        if active != parent { return Err(wrong()); }
+        let mut rows = vec![MeasureVectorRow { path: path.clone(), next: Vec::new(), current: Vec::new() }];
+        let mut open = false;
+        for coordinate in 0..plan.decreases.len() {
+            let SemanticLookup::Found((before, after)) = self.partition_deferred_root_decrease(
+                execution, owner, parent, child, deferred_index, occurrence, coordinate, ids,
+            ) else { return Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(
+                RootMeasureFailure::OpenCoordinate,
+            ))); };
+            let (before, before_open) = covered_measure_rows(before, path);
+            let (after, after_open) = covered_measure_rows(after, path);
+            open |= before_open || after_open;
+            let mut extended = Vec::new();
+            for row in &rows {
+                for (before_path, before_value) in &before {
+                    let Some(prefix) = row.path.intersection(before_path) else { continue; };
+                    for (after_path, after_value) in &after {
+                        let Some(path) = prefix.intersection(after_path) else { continue; };
+                        let mut current = row.current.clone();
+                        let mut next = row.next.clone();
+                        current.push(before_value.clone());
+                        next.push(after_value.clone());
+                        extended.push(MeasureVectorRow { path, next, current });
+                    }
                 }
-                Ok((next, current))
-            },
-            |path, comparison, next, current| -> Option<Condition> {
-                let relation = match comparison { MeasureComparison::Less => Relation::Lt, MeasureComparison::Equal => Relation::Eq };
-                let operation = if next.is_integer() && current.is_integer() {
-                    PureOp::CompareIntegers(relation)
-                } else if FiniteOrder::of(next).is_some() && FiniteOrder::of(next) == FiniteOrder::of(current) {
-                    PureOp::CompareScalars(relation)
-                } else { return None; };
-                let reduced = operation.transfer(path, &[next.clone(), current.clone()])?;
-                if !reduced.arithmetic_violation.is_empty() { return None; }
-                let [(compared, Value::Bool(condition))] = reduced.values.as_slice() else { return None; };
-                (compared.covers(path) && path.covers(compared)).then(|| condition.clone())
-            },
-            |path, condition, sense| path.refine(condition, sense),
-        )
+            }
+            rows = extended;
+        }
+        open |= !path.uncovered_by(rows.iter().map(|row| &row.path)).is_empty();
+        let mut deferred = None;
+        for row in rows {
+            let outcome = authority.check_lexicographic_descent(
+                &declaration, row.path,
+                |active| {
+                    if &active.observation != parent { return Err(RootMeasureFailure::WrongObservation); }
+                    Ok((row.next, row.current))
+                },
+                |path, comparison, next, current| -> Option<Condition> {
+                    let relation = match comparison { MeasureComparison::Less => Relation::Lt, MeasureComparison::Equal => Relation::Eq };
+                    let operation = if next.is_integer() && current.is_integer() {
+                        PureOp::CompareIntegers(relation)
+                    } else if FiniteOrder::of(next).is_some() && FiniteOrder::of(next) == FiniteOrder::of(current) {
+                        PureOp::CompareScalars(relation)
+                    } else { return None; };
+                    let reduced = operation.transfer(path, &[next.clone(), current.clone()])?;
+                    if !reduced.arithmetic_violation.is_empty() { return None; }
+                    let [(compared, Value::Bool(condition))] = reduced.values.as_slice() else { return None; };
+                    (compared.covers(path) && path.covers(compared)).then(|| condition.clone())
+                },
+                |path, condition, sense| path.refine(condition, sense),
+            );
+            match outcome {
+                Err(error @ ProofAuthorityError::Derivation(InductionMeasureFailure::Open)) => {
+                    deferred.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+                Ok(()) => (),
+            }
+        }
+        if let Some(error) = deferred { return Err(error); }
+        if open {
+            return Err(ProofAuthorityError::Derivation(InductionMeasureFailure::Observation(
+                RootMeasureFailure::OpenCoordinate,
+            )));
+        }
+        Ok(())
     }
 }
