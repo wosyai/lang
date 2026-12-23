@@ -1800,6 +1800,28 @@ struct Packet { u8 value; }
     }
 
     #[test]
+    fn a_prior_conditional_capture_write_cannot_leave_just_the_old_formal_in_return_summaries() {
+        use super::super::{ownership_analysis::derive_from_roots, ownership_summaries::SummarySource};
+        let (prepared, root) = prepare(r#"
+*u8(*u8, *u8, bool) inspect = fn(first, second, choose) {
+    *u8 current = first;
+    unit() replace = fn { current = second; };
+    *u8() read = fn { current };
+    if (choose) { replace(); };
+    read()
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+        let output = (caller, 0);
+        for sources in [&closed.analysis.returns[&output], &closed.analysis.returned_grants.scalar[&output]] {
+            assert!(sources.iter().any(|source| matches!(source, SummarySource::PendingInvocation(_)))
+                || [0, 1].iter().all(|index| sources.contains(&SummarySource::Formal(*index))),
+                "expected both possibilities or an explicit open invocation, got {sources:?}");
+        }
+    }
+
+    #[test]
     fn a_sibling_that_can_write_on_one_incoming_path_keeps_the_capture_open() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         let (prepared, root) = prepare(r#"
