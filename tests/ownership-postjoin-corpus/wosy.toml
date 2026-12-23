@@ -1,0 +1,33 @@
+[package]
+name = "app"
+source_root = "src"
+default_target = "app"
+
+[dependencies.std]
+path = "stdlib"
+
+[comments]
+categories = []
+
+[builders.native]
+command = ["sh", "scripts/build-native"]
+toolchain_identity = "llvm-18.1.x"
+
+[runners.native]
+command = ["sh", "scripts/run-native"]
+
+[targets.app]
+root = "src/main.w"
+default_profile = "dev"
+
+[targets.app.artifacts.main]
+artifact = "Main"
+
+[targets.app.artifacts.main.profiles.dev]
+backend = "llvm"
+output = "native"
+builder = "native"
+run_runner = "native"
+
+[targets.app.profiles.dev]
+main_artifact = "main"

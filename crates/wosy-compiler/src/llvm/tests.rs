@@ -162,6 +162,66 @@ fn prepared_host_rejects_write_to_current_parent_after_join() {
 }
 
 #[test]
+fn prepared_multi_module_postjoin_matches_the_shared_native_corpus() {
+    let target = ScalarTargetLayout::NATIVE64;
+    let main_text = include_str!("../../../../tests/ownership-postjoin-corpus/main.w");
+    let root = SourceIdentity::new("project".into(), "app".into(), "src/main.w".into(), "r1".into());
+    let file = SourceIdentity::new("project".into(), "app".into(), "src/helper.w".into(), "r1".into());
+    for (text, rejects) in [
+        (include_str!("../../../../tests/ownership-postjoin-corpus/replaced.w"), false),
+        (include_str!("../../../../tests/ownership-postjoin-corpus/current.w"), true),
+    ] {
+        let main = parse_source(root.clone(), main_text.into(), &[]);
+        let helper = parse_source(file.clone(), text.into(), &[]);
+        assert!(main.diagnostics.is_empty(), "{:?}", main.diagnostics);
+        assert!(helper.diagnostics.is_empty(), "{:?}", helper.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(main.result.canonical_cst());
+        let bindings: Vec<_> = declarations.namespaces().map(|namespace| {
+            assert_eq!(namespace.package, "app");
+            assert_eq!(namespace.path, "\"helper.w\"");
+            ScalarNamespaceBinding {
+                binding: namespace.binding.clone(), target: file.clone(), span: namespace.binding_span,
+            }
+        }).collect();
+        assert_eq!(bindings.len(), 1);
+        let prepared = prepare_scalar_project(vec![
+            (declarations, bindings),
+            (derive_scalar_declarations_from_cst(helper.result.canonical_cst()), vec![]),
+        ], vec![file.clone(), root.clone()], ScalarPreparationInputs { target_layout: target })
+            .unwrap_or_else(|failure| panic!("multi-module Prepare: {:?}", failure.diagnostics));
+        let result = crate::scalar::PreparedOwnerBuild::derive(&prepared);
+        if rejects {
+            let diagnostics = match result {
+                Err(crate::scalar::PreparedOwnerBuildFailure::OwnershipDiagnostics(rows)) => rows,
+                Err(other) => panic!("expected a current-slot conflict, not {other:?}"),
+                Ok(_) => panic!("accepted current = 8 with a live reader"),
+            };
+            eprintln!("multi-module ownership diagnostics: {diagnostics:?}");
+            let primary = |row: &crate::Diagnostic, statement: &str| {
+                let start = text.find(statement).unwrap();
+                assert_eq!(text.matches(statement).count(), 1);
+                row.labels.iter().any(|label| {
+                    let range = &label.span.range;
+                    label.kind == crate::DiagnosticLabelKind::Primary && label.span.source == file &&
+                        range.start < range.end && start <= range.start as usize &&
+                        range.end as usize <= start + statement.len()
+                })
+            };
+            assert!(diagnostics.iter().any(|row| row.code == "B0003" &&
+                row.message == "access conflicts with a live loan" && primary(row, "current = 8;")));
+            assert!(!diagnostics.iter().any(|row| primary(row, "old = 7;")));
+        } else {
+            let admitted = result.unwrap_or_else(|failure| panic!("multi-module admission: {failure:?}"));
+            let (access, integers) = super::test_stdlib_policies();
+            let ir = super::emit_admitted_owner_build(admitted, super::ResolvedStdlibPolicies {
+                checked_access: Some(access), integer_modes: Some(integers),
+            }, None).expect("emit admitted multi-module Native partition");
+            run_linked_ownership_fixture("multi-module-postjoin", target, &ir.into_text());
+        }
+    }
+}
+
+#[test]
 fn prepared_projected_inventory_drives_the_real_emitter_without_fixture_abi_rows() {
     let source = r#"%%start
 struct Packet { u8 pad; u8 value; }
