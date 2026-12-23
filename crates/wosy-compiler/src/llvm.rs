@@ -5963,7 +5963,7 @@ fn emit_module_empty_reset<'ctx, 'module>(
         crate::scalar::module_empty_reset_syntax(assignment) else { return Ok(false); };
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
     let Some(owner) = nodes.module_empty_reset(assignment) else { return Ok(false); };
-    if nodes.module_direct_destination(place) != Some(owner) || state.storage.contains_key(name) {
+    if nodes.module_direct_destination(place) != Some(owner) || state.storage.get(name).is_some() {
         return Err("module reset lost its exact prepared destination".into());
     }
     let Some((global, ScalarType::RuntimeArray { .. })) = state.globals.get(name) else {
