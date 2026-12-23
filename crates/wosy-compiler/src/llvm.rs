@@ -5136,11 +5136,15 @@ fn final_output_expression(block: &ScalarBlock, position: usize) -> &ScalarExpre
 
 fn forwarded_ordinary_arm_call<'src>(
     state: &EmitState<'_, '_>, block: &'src ScalarBlock, emission: BlockEmission<'_>,
-) -> Option<&'src ScalarExpression> {
-    let BlockEmission::TailArm(outputs) = emission else { return None };
-    let (call @ ScalarExpression::Call { .. }, _) =
-        block.final_expression(0).filter(|_| block.final_output_values.len() == 1)? else { return None };
-    state.body_call_nodes?.forwards_ordinary_arm_call(block, call, outputs).then_some(call)
+) -> Result<Option<&'src ScalarExpression>, String> {
+    let BlockEmission::TailArm(outputs) = emission else { return Ok(None) };
+    let Some((call @ ScalarExpression::Call { .. }, _)) =
+        block.final_expression(0).filter(|_| block.final_output_values.len() == 1) else { return Ok(None) };
+    if !state.body_call_nodes.is_some_and(|nodes| nodes.forwards_ordinary_arm_call(block, call, outputs)) {
+        return Ok(None);
+    }
+    // A scalar signature on a callable-valued binding is not a direct target.
+    Ok(matches!(state.prepared_call(call)?, Some(initializer_calls::PreparedCall::Symbol(_))).then_some(call))
 }
 
 fn emit_final_outputs<'ctx, 'module>(
@@ -5177,7 +5181,7 @@ fn emit_final_outputs<'ctx, 'module>(
             return emit_block_at(context, state, nested, BlockEmission::TailArm(emission.return_outputs().unwrap()));
         }
     }
-    if let Some(call) = forwarded_ordinary_arm_call(state, block, emission) {
+    if let Some(call) = forwarded_ordinary_arm_call(state, block, emission)? {
         return emit_expression(context, state, call);
     }
     if let Some(outputs) = emission.explicit_ordered_outputs(block.final_output_values.len())? {
@@ -5315,7 +5319,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
             return emit_project_block_at(context, state, nested, module, modules, BlockEmission::TailArm(emission.return_outputs().unwrap()));
         }
     }
-    if let Some(call) = forwarded_ordinary_arm_call(state, block, emission) {
+    if let Some(call) = forwarded_ordinary_arm_call(state, block, emission)? {
         return emit_project_expression(context, state, call, module, modules);
     }
     if let Some(outputs) = emission.explicit_ordered_outputs(block.final_output_values.len())? {
