@@ -121,6 +121,25 @@ pub struct ConditionedReturn {
     pub outcome: ReturningState<Value>,
 }
 
+/// A candidate return tuple introduced only by the proof-conditioned
+/// scheduler after its mechanical purity check. It is not evidence of a
+/// return, and outside callers cannot mint one from a ReturningState.
+pub struct ConditionalReturnSeed {
+    prepared: Arc<()>,
+    cycle: usize,
+    outcome: ReturningState<Value>,
+}
+
+impl ConditionalReturnSeed {
+    pub fn outcome(&self) -> &ReturningState<Value> { &self.outcome }
+
+    pub(super) fn matches(&self, execution: &ExecutionPartition, index: usize, cycle: &DeferredCycle) -> bool {
+        execution.purpose == EvalPurpose::ProofConditioned && Arc::ptr_eq(&self.prepared, &execution.prepared)
+            && self.cycle == index && execution.deferred_cycles.get(index).is_some_and(|row| std::ptr::eq(row, cycle))
+            && &self.outcome.activation == cycle.activation.id()
+    }
+}
+
 #[derive(Clone, Debug)]
 enum SelectedCallee {
     Nominal(SemanticInstanceId),
@@ -1014,7 +1033,7 @@ pub trait RegionInputs {
     /// owns applicability, descent, and induction authority.
     fn conditional_cycle(
         &mut self, _: &mut PreparedExecution<'_>, _: &ExecutionPartition, _: &DeferredCycle,
-        _: &ReturningState<Value>, _: &mut EvaluationIds,
+        _: &ConditionalReturnSeed, _: &mut EvaluationIds,
     ) -> Option<Vec<ReturnFacts>> { None }
 
     /// End of an ordinary callable analyzed as a root, including functions
@@ -2441,7 +2460,8 @@ impl PreparedExecution<'_> {
         parent: &ActivationId, child: &ActivationId, observation: usize, occurrence: usize,
         coordinate: usize, ids: &mut EvaluationIds,
     ) -> SemanticLookup<(ExecutionPartition, ExecutionPartition)> {
-        if execution.purpose != EvalPurpose::Check || !execution.matches_prepared(self.prepared)
+        if !matches!(execution.purpose, EvalPurpose::Check | EvalPurpose::ProofConditioned)
+            || !execution.matches_prepared(self.prepared)
             || !owner.matches_prepared(self.prepared) || parent == child
         {
             return SemanticLookup::Unavailable;
@@ -2473,7 +2493,8 @@ impl PreparedExecution<'_> {
         parent: &ActivationId, child: &ActivationId, deferred_index: usize, occurrence: usize,
         coordinate: usize, ids: &mut EvaluationIds,
     ) -> SemanticLookup<(ExecutionPartition, ExecutionPartition)> {
-        if execution.purpose != EvalPurpose::Check || !execution.matches_prepared(self.prepared)
+        if !matches!(execution.purpose, EvalPurpose::Check | EvalPurpose::ProofConditioned)
+            || !execution.matches_prepared(self.prepared)
             || !owner.matches_prepared(self.prepared) || parent == child
         {
             return SemanticLookup::Unavailable;
@@ -2521,7 +2542,7 @@ impl PreparedExecution<'_> {
             .map(|next| (current, next))
     }
 
-    fn partition_bound_proof_region(
+    pub(super) fn partition_bound_proof_region(
         &mut self, owner: &crate::PreparedProofInstance, term: usize, inputs: &[Value], outputs: Option<&[Value]>,
         universals: &[Value], path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
         ids: &mut EvaluationIds,
@@ -5076,15 +5097,20 @@ impl PreparedExecution<'_> {
                             {
                                 let cycle = result.deferred_cycles.last().expect("recorded cycle observation");
                                 if let Some((path, outputs)) = arbitrary_scalars(&cycle.output_types, &state.path, ids) {
-                                    let seed = ReturningState {
-                                        activation: cycle.activation.id().clone(),
-                                        outputs,
-                                        memory: state.memory.clone(),
-                                        path,
-                                        observations: cycle.observations.clone(),
-                                        trace: cycle.trace.clone(),
+                                    let seed = ConditionalReturnSeed {
+                                        prepared: Arc::clone(&result.prepared),
+                                        cycle: result.deferred_cycles.len() - 1,
+                                        outcome: ReturningState {
+                                            activation: cycle.activation.id().clone(),
+                                            outputs,
+                                            memory: state.memory.clone(),
+                                            path,
+                                            observations: cycle.observations.clone(),
+                                            trace: cycle.trace.clone(),
+                                        },
                                     };
                                     if let Some(assumed) = resolver.conditional_cycle(self, &result, cycle, &seed, ids) {
+                                        let seed = seed.outcome();
                                         let mut feasible = false;
                                         for fact in assumed {
                                             let Some(path) = seed.path.intersection(&fact.path) else { continue; };
@@ -9285,8 +9311,9 @@ decreases (if (flag) { invariant } else { 0 }, level) {}
                 -> Option<Vec<RegionInputOutcome>> { None }
             fn conditional_cycle(
                 &mut self, _: &mut PreparedExecution<'_>, _: &ExecutionPartition, cycle: &DeferredCycle,
-                seed: &ReturningState<Value>, _: &mut EvaluationIds,
+                seed: &ConditionalReturnSeed, _: &mut EvaluationIds,
             ) -> Option<Vec<ReturnFacts>> {
+                let seed = seed.outcome();
                 assert_eq!(cycle.activation.id(), &seed.activation);
                 assert_eq!(cycle.output_types, [SemanticType::Primitive(SemanticPrimitive::U8)]);
                 Some(vec![ReturnFacts { path: seed.path.clone(), observations: seed.observations.clone() }])

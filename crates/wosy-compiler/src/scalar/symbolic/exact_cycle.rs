@@ -305,8 +305,9 @@ impl RegionInputs for Step<'_> {
 
     fn conditional_cycle(
         &mut self, _: &mut PreparedExecution<'_>, execution: &ExecutionPartition,
-        cycle: &DeferredCycle, seed: &ReturningState<Value>, _: &mut EvaluationIds,
+        cycle: &DeferredCycle, seed: &super::ConditionalReturnSeed, _: &mut EvaluationIds,
     ) -> Option<Vec<ReturnFacts>> {
+        let seed = seed.outcome();
         let parent = &execution.root_call.as_ref()?.activation;
         if !descends(self.template, self.parameters, parent, cycle, self.ranking) || self.formulas.len() != seed.outputs.len() {
             return None;
