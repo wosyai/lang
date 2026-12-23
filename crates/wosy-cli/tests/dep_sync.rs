@@ -172,6 +172,57 @@ fn expect_success(output: &Output) {
     );
 }
 
+// Temporary compatibility diagnostic. When public Build publishes the canonical
+// target selection, replace the missing-selection assertion with a successful Run.
+#[test]
+fn ordinary_native_build_runs_but_has_no_incremental_target_manifest() {
+    use std::{collections::BTreeMap, ffi::OsStr, io::ErrorKind};
+    use wosy_cli::{
+        artifact_materialization::select_current_run, project_sources::LocalTarget,
+        workspace_observer::ObservationError,
+    };
+
+    let clang = Command::new("clang").arg("--version").output().unwrap();
+    expect_success(&clang);
+    let version = std::str::from_utf8(&clang.stdout).unwrap().lines().next().unwrap();
+    let fixture = Fixture::with_label("wosy-target-manifest");
+    let project = &fixture.0;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/build/scalar_base/project");
+    for dir in ["src", "scripts"] {
+        fs::create_dir(project.join(dir)).unwrap();
+    }
+    for file in ["src/main.w", "scripts/build-native", "scripts/run-native"] {
+        fs::copy(source.join(file), project.join(file)).unwrap();
+    }
+    let mut manifest = fs::read_to_string(source.join("wosy.toml")).unwrap().parse::<DocumentMut>().unwrap();
+    // Use the stock project's configured lowering limit for this temporary
+    // selection. Do not introduce a production default or change the fixture.
+    let mut limits = toml_edit::Table::new();
+    limits["max_lowered_statements_per_file"] = toml_edit::value(65_536_i64);
+    manifest["limits"] = toml_edit::Item::Table(limits);
+    manifest["targets"]["app"]["default_profile"] = toml_edit::value("dev");
+    manifest["builders"]["native"]["toolchain_identity"] = toml_edit::value(version);
+    fs::write(project.join("wosy.toml"), manifest.to_string()).unwrap();
+
+    expect_success(&wosy(project, &["build"]));
+    let path = wosy_project::artifact_manifest_path(project, "app", "dev", "main");
+    let published = load_artifact_manifest(&path).unwrap();
+    assert!(published.executable.is_file());
+    let manifest_bytes = fs::read(&path).unwrap();
+    expect_success(&wosy(project, &["run"]));
+
+    let target = LocalTarget::load(project, None, None, &BTreeMap::new()).unwrap();
+    match select_current_run(target, OsStr::new("main")) {
+        Err(ObservationError::Io(error)) => {
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            assert_eq!(error.to_string(), "no manifest selected for the current Build");
+        }
+        Err(other) => panic!("unexpected incremental Run failure: {other}"),
+        Ok(_) => panic!("ordinary Build now selects a runnable incremental target; update this diagnostic"),
+    }
+    assert_eq!(fs::read(path).unwrap(), manifest_bytes);
+}
+
 fn expect_error(output: &Output, needle: &str) {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
