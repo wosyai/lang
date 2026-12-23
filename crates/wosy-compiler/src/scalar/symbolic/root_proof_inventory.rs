@@ -94,6 +94,57 @@ mod tests {
     }
 
     #[test]
+    fn by_value_match_reads_the_selected_tags_payload_on_the_same_return() {
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "variants.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            enum Item { left(bool, bool); right(bool, bool); }
+            Item(bool) select = fn(flag) {
+                if (flag) { Item.left(true, false) } else { Item.right(false, true) }
+            };
+            proof keep for select(flag) -> (out) ensures (true) {
+                match (out) {
+                    right(a,b) { core.show(!a); core.show(b); core.show(!flag); }
+                    left(a,b) { core.show(a); core.show(!b); core.show(flag); }
+                }
+            }
+            proof bad_left for select(flag) -> (out) ensures (true) {
+                match (out) { right(a,b) { core.show(b); } left(a,b) { core.show(b); } }
+            }
+            proof bad_right for select(flag) -> (out) ensures (true) {
+                match (out) { left(a,b) { core.show(a); } right(a,b) { core.show(a); } }
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut observer = Observer::default();
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::Package, &mut observer)
+            else { panic!("package"); };
+        let [extra] = roots.additional.as_slice() else { panic!("one callable"); };
+        let [ctx] = extra.contexts.as_slice() else { panic!("symbolic bool"); };
+        let SemanticLookup::Found(part) = &ctx.execution else { panic!("executed"); };
+        assert_eq!(part.returns.len(), 2);
+        let [receipt] = observer.0.as_slice() else { panic!("one root receipt"); };
+        assert_eq!(&receipt.activation, part.root_call.as_ref().unwrap().activation.id());
+        assert_eq!(receipt.declarations.len(), 3);
+        for item in &receipt.declarations {
+            match (item.name.as_str(), &item.outcome) {
+                ("keep", LocalObligation::Verified(d)) if d.dependencies().is_empty() => (),
+                ("bad_left" | "bad_right", LocalObligation::Pending(PreparedProofFailure::Step(f))) => {
+                    let plan = prepared.proof_plans(item.ordinal)[0].plan.as_ref().unwrap();
+                    let crate::PreparedProofRule::Match { arms, .. } = &plan.steps[0].rule else { panic!("match"); };
+                    assert_eq!(f.span, arms[1].steps[0].span);
+                    assert_eq!(f.reason, ProofFailureKind::Goal(RootProofReadFailure::Inconclusive));
+                }
+                _ => panic!("unexpected match result: {item:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn an_unused_callable_checks_both_authored_if_arms_on_its_symbolic_return() {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "cases.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start

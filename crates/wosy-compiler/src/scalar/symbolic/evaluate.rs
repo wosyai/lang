@@ -2436,7 +2436,7 @@ impl PreparedExecution<'_> {
     pub(super) fn partition_root_proof_term_in_domain(
         &mut self, execution: &ExecutionPartition, owner: &crate::PreparedProofInstance,
         activation: &ActivationId, row: usize, term: usize, phase: crate::ProofReadPhase,
-        path: Option<&PathCondition>, universals: &[Value], witness: Option<&super::proof_root::RootWitness>, ids: &mut EvaluationIds,
+        path: Option<&PathCondition>, universals: &[Value], witness: Option<&super::proof_root::ObservedProofLocals>, ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
         if !self.closed_root_proof_rows(execution, owner, activation).is_some_and(|rows| rows.contains(&row)) {
             return SemanticLookup::Unavailable;
@@ -2451,7 +2451,7 @@ impl PreparedExecution<'_> {
         &mut self, owner: &crate::PreparedProofInstance, activation: &CallActivation<Value, ()>,
         entry_observations: &PlaceObservations, returned: &ReturningState<Value>,
         term: usize, phase: crate::ProofReadPhase, path: Option<&PathCondition>, universals: &[Value],
-        witness: Option<&super::proof_root::RootWitness>, ids: &mut EvaluationIds,
+        witness: Option<&super::proof_root::ObservedProofLocals>, ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
         use crate::ProofReadPhase;
         if activation.id() != &returned.activation { return SemanticLookup::Unavailable; }
@@ -2623,7 +2623,7 @@ impl PreparedExecution<'_> {
 
     pub(super) fn partition_bound_proof_region(
         &mut self, owner: &crate::PreparedProofInstance, term: usize, inputs: &[Value], outputs: Option<&[Value]>,
-        universals: &[Value], witness: Option<&super::proof_root::RootWitness>, path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
+        universals: &[Value], witness: Option<&super::proof_root::ObservedProofLocals>, path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
         use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation};
@@ -2649,8 +2649,15 @@ impl PreparedExecution<'_> {
                 None => Some(RegionInput::Demand(ordinal)),
             },
             Input::Universal(position) => universals.get(*position).cloned().map(RegionInput::Ready),
-            Input::Existential(binder) => witness.filter(|selected| selected.binder == *binder)
-                .map(|selected| RegionInput::Ready(selected.value.clone())),
+            Input::Existential(binder) => match &witness?.slots {
+                super::proof_root::ProofLocals::Witness(span, value) if span == binder => Some(RegionInput::Ready(value.clone())),
+                _ => None,
+            },
+            Input::MatchPayload { arm, position } => match &witness?.slots {
+                super::proof_root::ProofLocals::Arms(scopes) => scopes.iter().rev().find(|(span, _)| span == arm)
+                    .and_then(|(_, payload)| payload.get(*position)).cloned().map(RegionInput::Ready),
+                _ => None,
+            },
             _ => None,
         }).collect::<Option<Arc<[_]>>>() else { return SemanticLookup::Unavailable; };
         // This is an analysis partition, including unresolved or terminal
