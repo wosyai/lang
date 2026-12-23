@@ -269,21 +269,24 @@ fn assert_postjoin_entry_checks(ir: &str, root: &SourceIdentity, helper: &Source
     assert_eq!(block.get_terminator().unwrap().get_opcode(), InstructionOpcode::Return);
 }
 
+fn nominal_packet_module(value: u8, startup: &str) -> String {
+    format!(r#"%%start
+struct Packet {{ u8 pad; u8 value; }}
+*u8() make = fn {{
+    Packet packet = {{ .pad = 2; .value = {value}; }};
+    &packet.value
+}};
+u8() inspect = fn {{
+    *u8 value = make();
+    if (value != null) {{ *value }} else {{ 0 }}
+}};
+{startup}%%end
+"#)
+}
+
 #[test]
 fn prepared_projected_inventory_drives_the_real_emitter_without_fixture_abi_rows() {
-    let source = r#"%%start
-struct Packet { u8 pad; u8 value; }
-*u8() make = fn {
-    Packet packet = { .pad = 2; .value = 7; };
-    &packet.value
-};
-u8() inspect = fn {
-    *u8 value = make();
-    if (value != null) { *value } else { 0 }
-};
-if (inspect() != 7) { core.system_panic(); };
-%%end
-"#;
+    let source = &nominal_packet_module(7, "if (inspect() != 7) { core.system_panic(); };\n");
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_initializer_test(source, target);
         let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
@@ -308,6 +311,97 @@ if (inspect() != 7) { core.system_panic(); };
             "a mandatory, exclusively lexical receipt must not be initialized as absent: {target:?}: {ir}");
         run_linked_ownership_fixture("inventory-driven-transport", target, &ir);
     }
+}
+
+#[test]
+fn prepared_nominal_homonyms_call_and_retire_their_own_row() {
+    use crate::scalar::{PreparedProducerPosition, PreparedTransportCaller, PreparedTransportUse};
+    use inkwell::values::{BasicValue, CallSiteValue, FunctionValue, InstructionOpcode as Op, InstructionValue};
+
+    let id = |path: &str| SourceIdentity::new("project".into(), "app".into(), path.into(), "r1".into());
+    let (root, left, right) = (id("src/main.w"), id("src/left.w"), id("src/right.w"));
+    let decls = |file: &SourceIdentity, text: String| {
+        let parsed = parse_source(file.clone(), text, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    let main = decls(&root, r#"%%start
+left = namespace app "left.w";
+right = namespace app "right.w";
+if (left.inspect() != 7) { core.system_panic(); };
+if (right.inspect() != 9) { core.system_panic(); };
+%%end
+"#.into());
+    let bindings = main.namespaces().map(|ns| ScalarNamespaceBinding {
+        binding: ns.binding.clone(), span: ns.binding_span,
+        target: match (ns.package.as_str(), ns.path.as_str()) {
+            ("app", "\"left.w\"") => left.clone(), ("app", "\"right.w\"") => right.clone(),
+            other => panic!("unexpected namespace {other:?}"),
+        },
+    }).collect();
+    let target = ScalarTargetLayout::NATIVE64;
+    let prepared = prepare_scalar_project(vec![(main, bindings),
+        (decls(&left, nominal_packet_module(7, "")), vec![]),
+        (decls(&right, nominal_packet_module(9, "")), vec![])],
+        vec![root.clone(), left.clone(), right.clone()], ScalarPreparationInputs { target_layout: target })
+        .unwrap_or_else(|e| panic!("Prepare: {:?}", e.diagnostics));
+    let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared).unwrap();
+    let admitted = crate::scalar::PreparedOwnerBuild::admit(&prepared, &transport).unwrap();
+    let (access, ints) = super::test_stdlib_policies();
+    let ir = super::emit_admitted_owner_build(admitted, super::ResolvedStdlibPolicies {
+        checked_access: Some(access), integer_modes: Some(ints) }, None).unwrap().into_text();
+    let context = Context::create();
+    let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "nominal");
+    let module = context.create_module_from_ir(buffer).unwrap();
+    module.verify().unwrap();
+    assert_eq!(module.get_source_file_name().to_bytes(), root.path.as_bytes());
+    fn calls(f: FunctionValue<'_>) -> Vec<InstructionValue<'_>> {
+        f.get_basic_blocks().into_iter().flat_map(|b| b.get_instructions())
+            .filter(|i| i.get_opcode() == Op::Call).collect()
+    }
+    fn operand(i: InstructionValue<'_>, n: u32) -> inkwell::values::BasicValueEnum<'_> {
+        i.get_operand(n).unwrap().value().unwrap()
+    }
+    let rows = transport.rows().unwrap();
+    assert_eq!(rows.len(), 2);
+    for expected in [&left, &right] {
+        let row = rows.iter().find(|row| matches!(row.scope, crate::SemanticExecutionAddress::Callable(t)
+            if t.function.module == crate::SemanticModuleId::from(expected) && t.function.name == "make")).unwrap();
+        let PreparedProducerPosition::Callable(m, i) = row.definition else { panic!("nominal producer") };
+        let owner = &prepared.project().modules[m];
+        assert_eq!(&owner.source, expected);
+        let ScalarItem::Function(producer) = &owner.items[i] else { panic!("producer definition") };
+        assert_eq!(producer.name, "make");
+        let [(PreparedTransportCaller::Ordinary(c, j), PreparedTransportUse::Retain(_))] = row.calls.as_slice()
+            else { panic!("one ordinary retained call per producer") };
+        let caller = &prepared.project().modules[*c];
+        assert_eq!(&caller.source, expected);
+        let ScalarItem::Function(reader) = &caller.items[*j] else { panic!("caller definition") };
+        assert_eq!(reader.name, "inspect");
+        let inspect = module.get_function(&project_function_name(&caller.source, &reader.name)).unwrap();
+        let make = module.get_function(&project_function_name(&owner.source, &producer.name)).unwrap();
+        assert!(!make.get_basic_blocks().is_empty());
+        let callee = |i| CallSiteValue::try_from(i).unwrap().get_called_fn_value();
+        assert_eq!(calls(module.get_function("main").unwrap()).into_iter().filter(|i| callee(*i) == Some(inspect)).count(), 1);
+        let invoked = calls(inspect);
+        let [made] = invoked.iter().copied().filter(|i| callee(*i) == Some(make)).collect::<Vec<_>>()[..]
+            else { panic!("expected call to this row's exact definition") };
+        let packed = made.get_operand(0).unwrap().value().unwrap();
+        assert_eq!(packed.as_instruction_value().unwrap().get_opcode(), Op::Alloca);
+        let [drop] = invoked.iter().copied().filter(|i| callee(*i).is_none()).collect::<Vec<_>>()[..]
+            else { panic!("expected one indirect retirement in this caller") };
+        // The retirement routine must be loaded from the receipt passed to this call.
+        let extract = operand(drop, drop.get_num_operands() - 1).as_instruction_value().unwrap();
+        assert_eq!(extract.get_opcode(), Op::ExtractValue);
+        assert_eq!(extract.get_indices(), [1]);
+        let load = operand(extract, 0).as_instruction_value().unwrap();
+        assert_eq!(load.get_opcode(), Op::Load);
+        let view = operand(load, 0).as_instruction_value().unwrap();
+        assert_eq!(view.get_opcode(), Op::GetElementPtr);
+        assert_eq!(operand(view, 0), packed);
+        assert_eq!(operand(view, 2).into_int_value().get_zero_extended_constant(), Some(1));
+    }
+    run_linked_ownership_fixture("nominal-homonym-receipts", target, &ir);
 }
 
 #[test]
