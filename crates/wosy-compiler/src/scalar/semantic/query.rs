@@ -122,6 +122,7 @@ pub struct SemanticReceipt {
 pub struct SemanticQuerySession<'a> {
     prepared: &'a PreparedScalarProject,
     receipts: SemanticReads,
+    execution: ExecutionCursor<'a>,
     #[cfg(test)]
     pub(super) comparisons: usize,
 }
@@ -144,6 +145,7 @@ impl<'a> SemanticQuerySession<'a> {
         Self {
             prepared,
             receipts: SemanticReads::default(),
+            execution: ExecutionCursor::new(prepared),
             #[cfg(test)]
             comparisons: 0,
         }
@@ -159,7 +161,7 @@ impl<'a> SemanticQuerySession<'a> {
         };
         #[cfg(test)]
         { self.comparisons += 1; }
-        let fact = compare_query(self.prepared, entry.key());
+        let fact = compare_query(&mut self.execution, entry.key());
         entry.insert(fact.clone());
         if let SemanticLookup::Found(SemanticFact::Invocation(row)) = &fact {
             if let Some(owner) = invocation_candidates(row) {
@@ -168,6 +170,9 @@ impl<'a> SemanticQuerySession<'a> {
         }
         fact
     }
+
+    #[cfg(test)]
+    pub(super) fn execution_selections(&self) -> usize { self.execution.selections }
 
     /// Resolve through the exact namespace selected by the prepared package
     /// graph. If the binding is absent, no target-member read is recorded.
@@ -229,8 +234,9 @@ impl SemanticReads {
     /// Re-read precisely the addresses observed previously. Unknown results
     /// never authorize reuse, even when both lookups are unknown.
     pub fn changed(&self, prepared: &PreparedScalarProject) -> Vec<SemanticQuery> {
+        let mut execution = ExecutionCursor::new(prepared);
         self.rows.iter().filter_map(|(query, previous)| {
-            let now = compare_query(prepared, query);
+            let now = compare_query(&mut execution, query);
             if matches!(previous, SemanticLookup::AmbiguousModule | SemanticLookup::Unavailable)
                 || previous != &now
             {
@@ -265,6 +271,36 @@ enum Execution<'a> {
     Body(SemanticBody<'a>),
     Initialization(SemanticInitialization<'a>),
     Closure(SemanticClosure<'a>),
+}
+
+/// A sequence of different occurrence reads often addresses the same
+/// callable, initializer or closure. Its selected view borrows this Prepare;
+/// it is not a fact and never enters a receipt or another comparison pass.
+struct ExecutionCursor<'a> {
+    prepared: &'a PreparedScalarProject,
+    last: Option<(SemanticExecutionAddress, SemanticLookup<Execution<'a>>)>,
+    #[cfg(test)]
+    selections: usize,
+}
+
+impl<'a> ExecutionCursor<'a> {
+    fn new(prepared: &'a PreparedScalarProject) -> Self {
+        Self { prepared, last: None, #[cfg(test)] selections: 0 }
+    }
+
+    fn select(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<&Execution<'a>> {
+        if !self.last.as_ref().is_some_and(|(prior, _)| prior == root) {
+            #[cfg(test)]
+            { self.selections += 1; }
+            self.last = Some((root.clone(), execution(self.prepared, root)));
+        }
+        match &self.last.as_ref().expect("execution was selected").1 {
+            SemanticLookup::Found(body) => SemanticLookup::Found(body),
+            SemanticLookup::Absent => SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            SemanticLookup::Unavailable => SemanticLookup::Unavailable,
+        }
+    }
 }
 
 fn execution<'a>(
@@ -431,8 +467,9 @@ fn capture_fact(
 }
 
 fn compare_query(
-    prepared: &PreparedScalarProject, query: &SemanticQuery,
+    execution: &mut ExecutionCursor<'_>, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
+    let prepared = execution.prepared;
     match query {
         SemanticQuery::ModuleMember { module, name } =>
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),
@@ -454,7 +491,7 @@ fn compare_query(
             prepared.semantic_definition(id).map(SemanticFact::Definition),
         SemanticQuery::NominalLayout(id) =>
             prepared.semantic_layout(id).map(SemanticFact::Layout),
-        SemanticQuery::Operation { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Operation { root, ordinal } => execution.select(root)
             .bind(|body| {
                 let (structure, occurrences) = body.structure();
                 let Some(row) = occurrences.get(*ordinal) else {
@@ -466,7 +503,7 @@ fn compare_query(
                 let constant = structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
                 SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
             }),
-        SemanticQuery::ComptimeBoundary { root, ordinal } => execution(prepared, root)
+        SemanticQuery::ComptimeBoundary { root, ordinal } => execution.select(root)
             .bind(|body| {
                 let Some(identifier) = body.structure().0.comptime_sites.as_ref()
                     .and_then(|sites| sites.get(&reference::OccurrenceOrdinal(*ordinal)))
@@ -481,9 +518,9 @@ fn compare_query(
                 if bodies.next().is_some() { return SemanticLookup::Unavailable; }
                 SemanticLookup::Found(SemanticFact::ComptimeBoundary { identifier: identifier.clone(), result_type, body })
             }),
-        SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Invocation { root, ordinal } => execution.select(root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
-        SemanticQuery::Projection { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Projection { root, ordinal } => execution.select(root)
             .bind(|body| {
                 if let Some(projection) = body.projection(*ordinal) {
                     return SemanticLookup::Found(SemanticFact::Projection(projection));
@@ -495,7 +532,7 @@ fn compare_query(
                     _ => SemanticLookup::Absent,
                 }
             }),
-        SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Storage { root, ordinal } => execution.select(root)
             .bind(|body| {
                 let key = reference::OccurrenceOrdinal(*ordinal);
                 if let Some(storage) = body.storage(key) {
@@ -507,10 +544,10 @@ fn compare_query(
                     _ => SemanticLookup::Absent,
                 }
             }),
-        SemanticQuery::Operands { root, parent } => execution(prepared, root)
+        SemanticQuery::Operands { root, parent } => execution.select(root)
             .bind(|body| body.operands(*parent)
                 .map_or(SemanticLookup::Absent, |operands| SemanticLookup::Found(SemanticFact::Operands(operands)))),
-        SemanticQuery::Flow(root) => execution(prepared, root)
+        SemanticQuery::Flow(root) => execution.select(root)
             .map(|body| SemanticFact::Flow(body.flow())),
         SemanticQuery::Capture { root, slot } =>
             capture_fact(prepared, root, *slot).map(SemanticFact::Capture),

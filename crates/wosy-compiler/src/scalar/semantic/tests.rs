@@ -175,15 +175,24 @@ fn unrelated_callable_edit_keeps_actual_observation_valid() {
     let second = SemanticBodyId { module, name: "second".to_owned() };
     let SemanticLookup::Found(first) = before.semantic_ordinary_body(&first).result else { panic!("first"); };
     let SemanticLookup::Found(second) = before.semantic_ordinary_body(&second).result else { panic!("second"); };
-    let first = SemanticQuery::Operation { root: first.template.clone().unwrap().into(), ordinal: 0 };
+    let first_root: SemanticExecutionAddress = first.template.clone().unwrap().into();
+    let first = SemanticQuery::Operation { root: first_root.clone(), ordinal: 0 };
     let second = SemanticQuery::Operation { root: second.template.clone().unwrap().into(), ordinal: 0 };
     let mut reads = before.semantic_queries();
     assert!(matches!(reads.read(first.clone()), SemanticLookup::Found(SemanticFact::Operation {
         constant: Some(SemanticConstant::Integer(value)), ..
     }) if value == 1.into()));
+    assert_eq!(reads.read(SemanticQuery::Projection { root: first_root.clone(), ordinal: 0 }),
+        SemanticLookup::Absent);
+    assert!(matches!(reads.read(SemanticQuery::Flow(first_root.clone())),
+        SemanticLookup::Found(SemanticFact::Flow(_))));
+    assert_eq!((reads.comparisons, reads.execution_selections()), (3, 1));
     assert!(matches!(reads.read(second), SemanticLookup::Found(SemanticFact::Operation {
         constant: Some(SemanticConstant::Integer(value)), ..
     }) if value == 2.into()));
+    assert_eq!(reads.execution_selections(), 2);
+    assert_eq!(reads.read(SemanticQuery::Storage { root: first_root, ordinal: 0 }), SemanticLookup::Absent);
+    assert_eq!((reads.comparisons, reads.execution_selections()), (5, 3));
     assert_eq!(reads.finish().changed(&after), vec![first]);
 }
 
