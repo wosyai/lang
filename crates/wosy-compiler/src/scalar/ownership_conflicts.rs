@@ -212,11 +212,20 @@ fn loan_mutability(facts: &LocalOriginFacts, loan: Loan) -> Option<ScalarReferen
     if let Some(result) = facts.call_loans.get(offset) {
         return result.mode;
     }
-    let input = facts.incoming_loans.get(offset.checked_sub(facts.call_loans.len() + facts.index_ports.len())?)?;
-    let ty = match &input.source {
-        IncomingSource::Parameter { ty, .. } | IncomingSource::Module { ty, .. } => ty,
-        IncomingSource::Capture(capture) => &capture.ty,
-        IncomingSource::ProjectedParameter(port) => port.ty.as_ref()?,
+    let offset = offset.checked_sub(facts.call_loans.len())?;
+    let ty = if let Some(&(occurrence, port)) = facts.index_ports.get(offset) {
+        // The unresolved index does not identify a grant or a backing.
+        // Its exact typed read can still distinguish a shared element.
+        let demand = facts.dynamic_references.get(offset)?;
+        if port != loan || occurrence != demand.occurrence { return None; }
+        &demand.place.ty
+    } else {
+        let input = facts.incoming_loans.get(offset.checked_sub(facts.index_ports.len())?)?;
+        match &input.source {
+            IncomingSource::Parameter { ty, .. } | IncomingSource::Module { ty, .. } => ty,
+            IncomingSource::Capture(capture) => &capture.ty,
+            IncomingSource::ProjectedParameter(port) => port.ty.as_ref()?,
+        }
     };
     match ty {
         SemanticType::CheckedReference { mutability, .. } => Some(*mutability),
