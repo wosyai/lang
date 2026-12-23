@@ -2596,17 +2596,24 @@ impl ScalarModule {
 }
 
 impl ScalarProject {
-    pub fn new(modules: Vec<ScalarModule>, initialization_order: Vec<SourceIdentity>) -> Self {
-        let mut unique_initialization_order = Vec::new();
-        for source in initialization_order {
-            if !unique_initialization_order.contains(&source) {
-                unique_initialization_order.push(source);
-            }
+    pub fn new(modules: Vec<ScalarModule>, mut initialization_order: Vec<SourceIdentity>) -> Self {
+        // Keep the resolver's first position, not hash iteration order. The
+        // index borrows full identities; no project/package/path strings are
+        // cloned, and the common all-distinct order stays in its original Vec.
+        let mut seen = HashSet::with_capacity(initialization_order.len());
+        let repeated: Vec<_> = initialization_order.iter().enumerate()
+            .filter_map(|(position, source)| (!seen.insert(source)).then_some(position)).collect();
+        drop(seen);
+        if !repeated.is_empty() {
+            let mut repeated = repeated.into_iter().peekable();
+            let mut position = 0;
+            initialization_order.retain(|_| {
+                let keep = repeated.next_if_eq(&position).is_none();
+                position += 1;
+                keep
+            });
         }
-        Self {
-            modules,
-            initialization_order: unique_initialization_order,
-        }
+        Self { modules, initialization_order }
     }
 }
 

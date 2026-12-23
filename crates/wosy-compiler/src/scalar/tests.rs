@@ -8862,6 +8862,28 @@ fn represents_source_ordered_module_initialization_once() {
 }
 
 #[test]
+fn initialization_order_keeps_full_identities_in_first_occurrence_order() {
+    let sources: Vec<_> = (0..512).map(|n| SourceIdentity::new(
+        format!("project-{}", n % 2), format!("package-{}", n / 2 % 4),
+        format!("src/{}.w", n / 8 % 16), format!("revision-{}", n / 128),
+    )).collect();
+    // Different project, package, path and revision can independently
+    // distinguish two entries. Repeats need not be adjacent or sorted.
+    let mut order = Vec::new();
+    for i in 0..sources.len() {
+        let n = i * 97 % sources.len();
+        order.extend([sources[n].clone(), sources[n].clone(), sources[i / 3].clone()]);
+    }
+    let mut first = Vec::new();
+    for source in &order {
+        if !first.contains(source) { first.push(source.clone()); }
+    }
+    assert_eq!(first.len(), sources.len());
+    let modules = sources.into_iter().map(|source| ScalarModule::new(source, vec![], vec![])).collect();
+    assert_eq!(ScalarProject::new(modules, order).initialization_order, first);
+}
+
+#[test]
 fn derives_struct_layout_fields_and_raw_address() {
     let result = validate_text(
             "%%start\nstruct WasiIovec {\n\t*?u8 buf;\n\tu32 len;\n}\nunsafe {\n\tWasiIovec item = {\n\t\t.buf = null;\n\t\t.len = 0;\n\t};\n\t*?WasiIovec address = &?item;\n};\n%%end",
