@@ -1665,6 +1665,34 @@ struct Packet { u8 value; }
     }
 
     #[test]
+    fn writing_a_captured_cell_after_freezing_the_call_result_cannot_change_that_result() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+*u8(*u8) inspect = fn(input) {
+    *u8 current = input;
+    *u8() read = fn { current };
+    unit() replace = fn { current = input; };
+    current = null;
+    *u8 before = read();
+    replace();
+    before
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("two actual lexical calls in one activation");
+        let BodyDerivation::Observed { local, observed, .. } = &closed.analysis.bodies[&caller]
+            else { panic!("expected caller"); };
+        let frozen = observed.captured_call_values.iter().find(|capture|
+            local.calls.iter().enumerate().any(|(index, other)| index != capture.invocation
+                && local.topology().reachable_avoiding(capture.point, other.point, &[])
+                && !local.topology().reachable_avoiding(other.point, capture.point, &[])))
+            .expect("the first call reads before the other call can write");
+        assert!(frozen.authored_null);
+        assert!(closed.analysis.returns[&(caller, 0)].is_empty());
+    }
+
+    #[test]
     fn another_invoked_descriptor_keeps_captured_null_substitution_open() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         let (prepared, root) = prepare(r#"
