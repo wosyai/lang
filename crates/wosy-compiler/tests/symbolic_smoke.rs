@@ -8644,6 +8644,12 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
     let id = SemanticBodyId { module: (&source).into(), name: "normalize".into() };
+    // The helper has ordinary integer arithmetic too: `budget / two`
+    // and the exponent update use the project's real standard policy.
+    let prepared = prepared.with_effective_integer_policy(&wosy_compiler::StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "r1".into()),
+        text: include_str!("../../../stdlib/src/integer_modes.w").into(), comment_categories: vec![], used: Default::default(),
+    }).expect("prepare the stock standard integer policy");
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("ordinary body"); };
     let mut evaluator = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
