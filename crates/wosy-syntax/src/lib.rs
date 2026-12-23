@@ -318,12 +318,17 @@ impl CanonicalCstRoot {
     /// name one location. Repeated byte ranges cannot prove an occurrence.
     pub fn unique_executable_selector(&self, requested: ByteSpan, kind: SyntaxKind) -> Option<Vec<u32>> {
         use rowan::NodeOrToken;
-        let mut stack = vec![(NodeOrToken::Node(self.root.clone()), Vec::new())];
+        let mut stack = vec![(NodeOrToken::Node(self.root.clone()), 0, None)];
+        let mut path = Vec::new();
         let mut selected = None;
-        while let Some((item, path)) = stack.pop() {
+        while let Some((item, depth, slot)) = stack.pop() {
             let range = item.text_range();
             let span = ByteSpan::new(u32::from(range.start()), u32::from(range.end()));
             if span.start > requested.start || span.end < requested.end { continue; }
+            // DFS finishes each subtree before its siblings. Only a matching
+            // occurrence needs an owned selector; siblings share the prefix.
+            path.truncate(depth);
+            if let Some(slot) = slot { path.push(slot); }
             if span == requested && item.kind() == kind {
                 if selected.is_some() { return None; }
                 selected = Some(path.clone());
@@ -332,9 +337,7 @@ impl CanonicalCstRoot {
                 for (offset, child) in parent.children_with_tokens()
                     .filter(|child| child.kind() != SyntaxKind::TypedComment).enumerate()
                 {
-                    let mut child_path = path.clone();
-                    child_path.push(u32::try_from(offset).ok()?);
-                    stack.push((child, child_path));
+                    stack.push((child, path.len(), Some(u32::try_from(offset).ok()?)));
                 }
             }
         }
@@ -3345,6 +3348,32 @@ u64 answer = operations[3]();
         assert_eq!(syntax.identifier.text(), "schema_bundle");
         assert_eq!(syntax.body.to_string(), "{ 42 }");
         assert!(result.canonical_cst().unique_executable_selector(syntax.span, SyntaxKind::ComptimeExpr).is_some());
+    }
+
+    #[test]
+    fn executable_selectors_round_trip_across_annotated_sibling_fragments() {
+        let text = "%%start\n#WHY: réviser\ni32 a = 1 + comptime left { 42 };\n#WHY: irmão\ni32 b = 2 + comptime right { 42 };\n%%end";
+        let result = parse(identity(), text.into(), &["WHY".into()]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        let canonical = result.canonical_cst();
+        let mut counts = std::collections::HashMap::new();
+        for element in canonical.root.descendants_with_tokens() {
+            let range = element.text_range();
+            let span = ByteSpan::new(u32::from(range.start()), u32::from(range.end()));
+            *counts.entry((element.kind(), span)).or_insert(0_usize) += 1;
+        }
+        assert_eq!(counts.keys().filter(|(kind, _)| *kind == SyntaxKind::ComptimeExpr).count(), 2);
+        assert_eq!(counts.keys().filter(|(kind, _)| *kind == SyntaxKind::TypedComment).count(), 2);
+        for ((kind, span), count) in counts {
+            let selector = canonical.unique_executable_selector(span, kind);
+            if count != 1 || kind == SyntaxKind::TypedComment {
+                assert!(selector.is_none(), "{kind:?} {span:?}");
+            } else {
+                let path = selector.expect("each unique executable span has a selector");
+                let (_, actual_kind, actual_span) = canonical.locate_executable_selector(&path).unwrap();
+                assert_eq!((actual_kind, actual_span), (kind, span));
+            }
+        }
     }
 
 }
