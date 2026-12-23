@@ -48,9 +48,13 @@ struct Provenance {
     git: Option<GitPackageKey>,
 }
 
+fn source_provenance(read: &GraphRead<'_>) -> Result<Option<Provenance>, Error> {
+    Ok(read.component(RootKind::Provenance)?
+        .map(|node| serde_json::from_slice(node.data())).transpose()?)
+}
+
 pub(crate) fn selected_file_epoch(read: &GraphRead<'_>) -> Result<Option<RevisionEvent>, Error> {
-    let Some(node) = read.component(RootKind::Provenance)? else { return Ok(None); };
-    Ok(serde_json::from_slice::<Provenance>(node.data())?.file_epoch)
+    Ok(source_provenance(read)?.and_then(|p| p.file_epoch))
 }
 
 pub struct SourcePublication {
@@ -79,8 +83,16 @@ impl SourcePublication {
         let mut prior_event_source = None;
         if let Some(read) = base {
             let prior = read.selected_snapshot()?;
-            if prior.event == event { prior_event_source = prior.roots.get(&RootKind::ExecutableSource).copied(); }
-            if prior.event == event || Some(prior.event.wire()) == revision.previous_observation {
+            if prior.event == event {
+                // Parse and Prepare can publish different dependency edges for
+                // the same observation. Its client-observed inputs cannot change.
+                let observed = source_provenance(read)?.ok_or(Error::Invalid("revision event lacks source provenance"))?;
+                if observed.effective_inputs != revision.executable_inputs {
+                    return Err(Error::Invalid("one exact revision event cannot have two observed input identities"));
+                }
+                adjacent_epoch = observed.file_epoch;
+                prior_event_source = prior.roots.get(&RootKind::ExecutableSource).copied();
+            } else if Some(prior.event.wire()) == revision.previous_observation {
                 adjacent_epoch = selected_file_epoch(read)?;
             }
         }

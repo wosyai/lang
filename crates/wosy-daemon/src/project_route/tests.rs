@@ -104,8 +104,29 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
         source: lease(first), prepared: lease(first + 1), derive_inputs: lease(first + 2), result: lease(first + 3),
         now_unix_millis: 500, schema, prepare_producer: [12; 32],
     };
+    // PublishSyntax has no resolved dependency edges yet. Prepare can add
+    // them without changing the observed revision or resending any files.
+    let syntax = crate::source_revision::SourcePublication::prepare(
+        None, &current.revision, &current.deltas, schema, [], [],
+    ).unwrap().publish_for_session(&store, lease(30)).await.unwrap();
+    current.deltas.clear();
+    current.base = Some(syntax.wire());
+    let mut stale_revision = current.revision.clone();
+    stale_revision.executable_inputs = Identity([42; 32]);
+    let stale = PreparationRequest {
+        projection: Projection::Build, base: current.base, revision: stale_revision, deltas: vec![],
+    };
+    assert!(matches!(
+        prepare_revision(&store, scope(31), stale, plan.configuration().unwrap(), |_| panic!("stale event reached routing")).await,
+        Err(crate::prepare::PrepareError::Graph(Error::Invalid("one exact revision event cannot have two observed input identities")))
+    ));
     let response = prepare_revision(&store, scope(1), current, config, |catalog| plan.route(catalog)).await.unwrap();
     let PreparationResponse::Prepared(prepared) = response else { panic!("manifest route was not prepared"); };
+    let parse_snapshot = store.snapshot(syntax).unwrap().unwrap();
+    let build_inputs = store.snapshot(prepared.snapshot).unwrap().unwrap();
+    assert_eq!(parse_snapshot.event, build_inputs.event);
+    assert_eq!(parse_snapshot.roots[&RootKind::ExecutableSource], build_inputs.roots[&RootKind::ExecutableSource]);
+    assert_ne!(parse_snapshot.roots[&RootKind::Dependencies], build_inputs.roots[&RootKind::Dependencies]);
     let entry_module = SemanticModuleId { project: entry.project, package: entry.package, path: "sources/tool.w".into() };
     let typed = prepared.typed(&store).unwrap();
     assert_eq!(typed.project().modules.len(), 2);
