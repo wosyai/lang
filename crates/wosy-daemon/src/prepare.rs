@@ -835,6 +835,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_prepare_after_reopen_reuses_a_pinned_kernel_but_rederives_after_eviction() {
+        use crate::graph::{CasStore, Collection, RootKind};
+        let path = std::env::temp_dir().join(format!("wosy-retained-prepare-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _remove = Remove(path.clone());
+        let graph = path.join("graph");
+        let package = Identity([4; 32]);
+        let input = file("main.w", "value", 42);
+        let owner = Retainer::from_authenticated([7; 32]);
+        let schema = ProducerSchema { grammar: Identity([5; 32]), lowering: Identity([6; 32]) };
+        let observe = async |store: &GraphStore, event: u8, now: u64| {
+            let grant = |slot| LeaseGrant {
+                principal: owner, lease: LeaseId([event * 4 + slot; 32]), expires_unix_millis: now + 10,
+            };
+            let scope = PreparationScope { source: grant(0), prepared: grant(1), derive_inputs: grant(2),
+                result: grant(3), now_unix_millis: now, schema, prepare_producer: [12; 32] };
+            // No base capability or AST/kernel supplied by the client.
+            let request = PreparationRequest { projection: wosy_protocol::Projection::Build, base: None,
+                revision: WorkspaceRevision {
+                    event: Identity([event; 32]), previous_observation: None, executable_inputs: Identity([9; 32]),
+                    git: None, project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
+                    grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
+                    target: None, parameter_overrides: Default::default(),
+                }, deltas: vec![input.delta(package, "main.w".into(), None).unwrap()] };
+            let result = prepare_fixture(store, scope, request, &[("main.w", &input)], package).await.unwrap();
+            let PreparationResponse::Prepared(result) = result else { panic!("source failed to prepare"); };
+            result
+        };
+        let store = GraphStore::open(&graph, 1_048_576, 1_048_576).await.unwrap();
+        let initial = observe(&store, 1, 0).await;
+        let snapshot = initial.snapshot;
+        let kernel = store.snapshot(snapshot).unwrap().unwrap().roots[&RootKind::Preparation];
+        assert_eq!((initial.files_rederived, initial.files_reused), (1, 0));
+        assert!(initial.typed_is_resident());
+        let cas = CasStore::open(&path.join("cas"), &store).unwrap();
+        assert!(store.pin_selected(owner, "selected", snapshot.wire(), &cas, 1).await.unwrap());
+        drop((initial, cas));
+        store.close().await.unwrap();
+        drop(store);
+        let store = GraphStore::open(&graph, 1_048_576, 1_048_576).await.unwrap();
+        let sweep = async |now| {
+            loop {
+                match store.collect_graph(now, 256).await.unwrap() {
+                    Collection::Swept { roots_evicted: 0, nodes_reclaimed: 0 } => break,
+                    Collection::Swept { .. } => {}
+                    Collection::Deferred => panic!("nonzero collection budget deferred"),
+                }
+            }
+        };
+        sweep(10).await;
+        assert!(store.snapshot(snapshot).unwrap().is_some());
+        let warm = observe(&store, 2, 10).await;
+        assert_eq!(store.snapshot(warm.snapshot).unwrap().unwrap().roots[&RootKind::Preparation], kernel);
+        assert_eq!((warm.files_rederived, warm.files_reused), (0, 1));
+        assert!(!warm.typed_is_resident());
+        store.unpin(owner, "selected").await.unwrap();
+        sweep(20).await;
+        assert!(store.snapshot(snapshot).unwrap().is_none());
+        assert!(store.snapshot(warm.snapshot).unwrap().is_none());
+        drop(warm);
+        let cold = observe(&store, 3, 20).await;
+        assert_eq!(store.snapshot(cold.snapshot).unwrap().unwrap().roots[&RootKind::Preparation], kernel);
+        assert_eq!((cold.files_rederived, cold.files_reused), (1, 0));
+        assert!(cold.typed_is_resident());
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn comptime_types_are_persistent_but_do_not_authorize_projection() {
         use crate::graph::RootKind;
         let path = std::env::temp_dir().join(format!("wosy-comptime-types-{}", std::process::id()));
