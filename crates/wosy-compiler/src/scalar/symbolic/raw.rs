@@ -1141,6 +1141,65 @@ mod tests {
     }
 
     #[test]
+    fn byte_array_versions_follow_selected_layout_without_reusing_unknown_bytes() {
+        use super::super::{InitializedArray, Variable};
+        let at = RawByteAddress::zero();
+        let next = at.translated(1);
+        let word = ScalarLayout { size: 2, alignment: 2 };
+        let pair = ScalarLayout { size: 2, alignment: 1 };
+        let byte = ScalarLayout { size: 1, alignment: 1 };
+        let u16_ty = SemanticType::Primitive(SemanticPrimitive::U16);
+        let u8_ty = SemanticType::Primitive(SemanticPrimitive::U8);
+        let pair_ty = SemanticType::Array { element: Box::new(u8_ty.clone()), length: 2 };
+        let n = |value: u8| Value::Integer(Term::constant(value));
+        let image = |lo, hi| Value::Array(InitializedArray::from_values(vec![lo, hi]));
+        let index = Term::variable(Variable(0));
+        let path = PathCondition::default().constrain_integer(&index, 0, 1).unwrap();
+        for (order, old, new) in [(ScalarByteOrder::Little, 0x3412_u16, 0x5612_u16),
+                                  (ScalarByteOrder::Big, 0x1234_u16, 0x1256_u16)] {
+            let target = ScalarTargetLayout { byte_order: order, ..ScalarTargetLayout::NATIVE64 };
+            let root = RawAllocation::allocate(at.translated(2), 2, target);
+            let store = |base: &RawAllocation, address, ty, layout, value: Value| {
+                let (mut rows, outside) = base.written(&path, address, ty, layout, &value).unwrap();
+                assert!(outside.is_empty() && rows.len() == 1);
+                rows.pop().unwrap().1
+            };
+            let observe = |base: &RawAllocation, expected: u16| {
+                let (rows, open) = base.read(&path, &at, &u16_ty, &word).unwrap();
+                assert!(open.is_empty());
+                assert!(matches!(rows.as_slice(), [(_, Value::Integer(term))] if term == &Term::constant(expected)));
+            };
+            let original = store(&root, &at, &pair_ty, &pair, image(n(0x12), n(0x34)));
+            let updated = store(&original, &next, &u8_ty, &byte, n(0x56));
+            observe(&original, old);
+            observe(&updated, new);
+
+            // Two possible source images: index 0 gained 0x99, or retained
+            // 0x12. Even when a later scalar store fixes byte 1, no single
+            // word may be recovered by consulting the older concrete pair.
+            let ambiguous = InitializedArray::from_values(vec![n(0x12), n(0x34)])
+                .written(index.clone(), n(0x99));
+            let changed = store(&original, &at, &pair_ty, &pair, Value::Array(ambiguous));
+            let changed = store(&changed, &next, &u8_ty, &byte, n(0x56));
+            let (rows, open) = changed.read(&path, &at, &u16_ty, &word).unwrap();
+            assert!(rows.is_empty());
+            assert!(path.uncovered_by(open.iter()).is_empty());
+            for (i, expected) in [(0, if order == ScalarByteOrder::Little { 0x5699 } else { 0x9956 }),
+                                  (1, new)] {
+                let lane = path.clone().constrain_integer(&index, i, i).unwrap();
+                let (rows, open) = changed.read(&lane, &at, &u16_ty, &word).unwrap();
+                assert!(open.is_empty());
+                assert!(matches!(rows.as_slice(), [(_, Value::Integer(term))] if term == &Term::constant(expected)));
+            }
+            let unknown_byte = store(&original, &next, &u8_ty, &byte, Value::Integer(index.clone()));
+            let (rows, open) = unknown_byte.read(&path, &at, &u16_ty, &word).unwrap();
+            assert!(rows.is_empty());
+            assert!(path.uncovered_by(open.iter()).is_empty());
+            observe(&original, old);
+        }
+    }
+
+    #[test]
     fn raw_allocation_partitions_legal_alignments_without_address_guessing() {
         let path = PathCondition::default();
         let size = Term::constant(u32::MAX);
