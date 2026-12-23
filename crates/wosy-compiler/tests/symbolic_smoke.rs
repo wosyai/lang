@@ -4497,11 +4497,15 @@ fn a_symbolic_raw_index_reads_the_selected_lane_of_a_typed_array_store() {
                         u32 third = core.load<u32>(core.offset<u32>(scalar, 2));
                         u32 last = core.load<u32>(core.offset<u32>(scalar, 3));
                         u32[4] after = load_array<u32[4]>(raw);
+                        u32[2] prefix = [47, 53];
+                        store_array<u32[2]>(raw, prefix);
+                        u32[4] newest = load_array<u32[4]>(raw);
                         core.free(raw, core.global_region());
                         original && before[0] == 17 && before[1] == 23 && before[2] == 29 && before[3] == 31
                             && first == 17 && last == 31
                             && ((replace && second == 41 && third == 43) || (!replace && second == 23 && third == 29))
                             && after[0] == first && after[1] == second && after[2] == third && after[3] == last
+                            && newest[0] == 47 && newest[1] == 53 && newest[2] == third && newest[3] == last
                     }
                 }
             } else { true }

@@ -155,6 +155,36 @@ impl RawAllocation {
                     overlays.push((index, value.clone()));
                     continue;
                 }
+                if let (SemanticType::Array { element: item, length }, Value::Array(array)) = (ty, value) {
+                    if item.as_ref() == element && *width == layout.size.checked_mul(*length)?
+                        && array.authored_length() == usize::try_from(*length).ok()?
+                        && !(entails(write.offset.compare(base, path, Relation::Le))
+                            && entails(end.compare(&write_end, path, Relation::Le)))
+                    {
+                        // A newer typed subarray replaces whole lanes, not the
+                        // older image outside it. Visit only authored source
+                        // lanes: the selected extent need not be enumerable.
+                        for source in 0..*length {
+                            let address = write.offset.translated(layout.size.checked_mul(source)?);
+                            let index = address.relative_element(base, path, layout.size)?;
+                            match path.fact(&index.within_extent(path, extent)?) {
+                                super::ConditionFact::AlwaysFalse => continue,
+                                super::ConditionFact::BothPossible => return None,
+                                AlwaysTrue => {}
+                            }
+                            let projected = array.project(path, &Term::constant(source));
+                            if !projected.outside.is_empty() || !projected.unresolved.is_empty()
+                                || !path.uncovered_by(projected.values.iter().map(|(row, _)| row)).is_empty()
+                            { return None; }
+                            let ((_, first), rest) = projected.values.split_first()?;
+                            if !rest.iter().all(|(_, value)| path.same_observed_value(first, value)) {
+                                return None;
+                            }
+                            overlays.push((index, first.clone()));
+                        }
+                        continue;
+                    }
+                }
             }
             if !entails(end.compare(&write_end, path, Relation::Le)) { return None; }
             let same_start = entails(write.offset.compare(base, path, Relation::Eq));
