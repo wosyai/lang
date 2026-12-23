@@ -163,7 +163,17 @@ fn prepared_host_rejects_write_to_current_parent_after_join() {
 
 #[test]
 fn prepared_multi_module_postjoin_matches_the_shared_native_corpus() {
-    let target = ScalarTargetLayout::NATIVE64;
+    prepared_multi_module_postjoin_corpus(ScalarTargetLayout::NATIVE64);
+}
+
+#[test]
+#[ignore = "requires stock WASI linker, Wasmtime, and WOSY_OWNERSHIP_LINKED_SMOKE_DIR"]
+fn linked_wasi_multi_module_postjoin_matches_the_shared_corpus() {
+    std::env::var_os("WOSY_OWNERSHIP_LINKED_SMOKE_DIR").expect("linked execution is mandatory here");
+    prepared_multi_module_postjoin_corpus(ScalarTargetLayout::WASM32);
+}
+
+fn prepared_multi_module_postjoin_corpus(target: ScalarTargetLayout) {
     let main_text = include_str!("../../../../tests/ownership-postjoin-corpus/main.w");
     let root = SourceIdentity::new("project".into(), "app".into(), "src/main.w".into(), "r1".into());
     let file = SourceIdentity::new("project".into(), "app".into(), "src/helper.w".into(), "r1".into());
@@ -216,7 +226,7 @@ fn prepared_multi_module_postjoin_matches_the_shared_native_corpus() {
             let (access, integers) = super::test_stdlib_policies();
             let ir = super::emit_admitted_owner_build(admitted, super::ResolvedStdlibPolicies {
                 checked_access: Some(access), integer_modes: Some(integers),
-            }, None).expect("emit admitted multi-module Native partition");
+            }, None).expect("emit admitted multi-module partition");
             let ir = ir.into_text();
             assert_postjoin_entry_checks(&ir, &root, &file);
             run_linked_ownership_fixture("multi-module-postjoin", target, &ir);
@@ -230,8 +240,8 @@ fn assert_postjoin_entry_checks(ir: &str, root: &SourceIdentity, helper: &Source
 
     let context = Context::create();
     let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "postjoin");
-    let module = context.create_module_from_ir(buffer).expect("parse emitted Native partition");
-    module.verify().expect("valid Native partition");
+    let module = context.create_module_from_ir(buffer).expect("parse emitted partition");
+    module.verify().expect("valid partition");
     assert_eq!(module.get_source_file_name().to_bytes(), root.path.as_bytes());
     let inspect = module.get_function(&project_function_name(helper, "inspect")).expect("helper implementation");
     let panic = module.get_function(super::CORE_SYSTEM_PANIC_SYMBOL).expect("panic implementation or declaration");
@@ -315,6 +325,17 @@ fn prepared_projected_inventory_drives_the_real_emitter_without_fixture_abi_rows
 
 #[test]
 fn prepared_nominal_homonyms_call_and_retire_their_own_row() {
+    prepared_nominal_homonyms(ScalarTargetLayout::NATIVE64);
+}
+
+#[test]
+#[ignore = "requires stock WASI linker, Wasmtime, and WOSY_OWNERSHIP_LINKED_SMOKE_DIR"]
+fn linked_wasi_nominal_homonyms_call_and_retire_their_own_row() {
+    std::env::var_os("WOSY_OWNERSHIP_LINKED_SMOKE_DIR").expect("linked execution is mandatory here");
+    prepared_nominal_homonyms(ScalarTargetLayout::WASM32);
+}
+
+fn prepared_nominal_homonyms(target: ScalarTargetLayout) {
     use crate::scalar::{PreparedProducerPosition, PreparedTransportCaller, PreparedTransportUse};
     use inkwell::values::{BasicValue, CallSiteValue, FunctionValue, InstructionOpcode as Op, InstructionValue};
 
@@ -339,7 +360,6 @@ if (right.inspect() != 9) { core.system_panic(); };
             other => panic!("unexpected namespace {other:?}"),
         },
     }).collect();
-    let target = ScalarTargetLayout::NATIVE64;
     let prepared = prepare_scalar_project(vec![(main, bindings),
         (decls(&left, nominal_packet_module(7, "")), vec![]),
         (decls(&right, nominal_packet_module(9, "")), vec![])],
