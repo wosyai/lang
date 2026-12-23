@@ -23,3 +23,19 @@ input 11 skips it. A later write to `status` overwrites its provisional value.
 These cases do not exercise runtime-array extent propagation or the complete
 application. No case makes a successful build of either invalid input an
 acceptable outcome.
+
+### Named child: before and after last use
+
+For each owner kind, run `bound` and `bound-after`, but **only build**
+`bound-conflict`. All three use a named exclusive child initialized from
+the same parent. In `bound-conflict` the parent is written before the
+callee reads the child; in `bound-after` the write is after the call.
+These sources intentionally omit the unrelated earlier join so that a
+rejection at the write can be distinguished from failure to form the child.
+
+On both targets, the plain, bound and bound-after controls checked results
+14 and 14. All four bound-conflict builds reported the parent at 10:45 and
+the origin of its competing child at 10:33. A subsequent missing-origin
+diagnostic at 10:78 was not used as the oracle. This proves the ordering
+control on this path, not that the parent can already be recovered across
+the earlier join.
