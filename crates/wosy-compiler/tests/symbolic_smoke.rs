@@ -4173,27 +4173,33 @@ fn cross_bounds_decide_comparison_between_two_unconcretized_differences() {
         matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
 }
 
-#[test]
-fn explicit_invalidation_keeps_only_the_binding_needed_for_fresh_rebind() {
-    let source = SourceIdentity::new("project".into(), "fixture".into(), "rebind.w".into(), "r1".into());
-    let parsed = parse_source(source.clone(), r#"%%start
-        bool(u64) relocated = fn(count) {
+fn invalidated_rebind_source(before_invalidation: &str, extent: u64, write: u64, read: u64, invoke: &str) -> String {
+    format!(r#"%%start
+        bool(u64) relocated = fn(count) {{
             u8[count] bytes;
             u64 before = core.array_len(&bytes);
-            unsafe {
+            {before_invalidation}
+            unsafe {{
                 *?u8 raw = core.alloc(3, 1, core.global_region());
-                if (raw == null) { before == count } else {
+                if (raw == null) {{ before == count }} else {{
                     core.invalidate(&bytes);
-                    core.rebind(&bytes, raw, 3);
-                    bytes[0] = 42;
-                    bool observed = bytes[0] == 42 && core.array_len(&bytes) == 3;
+                    core.rebind(&bytes, raw, {extent});
+                    bytes[{write}] = 42;
+                    bool observed = bytes[{read}] == 42 && core.array_len(&bytes) == {extent};
                     core.free(raw, core.global_region());
                     core.invalidate(&bytes);
                     observed && before == count
-                }
-            }
-        };
-    %%end"#.into(), &[]);
+                }}
+            }}
+        }};
+        {invoke}
+    %%end"#)
+}
+
+#[test]
+fn explicit_invalidation_keeps_only_the_binding_needed_for_fresh_rebind() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "rebind.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), invalidated_rebind_source("", 3, 0, 0, "").into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
@@ -4208,6 +4214,50 @@ fn explicit_invalidation_keeps_only_the_binding_needed_for_fresh_rebind() {
     assert_eq!(run.returns.len(), 2);
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn a_rebound_checked_read_uses_the_new_extent_not_the_backing_capacity() {
+    use wosy_compiler::StdlibPolicySource;
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for (extent, valid_write) in [(1_u64, 0), (3, 1)] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "rebind-policy.w".into(), extent.to_string());
+        let text = invalidated_rebind_source("bytes[1] = 11;", extent, valid_write, 1, "relocated(3);");
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w").into(),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual selected std access policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("real entry"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("main partition"); };
+        assert!(run.pending.is_empty(), "extent {extent}: {:?}", run.pending.iter().map(|p| (&p.root, p.point)).collect::<Vec<_>>());
+        let bounds: Vec<_> = run.calls.iter().filter(|call| matches!(call.site, ObservedCallSite::CheckedAccess { .. })
+            && call.activation.target.nominal().is_some_and(|t| t.template.function.name == "check_index_in_extent"))
+            .map(|call| call.activation.arguments.as_slice()).collect();
+        assert_eq!(bounds.len(), 3, "initial valid write, rebound valid write, rebound read");
+        for (args, (index, count)) in bounds.into_iter().zip([(1, 3), (valid_write, extent), (1, extent)]) {
+            assert!(matches!(args, [Value::Integer(i), Value::Integer(n)]
+                if i == &Term::constant(index) && n == &Term::constant(count)));
+        }
+        let call = run.calls.iter().find(|c| c.activation.target.nominal().is_some_and(|t|
+            t.template.function.module == (&source).into() && t.template.function.name == "relocated")).unwrap();
+        let returns: Vec<_> = run.call_returns.iter().filter(|row| &row.activation == call.activation.id()).collect();
+        assert_eq!(returns.len(), if extent == 1 { 1 } else { 2 }, "null allocator path returns independently");
+        assert!(returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(v)] if row.path.fact(v) == ConditionFact::AlwaysTrue)));
+        match (extent, engine.finish_closed_contracts(&roots).unwrap()) {
+            (1, Some(ClosedContracts::FirstViolation(output))) => assert_eq!(output.stderr, "checked index outside its extent"),
+            (3, Some(ClosedContracts::NoViolation)) => (),
+            (_, other) => panic!("extent {extent}: {other:?}"),
+        }
+    }
 }
 
 #[test]
