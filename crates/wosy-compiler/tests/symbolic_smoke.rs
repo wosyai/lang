@@ -8622,6 +8622,8 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
     let start = std.find(declaration).expect("standard decimal normalization");
     let end = std[start..].find("\n};").expect("complete ordinary declaration") + 3;
     let source = SourceIdentity::new("project".into(), "fixture".into(), "decimal-normalization.w".into(), "r1".into());
+    // At `first`, two rounded divisions yield `cut`. A single division
+    // by 100 yields the immediately preceding double instead.
     let script = format!(r#"%%start
         {}
         bool(f64) normalize = fn(input) {{
@@ -8642,11 +8644,23 @@ fn decimal_normalization_preserves_both_rounded_divisions_on_the_original_input(
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("Prepare: {:?}", error.diagnostics));
     let id = SemanticBodyId { module: (&source).into(), name: "normalize".into() };
+    // The helper has ordinary integer arithmetic too: `budget / two`
+    // and the exponent update use the project's real standard policy.
+    let prepared = prepared.with_effective_integer_policy(&wosy_compiler::StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "r1".into()),
+        text: include_str!("../../../stdlib/src/integer_modes.w").into(), comment_categories: vec![], used: Default::default(),
+    }).expect("prepare the stock standard integer policy");
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("ordinary body"); };
     let mut evaluator = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("prepared numeric body"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| {
+        let operation = match row.point {
+            wosy_compiler::SemanticFlowPoint::Execute(SemanticNode::Expression(id)) => Some(evaluator.operation(&row.root, id)),
+            _ => None,
+        };
+        (&row.root, row.point, operation)
+    }).collect::<Vec<_>>());
     assert!(run.terminal_paths.is_empty() && !run.returns.is_empty());
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
         if row.path.fact(value) == ConditionFact::AlwaysTrue)));
