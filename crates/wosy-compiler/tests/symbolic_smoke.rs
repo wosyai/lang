@@ -5292,7 +5292,7 @@ fn successful_custom_array_initialization_uses_returned_backing_bytes() {
 #[test]
 fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-rebind.w".into(), "r1".into());
-    let parsed = parse_source(source.clone(), r#"%%start
+    let direct = r#"%%start
         struct Allocator { *?u8(u64, u64) alloc; unit(*?u8) free; }
         bool() trial = fn {
             u8 released_by = 0;
@@ -5313,7 +5313,17 @@ fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
                 released_by == 7
             }
         };
-    %%end"#.into(), &[]);
+    %%end"#;
+    let raw_free = "unsafe { core.free(pointer, core.global_region()); };";
+    assert_eq!(direct.matches(raw_free).count(), 1);
+    for nested in [false, true] {
+        let text = if nested {
+            direct.replace(raw_free, "release_backing(pointer);").replace(
+                "        bool() trial = fn {",
+                &format!("        unit(*?u8) release_backing = fn(pointer) {{ {raw_free} }};\n        bool() trial = fn {{"),
+            )
+        } else { direct.to_owned() };
+        let parsed = parse_source(source.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
@@ -5357,6 +5367,13 @@ fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
             [Value::Place(SymbolicPlace::Raw { allocation, .. })] if allocation == backing)
             && call.selector == wosy_compiler::SemanticInvocationTarget::Core(wosy_compiler::CoreOperationId::Free)
     }).expect("the retained callback frees the very allocation returned earlier");
+    if nested {
+        let relay = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+            target.template.function.name == "release_backing")).expect("actual nested release relay");
+        assert_eq!(free.parent_activation.as_ref(), Some(relay.activation.id()));
+        assert!(matches!(&relay.activation.arguments[..],
+            [Value::Place(SymbolicPlace::Raw { allocation, .. })] if allocation == backing));
+    }
     let release_return = run.call_returns.iter().find(|row| &row.activation == free.activation.id())
         .expect("physical free returned");
     let releases = release_return.memory.changes_since(free.activation.entry_memory())
@@ -5367,6 +5384,7 @@ fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
     assert_eq!(run.returns.iter().filter(|row| row.memory.observe(backing)
         .is_some_and(|cell| matches!(&cell.state, CellState::Released))).count(), 1,
         "only the successful allocation's caller exit has the actual released cell");
+    }
 }
 
 #[test]
