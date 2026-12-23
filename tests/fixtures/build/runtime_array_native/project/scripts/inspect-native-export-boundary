@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Linux integration probe, not a certificate: compare final symbol visibility
+for the same emitted partition under two ordinary external-builder link modes.
+Usage: inspect-native-export-boundary ARTIFACT_MANIFEST EXACT_LLVM_SYMBOL
+Never modifies the supplied project or its published executable.
+"""
+import argparse
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def symbols(path, dynamic):
+    args = ["nm", "--format=posix", "--defined-only", "--extern-only"]
+    if dynamic:
+        args.append("--dynamic")
+    result = subprocess.run([*args, path], check=True, text=True, capture_output=True)
+    return {row.split()[0] for row in result.stdout.splitlines() if row.split()}
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("symbol")
+    args = parser.parse_args()
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    if manifest["identity"]["output"] != "native":
+        parser.error("a published Native artifact is required")
+    directory = args.manifest.resolve().parent
+    partition, runtime = directory / "partition.ll", directory / "runtime.ll"
+    original = Path(manifest["executable"])
+    if not original.is_absolute() or original.resolve().parent != directory:
+        parser.error("need the original builder output beside its manifest")
+    if args.symbol not in symbols(original, False):
+        parser.error("the exact symbol must exist in the published executable")
+    report = {
+        "partition_sha256": digest(partition),
+        "runtime_sha256": digest(runtime),
+        "published_executable_sha256": digest(original),
+        "published_dynamic": args.symbol in symbols(original, True),
+    }
+    with TemporaryDirectory(prefix="wosy-native-export-contrast-") as tmp:
+        for mode, flag in [("local_dynamic", "--no-export-dynamic"), ("export_dynamic", "--export-dynamic")]:
+            out = Path(tmp) / mode
+            subprocess.run(["clang", "-x", "ir", partition, runtime, "-Xlinker", flag, "-o", out], check=True)
+            if args.symbol not in symbols(out, False):
+                raise RuntimeError("ordinary definition not found in " + mode)
+            report[mode] = args.symbol in symbols(out, True)
+    print(json.dumps(report, sort_keys=True))
+    if report["local_dynamic"] or not report["export_dynamic"]:
+        raise RuntimeError("expected two different final dynamic-export results")
+
+
+if __name__ == "__main__":
+    main()
