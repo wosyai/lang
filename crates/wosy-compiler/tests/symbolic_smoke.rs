@@ -1600,6 +1600,26 @@ fn borrowed_match_invokes_the_selected_null_guard_before_dispatch() {
             assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
                 && matches!(&row.outputs[..], [Value::Integer(value)] if *value == Term::constant(7))));
         }
+        // Observe the ordinary match dispatch independently of Check. The value
+        // and its backing are local to probe; no imported state is assumed.
+        use wosy_compiler::{SemanticFlowGuard, symbolic::RuntimeCorridorEvidence};
+        let id = SemanticBodyId { module: (&source).into(), name: "probe".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("probe body"); };
+        let root = Root::Callable(body.template_id().unwrap().clone());
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("probe flow"); };
+        let arms: Vec<_> = flow.edges.iter().filter_map(|edge| match edge.guard {
+            SemanticFlowGuard::Match { index, .. } => Some((index, *edge)), _ => None,
+        }).collect();
+        assert_eq!(arms.len(), 2);
+        for (index, arm) in arms {
+            let incoming: Vec<_> = flow.edges.iter().filter(|edge| edge.to == arm.from).copied().collect();
+            let [enter] = incoming.as_slice() else { panic!("one incoming scrutinee edge"); };
+            let expected = if !invalid && index == 1 { RuntimeCorridorEvidence::Observed }
+                else { RuntimeCorridorEvidence::Impossible };
+            assert_eq!(engine.observe_runtime_corridor(&root, None, arm.from, &[arm]), expected, "arm {index}, {scrutinee}");
+            assert_eq!(engine.observe_runtime_corridor(&root, None, enter.from, &[*enter, arm]), expected,
+                "incoming and arm {index}, {scrutinee}");
+        }
     }
 }
 
