@@ -712,9 +712,8 @@ mod selected_target_tests {
     use wosy_syntax::SourceIdentity;
 
     #[test]
-    fn selected_ordinary_entry_retains_its_already_prepared_proof_at_root_completion() {
+    fn selected_ordinary_entry_retains_its_static_and_instance_proof_terms_at_root_completion() {
         use super::super::{ActivationId, Condition, RegionDemand, RegionInputOutcome, RootCall, Value};
-        use crate::scalar::proof::PreparedProofInstantiationError;
 
         struct Observe<'a> {
             selected: &'a SemanticInstanceId,
@@ -740,40 +739,29 @@ mod selected_target_tests {
                         if startup == &self.selected.template.function.module && target == self.selected)));
 
                 let member = &self.selected.template.function;
-                let attached = eval.prepared.proof_attachments(&member.module, &member.name)
+                let prepared = eval.prepared;
+                let attached = prepared.proof_attachments(&member.module, &member.name)
                     .expect("selected ordinary declaration has a proof");
                 let [declaration] = attached.as_ref() else { panic!("one exact attachment"); };
-                let proof = &eval.prepared.proof_declarations()[*declaration];
+                let proof = &prepared.proof_declarations()[*declaration];
                 assert_eq!(proof.name, "entry_law");
-                let prepared_bindings: Vec<_> = eval.prepared.proof_plans(*declaration).iter().map(|binding| {
-                    let address = binding.plan.as_ref().map(|plan| SemanticExecutionAddress::ProofTerm {
-                        module: (&proof.source).into(), proof: proof.name.clone(),
-                        ordinal: binding.region_ordinal(plan.conclusion),
-                    });
-                    let flow_found = address.as_ref().map(|root| matches!(eval.flow(root), SemanticLookup::Found(_)));
-                    (binding.instance.clone(), address, flow_found)
-                }).collect();
-                let actual = eval.prepared.materialize_proof_instance(*declaration, self.selected);
-                let observed = match &actual {
-                    Err(error) => format!("Err({error:?})"),
-                    Ok(owner) => {
-                        let binding = owner.binding();
-                        let address = binding.plan.as_ref().and_then(|plan|
-                            owner.address(binding.region_ordinal(plan.conclusion)));
-                        let flow_found = address.as_ref().map(|root| matches!(eval.flow(root), SemanticLookup::Found(_)));
-                        format!("Ok(instance={:?}, address={address:?}, flow_found={flow_found:?}, same_snapshot={})",
-                            binding.instance, owner.matches_prepared(eval.prepared))
-                    }
-                };
-                assert!(matches!(actual, Err(PreparedProofInstantiationError::AlreadyPrepared)),
-                    "actual={observed}; selected={:?}; declaration={declaration}; source={:?}; proof={}; eager={prepared_bindings:?}",
-                    self.selected, proof.source, proof.name);
-                let [binding] = eval.prepared.proof_plans(*declaration) else { panic!("ordinary binding"); };
-                assert_eq!(binding.instance.as_ref(), Some(self.selected));
+                let [binding] = prepared.proof_plans(*declaration) else { panic!("ordinary binding"); };
+                assert_eq!(binding.instance, None, "ordinary non-family binding");
                 let conclusion = binding.plan.as_ref().expect("typed plan").conclusion;
                 let address = SemanticExecutionAddress::ProofTerm { module: (&proof.source).into(),
                     proof: proof.name.clone(), ordinal: binding.region_ordinal(conclusion) };
                 assert!(matches!(eval.flow(&address), SemanticLookup::Found(_)));
+                let owner = prepared.materialize_proof_instance(*declaration, self.selected).unwrap_or_else(|error|
+                    panic!("materialization Err({error:?}); selected={:?}; declaration={declaration}; source={:?}; static={address:?}",
+                        self.selected, proof.source));
+                assert!(owner.matches_prepared(prepared));
+                let binding = owner.binding();
+                assert_eq!(binding.instance.as_ref(), Some(self.selected));
+                let conclusion = binding.plan.as_ref().expect("materialized typed plan").conclusion;
+                let concrete = owner.address(binding.region_ordinal(conclusion)).expect("materialized conclusion");
+                assert!(matches!(&concrete, SemanticExecutionAddress::InstantiatedProofTerm { instance, module, proof: name, .. }
+                    if instance == self.selected && module == &member.module && name == &proof.name));
+                assert!(matches!(eval.flow(&concrete), SemanticLookup::Found(_)));
                 self.seen.push(row.activation);
             }
         }
