@@ -305,8 +305,8 @@ impl<P: CompilerProducers> Session<P> {
                 } else {
                     None
                 };
-                let source = crate::source_revision::SourcePublication::prepare(
-                    previous.as_ref(), &revision, &lowered, scope.schema, [], [],
+                let source = crate::source_revision::SourcePublication::syntax(
+                    previous.as_ref(), &revision, &lowered, scope.schema,
                 )?;
                 drop(previous);
                 let snapshot = source.publish_for_session(&self.store, scope.result).await?;

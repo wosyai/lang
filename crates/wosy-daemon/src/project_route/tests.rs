@@ -17,6 +17,8 @@ default_target = "tool"
 path = "library"
 [limits]
 max_lowered_statements_per_file = 100
+[comments]
+categories = ["WHY"]
 [builders.llvm]
 command = ["clang"]
 toolchain_identity = "llvm-18"
@@ -56,7 +58,8 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     fs::write(root.join("wosy.toml"), MANIFEST).unwrap();
     let library_manifest = root.join("library/wosy.toml");
     fs::write(&library_manifest, LIBRARY).unwrap();
-    fs::write(root.join("sources/tool.w"), "%%start\nlib = namespace library \"api.w\";\ni32() entry = fn { lib.answer() };\n%%end").unwrap();
+    let entry_text = "%%start\n#WHY: first\nlib = namespace library \"api.w\";\ni32() entry = fn { lib.answer() };\n%%end";
+    fs::write(root.join("sources/tool.w"), entry_text).unwrap();
     fs::write(root.join("library/src/api.w"), "%%start\ni32() answer = fn { 42 };\n%%end").unwrap();
 
     let overrides = BTreeMap::from([("amount".to_owned(), "01".to_owned())]);
@@ -91,7 +94,8 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
         (library_package, &library.identity.project, &library.name, "src/api.w"),
     ] {
         let identity = wosy_syntax::SourceIdentity::new(project.clone(), name.clone(), relative.into(), String::new());
-        let parsed = wosy_syntax::parse(identity, fs::read_to_string(std::path::Path::new(project).join(relative)).unwrap(), &[]);
+        let categories = if addr == package { vec!["WHY".into()] } else { vec![] };
+        let parsed = wosy_syntax::parse(identity, fs::read_to_string(std::path::Path::new(project).join(relative)).unwrap(), &categories);
         assert!(parsed.errors.is_empty());
         let structure = FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap();
         current.deltas.push(structure.delta(addr, relative.into(), None).unwrap());
@@ -106,8 +110,8 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     };
     // PublishSyntax has no resolved dependency edges yet. Prepare can add
     // them without changing the observed revision or resending any files.
-    let syntax = crate::source_revision::SourcePublication::prepare(
-        None, &current.revision, &current.deltas, schema, [], [],
+    let syntax = crate::source_revision::SourcePublication::syntax(
+        None, &current.revision, &current.deltas, schema,
     ).unwrap().publish_for_session(&store, lease(30)).await.unwrap();
     current.deltas.clear();
     current.base = Some(syntax.wire());
@@ -127,6 +131,35 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert_eq!(parse_snapshot.event, build_inputs.event);
     assert_eq!(parse_snapshot.roots[&RootKind::ExecutableSource], build_inputs.roots[&RootKind::ExecutableSource]);
     assert_ne!(parse_snapshot.roots[&RootKind::Dependencies], build_inputs.roots[&RootKind::Dependencies]);
+    // Reobserve a typed-comment edit through Parse after the resolver has
+    // grounded the installed dependency. Syntax alone publishes no verdict.
+    let mut annotated = request();
+    annotated.revision.previous_observation = Some(annotated.revision.event);
+    annotated.revision.event = Identity([41; 32]);
+    let edited_text = entry_text.replace("first", "second");
+    annotated.revision.executable_inputs = Identity(*blake3::hash(edited_text.as_bytes()).as_bytes());
+    let source_file = |text: &str| {
+        let id = wosy_syntax::SourceIdentity::new(entry.project.clone(), entry.package.clone(),
+            "sources/tool.w".into(), blake3::hash(text.as_bytes()).to_hex().to_string());
+        let parsed = wosy_syntax::parse(id, text.to_owned(), &["WHY".into()]);
+        assert!(parsed.errors.is_empty());
+        FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
+    };
+    let delta = source_file(&edited_text).delta(package, "sources/tool.w".into(), Some(&source_file(entry_text))).unwrap();
+    let (_, read) = store.read_authorized(prepared.snapshot.wire(), lease(1).principal, 500).await.unwrap().unwrap();
+    let parsed = crate::source_revision::SourcePublication::syntax(Some(&read), &annotated.revision, &[delta], schema).unwrap();
+    drop(read);
+    let annotated_base = parsed.publish_for_session(&store, lease(40)).await.unwrap();
+    let view = store.snapshot(annotated_base).unwrap().unwrap();
+    assert_eq!(view.roots[&RootKind::Dependencies], build_inputs.roots[&RootKind::Dependencies]);
+    assert_eq!(view.roots[&RootKind::ExecutableSource], build_inputs.roots[&RootKind::ExecutableSource]);
+    assert_ne!(view.roots[&RootKind::Annotations], build_inputs.roots[&RootKind::Annotations]);
+    for role in [RootKind::Preparation, RootKind::Check, RootKind::Build] { assert!(!view.roots.contains_key(&role)); }
+    annotated.base = Some(annotated_base.wire());
+    let response = prepare_revision(&store, scope(41), annotated, plan.configuration().unwrap(), |catalog| plan.route(catalog)).await.unwrap();
+    let PreparationResponse::Prepared(after_parse) = response else { panic!("annotation-only input rejected"); };
+    assert_eq!(after_parse.occurrence_context, prepared.occurrence_context);
+    assert_eq!(store.snapshot(after_parse.snapshot).unwrap().unwrap().roots[&RootKind::Preparation], build_inputs.roots[&RootKind::Preparation]);
     let entry_module = SemanticModuleId { project: entry.project, package: entry.package, path: "sources/tool.w".into() };
     let typed = prepared.typed(&store).unwrap();
     assert_eq!(typed.project().modules.len(), 2);
@@ -259,5 +292,19 @@ async fn manifest_selected_build_routes_an_installed_member_and_rejects_stale_in
     assert!(matches!(CommandPlan::load(&root, &changed_dependency), Err(Error::ObservationChanged)));
     changed_dependency.revision.dependencies = Identity(other.dependency_inputs);
     CommandPlan::load(&root, &changed_dependency).unwrap();
+    // No resolver runs during Parse. A changed real dependency input cannot
+    // inherit the previous closure while awaiting its own Prepare.
+    changed_dependency.revision.previous_observation = Some(changed_dependency.revision.event);
+    changed_dependency.revision.event = Identity([51; 32]);
+    changed_dependency.revision.executable_inputs = Identity([52; 32]);
+    let (_, read) = store.read_authorized(after_parse.snapshot.wire(), lease(1).principal, 500).await.unwrap().unwrap();
+    let syntax = crate::source_revision::SourcePublication::syntax(Some(&read), &changed_dependency.revision, &[], schema).unwrap();
+    drop(read);
+    let syntax = syntax.publish_for_session(&store, lease(51)).await.unwrap();
+    let (_, read) = store.read_authorized(syntax.wire(), lease(1).principal, 500).await.unwrap().unwrap();
+    let dependency = read.component(RootKind::Dependencies).unwrap().unwrap();
+    assert_eq!(dependency.data(), changed_dependency.revision.dependencies.0);
+    assert!(dependency.edges().is_empty());
+    drop(read);
     store.close().await.unwrap();
 }

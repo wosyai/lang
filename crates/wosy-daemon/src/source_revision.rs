@@ -64,6 +64,26 @@ pub struct SourcePublication {
 }
 
 impl SourcePublication {
+    /// Parse has no dependency resolver. Preserve the already selected closure
+    /// of the same configuration, rather than replacing it with a bare root
+    /// and breaking occurrence continuity on annotation-only observations.
+    pub(crate) fn syntax(
+        base: Option<&GraphRead<'_>>, revision: &WorkspaceRevision, deltas: &[CstDelta], producer: ProducerSchema,
+    ) -> Result<Self, Error> {
+        Self::from_source(base, revision, deltas, producer, |config| {
+            if let Some(read) = base {
+                if read.selected_snapshot()?.roots.get(&RootKind::ProjectConfig) == Some(&config) {
+                    if let Some(closure) = read.component(RootKind::Dependencies)?
+                        .filter(|node| node.data() == revision.dependencies.0)
+                    {
+                        return Ok((closure, Vec::new()));
+                    }
+                }
+            }
+            Ok((Node::new(NodeKind::Dependency, revision.dependencies.0.to_vec(), Vec::new())?, Vec::new()))
+        })
+    }
+
     /// The actual immutable dependency and patch roots are supplied by the
     /// daemon's dependency resolver; it never fabricates them from Git names.
     /// `base` must be opened from the requesting workspace's authorized root.
@@ -74,6 +94,20 @@ impl SourcePublication {
         producer: ProducerSchema,
         dependency_roots: impl IntoIterator<Item = NodeId>,
         dependency_nodes: impl IntoIterator<Item = Node>,
+    ) -> Result<Self, Error> {
+        Self::from_source(base, revision, deltas, producer, |_| {
+            let edges = dependency_roots.into_iter().enumerate().map(|(slot, to)|
+                Ok(Edge { kind: EdgeKind::Contains, to, slot: u32::try_from(slot)
+                    .map_err(|_| Error::Invalid("dependency index exceeds graph format"))? }))
+                .collect::<Result<Vec<_>, Error>>()?;
+            Ok((Node::new(NodeKind::Dependency, revision.dependencies.0.to_vec(), edges)?,
+                dependency_nodes.into_iter().collect()))
+        })
+    }
+
+    fn from_source(
+        base: Option<&GraphRead<'_>>, revision: &WorkspaceRevision, deltas: &[CstDelta], producer: ProducerSchema,
+        dependencies: impl FnOnce(NodeId) -> Result<(Node, Vec<Node>), Error>,
     ) -> Result<Self, Error> {
         if revision.grammar != producer.grammar || revision.lowering != producer.lowering {
             return Err(Error::Invalid("incompatible grammar or lowering producer"));
@@ -104,8 +138,6 @@ impl SourcePublication {
             return Err(Error::Invalid("one exact revision event cannot have two executable source roots"));
         }
         let mut nodes = source.nodes;
-        nodes.extend(dependency_nodes);
-
         let configuration = Node::new(NodeKind::ProjectConfig, serde_json::to_vec(&Configuration {
             project_config: revision.project_config,
             profile: revision.profile,
@@ -115,11 +147,8 @@ impl SourcePublication {
         let config = configuration.id()?;
         nodes.push(configuration);
 
-        let edges = dependency_roots.into_iter().enumerate().map(|(slot, to)|
-            Ok(Edge { kind: EdgeKind::Contains, to, slot: u32::try_from(slot)
-                .map_err(|_| Error::Invalid("dependency index exceeds graph format"))? }))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let dependencies = Node::new(NodeKind::Dependency, revision.dependencies.0.to_vec(), edges)?;
+        let (dependencies, dependency_nodes) = dependencies(config)?;
+        nodes.extend(dependency_nodes);
         let dep_root = dependencies.id()?;
         nodes.push(dependencies);
 
