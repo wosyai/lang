@@ -99,6 +99,21 @@ impl RootProofEngine<'_, '_> {
                 F::Apply { operation, operands } => match (operation, operands.as_slice()) {
                     (Op::SelectValue, [guard, yes, no]) => todo.extend([guard, yes, no]),
                     (Op::Binary(crate::BinaryOperator::Equal), [left, right]) => todo.extend([left, right]),
+                    (Op::Binary(crate::BinaryOperator::Less | crate::BinaryOperator::LessEqual |
+                        crate::BinaryOperator::Greater | crate::BinaryOperator::GreaterEqual |
+                        crate::BinaryOperator::NotEqual), [left, right]) if context => {
+                        // Only total integer comparisons. Let the prepared evaluator
+                        // establish both truth partitions rather than interpreting
+                        // the relation or assuming an abstract value is comparable.
+                        let p = self.evaluator.prepared;
+                        let integer = |n: &crate::ProofTypedNode| matches!(
+                            n.ty.as_ref().and_then(|ty| p.semantic_modules().resolve_bound_type(p.project(), ty, &[])),
+                            Some(crate::SemanticType::Primitive(P::I8 | P::I16 | P::I32 | P::I64 | P::I128
+                                | P::U8 | P::U16 | P::U32 | P::U64 | P::U128)));
+                        if !integer(left) || !integer(right) { return false; }
+                        *partial = true;
+                        todo.extend([left, right]);
+                    }
                     (Op::Unary(crate::UnaryOperator::LogicalNot), [value]) => todo.push(value),
                     _ => return false,
                 },
