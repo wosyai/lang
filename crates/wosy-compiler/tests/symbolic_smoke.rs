@@ -5033,7 +5033,7 @@ fn prepared_compound_modes_use_the_same_policy_and_yield_the_previous_value() {
         };
     %%end"#.into(), &[]);
     assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
-    let prepared = prepare_scalar_project(
+    let fresh = || prepare_scalar_project(
         vec![(derive_scalar_declarations_from_cst(program.result.canonical_cst()), vec![])], vec![source.clone()],
         ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
@@ -5043,7 +5043,7 @@ fn prepared_compound_modes_use_the_same_policy_and_yield_the_previous_value() {
         comment_categories: vec![],
         used: AtomicBool::new(false),
     };
-    let prepared = prepared.with_effective_integer_policy(&policy).expect("select mode for both assignment sites");
+    let prepared = fresh().with_effective_integer_policy(&policy).expect("select mode for both assignment sites");
     let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
     let mut engine = PreparedExecution::new(&prepared);
@@ -5078,6 +5078,31 @@ fn prepared_compound_modes_use_the_same_policy_and_yield_the_previous_value() {
                 RuntimeCorridorEvidence::Observed, "{path:?}");
         }
     }
+
+    let stop_on_seven = StdlibPolicySource {
+        text: policy.text.replace("core.add_wrapping<u8>(left, right)",
+            "if (right == 7) { core.system_panic(); }; core.add_wrapping<u8>(left, right)"),
+        ..policy
+    };
+    let stopped = fresh().with_effective_integer_policy(&stop_on_seven).expect("selected nonreturn policy");
+    let SemanticLookup::Found(body) = stopped.semantic_ordinary_body(&id).result else { panic!("stopped body"); };
+    let root = Root::Callable(body.template_id().unwrap().clone());
+    let mut engine = PreparedExecution::new(&stopped);
+    let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("stopped flow"); };
+    let mut tested = 0;
+    for install in &flow.edges {
+        let SemanticFlowPoint::PreviousValues(site) = install.from else { continue; };
+        let after: Vec<_> = flow.edges.iter().filter(|edge| edge.from == install.to).copied().collect();
+        let [after] = after.as_slice() else { panic!("one continuation"); };
+        let expected = match site {
+            SemanticAssignmentSite::Block { .. } => RuntimeCorridorEvidence::Observed,
+            SemanticAssignmentSite::Expression { .. } => RuntimeCorridorEvidence::Impossible,
+        };
+        assert_eq!(engine.observe_runtime_corridor(&root, None, install.from, &[*install]), RuntimeCorridorEvidence::Observed);
+        assert_eq!(engine.observe_runtime_corridor(&root, None, install.from, &[*install, *after]), expected);
+        tested += 1;
+    }
+    assert_eq!(tested, 2);
 }
 
 #[test]
