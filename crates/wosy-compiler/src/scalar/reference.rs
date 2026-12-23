@@ -2805,7 +2805,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         let ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner } = parameter else {
                             return None;
                         };
-                        if parameters.len() != effect.parameter + 1
+                        if effect.scalar_suffix {
+                            let ([_, suffix_ty], [reference, suffix], [_, literal @ ScalarExpression::Integer { .. }]) =
+                                (parameters.as_slice(), argument_points.as_slice(), arguments.as_slice()) else { return None; };
+                            let suffix_node = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(1));
+                            let issued = self.cfg.points.get(reference.0)?;
+                            let evaluated = self.cfg.points.get(suffix.0)?;
+                            if effect.parameter != 0 || suffix_ty != inner.as_ref()
+                                || calls.structure.checked_types.expressions.get(&suffix_node) != Some(suffix_ty)
+                                || issued.scope != scope || evaluated.scope != scope
+                                || issued.successors.as_slice() != [*suffix] || self.cursor != Some(*suffix)
+                                || !matches!(&evaluated.kind, CfgPointKind::Evaluate(value) if value == literal)
+                            { return None; }
+                        } else if parameters.len() != effect.parameter + 1
                             || (effect.parameter == 1 && (effect.descriptor || parameters.first() !=
                                 Some(if effect.bool_prefix { &ScalarType::Bool } else { inner.as_ref() })))
                             || effect.parameter > 1
@@ -2814,7 +2826,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                         let [output] = signature?.outputs.outputs.as_slice() else { return None };
                         if if effect.returns_formal {
-                            effect.parameter != 0 || &output.ty != parameter || !aggregate::ordinary_value(inner)
+                            !effect.unary() || &output.ty != parameter || !aggregate::ordinary_value(inner)
                         } else if effect.descriptor {
                             !matches!(inner.as_ref(), ScalarType::Struct(_)) || !aggregate::ordinary_value(&output.ty)
                         } else { &output.ty != inner.as_ref() || !aggregate::ordinary_value(inner) } {
@@ -2830,10 +2842,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             CfgPointKind::Read { binding }
                                 if matches!(calls.prepared_plain_name(argument),
                                     Some(PlainNameIdentity::Lexical(expected)) if expected == binding) =>
-                                Some((point, joined_effect.is_some(), effect.parameter == 0 && !effect.joined_only && !effect.returns_formal,
+                                Some((point, joined_effect.is_some(), effect.unary() && !effect.joined_only && !effect.returns_formal,
                                     effect.returns_formal)),
                             CfgPointKind::Borrow { place, loan }
-                                if effect.parameter == 0 && !effect.joined_only && !effect.returns_formal
+                                if effect.unary() && !effect.joined_only && !effect.returns_formal
                                     && matches!(target, ResolvedCallTarget::ModuleCallable { .. })
                                     && loan.mode == ScalarReferenceMutability::Shared && loan.parent.is_none()
                                     && loan.origin_place == *place =>
@@ -2936,7 +2948,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 // Returned-formal effects are exact direct identities
                                 // or declaration chains grounded in such an identity.
                                 // Replay still requires the resolved caller-argument edge.
-                                if checked_call_output && effect.returns_formal && effect.parameter == 0
+                                if checked_call_output && effect.returns_formal && effect.unary()
                                 {
                                     author.prepare_shared_identity(call_point, *argument);
                                 }
@@ -2945,13 +2957,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             // a relay already grounded in that exact scalar effect.
                             let certified_scalar_read = !effect.returns_formal
                                 && (!effect.joined_only || (effect.staged_certified_reader && (same_module || !effect.bool_prefix)));
-                            if !checked_call_output && certified_scalar_read
-                                && argument_points.len() == effect.parameter + 1
-                            {
+                            if !checked_call_output && certified_scalar_read {
                                 if let Some((read, true, _, false)) = read_effect_argument {
-                                    if argument_points.last() == Some(&read) {
-                                        author.prepare_scalar_read(call_point, read, &self.cfg.points, argument_points.len());
-                                    }
+                                    author.prepare_scalar_read(call_point, read, effect.parameter, &self.cfg.points, argument_points);
                                 }
                             }
                         }
@@ -11856,7 +11864,7 @@ fn shared_scalar_read_effect(
 ) -> Option<SharedScalarReadEffect> {
     if matches!(target, ResolvedCallTarget::LocalCallable(_)) {
         return (calls.local_shared_call_families.get(&ordinal) == Some(&true))
-            .then_some(SharedScalarReadEffect { parameter: 0, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: false, staged_certified_reader: false });
+            .then_some(SharedScalarReadEffect { parameter: 0, scalar_suffix: false, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: false, staged_certified_reader: false });
     }
     let ResolvedCallTarget::ModuleCallable {
         source: callee, declaration_span, concrete: ConcreteCallSelection::Declaration,
@@ -16162,6 +16170,9 @@ fn resolve_program_call_sites_impl(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SharedScalarReadEffect {
     parameter: usize,
+    // A read in slot zero is not a unary effect when the declaration has
+    // another formal. In particular it cannot ground a unary relay.
+    scalar_suffix: bool,
     // Descriptor projections authorize only this exact direct receipt read.
     descriptor: bool,
     // Structured bodies and transitive wrappers authorize only exact joined observations.
@@ -16311,12 +16322,19 @@ fn exact_ranked_scalar_reader_edge(
 }
 
 impl SharedScalarReadEffect {
+    fn unary(&self) -> bool { self.parameter == 0 && !self.scalar_suffix }
+
     fn prepare(
         source: &SourceIdentity, function: &ScalarFunction, calls: &FunctionCallSites,
         ranked_entries: &mut HashMap<ByteSpan, ByteSpan>,
     ) -> Option<Self> {
         let (scalar, parameter) = match calls.boundary.parameters.as_slice() {
             [parameter] => (None, parameter),
+            [parameter, scalar] if matches!(parameter.ty, ScalarType::CheckedReference {
+                mutability: ScalarReferenceMutability::Shared, ..
+            }) && aggregate::ordinary_value(&scalar.ty) && matches!(function.body.items.as_slice(),
+                [ScalarBlockItem::Expression(ScalarExpression::Binary { operator: BinaryOperator::Add, .. })]) =>
+                (Some(scalar), parameter),
             [scalar, parameter] => (Some(scalar), parameter),
             _ => return None,
         };
@@ -16371,7 +16389,7 @@ impl SharedScalarReadEffect {
             && formal_name(output, parameter.span)
             && structure.checked_types.expressions.get(&output) == Some(&result.ty)
         {
-            return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: true, staged_certified_reader: false });
+            return Some(Self { parameter: parameter.ordinal, scalar_suffix: false, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: true, staged_certified_reader: false });
         }
         if if descriptor { !aggregate::ordinary_value(&result.ty) || !calls.call_occurrences.is_empty() }
             else { &result.ty != inner.as_ref() || !aggregate::ordinary_value(inner) } {
@@ -16391,7 +16409,7 @@ impl SharedScalarReadEffect {
         {
             exact_joined_conditional_reader(expression, output, structure, parameter, scalar,
                 inner, &formal_name)?;
-            return Some(Self { parameter: parameter.ordinal, descriptor: false,
+            return Some(Self { parameter: parameter.ordinal, scalar_suffix: false, descriptor: false,
                 joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_certified_reader: false });
         }
         if scalar.is_some_and(|scalar| &scalar.ty != inner.as_ref() || !aggregate::ordinary_value(&scalar.ty)) {
@@ -16419,7 +16437,7 @@ impl SharedScalarReadEffect {
                     exact_joined_conditional_reader(operand, occurrence, structure, parameter,
                         None, inner, &formal_name)?;
                 }
-                return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: false,
+                return Some(Self { parameter: parameter.ordinal, scalar_suffix: false, descriptor: false, joined_only: false,
                     bool_prefix: false, returns_formal: false, staged_certified_reader: false });
             }
         }
@@ -16491,7 +16509,8 @@ impl SharedScalarReadEffect {
         (formal_name(pointer, parameter.span)
             && structure.checked_types.expressions.get(&pointer) == Some(&parameter.ty)
             && structure.checked_types.expressions.get(&read) == Some(&result.ty))
-            .then_some(Self { parameter: parameter.ordinal, descriptor, joined_only: false, bool_prefix: false, returns_formal: false, staged_certified_reader: false })
+            .then_some(Self { parameter: parameter.ordinal, scalar_suffix: scalar.is_some_and(|slot| slot.ordinal > parameter.ordinal),
+                descriptor, joined_only: false, bool_prefix: false, returns_formal: false, staged_certified_reader: false })
     }
 }
 
@@ -17823,7 +17842,7 @@ impl ProjectCallSiteResults {
     pub(super) fn has_closed_shared_scalar_reader(&self, module: usize, declaration: ByteSpan) -> bool {
         self.modules.get(module).and_then(|row| row.as_ref().ok())
             .is_some_and(|calls| calls.shared_scalar_read_effects.get(&declaration)
-                .is_some_and(|effect| effect.parameter == 0 && !effect.descriptor && !effect.joined_only && !effect.returns_formal))
+                .is_some_and(|effect| effect.unary() && !effect.descriptor && !effect.joined_only && !effect.returns_formal))
     }
 
     pub(super) fn lookup_errors(&self) -> impl Iterator<Item = &ReferenceAnalysisError> {
@@ -20053,7 +20072,7 @@ fn close_local_shared_call_families(
     let is_reader = |expression| {
         matches!(calls.prepared_plain_name(expression), Some(PlainNameIdentity::ModuleValue(declaration))
             if declaration.source == *source && readers.get(&declaration.range)
-                .is_some_and(|effect| effect.parameter == 0 && !effect.descriptor && !effect.joined_only && !effect.returns_formal))
+                .is_some_and(|effect| effect.unary() && !effect.descriptor && !effect.joined_only && !effect.returns_formal))
     };
     for block in &calls.structure.blocks {
         for item in &block.items {
@@ -20128,7 +20147,7 @@ fn ground_shared_reader_forwarders<'a>(
             }
         }
         grounded.extend(calls.shared_scalar_read_effects.iter().filter_map(|(&declaration, effect)| {
-            (effect.parameter == 0 && !effect.descriptor).then_some((index, declaration,
+            (effect.unary() && !effect.descriptor).then_some((index, declaration,
                 if effect.returns_formal { SharedForwardKind::ReturnedFormal } else { SharedForwardKind::ScalarRead },
                 !effect.joined_only && !effect.returns_formal))
         }));
@@ -20140,7 +20159,7 @@ fn ground_shared_reader_forwarders<'a>(
             for (index, declaration) in callers {
                 let staged_certified_reader = target.3;
                 rows[index].1.shared_scalar_read_effects.insert(declaration, SharedScalarReadEffect {
-                    parameter: 0, descriptor: false, joined_only: true, bool_prefix: false,
+                    parameter: 0, scalar_suffix: false, descriptor: false, joined_only: true, bool_prefix: false,
                     returns_formal: target.2 == SharedForwardKind::ReturnedFormal, staged_certified_reader,
                 });
                 grounded.push((index, declaration, target.2, staged_certified_reader));
@@ -20245,7 +20264,7 @@ fn resolve_module_call_sites(
         for (&declaration, target) in &ranked_reader_entries {
             if ranked_reader_entries.contains_key(target) {
                 shared_scalar_read_effects.insert(declaration, SharedScalarReadEffect {
-                    parameter: 1, descriptor: false, joined_only: true,
+                    parameter: 1, scalar_suffix: false, descriptor: false, joined_only: true,
                     bool_prefix: true, returns_formal: false, staged_certified_reader: true,
                 });
             }

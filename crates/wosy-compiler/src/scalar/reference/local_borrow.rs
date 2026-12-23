@@ -107,7 +107,8 @@ pub(crate) struct Author {
     child_parents: HashMap<CfgPointId, CfgPointId>,
     last_literal_aggregate: Option<CfgPointId>,
     identity_calls: Vec<(CfgPointId, CfgPointId)>,
-    pending_scalar_read: Option<(CfgPointId, CfgPointId, usize)>,
+    // call, holder read, exact formal position, arity
+    pending_scalar_read: Option<(CfgPointId, CfgPointId, usize, usize)>,
     prepared_scalar_self_call: Option<CfgPointId>,
     prepared_projected_write: Option<CfgPointId>,
     prepared_scalar_operation: Option<CfgPointId>,
@@ -195,8 +196,8 @@ impl Author {
         match kind {
             CfgPointKind::Call { argument_points, output: 0, .. } =>
                 scalar_self_call == Some(id) || self.identity_calls.last().is_some_and(|&(call, argument)| call == id && argument_points.as_slice() == [argument])
-                || scalar_read.is_some_and(|(call, argument, arity)| call == id
-                    && argument_points.len() == arity && argument_points.last() == Some(&argument)),
+                || scalar_read.is_some_and(|(call, argument, slot, arity)| call == id
+                    && argument_points.len() == arity && argument_points.get(slot) == Some(&argument)),
             CfgPointKind::Branch { .. } => {
                 if self.open_forks.last().is_some_and(|top| top.join.is_some())
                     || (self.open_forks.is_empty() && scope != ReferenceScopeId(0))
@@ -453,19 +454,25 @@ impl Author {
     }
 
     pub(super) fn prepare_scalar_read(
-        &mut self, call: CfgPointId, argument: CfgPointId, points: &[ReferenceFlowPoint], arity: usize,
+        &mut self, call: CfgPointId, argument: CfgPointId, slot: usize, points: &[ReferenceFlowPoint], arguments: &[CfgPointId],
     ) {
-        if self.last_holder_read != Some(argument) || argument.0.checked_add(1) != Some(call.0)
-            || self.pending_loan.is_some()
+        let Some(last) = arguments.last() else { return; };
+        if arguments.get(slot) != Some(&argument) || self.last_holder_read != Some(argument)
+            || last.0.checked_add(1) != Some(call.0) || self.pending_loan.is_some()
         {
             return;
         }
+        if last != &argument && !(slot == 0 && arguments.len() == 2
+            && argument.0.checked_add(1) == Some(last.0)
+            && points.get(argument.0).is_some_and(|p| p.successors.as_slice() == [*last])
+            && matches!(points.get(last.0).map(|p| &p.kind), Some(CfgPointKind::Evaluate(ScalarExpression::Integer { .. }))))
+        { return; }
         let Some(CfgPointKind::Read { binding }) = points.get(argument.0).map(|point| &point.kind)
             else { return; };
         let arm = self.arm();
         let Some(holder) = self.holders.get_mut(binding) else { return; };
         holder.record_read(call, arm);
-        self.pending_scalar_read = Some((call, argument, arity));
+        self.pending_scalar_read = Some((call, argument, slot, arguments.len()));
     }
 
     pub(super) fn prepare_shared_identity(
