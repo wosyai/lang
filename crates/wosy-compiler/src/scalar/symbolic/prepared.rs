@@ -61,6 +61,14 @@ impl<'p> PreparedExecution<'p> {
 
     pub(super) fn is_check_policy_scope(&self) -> bool { self.reads.is_check_only() }
 
+    pub(super) fn proof_attachment_facts(&mut self, member: &SemanticBodyId)
+        -> SemanticLookup<Vec<crate::scalar::proof::SemanticProofAttachment>>
+    {
+        only(self.reads.read(SemanticQuery::ProofAttachments {
+            module: member.module.clone(), member: member.name.clone(),
+        }), |fact| match fact { SemanticFact::ProofAttachments(rows) => Some(rows), _ => None })
+    }
+
     pub(crate) fn take_reads(&mut self) -> super::super::SemanticReads {
         // The next receipt session must observe its own Flow dependencies.
         self.graphs.clear();

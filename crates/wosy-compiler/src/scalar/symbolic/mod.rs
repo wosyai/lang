@@ -38,6 +38,7 @@ mod exact_cycle;
 pub use exact_cycle::ExactCycleCertificate;
 mod evaluate;
 mod proof_root;
+mod root_proof_inventory;
 
 pub use evaluate::{RuntimeCorridorEvidence, RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionalReturnSeed, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, OpaqueCallable, OpaqueCheckedReference, ObservationEffect, ObservationEffectKind, ObservedAllocatorSlot, ObservedCall, ObservedCallSite, PendingExecution, PlaceObservation, PlaceObservations, PreparedSourceSite, StaticSourceMetadata, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, RegionObservedOperand, RegionOperandObservation, RegionMatchObservation, ReturnFacts, ReturnRefinement, RootCall, ReboundArray, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
