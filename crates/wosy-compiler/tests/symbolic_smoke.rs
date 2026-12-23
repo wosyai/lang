@@ -5172,6 +5172,26 @@ fn a_custom_allocation_failure_uses_the_selected_closure_and_skips_initializer()
     assert!(run.completed_call(0, callback.activation.id()).is_some_and(|row| !row.open && row.returning == 1));
     assert!(matches!(run.returns.as_slice(), [row] if matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+
+    // A real null return enters the failure continuation, not the initializer.
+    // Keep the edge into materialization attached to that same observation.
+    use wosy_compiler::{SemanticFlowGuard, symbolic::RuntimeCorridorEvidence};
+    let root = Root::Callable(body.template_id().unwrap().clone());
+    let mut runtime = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(flow) = runtime.flow(&root) else { panic!("allocator flow"); };
+    let mut outcomes = Vec::new();
+    for edge in &flow.edges {
+        let SemanticFlowGuard::Materialized { success } = edge.guard else { continue; };
+        let SemanticFlowPoint::MaterializeBinding { .. } = edge.from else { continue; };
+        let inputs: Vec<_> = flow.edges.iter().filter(|before| before.to == edge.from).copied().collect();
+        let [before] = inputs.as_slice() else { panic!("one entrance to the selected allocation: {inputs:?}"); };
+        let expected = if success { RuntimeCorridorEvidence::Impossible } else { RuntimeCorridorEvidence::Observed };
+        assert_eq!(runtime.observe_runtime_corridor(&root, None, edge.from, &[*edge]), expected);
+        assert_eq!(runtime.observe_runtime_corridor(&root, None, before.from, &[*before, *edge]), expected);
+        outcomes.push(success);
+    }
+    outcomes.sort();
+    assert_eq!(outcomes, [false, true]);
 }
 
 #[test]
