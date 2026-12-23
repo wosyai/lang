@@ -902,6 +902,7 @@ mod tests {
         let kernel = store.snapshot(snapshot).unwrap().unwrap().roots[&RootKind::Preparation];
         assert_eq!((initial.files_rederived, initial.files_reused), (1, 0));
         assert!(initial.typed_is_resident());
+        let cold_project = serde_json::to_vec(initial.typed(&store).unwrap().project()).unwrap();
         let cas = CasStore::open(&path.join("cas"), &store).unwrap();
         assert!(store.pin_selected(owner, "selected", snapshot.wire(), &cas, 1).await.unwrap());
         drop((initial, cas));
@@ -923,6 +924,7 @@ mod tests {
         assert_eq!(store.snapshot(warm.snapshot).unwrap().unwrap().roots[&RootKind::Preparation], kernel);
         assert_eq!((warm.files_rederived, warm.files_reused), (0, 1));
         assert!(!warm.typed_is_resident());
+        assert_eq!(serde_json::to_vec(warm.typed(&store).unwrap().project()).unwrap(), cold_project);
         store.unpin(owner, "selected").await.unwrap();
         sweep(20).await;
         assert!(store.snapshot(snapshot).unwrap().is_none());
