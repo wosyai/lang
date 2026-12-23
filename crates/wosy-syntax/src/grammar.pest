@@ -30,7 +30,8 @@ overload_arm = { generic_decl? ~ callable_type ~ "=>" ~ "fn" ~ parameters? ~ blo
 binding_decl = { allocation_binding | receiver_list ~ "=" ~ output_list ~ ";" }
 type_spec = { (callable_type | checked_pointer_type | raw_pointer_type | parenthesized_type | qualified_type | type_name) ~ (fixed_array_suffix | erased_array_suffix)* }
 array_type = { (checked_pointer_type | raw_pointer_type | parenthesized_type | qualified_type | type_name) ~ (fixed_array_suffix | erased_array_suffix)* }
-callable_type = { callable_output ~ "(" ~ (array_type ~ ("," ~ array_type)*)? ~ ")" }
+callable_type = { callable_output ~ "(" ~ (array_type ~ ("," ~ array_type)*)? ~ ")" ~ callable_parameter_suffix* }
+callable_parameter_suffix = { "(" ~ (array_type ~ ("," ~ array_type)*)? ~ ")" }
 callable_output = { array_type | "(" ~ array_type ~ ("," ~ array_type)* ~ ")" }
 checked_pointer_type = { "*" ~ checked_pointer_mutability? ~ (parenthesized_type | qualified_type | type_name) }
 checked_pointer_mutability = { "!" }
@@ -53,7 +54,16 @@ conditional_unterminated = { !";" ~ !"}" }
 block_item = { local_binding | unsafe_block_item ~ !";" | expression ~ ";" }
 unsafe_block_item = { unsafe_expr }
 final_output_list = { output_list }
-local_binding = { allocation_binding | receiver_list ~ "=" ~ output_list ~ ";" }
+local_binding = { local_callable_initializer | allocation_binding | fallible_receiver_list ~ fallible_assignment_operator ~ single_output_list ~ ";" | receiver_list ~ "=" ~ output_list ~ ";" }
+// Local fn is a named, typed declaration, not a general expression.
+local_callable_initializer = _{ local_callable_receiver_list ~ "=" ~ local_callable_output_list ~ ";" }
+local_callable_receiver_list = { local_callable_receiver }
+local_callable_receiver = { callable_type ~ identifier }
+local_callable_output_list = { local_callable_expression }
+local_callable_expression = { callable_literal }
+fallible_receiver_list = { receiver }
+fallible_assignment_operator = @{ "=?" }
+single_output_list = { expression }
 allocation_binding = { runtime_receiver ~ ";" }
 runtime_receiver = { type_name ~ "[" ~ expression ~ "]" ~ identifier }
 expression = { conditional_expr | unsafe_expr | assignment | logical_or }
@@ -63,7 +73,7 @@ conditional_else = !{ &ANY ~ "else" ~ block }
 unsafe_expr = { unsafe_keyword ~ block }
 assignment = { assignment_targets ~ "=" ~ output_list }
 assignment_targets = { assignment_target ~ ("," ~ assignment_target)* }
-assignment_target = { indexed_value_place | dereference | qualified_member | dereferenced_field | identifier }
+assignment_target = { indexed_dereferenced_field_place | indexed_value_place | indexed_dereference_place | dereference | qualified_member | dereferenced_field | identifier }
 receiver_list = { receiver ~ ("," ~ receiver)* }
 receiver = { type_spec ~ identifier }
 output_list = { expression ~ ("," ~ expression)* }
@@ -77,8 +87,10 @@ shift = { additive ~ (shift_operator ~ additive)* }
 additive = { multiplicative ~ (add_operator ~ multiplicative)* }
 multiplicative = { unary ~ (multiply_operator ~ unary)* }
 unary = { unary_operator ~ unary | primary }
-primary = { call_primary | raw_address | checked_address | parenthesized_primary | (!"(" ~ (indexed_value_place | field_access)) | dereference | struct_literal | array_literal | boolean | identifier | float | integer | char | string }
+primary = { indexed_callable_invocation | call_primary | raw_address | checked_address | indexed_dereferenced_field_place | parenthesized_primary | (!"(" ~ (indexed_value_place | field_access)) | dereference | struct_literal | generated_array | array_literal | boolean | identifier | float | integer | char | string }
 call_primary = ${ call ~ parenthesized_field_suffix? }
+indexed_callable_invocation = { indexed_callable_selection ~ "(" ~ (expression ~ ("," ~ expression)*)? ~ ")" }
+indexed_callable_selection = { identifier ~ index_suffix }
 parenthesized_primary = ${ parenthesized ~ parenthesized_primary_suffix? }
 parenthesized_primary_suffix = ${ (parenthesized_field_suffix ~ parenthesized_index_suffix?) | parenthesized_index_suffix }
 parenthesized_field_suffix = !{ &ANY ~ "." ~ identifier }
@@ -86,15 +98,27 @@ parenthesized_index_suffix = !{ &ANY ~ index_suffix+ }
 parenthesized = !{ "(" ~ expression ~ ")" }
 struct_literal = { "{" ~ struct_literal_field* ~ "}" }
 struct_literal_field = { "." ~ identifier ~ "=" ~ expression ~ ";" }
-array_literal = { "[" ~ (expression ~ ("," ~ expression)*)? ~ "]" }
+generated_array = { "[" ~ (generated_callable_factory | callable_literal | expression) ~ ";" ~ expression ~ "]" }
+// This is not a general callable-valued expression: accept only the direct
+// returned callable in a generated factory, as a canonical final output.
+generated_callable_factory = { "fn" ~ parameters? ~ generated_callable_body }
+generated_callable_body = { "{" ~ generated_callable_final_output ~ "}" }
+generated_callable_final_output = { generated_callable_output_list }
+generated_callable_output_list = { generated_callable_output }
+generated_callable_output = { callable_literal }
+array_literal = { "[" ~ (array_element ~ ("," ~ array_element)*)? ~ "]" }
+array_element = _{ callable_literal | expression }
+callable_literal = { "fn" ~ parameters? ~ block }
 raw_address = { "&?" ~ place_target }
-checked_address = { "&" ~ checked_address_mutability? ~ (checked_indexed_field_place | place_target | parenthesized_dereference_place) }
+checked_address = { "&" ~ checked_address_mutability? ~ (indexed_dereferenced_field_place | checked_indexed_field_place | place_target | indexed_dereference_place | parenthesized_dereference_place) }
 checked_indexed_field_place = { identifier ~ (index_suffix ~ index_field_suffix)+ ~ index_suffix* }
 checked_address_mutability = { "!" }
 parenthesized_dereference_place = { "(" ~ dereference ~ ")" }
+indexed_dereference_place = { parenthesized_dereference_place ~ index_suffix+ }
 place_target = { indexed_place | non_indexed_assignment_target }
 non_indexed_assignment_target = { dereference | qualified_member | dereferenced_field | identifier }
 indexed_place = { indexed_place_body }
+indexed_dereferenced_field_place = { parenthesized_dereference_place ~ index_suffix ~ index_field_suffix }
 indexed_value_place = { (&(identifier ~ "[") ~ indexed_place_body ~ index_field_suffix?) | (!(identifier ~ "[") ~ indexed_place_body) }
 indexed_place_body = _{ &indexed_place_prefix ~ (qualified_member | dereferenced_field | parenthesized_dereference_place | identifier) ~ index_suffix+ }
 indexed_place_prefix = _{ identifier ~ ("." | "::" | "[") | "(" }
