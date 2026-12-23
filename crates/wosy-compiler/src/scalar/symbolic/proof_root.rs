@@ -52,12 +52,18 @@ enum RootGoal {
 }
 
 #[derive(Clone)]
-struct RootProofRow {
+pub(super) struct RootProofRow {
     index: usize,
     path: PathCondition,
     universals: Vec<Value>,
     locals: Option<ObservedProofLocals>,
     rewrite_pair: Option<(usize, [Value; 2])>,
+}
+
+impl RootProofRow {
+    pub(super) fn region_domain(&self) -> (usize, &PathCondition, &[Value], Option<&PlaceObservations>) {
+        (self.index, &self.path, &self.universals, self.locals.as_ref().map(|l| &l.observations))
+    }
 }
 
 struct RootProofEngine<'a, 'p> {
@@ -195,7 +201,7 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         // is not authority for an arbitrary context, call or representation read.
         let hole = |node: &crate::ProofTypedNode| matches!(node.form, F::Bound(I::RewriteHole));
         let atom = |node: &crate::ProofTypedNode| matches!(node.form,
-            F::Bound(I::CallInput(_) | I::CallOutput(_)) | F::Constant(crate::SemanticConstant::Boolean(_)));
+            F::Bound(I::CallInput(_) | I::CallOutput(_) | I::Universal(_)) | F::Constant(crate::SemanticConstant::Boolean(_)));
         let supported = match &template.form {
             F::Apply { operation: crate::SemanticOperation::Unary(crate::UnaryOperator::LogicalNot), operands } =>
                 matches!(operands.as_slice(), [x] if hole(x)),
@@ -205,8 +211,7 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         };
         if !supported { return Err(RootProofReadFailure::Unsupported); }
         let F::Apply { operands, .. } = &equation.form else { return Err(RootProofReadFailure::Unsupported); };
-        if !operands.iter().all(|op| matches!(op.form, F::Bound(I::CallInput(_) | I::CallOutput(_))
-            | F::Constant(crate::SemanticConstant::Boolean(_)))) { return Err(RootProofReadFailure::Unsupported); }
+        if !operands.iter().all(atom) { return Err(RootProofReadFailure::Unsupported); }
         let (_, side) = crate::select_prepared_rewrite(current, equation, template, terms)
             .map_err(|_| RootProofReadFailure::Unsupported)?;
         Ok(RootGoal::RewrittenBool { equality: *equality, context: *context, side })
@@ -258,8 +263,8 @@ impl ProofEngine for RootProofEngine<'_, '_> {
             RootGoal::RewrittenBool { equality, context, side } => {
                 let (_, pair) = row.rewrite_pair.as_ref().filter(|(i, _)| *i == equality).ok_or(F::Unavailable)?;
                 let hole = &pair[match side { crate::RewriteOperand::Left => 0, crate::RewriteOperand::Right => 1 }];
-                let read = self.evaluator.read_rewrite_context(self.execution, self.owner, self.activation, row.index,
-                    context, &row.path, hole, self.ids).ok_or(F::Unavailable)?;
+                let read = self.evaluator.read_rewrite_context(self.execution, self.owner, self.activation,
+                    context, &row, hole, self.ids).ok_or(F::Unavailable)?;
                 if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.contract_failures.is_empty()
                     || !read.observation_effects.is_empty() || !read.parameter_diagnostics.is_empty() || !read.narrow_discards.is_empty()
                     || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty() || !read.calls.is_empty()
@@ -276,7 +281,7 @@ impl ProofEngine for RootProofEngine<'_, '_> {
                 t.evaluation == crate::PreparedProofTermEvaluation::RewriteEqualityOperands) => {
                 let mut cases = Vec::new();
                 let mut open = false;
-                self.evaluator.observe_root_rewrite_equality(self.execution, self.owner, self.activation, row.index, term, self.ids,
+                self.evaluator.observe_scoped_rewrite_equality(self.execution, self.owner, self.activation, row.index, term, Some(&row), self.ids,
                     |path, pair, equal| {
                         if !row.path.covers(path) || !path.refine(equal, false).is_empty() { open = true; return; }
                         cases.push(RootProofRow { path: path.clone(), rewrite_pair: Some((term, pair.clone())), ..row.clone() });
@@ -401,7 +406,7 @@ impl PreparedExecution<'_> {
                 _ => false,
             })
         }
-        let single_root_rewrite = drained_child.is_none() && plan.applicability.is_none() && plan.universal_domains.is_empty()
+        let single_root_rewrite = drained_child.is_none()
             && matches!(plan.steps.as_slice(), [crate::PreparedProofStep { rule: PreparedProofRule::Rewrite { .. }, .. }]);
         if !plan.decreases.is_empty() || !(direct_cases(&plan.steps) || single_root_rewrite) {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));

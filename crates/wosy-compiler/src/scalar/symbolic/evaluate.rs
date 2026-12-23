@@ -8828,6 +8828,51 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_uses_the_actual_applicable_partition_and_quantified_value() {
+        use super::super::proof_root::RootProofReadFailure as F;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "domains.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool(bool) echo = fn(v) { v };
+            proof scoped for echo(v) -> (out) where (v) forall (bool b where b == v)
+                ensures (out == b) { core.rewrite(out == b, _ == b); }
+            proof free for echo(v) -> (out) where (v) forall (bool b)
+                ensures (out == b) { core.rewrite(out == b, _ == b); }
+            proof nowhere for echo(v) -> (out) where (false) forall (bool b)
+                ensures (out == b) { core.rewrite(out == b, _ == b); }
+            proof partial for echo(v) -> (out) where (core.div_trunc<u8>(1,0) == 1) forall (bool b)
+                ensures (out == b) { core.rewrite(out == b, _ == b); }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "echo".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("echo"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        evaluator.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        let flag = Value::input_bool(BooleanInput(0));
+        let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+            PathCondition::default(), ready_inputs(&[flag.clone()]), &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("real root"); };
+        let [returning] = run.returns.as_slice() else { panic!("one unrestricted return"); };
+        for ordinal in 0..4 {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            let result = evaluator.verify_direct_root_proof(&run, &owner, run.root_call.as_ref().unwrap().activation.id(), &mut ids);
+            match ordinal {
+                0 => assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{result:?}"),
+                1 => assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span ==
+                    owner.binding().plan.as_ref().unwrap().steps[0].span && s.reason ==
+                    crate::proof_kernel::ProofFailureKind::Goal(F::Inconclusive)), "{result:?}"),
+                2 => assert!(matches!(result, Ok(None)), "{result:?}"),
+                _ => assert!(matches!(result, Err(crate::PreparedProofFailure::Domain(F::Inconclusive))), "{result:?}"),
+            }
+        }
+        assert_eq!(returning.path.fact(flag.as_bool().unwrap()), ConditionFact::BothPossible);
+    }
+
+    #[test]
     fn rewrite_runs_the_selected_prepared_context_with_the_observed_scalar() {
         use super::super::proof_root::RootProofReadFailure as F;
         let source = SourceIdentity::new("p".into(), "pkg".into(), "contexts.w".into(), "r1".into());
