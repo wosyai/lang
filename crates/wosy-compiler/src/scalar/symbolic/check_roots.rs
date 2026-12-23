@@ -712,6 +712,97 @@ mod selected_target_tests {
     use wosy_syntax::SourceIdentity;
 
     #[test]
+    fn selected_target_accesses_observe_the_prepared_extent_and_live_byte() {
+        use crate::{SemanticFact, SemanticQuery, StdlibPolicySource};
+        use super::super::ObservedCallSite;
+
+        for (index, pointer, install_access, failure) in [
+            (1, "&selected", true, None),
+            (2, "&selected", true, Some("checked index outside its extent")),
+            (1, "null", true, Some("checked access through null")),
+            (1, "&selected", false, None),
+        ] {
+            let source = SourceIdentity::new("project".into(), "fixture".into(),
+                "target-access.w".into(), format!("{index}-{pointer}-{install_access}"));
+            let text = format!(r#"%%start
+                bool() read = fn {{
+                    u64 coordinate = {index};
+                    u8[2] values = [3, 7];
+                    u8 selected = values[coordinate];
+                    *u8 pointer = {pointer};
+                    *pointer == 7
+                }};
+                unit(bool) final_policy = fn(outcome) {{
+                    core.require(outcome, {{.stdout = ""; .stderr = "target returned wrong byte"; .code = 1; .files = [];}});
+                }};
+            %%end"#);
+            let parsed = parse_source(source.clone(), text.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = prepare_scalar_project(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+            ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            let prepared = if install_access {
+                prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+                    identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+                    text: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../stdlib/src/checked_access.w")).into(),
+                    comment_categories: Vec::new(), used: Default::default(),
+                }).expect("checked access from the selected std source")
+            } else { prepared };
+            let module = SemanticModuleId::from(&source);
+            let select = |name: &str| {
+                let id = SemanticBodyId { module: module.clone(), name: name.into() };
+                let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+                body.template_id().unwrap().instance(vec![]).unwrap()
+            };
+            let entry = select("read");
+            let final_policy = select("final_policy");
+            let mut observation = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(graph) = observation.flow(&SemanticExecutionAddress::Callable(final_policy.template.clone()))
+                else { panic!("prepared final-policy graph"); };
+            let require_ordinal = graph.edges.iter().find_map(|edge| match edge.from {
+                SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
+            }).expect("authored final policy requirement");
+            let mut engine = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(result) = engine.run_selected_check(&module, RootCoverage::MainFlowOnly,
+                "Fixture", TargetMainSelection::Lowered { entry: &entry,
+                    final_policy: Some(TargetFinalPolicy { instance: &final_policy, require_ordinal }) },
+                &mut NoDemands).expect("selected Check") else { panic!("target"); };
+            let flow = result.roots.target_main.as_ref().unwrap();
+            let [ctx] = flow.entry.as_slice() else { panic!("one target entry"); };
+            let SemanticLookup::Found(run) = &ctx.execution else { panic!("real selected entry"); };
+            let mut calls = Vec::new();
+            for call in &run.calls {
+                let ObservedCallSite::CheckedAccess { occurrence } = call.site else { continue; };
+                assert_eq!(call.caller, SemanticExecutionAddress::Callable(entry.template.clone()));
+                let target = call.activation.target.nominal().expect("selected nominal helper");
+                let site_query = SemanticQuery::CheckedAccessSite { root: call.caller.clone(), occurrence, type_arguments: vec![] };
+                assert!(result.reads.reads().any(|(query, value)| query == &site_query
+                    && matches!(value, SemanticLookup::Found(SemanticFact::CheckedAccessSite(_)))));
+                calls.push(target.template.function.name.as_str());
+            }
+            assert!(result.reads.reads().any(|(query, value)| query == &SemanticQuery::EffectiveCheckedAccessPolicy
+                && matches!(value, SemanticLookup::Found(SemanticFact::EffectiveCheckedAccessPolicy(_))) == install_access));
+            if !install_access {
+                assert!(calls.is_empty() && !run.pending.is_empty() && flow.completion.is_empty());
+                assert_eq!(result.verdict, None);
+                continue;
+            }
+            if index == 2 { assert_eq!(calls, ["check_index_in_extent"]); }
+            else { assert_eq!(calls, ["check_index_in_extent", "check_non_null_address"]); }
+            assert!(run.pending.is_empty());
+            if let Some(expected) = failure {
+                assert!(flow.completion.is_empty());
+                let Some(CheckVerdict::Failure(CheckFailure::Authored(output))) = result.verdict else { panic!("selected helper failure"); };
+                assert_eq!(output.stderr, expected);
+            } else {
+                assert_eq!(flow.completion.len(), 1);
+                assert_eq!(result.verdict, Some(CheckVerdict::Success));
+            }
+        }
+    }
+
+    #[test]
     fn target_policies_receive_only_the_return_of_their_selected_prepared_producer() {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "target.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
