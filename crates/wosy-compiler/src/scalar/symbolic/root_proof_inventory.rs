@@ -98,21 +98,20 @@ mod tests {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "variants.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
             enum Item { left(bool, bool); right(bool, bool); }
-            Item(bool) select = fn(flag) {
-                if (flag) { Item x = Item.left(true, false); x }
-                else { Item x = Item.right(false, true); x }
+            bool(Item) select = fn(input) {
+                match (input) { left(a,b) { a && !b } right(a,b) { !a && b } }
             };
-            proof keep for select(flag) -> (out) ensures (true) {
-                match (out) {
-                    right(a,b) { core.show(!a); core.show(b); core.show(!flag); }
-                    left(a,b) { core.show(a); core.show(!b); core.show(flag); }
+            proof keep for select(item) -> (out) ensures (true) {
+                match (item) {
+                    right(a,b) { core.show(out == (!a && b)); }
+                    left(a,b) { core.show(out == (a && !b)); }
                 }
             }
-            proof bad_left for select(flag) -> (out) ensures (true) {
-                match (out) { right(a,b) { core.show(b); } left(a,b) { core.show(b); } }
+            proof bad_left for select(item) -> (out) ensures (true) {
+                match (item) { right(a,b) { core.show(out == (!a && b)); } left(a,b) { core.show(out != (a && !b)); } }
             }
-            proof bad_right for select(flag) -> (out) ensures (true) {
-                match (out) { left(a,b) { core.show(a); } right(a,b) { core.show(a); } }
+            proof bad_right for select(item) -> (out) ensures (true) {
+                match (item) { left(a,b) { core.show(out == (a && !b)); } right(a,b) { core.show(out != (!a && b)); } }
             }
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -125,22 +124,30 @@ mod tests {
         let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::Package, &mut observer)
             else { panic!("package"); };
         let [extra] = roots.additional.as_slice() else { panic!("one callable"); };
-        let [ctx] = extra.contexts.as_slice() else { panic!("symbolic bool"); };
-        let SemanticLookup::Found(part) = &ctx.execution else { panic!("executed"); };
-        assert_eq!(part.returns.len(), 2);
-        let [receipt] = observer.0.as_slice() else { panic!("one root receipt"); };
-        assert_eq!(&receipt.activation, part.root_call.as_ref().unwrap().activation.id());
-        assert_eq!(receipt.declarations.len(), 3);
-        for item in &receipt.declarations {
-            match (item.name.as_str(), &item.outcome) {
-                ("keep", LocalObligation::Verified(d)) if d.dependencies().is_empty() => (),
-                ("bad_left" | "bad_right", LocalObligation::Pending(PreparedProofFailure::Step(f))) => {
-                    let plan = prepared.proof_plans(item.ordinal)[0].plan.as_ref().unwrap();
-                    let crate::PreparedProofRule::Match { arms, .. } = &plan.steps[0].rule else { panic!("match"); };
-                    assert_eq!(f.span, arms[1].steps[0].span);
-                    assert_eq!(f.reason, ProofFailureKind::Goal(RootProofReadFailure::Inconclusive));
+        assert_eq!(extra.contexts.len(), 2);
+        assert_eq!(observer.0.len(), 2);
+        let mut tags = std::collections::BTreeSet::new();
+        for ctx in &extra.contexts {
+            let SemanticLookup::Found(part) = &ctx.execution else { panic!("executed"); };
+            let root = &part.root_call.as_ref().unwrap().activation;
+            let [super::super::Value::Enumeration(input)] = root.arguments.as_slice() else { panic!("enum input"); };
+            assert!(tags.insert(input.tag));
+            let receipt = observer.0.iter().find(|r| &r.activation == root.id()).expect("receipt for input");
+            assert_eq!(receipt.declarations.len(), 3);
+            for item in &receipt.declarations {
+                let plan = prepared.proof_plans(item.ordinal)[0].plan.as_ref().unwrap();
+                let crate::PreparedProofRule::Match { arms, .. } = &plan.steps[0].rule else { panic!("match"); };
+                match (item.name.as_str(), &item.outcome) {
+                    ("keep", LocalObligation::Verified(d)) if d.dependencies().is_empty() => (),
+                    ("bad_left" | "bad_right", LocalObligation::Verified(d))
+                        if arms[0].tag == input.tag && d.dependencies().is_empty() => (),
+                    ("bad_left" | "bad_right", LocalObligation::Pending(PreparedProofFailure::Step(f)))
+                        if arms[1].tag == input.tag => {
+                        assert_eq!(f.span, arms[1].steps[0].span);
+                        assert_eq!(f.reason, ProofFailureKind::Goal(RootProofReadFailure::Inconclusive));
+                    }
+                    _ => panic!("unexpected match result: {item:?}"),
                 }
-                _ => panic!("unexpected match result: {item:?}"),
             }
         }
     }
