@@ -319,9 +319,21 @@ pub(super) fn refine_conflicts(
             return Some(ObservedConflict { loan, carrier: origins[0], overlap,
                 checked: Some(CheckedCooccurrence { operand, accompanying, grants, direct_authority, reborrow_authority }) });
         }
-        origins.into_iter().find(|&origin|
+        let carrier = origins.into_iter().find(|&origin|
             solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint
-        ).map(|carrier| ObservedConflict { loan, carrier, overlap, checked: None })
+        )?;
+        // A surviving reborrow can hide a disjoint local behind its checked
+        // root. Trace only that live candidate's exact, acyclic grant chain;
+        // never substitute today's index values for the frozen projections.
+        if overlap == PlaceRelation::Unknown && matches!(&probe.place.root, PlaceRoot::Storage(_))
+            && facts.sites.get(loan.0).is_some_and(|site| matches!(&site.place.root, PlaceRoot::CheckedReference { .. }))
+            && resolved_loan_place(facts, solver, loan).is_some_and(|active|
+                ownership_prepare::relate_direct_places(probe.place, &active, |_, _| IndexRelation::Unknown)
+                    == PlaceRelation::Disjoint)
+        {
+            return None;
+        }
+        Some(ObservedConflict { loan, carrier, overlap, checked: None })
     }).collect()
 
 }
