@@ -425,7 +425,7 @@ Pair(Pair) carry = fn(input) { input };
 };
 generic T;
 T(T) echo = fn(value) { value };
-*u8(*u8) invoke_generic = fn(value) { echo(value) };
+*u8(*u8) invoke_generic = fn(value) { echo<*u8>(value) };
 %%end"#.to_owned(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
