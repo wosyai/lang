@@ -2448,23 +2448,63 @@ impl PreparedExecution<'_> {
         {
             return SemanticLookup::Unavailable;
         }
-        let Some(term) = binding.plan.as_ref().and_then(|plan| plan.decreases.get(coordinate)).copied()
+        self.partition_call_entry_measures(owner, &root.activation, &root.observations,
+            &call.activation, &call.observations, &call.trace, coordinate, ids)
+    }
+
+    /// A recursive edge not executed by the ordinary symbolic evaluator.
+    /// The DeferredCycle already owns a real entry receipt; it supplies no
+    /// return, completion, or induction result.
+    pub(crate) fn partition_deferred_root_decrease(
+        &mut self, execution: &ExecutionPartition, owner: &crate::PreparedProofInstance,
+        parent: &ActivationId, child: &ActivationId, deferred_index: usize, occurrence: usize,
+        coordinate: usize, ids: &mut EvaluationIds,
+    ) -> SemanticLookup<(ExecutionPartition, ExecutionPartition)> {
+        if execution.purpose != EvalPurpose::Check || !execution.matches_prepared(self.prepared)
+            || !owner.matches_prepared(self.prepared) || parent == child
+        {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(root) = execution.root_call.as_ref().filter(|root| root.activation.id() == parent)
             else { return SemanticLookup::Unavailable; };
-        let Some(parent_observations) = root.observations.merge_initial_observations(&call.observations)
+        let Some(instance) = root.activation.target.nominal()
+            .filter(|target| owner.binding().instance.as_ref() == Some(*target))
+            else { return SemanticLookup::Unavailable; };
+        let Some(cycle) = execution.deferred_cycles.get(deferred_index) else { return SemanticLookup::Unavailable; };
+        if execution.entry_root != Root::Callable(instance.template.clone())
+            || cycle.activation.id() != child || cycle.caller_activation.as_ref() != Some(parent)
+            || cycle.previous.as_ref() != Some(parent) || cycle.caller != execution.entry_root
+            || cycle.occurrence != occurrence || cycle.activation.target.nominal() != Some(instance)
+        {
+            return SemanticLookup::Unavailable;
+        }
+        self.partition_call_entry_measures(owner, &root.activation, &root.observations,
+            &cycle.activation, &cycle.observations, &cycle.trace, coordinate, ids)
+    }
+
+    fn partition_call_entry_measures(
+        &mut self, owner: &crate::PreparedProofInstance,
+        parent: &CallActivation<Value, ()>, parent_observations: &PlaceObservations,
+        child: &CallActivation<Value, ()>, child_observations: &PlaceObservations,
+        trace: &PathTrace, coordinate: usize, ids: &mut EvaluationIds,
+    ) -> SemanticLookup<(ExecutionPartition, ExecutionPartition)> {
+        let Some(term) = owner.binding().plan.as_ref().and_then(|plan| plan.decreases.get(coordinate)).copied()
+            else { return SemanticLookup::Unavailable; };
+        let Some(parent_observations) = parent_observations.merge_initial_observations(child_observations)
             else { return SemanticLookup::Unavailable; };
         // The child's entry path is the actual corridor where this call was
         // observed. Its memory and the parent's entry memory remain distinct.
-        let path = &call.activation.entry_path;
-        let current = self.partition_bound_proof_region(owner, term, &root.activation.arguments, None,
-            path.clone(), root.activation.entry_memory(), parent_observations, call.trace.clone(), ids);
-        let current = match current {
+        let path = &child.entry_path;
+        let current = match self.partition_bound_proof_region(owner, term, &parent.arguments, None,
+            path.clone(), parent.entry_memory(), parent_observations, trace.clone(), ids)
+        {
             SemanticLookup::Found(current) => current,
             SemanticLookup::Absent => return SemanticLookup::Absent,
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
-        self.partition_bound_proof_region(owner, term, &call.activation.arguments, None,
-            path.clone(), call.activation.entry_memory(), call.observations.clone(), call.trace.clone(), ids)
+        self.partition_bound_proof_region(owner, term, &child.arguments, None,
+            path.clone(), child.entry_memory(), child_observations.clone(), trace.clone(), ids)
             .map(|next| (current, next))
     }
 
@@ -8630,22 +8670,22 @@ proof measure for walk(input, level) -> (out) ensures (out == 7) decreases (leve
             &mut NoDemands, Some(&instance), None, Arc::from([]), None,
         ) else { panic!("missing executable root"); };
         let parent = run.root_call.as_ref().unwrap().activation.id();
-        let (index, call) = run.observed_children(parent).next().expect("observed direct child");
-        let ObservedCallSite::Expression(occurrence) = call.site else { panic!("authored call"); };
+        let [call] = run.deferred_cycles.as_slice() else { panic!("one deferred recursive call"); };
+        let occurrence = call.occurrence;
         let child = call.activation.id();
-        let SemanticLookup::Found((current, next)) = evaluator.partition_observed_root_decrease(
-            &run, &owner, parent, child, index, occurrence, 0, &mut ids,
+        let SemanticLookup::Found((current, next)) = evaluator.partition_deferred_root_decrease(
+            &run, &owner, parent, child, 0, occurrence, 0, &mut ids,
         ) else { panic!("missing measure partitions"); };
         for (partition, expected) in [(current, 1), (next, 0)] {
             assert!(partition.calls.is_empty() && partition.pending.is_empty());
             let [row] = partition.returns.as_slice() else { panic!("one measured row"); };
             assert!(matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(expected)));
         }
-        assert!(matches!(evaluator.partition_observed_root_decrease(
-            &run, &owner, parent, child, index, occurrence + 1, 0, &mut ids,
+        assert!(matches!(evaluator.partition_deferred_root_decrease(
+            &run, &owner, parent, child, 0, occurrence + 1, 0, &mut ids,
         ), SemanticLookup::Unavailable));
-        assert!(matches!(evaluator.partition_observed_root_decrease(
-            &run, &owner, parent, child, index + 1, occurrence, 0, &mut ids,
+        assert!(matches!(evaluator.partition_deferred_root_decrease(
+            &run, &owner, parent, child, 1, occurrence, 0, &mut ids,
         ), SemanticLookup::Unavailable));
     }
 
