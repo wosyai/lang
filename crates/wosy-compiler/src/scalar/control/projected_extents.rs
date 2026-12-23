@@ -504,7 +504,7 @@ enum RecordCallEndpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FormalRecordMoveReceipt {
+pub(in crate::scalar) struct FormalRecordMoveReceipt {
     source: ReferenceBindingId,
     moved: CfgPointId,
     call: CfgPointId,
@@ -1019,6 +1019,13 @@ impl<'a> ProjectedExtents<'a> {
             RecordCallEndpoint::ReturnOutput { point: *point }
         };
         Some(FormalRecordMoveReceipt { source: source.clone(), moved, call, ordinal, endpoint })
+    }
+
+    pub(in crate::scalar) fn censused_formal_record_move(
+        &self, ordinal: OccurrenceOrdinal, declaration: &wosy_syntax::SourceSpan, nominal: &ScalarStructId,
+    ) -> Option<FormalRecordMoveReceipt> {
+        let call = self.censused_record_call(ordinal, declaration)?;
+        self.formal_record_call_receipt(call, ordinal, nominal)
     }
 
     // Callee half only: identify the unique whole-value move of the formal

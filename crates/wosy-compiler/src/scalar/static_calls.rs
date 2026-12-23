@@ -720,6 +720,9 @@ impl<'a> ScalarBuildValidation<'a> {
                 (eligible && arm.is_none()).then(|| self.closed_projected_record_return(module, item)
                     .map(|plan| ((module, item, arm), plan))).flatten()).collect();
             result.install_projected_record_returns(&self.prepared.project, &self.prepared.calls, reservations, &producers,
+                |(module, item, arm), ordinal, declaration, nominal|
+                    self.results.projected_array_extents(module, item, arm)?
+                        .censused_formal_record_move(ordinal, declaration, nominal),
                 |(module, item, arm), receipts| {
                     let mut query = self.results.projected_array_extents(module, item, arm)?;
                     let mut lanes = BTreeMap::new();

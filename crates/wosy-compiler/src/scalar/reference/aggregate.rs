@@ -3738,6 +3738,15 @@ struct ExactRecordIdentityLeaf {
     nominal: ScalarStructId,
 }
 
+type RecordMoveSite = crate::scalar::control::projected_extents::FormalRecordMoveReceipt;
+
+// Intermediate caller evidence is deliberately not a ClosedBody ABI grant.
+#[derive(Debug)]
+struct CensusedRecordIdentity {
+    calls: BTreeMap<(BodyKey, usize), RecordMoveSite>,
+    nominal: ScalarStructId,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ClosedAggregates {
     bodies: BTreeMap<BodyKey, ClosedBody>,
@@ -6956,6 +6965,7 @@ impl ClosedAggregates {
         &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,
         producers: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
+        check_move_site: impl Fn(BodyKey, OccurrenceOrdinal, &SourceSpan, &ScalarStructId) -> Option<RecordMoveSite>,
         close_receiver: impl Fn(BodyKey, &[(OccurrenceOrdinal, &SourceSpan, &crate::scalar::control::ClosedProjectedOwner)])
             -> Option<crate::scalar::control::ClosedProjectedOwner>,
     ) -> Result<(), String> {
@@ -6990,6 +7000,17 @@ impl ClosedAggregates {
                 }
             }
         }
+        let identity_candidates: BTreeMap<_, _> = self.exact_record_identity_leaves.iter()
+            .filter_map(|(&key, leaf)| {
+                let declaration = identities.get(&key)?;
+                let sites = census.closed_direct_sites(key)?;
+                if sites.is_empty() { return None; }
+                let calls = sites.iter().map(|site| {
+                    let receipt = check_move_site(site.body, site.occurrence, declaration, &leaf.nominal)?;
+                    Some(((site.body, site.occurrence.0), receipt))
+                }).collect::<Option<BTreeMap<_, _>>>()?;
+                Some((key, CensusedRecordIdentity { calls, nominal: leaf.nominal.clone() }))
+            }).collect();
         let mut proved = producers.clone();
         let mut to_propagate: BTreeSet<_> = proved.keys().copied().collect();
         let mut by_receiver = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
@@ -7014,6 +7035,16 @@ impl ClosedAggregates {
                 if let Some(plan) = close_receiver(receiver, &receipts).filter(|plan| plan.returning_record.is_some()) {
                     proved.insert(receiver, plan);
                     to_propagate.insert(receiver);
+                }
+            }
+        }
+        for (key, candidate) in identity_candidates {
+            if let Some(proof) = proved.get(&key) {
+                let returned = proof.returning_record.as_ref().ok_or("invalid identity record producer proof")?;
+                if !candidate.calls.is_empty()
+                    && returned.fields.iter().all(|field| field.structure == candidate.nominal)
+                {
+                    return Err("censused record formal competes with a fresh record result".into());
                 }
             }
         }
