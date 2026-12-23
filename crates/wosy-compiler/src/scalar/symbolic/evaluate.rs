@@ -8823,6 +8823,52 @@ mod tests {
     }
 
     #[test]
+    fn boolean_identity_rewrite_distinguishes_equality_from_the_replacement_goal() {
+        use super::super::proof_root::RootProofReadFailure as F;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "bools.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool(bool) echo = fn(v) { v };
+            proof forwards for echo(v) -> (out) ensures (out) { core.rewrite(out == v, _); }
+            proof backwards for echo(v) -> (out) ensures (v) { core.rewrite(out == v, _); }
+            proof unequal for echo(v) -> (out) ensures (out) { core.rewrite(out == false, _); }
+            proof unmatched for echo(v) -> (out) ensures (true) { core.rewrite(out == v, _); }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "echo".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed echo"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        evaluator.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        for bit in [true, false] {
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+                PathCondition::default(), ready_inputs(&[Value::Bool(Condition::Constant(bit))]), &mut ids,
+                Memory::default(), PlaceObservations::default(), &mut NoDemands, Some(&instance), None, Arc::from([]), None)
+                else { panic!("real root"); };
+            let activation = run.root_call.as_ref().unwrap().activation.id();
+            for ordinal in 0..4 {
+                let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+                let binding = owner.binding();
+                let plan = binding.plan.as_ref().unwrap();
+                let result = evaluator.verify_direct_root_proof(&run, &owner, activation, &mut ids);
+                if ordinal < 2 && bit { assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{result:?}"); }
+                else {
+                    let (span, reason) = match (ordinal, bit) {
+                        (3, _) => (plan.steps[0].span, F::Unsupported),
+                        (2, true) => (plan.steps[0].span, F::Inconclusive),
+                        _ => (binding.terms[plan.conclusion].span, F::Inconclusive),
+                    };
+                    assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span == span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(reason)), "{ordinal} {bit}: {result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rewrite_observes_both_sides_of_only_the_published_equality_on_each_path() {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "pairs.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start

@@ -47,6 +47,7 @@ enum RootGoal {
     Variant { term: usize, tag: u32, span: wosy_syntax::ByteSpan, arity: usize },
     WitnessDomain(Option<usize>),
     WitnessPredicate(usize),
+    RewrittenBool { equality: usize, side: crate::RewriteOperand },
     Unsupported,
 }
 
@@ -56,6 +57,7 @@ struct RootProofRow {
     path: PathCondition,
     universals: Vec<Value>,
     locals: Option<ObservedProofLocals>,
+    rewrite_pair: Option<(usize, [Value; 2])>,
 }
 
 struct RootProofEngine<'a, 'p> {
@@ -181,14 +183,32 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         Err(RootProofReadFailure::Unsupported)
     }
 
-    fn rewrite(&mut self, _: &Self::Goal, _: &Self::Goal, _: &usize) -> Result<Self::Goal, RootProofReadFailure> {
-        Err(RootProofReadFailure::Unsupported)
+    fn rewrite(&mut self, current: &Self::Goal, equation: &Self::Goal, context: &usize) -> Result<Self::Goal, RootProofReadFailure> {
+        use crate::{ProofTypedForm as F, PreparedProofInput as I};
+        let (RootGoal::Term(current), RootGoal::Term(equality)) = (current, equation) else {
+            return Err(RootProofReadFailure::Unsupported);
+        };
+        let terms = &self.owner.binding().terms;
+        let graph = |i: usize| terms.get(i).map(|t| &t.graph).ok_or(RootProofReadFailure::Unavailable);
+        let (current, equation, context) = (graph(*current)?, graph(*equality)?, graph(*context)?);
+        if !matches!(context.form, F::Bound(I::RewriteHole)) { return Err(RootProofReadFailure::Unsupported); }
+        let F::Apply { operands, .. } = &equation.form else { return Err(RootProofReadFailure::Unsupported); };
+        if !operands.iter().all(|op| matches!(op.form, F::Bound(I::CallInput(_) | I::CallOutput(_))
+            | F::Constant(crate::SemanticConstant::Boolean(_)))) { return Err(RootProofReadFailure::Unsupported); }
+        let (_, side) = crate::select_prepared_rewrite(current, equation, context, terms)
+            .map_err(|_| RootProofReadFailure::Unsupported)?;
+        Ok(RootGoal::RewrittenBool { equality: *equality, side })
     }
 
-    fn validate_rewrite_transport(&mut self, _: &RootProofRow, _: &Self::Goal, _: &Self::Goal)
+    fn validate_rewrite_transport(&mut self, row: &RootProofRow, _: &Self::Goal, rewritten: &Self::Goal)
         -> Result<std::collections::BTreeSet<Self::SummaryDependency>, RootProofReadFailure>
     {
-        Err(RootProofReadFailure::Unsupported)
+        let RootGoal::RewrittenBool { equality, .. } = rewritten else { return Err(RootProofReadFailure::Unsupported); };
+        let (_, pair) = row.rewrite_pair.as_ref().filter(|(i, _)| i == equality).ok_or(RootProofReadFailure::Unavailable)?;
+        let [Value::Bool(_), Value::Bool(_)] = pair else { return Err(RootProofReadFailure::Unsupported); };
+        let same = row.path.observed_equality_condition(&pair[0], &pair[1]).ok_or(RootProofReadFailure::Inconclusive)?;
+        if !row.path.refine(&same, false).is_empty() { return Err(RootProofReadFailure::Inconclusive); }
+        Ok(Default::default())
     }
 
     fn witness_obligations(&mut self, _: &RootProofRow, _: &Self::Goal, _: &usize)
@@ -221,6 +241,26 @@ impl ProofEngine for RootProofEngine<'_, '_> {
     fn establish_states(&mut self, row: RootProofRow, goal: &RootGoal) -> Result<Vec<RootProofRow>, RootProofReadFailure> {
         use RootProofReadFailure as F;
         let (term, failure) = match *goal {
+            RootGoal::RewrittenBool { equality, side } => {
+                let (_, pair) = row.rewrite_pair.as_ref().filter(|(i, _)| *i == equality).ok_or(F::Unavailable)?;
+                let Value::Bool(value) = &pair[match side { crate::RewriteOperand::Left => 0, crate::RewriteOperand::Right => 1 }]
+                    else { return Err(F::Unsupported); };
+                return row.path.refine(value, false).is_empty().then_some(vec![row]).ok_or(F::Inconclusive);
+            }
+            RootGoal::Term(term) if self.owner.binding().terms.get(term).is_some_and(|t|
+                t.evaluation == crate::PreparedProofTermEvaluation::RewriteEqualityOperands) => {
+                let mut cases = Vec::new();
+                let mut open = false;
+                self.evaluator.observe_root_rewrite_equality(self.execution, self.owner, self.activation, row.index, term, self.ids,
+                    |path, pair, equal| {
+                        if !row.path.covers(path) || !path.refine(equal, false).is_empty() { open = true; return; }
+                        cases.push(RootProofRow { path: path.clone(), rewrite_pair: Some((term, pair.clone())), ..row.clone() });
+                    }).ok_or(F::Unavailable)?;
+                if open || cases.is_empty() || !row.path.uncovered_by(cases.iter().map(|r| &r.path)).is_empty() {
+                    return Err(F::Inconclusive);
+                }
+                return Ok(cases);
+            }
             RootGoal::Term(term) => {
                 let (yes, no) = self.predicate_rows(&row, term, ProofReadPhase::CallReturn)?;
                 return no.is_empty().then_some(yes).ok_or(F::Inconclusive);
@@ -336,13 +376,15 @@ impl PreparedExecution<'_> {
                 _ => false,
             })
         }
-        if !plan.decreases.is_empty() || !direct_cases(&plan.steps) {
+        let single_root_rewrite = drained_child.is_none() && plan.applicability.is_none() && plan.universal_domains.is_empty()
+            && matches!(plan.steps.as_slice(), [crate::PreparedProofStep { rule: PreparedProofRule::Rewrite { .. }, .. }]);
+        if !plan.decreases.is_empty() || !(direct_cases(&plan.steps) || single_root_rewrite) {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));
         }
         let mut engine = RootProofEngine { evaluator: self, execution, owner, activation, drained_child, ids };
         let rows = rows.map(|(index, path)| ObservedReturn {
             activation: activation.clone(), state: RootProofRow {
-                index, path, universals: Vec::new(), locals: None,
+                index, path, universals: Vec::new(), locals: None, rewrite_pair: None,
             },
         });
         verify_prepared_returning(&mut engine, binding, activation, ReturnClosure::Closed, rows)
