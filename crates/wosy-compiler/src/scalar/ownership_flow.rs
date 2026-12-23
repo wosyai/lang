@@ -2747,6 +2747,31 @@ u8() inspect = fn { 7 };
     }
 
     #[test]
+    fn numeric_calls_share_an_instance_but_keep_distinct_call_site_reads() {
+        use crate::scalar::{SemanticPrimitive, SemanticQuery};
+        let (prepared, root) = prepare(r#"
+generic T;
+T(T) identity = fn(x) { x };
+generic T;
+T(T) relay = fn(x) { identity<T>(x) };
+u8() inspect = fn { relay<u16>(11); relay<u8>(2); relay<u8>(3) };
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let selection = super::super::ownership_contexts::selected_contexts(&prepared, [caller.clone()]).unwrap();
+        assert!(selection.selected.contains(&caller));
+        let instances: BTreeSet<_> = selection.selected.iter().filter_map(|row| row.instance.as_ref())
+            .map(|id| (id.template.function.name.as_str(), id.type_arguments.clone())).collect();
+        let expected = ["relay", "identity"].into_iter().flat_map(|name|
+            [SemanticPrimitive::U8, SemanticPrimitive::U16].map(|ty| (name, vec![SemanticType::Primitive(ty)])));
+        assert_eq!(instances, expected.collect());
+        let call_sites: BTreeSet<_> = selection.reads.receipts().filter_map(|row| match &row.query {
+            SemanticQuery::Invocation { root: owner, ordinal } if owner == &root => Some(*ordinal),
+            _ => None,
+        }).collect();
+        assert_eq!(call_sites.len(), 3);
+    }
+
+    #[test]
     fn a_binding_retains_the_selected_lane_and_records_the_rest_as_discards() {
         let (prepared, root) = prepare(r#"
 (u8, u8)() pair = fn { 3, 4 };

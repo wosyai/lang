@@ -224,19 +224,21 @@ pub(super) fn selected_contexts(
                 .map_err(|_| SelectionError::InvalidReceipt)?);
         }
         for call in &pattern.calls {
+            let specialized;
             let id = match call {
-                Call::Instance(id) => id.clone(),
+                Call::Instance(id) => id,
                 Call::Template { target, arguments } => {
                     let mut args = arguments.clone();
                     for ty in &mut args {
                         body.instantiate(ty).map_err(|_| SelectionError::InvalidReceipt)?;
                     }
-                    target.instance(args).ok_or(SelectionError::InvalidReceipt)?
+                    specialized = target.instance(args).ok_or(SelectionError::InvalidReceipt)?;
+                    &specialized
                 }
                 _ => continue,
             };
             pending.insert(Context::validated(&Scope::Callable(id.template.clone()),
-                (id.template.generic_arity != 0).then_some(&id))
+                (id.template.generic_arity != 0).then_some(id))
                 .map_err(|_| SelectionError::InvalidReceipt)?);
         }
     }
