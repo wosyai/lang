@@ -966,19 +966,24 @@ mod tests {
         let tracked = capture(&query.finish(), |_| None).unwrap();
         let retained_member = RetainedMember(result);
         let producer = [14; 32];
-        let (derived, mut objects) = encode_derivation(producer, &subject, &cold, &retained_member, &tracked, vec![]).unwrap();
-
         const MEMBER_SLOT: u32 = 91;
-        let read = store.read(cold.snapshot).await.unwrap().unwrap();
-        let old_provenance = read.component(RootKind::Provenance).unwrap().unwrap();
-        let mut snapshot = read.selected_snapshot().unwrap();
-        let mut attached = old_provenance.edges().to_vec();
-        attached.push(Edge { kind: EdgeKind::Contains, slot: MEMBER_SLOT, to: derived.id().unwrap() });
-        let provenance = Node::new(NodeKind::Provenance, old_provenance.data().to_vec(), attached).unwrap();
-        snapshot.roots.insert(RootKind::Provenance, provenance.id().unwrap());
-        drop(read);
-        objects.extend([derived, provenance]);
-        let retained_result = store.publish_with_lease(&snapshot, objects, Some(scope(1).result)).await.unwrap();
+        async fn with_observation(
+            store: &GraphStore, base: crate::graph::SnapshotId, grant: LeaseGrant,
+            derived: Node, mut objects: Vec<Node>,
+        ) -> crate::graph::SnapshotId {
+            let read = store.read(base).await.unwrap().unwrap();
+            let old_provenance = read.component(RootKind::Provenance).unwrap().unwrap();
+            let mut snapshot = read.selected_snapshot().unwrap();
+            let mut attached = old_provenance.edges().to_vec();
+            attached.push(Edge { kind: EdgeKind::Contains, slot: MEMBER_SLOT, to: derived.id().unwrap() });
+            let provenance = Node::new(NodeKind::Provenance, old_provenance.data().to_vec(), attached).unwrap();
+            snapshot.roots.insert(RootKind::Provenance, provenance.id().unwrap());
+            drop(read);
+            objects.extend([derived, provenance]);
+            store.publish_with_lease(&snapshot, objects, Some(grant)).await.unwrap()
+        }
+        let (derived, objects) = encode_derivation(producer, &subject, &cold, &retained_member, &tracked, vec![]).unwrap();
+        let retained_result = with_observation(&store, cold.snapshot, scope(1).result, derived, objects).await;
         let cold_context = cold.occurrence_context;
         drop(cold);
         store.close().await.unwrap();
@@ -1108,60 +1113,6 @@ mod tests {
         use crate::projection::{admit_projection, restore_projection, RestoredProjection};
         use wosy_protocol::{Outcome, Projection, Response};
 
-        let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
-        let snapshot = store.snapshot(after_gap.snapshot).unwrap().unwrap();
-        let artifact_source = snapshot.roots[&RootKind::ExecutableSource];
-        let artifact_dependencies = snapshot.roots[&RootKind::Dependencies];
-        let policy_sources = {
-            let read = store.read(after_gap.snapshot).await.unwrap().unwrap();
-            let packages = wosy_project::NamespacePackages {
-                root_name: "fixture", root_source: None, dependencies: &Default::default(),
-            };
-            PolicySources::resolve(&read, &packages, "p", &Default::default()).unwrap()
-        };
-        // The fixture has no comptime syntax; this is its actual empty
-        // invocation set, not a substitute for any Symbolic/Proof producer.
-        let (comptime, _) = crate::comptime::accept_results(
-            after_gap.snapshot.wire(), vec![], vec![], |_, _| unreachable!("source has no comptime"),
-        ).unwrap();
-        let values = comptime.id().unwrap();
-        let target = Node::new(NodeKind::TargetInput, b"native output fixture".to_vec(), vec![]).unwrap();
-        let build_inputs = target.id().unwrap();
-        let build_scope = scope(6);
-        let version = [17; 32];
-        let ready = admit_projection(&store, snapshot, build_scope.derive_inputs, Projection::Build,
-            Some(version), after_gap.occurrence_context, values, vec![comptime], false).await.unwrap();
-        let claim = JobClaim { worker_event: [9; 32], expires_unix_millis: 900 };
-        assert!(store.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
-        let emitted = crate::canonical_build::complete(&store, &cas, &after_gap, BuildAttempt {
-            ready: &ready, grant: build_scope.result, claim, now_unix_millis: &|| Ok(520), producer: version,
-        }, vec![Variant {
-            package: package.0, source: artifact_source, dependencies: artifact_dependencies,
-            target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
-            backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
-            builder: [7; 32], builder_arguments: vec![], root_exports: None,
-            stdlib: policy_sources,
-            patches: vec![], comptime_values: values, build_inputs, parameters: Default::default(),
-            maximum_ir_bytes: 1_048_576,
-        }], vec![target], |validation| {
-            assert!(validation.prepared().project().modules.len() == 2);
-            Ok(crate::canonical_build::BuildEvidence { roots: Vec::new(), nodes: Vec::new() })
-        }).await.unwrap();
-        assert_eq!(emitted.outcome, Outcome::Accepted);
-        let [artifact] = emitted.artifacts.as_slice() else { panic!("one real partition expected"); };
-        let first = crate::partition::read(&store, &cas, principal, 530, crate::partition::Selection {
-            root: emitted.root.wire(), artifact: artifact.key, partition: artifact.partition,
-            offset: 0, bytes: 1024,
-        }).await.unwrap();
-        assert!(matches!(first, Response::PartitionChunk { total_bytes, bytes, .. }
-            if total_bytes > 0 && !bytes.is_empty()));
-        let restore_grant = LeaseGrant { principal, lease: LeaseId([70; 32]), expires_unix_millis: 1000 };
-        let Some(RestoredProjection::Build(_, restored)) =
-            restore_projection(&store, &ready, restore_grant, 540).await.unwrap() else {
-            panic!("the retained real Build partition was not reused")
-        };
-        assert_eq!(restored.artifacts[0].partition, artifact.partition);
-
         // The real routing adapter must derive no AST for a source that is
         // present in the catalog but cannot be reached by the chosen target.
         use wosy_project::{NamespacePackages, PackageRelativePath, SourceIdentity as ProjectSource};
@@ -1197,9 +1148,83 @@ mod tests {
         }, configuration(), route).await.unwrap() else { panic!("canonical namespace route rejected reachable code"); };
         assert_eq!((reachable.files_rederived, reachable.files_reused), (1, 1));
         assert!(reachable.typed_is_resident());
-        let old_snapshot = reachable.snapshot;
+        let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
+        let snapshot = store.snapshot(reachable.snapshot).unwrap().unwrap();
+        let artifact_source = snapshot.roots[&RootKind::ExecutableSource];
+        let artifact_dependencies = snapshot.roots[&RootKind::Dependencies];
+        let policy_sources = {
+            let read = store.read(reachable.snapshot).await.unwrap().unwrap();
+            let routed = NamespacePackages { root_name: "main", root_source: None, dependencies: &packages };
+            PolicySources::resolve(&read, &routed, "worktree", &addresses).unwrap()
+        };
+        // The fixture has no comptime syntax; this is its actual empty
+        // invocation set, not a substitute for any Symbolic/Proof producer.
+        let (comptime, _) = crate::comptime::accept_results(
+            reachable.snapshot.wire(), vec![], vec![], |_, _| unreachable!("source has no comptime"),
+        ).unwrap();
+        let values = comptime.id().unwrap();
+        let target = Node::new(NodeKind::TargetInput, b"native output fixture".to_vec(), vec![]).unwrap();
+        let build_inputs = target.id().unwrap();
+        let build_scope = scope(6);
+        let version = [17; 32];
+        let ready = admit_projection(&store, snapshot, build_scope.derive_inputs, Projection::Build,
+            Some(version), reachable.occurrence_context, values, vec![comptime], false).await.unwrap();
+        let claim = JobClaim { worker_event: [9; 32], expires_unix_millis: 900 };
+        assert!(store.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
+        let emitted = crate::canonical_build::complete(&store, &cas, &reachable, BuildAttempt {
+            ready: &ready, grant: build_scope.result, claim, now_unix_millis: &|| Ok(520), producer: version,
+        }, vec![Variant {
+            package: package.0, source: artifact_source, dependencies: artifact_dependencies,
+            target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
+            backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
+            builder: [7; 32], builder_arguments: vec![], root_exports: None,
+            stdlib: policy_sources,
+            patches: vec![], comptime_values: values, build_inputs, parameters: Default::default(),
+            maximum_ir_bytes: 1_048_576,
+        }], vec![target], |validation| {
+            assert!(validation.prepared().project().modules.len() == 2);
+            Ok(crate::canonical_build::BuildEvidence { roots: Vec::new(), nodes: Vec::new() })
+        }).await.unwrap();
+        assert_eq!(emitted.outcome, Outcome::Accepted);
+        let [artifact] = emitted.artifacts.as_slice() else { panic!("one real partition expected"); };
+        let first = crate::partition::read(&store, &cas, principal, 530, crate::partition::Selection {
+            root: emitted.root.wire(), artifact: artifact.key, partition: artifact.partition,
+            offset: 0, bytes: 1024,
+        }).await.unwrap();
+        assert!(matches!(first, Response::PartitionChunk { total_bytes, bytes, .. }
+            if total_bytes > 0 && !bytes.is_empty()));
+        let restore_grant = LeaseGrant { principal, lease: LeaseId([70; 32]), expires_unix_millis: 1000 };
+        let Some(RestoredProjection::Build(_, restored)) =
+            restore_projection(&store, &ready, restore_grant, 540).await.unwrap() else {
+            panic!("the retained real Build partition was not reused")
+        };
+        assert_eq!(restored.artifacts[0].partition, artifact.partition);
+
+        // Preserve a real absent namespace lookup alongside the completed Build.
+        // Its subject lives in the unchanged imported module, not the edited entry.
+        let entry = SemanticModuleId { project: "worktree".into(), package: "main".into(), path: "a.w".into() };
+        let typed = reachable.typed(&store).unwrap();
+        let module = SemanticModuleId { path: "b.w".into(), ..entry.clone() };
+        let SemanticLookup::Found(body) = typed.semantic_ordinary_body(&SemanticBodyId { module, name: "g".into() }).result
+            else { panic!("expected routed callable"); };
+        let alias_subject = Subject::Callable(body.template_id().unwrap().clone());
+        let mut read = typed.semantic_queries();
+        #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+        struct AliasMissing(bool);
+        impl PersistedCompilerValue for AliasMissing {
+            const KIND: NodeKind = NodeKind::PreparedFact;
+            const SCHEMA: &'static str = "fixture:absent-namespace-v1";
+            const NOMINAL_ONLY: bool = true;
+        }
+        let absent = read.namespace_member(&entry, "renamed", "g");
+        assert_eq!(absent, SemanticLookup::Absent);
+        let value = AliasMissing(absent == SemanticLookup::Absent);
+        let observations = crate::semantic::capture(&read.finish(), |_| None).unwrap();
+        let (derived, nodes) = encode_derivation(producer, &alias_subject, &reachable, &value, &observations, vec![]).unwrap();
+        let old_snapshot = with_observation(&store, emitted.root, scope(7).result, derived, nodes).await;
         let old_context = reachable.occurrence_context;
         drop(reachable);
+        drop(cas);
         store.close().await.unwrap();
         drop(store);
 
@@ -1217,6 +1242,15 @@ mod tests {
         assert_ne!(old_context, unused_edit.occurrence_context);
         let old = store.snapshot(old_snapshot).unwrap().unwrap();
         let new = store.snapshot(unused_edit.snapshot).unwrap().unwrap();
+        assert!(old.roots.contains_key(&RootKind::Build), "the reopened base must actually contain the emitted projection");
+        let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
+        let read_partition = async |root: crate::graph::SnapshotId| {
+            crate::partition::read(&store, &cas, principal, 550, crate::partition::Selection {
+                root: root.wire(), artifact: artifact.key, partition: artifact.partition, offset: 0, bytes: 1024,
+            }).await.unwrap()
+        };
+        assert!(matches!(read_partition(old_snapshot).await, Response::PartitionChunk { bytes, .. } if !bytes.is_empty()));
+        assert!(matches!(read_partition(unused_edit.snapshot).await, Response::MissingBase));
         assert_ne!(old.roots[&RootKind::ExecutableSource], new.roots[&RootKind::ExecutableSource]);
         assert_ne!(old.roots[&RootKind::Preparation], new.roots[&RootKind::Preparation]);
         assert!(!new.roots.contains_key(&RootKind::Build) && !new.roots.contains_key(&RootKind::Check));
@@ -1225,12 +1259,38 @@ mod tests {
             let prepare = read.component(RootKind::Preparation).unwrap().unwrap();
             assert_eq!(prepare.edge(EdgeKind::DerivedFrom, 1).unwrap().to, new.roots[&RootKind::ExecutableSource]);
         }
-        let entry = SemanticModuleId { project: "worktree".into(), package: "main".into(), path: "a.w".into() };
         let member = |prepared: &PreparedRevision, name: &str| {
             prepared.typed(&store).unwrap().semantic_queries().namespace_member(&entry, "imported", name)
         };
         assert!(matches!(member(&unused_edit, "g"), SemanticLookup::Found(SemanticFact::MemberType(_))));
         assert!(unused_edit.typed_is_resident());
+
+        let retained_negative = async |prepared: &PreparedRevision| {
+            let (_, prior) = store.read_authorized(old_snapshot.wire(), principal, 550).await.unwrap().unwrap();
+            reuse_at::<AliasMissing>(&prior, RootKind::Provenance, &[(EdgeKind::Contains, MEMBER_SLOT)],
+                producer, &alias_subject, vec![], prepared, |_| None).unwrap()
+        };
+        assert_eq!(retained_negative(&unused_edit).await, Some(value));
+
+        // Fork directly from the same persisted Build, changing only the alias.
+        // The old negative receipt must miss even though its target module and
+        // callable subject are unchanged. The old Build is not an answer here.
+        let renamed = declared("a.w", "%%start\nrenamed = namespace main \"b.w\";\ni32() f = fn { 42 };\n%%end");
+        let PreparationResponse::Prepared(alias_edit) = prepare_revision(&store, scope(10), PreparationRequest {
+            projection: Projection::Build, base: Some(old_snapshot.wire()),
+            revision: WorkspaceRevision { previous_observation: Some(revision(7).event), ..revision(10) },
+            deltas: vec![renamed.delta(package, "a.w".into(), Some(&imports)).unwrap()],
+        }, configuration(), route).await.unwrap() else { panic!("reachable alias edit was not prepared"); };
+        assert!(alias_edit.typed_is_resident());
+        assert_eq!((alias_edit.files_rederived, alias_edit.files_reused), (1, 1));
+        let alias_root = store.snapshot(alias_edit.snapshot).unwrap().unwrap();
+        assert!(!alias_root.roots.contains_key(&RootKind::Build));
+        assert!(matches!(read_partition(alias_edit.snapshot).await, Response::MissingBase));
+        assert_ne!(alias_root.roots[&RootKind::Preparation], old.roots[&RootKind::Preparation]);
+        assert_eq!(retained_negative(&alias_edit).await, None);
+        assert_eq!(member(&alias_edit, "g"), SemanticLookup::Absent);
+        assert!(matches!(alias_edit.typed(&store).unwrap().semantic_queries().namespace_member(&entry, "renamed", "g"),
+            SemanticLookup::Found(SemanticFact::MemberType(_))));
 
         // The same routing topology is not enough: different reachable AST
         // inputs must run the compiler before publishing a successful Prepare.
