@@ -76,6 +76,39 @@ struct RootProofEngine<'a, 'p> {
 }
 
 impl RootProofEngine<'_, '_> {
+    // Classify a fragment of Prepare's typed graph, not its result. Only
+    // the existing region evaluator chooses the arm or computes a value.
+    // A statement, unresolved type or unmodelled observer does not qualify.
+    fn total_scalar_tree(&self, expression: &crate::ProofTypedNode, context: bool) -> bool {
+        use crate::{ProofTypedForm as F, PreparedProofInput as I, SemanticOperation as Op, SemanticPrimitive as P};
+        let mut todo = vec![expression];
+        while let Some(node) = todo.pop() {
+            match &node.form {
+                F::ExpressionBlock { unsafe_context: false, terminated, expressions } =>
+                    match (terminated.as_slice(), expressions.as_slice()) {
+                        ([false], [only]) => todo.push(only),
+                        _ => return false,
+                    },
+                F::Apply { operation, operands } => match (operation, operands.as_slice()) {
+                    (Op::SelectValue, [guard, yes, no]) => todo.extend([guard, yes, no]),
+                    (Op::Binary(crate::BinaryOperator::Equal), [left, right]) => todo.extend([left, right]),
+                    (Op::Unary(crate::UnaryOperator::LogicalNot), [value]) => todo.push(value),
+                    _ => return false,
+                },
+                F::Bound(I::CallInput(_) | I::CallOutput(_) | I::Universal(_) | I::RewriteHole)
+                | F::Constant(crate::SemanticConstant::Boolean(_) | crate::SemanticConstant::Integer(_)) => {
+                    if !context && matches!(node.form, F::Bound(I::RewriteHole)) { return false; }
+                    let p = self.evaluator.prepared;
+                    let ty = node.ty.as_ref().and_then(|ty| p.semantic_modules().resolve_bound_type(p.project(), ty, &[]));
+                    if !matches!(ty, Some(crate::SemanticType::Primitive(P::Bool | P::I8 | P::I16 | P::I32 | P::I64 | P::I128
+                        | P::U8 | P::U16 | P::U32 | P::U64 | P::U128))) { return false; }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn observed_values(&mut self, row: &RootProofRow, term: usize, phase: ProofReadPhase)
         -> Result<Vec<(PathCondition, Value, PlaceObservations)>, RootProofReadFailure>
     {
@@ -190,7 +223,6 @@ impl ProofEngine for RootProofEngine<'_, '_> {
     }
 
     fn rewrite(&mut self, current: &Self::Goal, equation: &Self::Goal, context: &usize) -> Result<Self::Goal, RootProofReadFailure> {
-        use crate::{ProofTypedForm as F, PreparedProofInput as I};
         let (RootGoal::Term(current), RootGoal::Term(equality)) = (current, equation) else {
             return Err(RootProofReadFailure::Unsupported);
         };
@@ -199,19 +231,9 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         let (current, equation, template) = (graph(*current)?, graph(*equality)?, graph(*context)?);
         // Only total built-in observers of the scalar value. A source equality
         // is not authority for an arbitrary context, call or representation read.
-        let hole = |node: &crate::ProofTypedNode| matches!(node.form, F::Bound(I::RewriteHole));
-        let atom = |node: &crate::ProofTypedNode| matches!(node.form,
-            F::Bound(I::CallInput(_) | I::CallOutput(_) | I::Universal(_)) | F::Constant(crate::SemanticConstant::Boolean(_)));
-        let supported = match &template.form {
-            F::Apply { operation: crate::SemanticOperation::Unary(crate::UnaryOperator::LogicalNot), operands } =>
-                matches!(operands.as_slice(), [x] if hole(x)),
-            F::Apply { operation: crate::SemanticOperation::Binary(crate::BinaryOperator::Equal), operands } =>
-                matches!(operands.as_slice(), [l,r] if (hole(l) && atom(r)) || (atom(l) && hole(r))),
-            _ => hole(template),
-        };
-        if !supported { return Err(RootProofReadFailure::Unsupported); }
-        let F::Apply { operands, .. } = &equation.form else { return Err(RootProofReadFailure::Unsupported); };
-        if !operands.iter().all(atom) { return Err(RootProofReadFailure::Unsupported); }
+        if !self.total_scalar_tree(template, true) || !self.total_scalar_tree(equation, false) {
+            return Err(RootProofReadFailure::Unsupported);
+        }
         let (_, side) = crate::select_prepared_rewrite(current, equation, template, terms)
             .map_err(|_| RootProofReadFailure::Unsupported)?;
         Ok(RootGoal::RewrittenBool { equality: *equality, context: *context, side })

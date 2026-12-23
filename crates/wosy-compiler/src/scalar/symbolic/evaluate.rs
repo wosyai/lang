@@ -8828,6 +8828,59 @@ mod tests {
     }
 
     #[test]
+    fn conditional_rewrite_selects_one_occurrence_but_executes_only_the_taken_arm() {
+        use super::super::proof_root::RootProofReadFailure as F;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "arms.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool(bool,bool) cmp = fn(flag,v) { flag == v };
+            proof nested for cmp(flag,v) -> (out) ensures (if (flag) { !(out == false) } else { true }) {
+                core.rewrite((out == false) == !(flag == v), if (flag) { !_ } else { true });
+            }
+            proof mismatch for cmp(flag,v) -> (out) ensures (if (flag) { !(out == false) } else { false }) {
+                core.rewrite((out == false) == !(flag == v), if (flag) { !_ } else { true });
+            }
+            proof local for cmp(flag,v) -> (out) ensures (if (flag) { bool tmp = !(out == false); tmp } else { true }) {
+                core.rewrite((out == false) == !(flag == v), if (flag) { bool tmp = !_; tmp } else { true });
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "cmp".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("cmp"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        evaluator.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        let flag = Value::input_bool(BooleanInput(0));
+        // With v=true, both arms' goals hold, even though cmp(false,true) is false.
+        // With v=false, the active-hole arm fails; its sibling must not hide it.
+        for v in [true, false] {
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+                PathCondition::default(), ready_inputs(&[flag.clone(), Value::Bool(Condition::Constant(v))]), &mut ids,
+                Memory::default(), PlaceObservations::default(), &mut NoDemands, Some(&instance), None, Arc::from([]), None)
+                else { panic!("real root"); };
+            let [original] = run.returns.as_slice() else { panic!("one symbolic root return"); };
+            for ordinal in 0..3 {
+                let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+                let binding = owner.binding();
+                let plan = binding.plan.as_ref().unwrap();
+                let result = evaluator.verify_direct_root_proof(&run, &owner, run.root_call.as_ref().unwrap().activation.id(), &mut ids);
+                if ordinal == 0 && v {
+                    assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "{result:?}");
+                } else {
+                    let (span, reason) = if ordinal == 0 { (binding.terms[plan.conclusion].span, F::Inconclusive) }
+                        else { (plan.steps[0].span, F::Unsupported) };
+                    assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span == span &&
+                        s.reason == crate::proof_kernel::ProofFailureKind::Goal(reason)), "{ordinal} {v}: {result:?}");
+                }
+            }
+            assert_eq!(original.path.fact(flag.as_bool().unwrap()), ConditionFact::BothPossible);
+        }
+    }
+
+    #[test]
     fn rewrite_uses_the_actual_applicable_partition_and_quantified_value() {
         use super::super::proof_root::RootProofReadFailure as F;
         let source = SourceIdentity::new("p".into(), "pkg".into(), "domains.w".into(), "r1".into());
