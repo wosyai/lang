@@ -263,6 +263,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     indexed_borrows: BTreeSet<usize>,
     indexed_installs: BTreeSet<usize>,
     replacements: BTreeSet<usize>,
+    module_field_installs: BTreeSet<usize>,
     root_replacements: BTreeSet<usize>,
     accesses: BTreeSet<usize>,
     borrows: BTreeSet<usize>,
@@ -319,7 +320,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             fixed_arrays: BTreeMap::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(), indexed_null_arms: BTreeSet::new(),
-            root_replacements: BTreeSet::new(), pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
+            root_replacements: BTreeSet::new(), module_field_installs: BTreeSet::new(), pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
             record_calls, pending_records: BTreeMap::new(), received_records: BTreeSet::new(), record_return_arms: BTreeSet::new(),
             selected_record_arms, used_selected_record_arms: BTreeSet::new(), selected_record_slots: BTreeMap::new(), selected_cleanup_slots: BTreeMap::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
@@ -347,6 +348,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             || self.indexed_accesses.len() != self.plan.indexed_accesses.len()
             || self.indexed_borrows.len() != self.plan.indexed_borrows.len()
             || self.replacements.len() != self.plan.replacements.len()
+            || self.module_field_installs.len() != self.plan.module_field_installs.len()
             || self.root_replacements.len() != self.plan.root_replacements.len()
             || self.accesses.len() != self.plan.accesses.len() || self.borrows.len() != self.plan.borrows.len()
         {
@@ -875,6 +877,50 @@ pub(super) fn literal_member(
     if prepared_field != field || nodes.lexical_expression_binding(expression) != Some(source) {
         return Err("projected literal member differs from its exact owning expression".into());
     }
+    Ok(true)
+}
+
+pub(super) fn install_module_field<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, assignment: &ScalarAssignment,
+) -> Result<bool, String> {
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some(module) = nodes.module_field_install_candidate(assignment) else { return Ok(false); };
+    let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else {
+        return Err("projected module installation lost its singular statement".into());
+    };
+    let crate::ScalarPlace::Name { name, .. } = &target.place else {
+        return Err("projected module installation lost its global name".into());
+    };
+    let destination = nodes.place_ordinal(&target.place).ok_or("projected module installation lost its occurrence")?;
+    let Some(receipt) = state.projected_owner.as_ref()
+        .and_then(|frame| frame.plan.module_field_installs.get(&destination)).cloned()
+    else { return Err("module replacement from a field requires closed backing custody".into()); };
+    if &receipt.module != module || nodes.module_direct_destination(&target.place) != Some(module)
+        || nodes.expression_ordinal(rhs) != Some(receipt.rhs)
+        || nodes.lexical_member(rhs) != Some((&receipt.owner, &receipt.field))
+        || state.storage.get(name).is_some()
+    { return Err("projected module installation changed its exact source or destination".into()); }
+    let Some((global, ScalarType::RuntimeArray { element, .. })) = state.globals.get(name) else {
+        return Err("projected module installation lost its nominal runtime array".into());
+    };
+    if element.as_ref() != &receipt.element {
+        return Err("projected module installation changed its runtime array element".into());
+    }
+    let count = state.globals.runtime_extent(*global)
+        .ok_or("projected module installation requires its destination extent slot")?;
+    let mut frame = state.projected_owner.take().ok_or("missing verified projected owner frame")?;
+    let lane = (receipt.owner, receipt.field);
+    if !frame.module_field_installs.insert(destination) || !frame.vacant.insert(lane.clone()) {
+        return Err("duplicate projected module installation or unavailable source field".into());
+    }
+    let pair = frame.fields.get(&lane).ok_or("projected module installation lacks its field descriptor")?
+        .current(context, state)?;
+    if !pair.matches(state.target_layout, &receipt.element) {
+        return Err("projected module installation changed descriptor layout".into());
+    }
+    super::replace_module_array_pair(context, state, global.as_pointer_value(), count,
+        pair.backing(), pair.extent())?;
+    state.projected_owner = Some(frame);
     Ok(true)
 }
 

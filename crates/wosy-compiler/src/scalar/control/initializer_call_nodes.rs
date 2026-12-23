@@ -592,6 +592,7 @@ struct CallableProofNodes<'a> {
     final_outputs: HashMap<*const ScalarExpression, usize>,
     callable_array_statements: std::collections::HashSet<*const ScalarAssignment>,
     module_empty_resets: HashMap<*const ScalarAssignment, &'a SourceSpan>,
+    module_field_install_candidates: HashMap<*const ScalarAssignment, &'a SourceSpan>,
     indexed_callable_roots: std::collections::HashSet<*const ScalarPlace>,
 }
 
@@ -1101,6 +1102,10 @@ impl<'a> CallableBodyCallNodes<'a> {
 
     pub(crate) fn module_empty_reset(&self, statement: &ScalarAssignment) -> Option<&'a SourceSpan> {
         self.proof_nodes.module_empty_resets.get(&std::ptr::from_ref(statement)).copied()
+    }
+
+    pub(crate) fn module_field_install_candidate(&self, statement: &ScalarAssignment) -> Option<&'a SourceSpan> {
+        self.proof_nodes.module_field_install_candidates.get(&std::ptr::from_ref(statement)).copied()
     }
 
     pub(crate) fn module_place_declaration(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
@@ -1846,6 +1851,18 @@ impl<'a> Binder<'a, '_> {
                     })();
                     if let Some(owner) = reset {
                         nodes.module_empty_resets.insert(std::ptr::from_ref(statement), owner);
+                    }
+                    let move_to_module = (|| {
+                        let ([target], [value]) = (statement.targets.as_slice(), statement.values.as_slice()) else { return None; };
+                        let calls = nodes.calls?;
+                        let group = calls.assignments.get(&(ordinal, index))?;
+                        let (destination, rhs, module, _, _, _) = calls.module_field_install_candidate(group, self.source)?;
+                        (nodes.places.get(&std::ptr::from_ref(&target.place)) == Some(&destination)
+                            && nodes.expressions.get(&std::ptr::from_ref(value)) == Some(&rhs))
+                            .then_some(module)
+                    })();
+                    if let Some(module) = move_to_module {
+                        nodes.module_field_install_candidates.insert(std::ptr::from_ref(statement), module);
                     }
                 }
             }

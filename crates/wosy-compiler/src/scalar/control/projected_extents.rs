@@ -100,6 +100,15 @@ pub(crate) struct EmittableProjectedReplacement {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct EmittableModuleFieldInstall {
+    pub(crate) module: SourceSpan,
+    pub(crate) rhs: usize,
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) field: ScalarStructFieldId,
+    pub(crate) element: ScalarType,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct EmittableRootReplacement {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) source: ReferenceBindingId,
@@ -374,6 +383,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) optional_subtrees: HashMap<usize, BTreeMap<IndexedChildKey, ReferenceBindingId>>,
     pub(crate) indexed_carrier_roots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ReferenceBindingId>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
+    pub(crate) module_field_installs: HashMap<usize, EmittableModuleFieldInstall>,
     pub(crate) root_replacements: HashMap<usize, EmittableRootReplacement>,
     pub(crate) accesses: HashMap<usize, EmittableProjectedAccess>,
     pub(crate) borrows: HashMap<usize, EmittableProjectedBorrow>,
@@ -3036,6 +3046,32 @@ impl<'a> ProjectedExtents<'a> {
         for loan in borrows.values().filter(|loan| loan.indexed.is_none()) {
             roots.push(Probe::Before(loan.issuance, &loan.owner, std::slice::from_ref(&loan.field)));
         }
+        let mut module_field_installs = HashMap::new();
+        let mut module_field_reads = BTreeMap::new();
+        for (&install, event) in &self.facts.module_field_installs {
+            let read = *self.facts.evaluations.get(&event.rhs)?;
+            if self.facts.installs.get(&event.destination) != Some(&FrozenInstall { rhs: read, install })
+                || point_of_exact_move(self.cfg, read) != Some(event.moved)
+                || self.cfg.points.get(event.moved.0)?.successors.as_slice() != [install]
+                || self.predecessors.get(install.0)?.as_slice() != [event.moved]
+                || !matches!(&self.cfg.points.get(install.0)?.kind, K::Evaluate(ScalarExpression::Name { .. }))
+                || lanes.get(&event.field) != Some(&event.element)
+                || !matches!(&self.cfg.points.get(event.moved.0)?.kind,
+                    K::Move { owner, place, ty: ScalarType::RuntimeArray { element, .. } }
+                        if owner == &event.owner && place.binding == event.owner
+                            && element.as_ref() == &event.element
+                            && matches!(place.projections.as_slice(),
+                                [ReferencePlaceProjection::Field(crate::scalar::ScalarFieldReference::Resolved(field))]
+                                    if field == &event.field))
+                || !transfers.insert(event.moved)
+                || !exact_detaches.insert(event.moved)
+                || module_field_reads.insert((&event.owner, &event.field), read).is_some()
+                || module_field_installs.insert(event.destination.0, EmittableModuleFieldInstall {
+                    module: event.module.clone(), rhs: event.rhs.0, owner: event.owner.clone(),
+                    field: event.field.clone(), element: event.element.clone(),
+                }).is_some()
+            { return None; }
+        }
         for (structure, terminal) in terminals {
             for &field in groups.get(structure)? {
                 let path = std::slice::from_ref(field);
@@ -3057,7 +3093,8 @@ impl<'a> ProjectedExtents<'a> {
                     let lane = (terminal.clone(), field.clone());
                     let leaves_callable = self.facts.scope_exit_bindings.as_ref()?.get(&exit)?.contains(terminal);
                     if leaves_callable {
-                        roots.push(Probe::Before(exit, terminal, path));
+                        let begin = module_field_reads.remove(&(terminal, field)).unwrap_or(exit);
+                        roots.push(Probe::Before(begin, terminal, path));
                         releases.push(lane);
                     } else {
                         let (endpoint, block) = self.ordinary_owner_exit(terminal)?;
@@ -3068,6 +3105,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
+        if !module_field_reads.is_empty() { return None; }
         if returning.as_ref().is_some_and(|output| !output.checked_reference && !transfers.contains(&output.moved)) { return None; }
         roots.sort_unstable();
         // Recovery belongs only to a standard birth that is itself
@@ -3409,7 +3447,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_carrier_roots: carrier_flow.terminal, indexed_releases, indexed_root_releases,
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
-            indexed_accesses: indexed_loans.reads, replacements, root_replacements, accesses, borrows,
+            indexed_accesses: indexed_loans.reads, replacements, module_field_installs, root_replacements, accesses, borrows,
             elements: lanes.clone(), releases, record_block_releases, returning, returning_record, received_record_fields, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
@@ -3594,6 +3632,11 @@ impl<'a> ProjectedExtents<'a> {
             if row.iter().any(|(prior, _, _)| *prior == from) { return None; }
             row.push((from, key, detached));
         }
+        for receipt in self.facts.module_field_installs.values() {
+            if moves.insert(receipt.moved, vec![((&receipt.owner, Some(&receipt.field)), None, Vacancy::Transferred)])
+                .is_some()
+            { return None; }
+        }
         for receipt in self.facts.indexed_owner_installs.values() {
             if moves.insert(receipt.transfer, vec![((&receipt.child, None), None,
                 if receipt.populated_child { Vacancy::IndexedMove } else { Vacancy::Unchanged })]).is_some() {
@@ -3774,6 +3817,12 @@ impl<'a> ProjectedExtents<'a> {
                         }
                     { return None; }
                 }
+            }
+            if let Some(receipt) = self.facts.module_field_installs.get(&point.id) {
+                let lane = (&receipt.owner, Some(&receipt.field));
+                if live.vacant.get(&lane) != Some(&None) || live.carried.contains_key(&lane)
+                    || live.loans.contains_key(&lane) || !live.pending.remove(&(receipt.moved, None))
+                { return None; }
             }
             for transition in transitions.get(&point.id).into_iter().flatten() {
                 match transition {

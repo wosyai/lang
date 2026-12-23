@@ -343,3 +343,17 @@ source = "project/src/reset_nonempty_fixed_array_invalid.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["B0003", "array literal element count does not match fixed array length"]
+
+[[assert]]
+source = "project/src/install_lexical_field_in_module.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/lexical_field_after_module_move_invalid.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place"]

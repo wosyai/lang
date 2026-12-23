@@ -5969,9 +5969,20 @@ fn emit_module_empty_reset<'ctx, 'module>(
     let Some((global, ScalarType::RuntimeArray { .. })) = state.globals.get(name) else {
         return Err("module reset lost its nominal array storage".into());
     };
+    let slot = global.as_pointer_value();
     let count = state.globals.runtime_extent(*global)
         .ok_or("module reset requires its paired backing and extent")?;
-    let slot = global.as_pointer_value();
+    let empty = context.ptr_type(AddressSpace::default()).const_null();
+    let marker = context.i64_type().const_int(EMPTY_MODULE_ARRAY_EXTENT, false);
+    replace_module_array_pair(context, state, slot, count, empty, marker)?;
+    Ok(true)
+}
+
+fn replace_module_array_pair<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    slot: PointerValue<'ctx>, count: GlobalValue<'ctx>,
+    next_backing: PointerValue<'ctx>, next_count: inkwell::values::IntValue<'ctx>,
+) -> Result<(), String> {
     let ptr = context.ptr_type(AddressSpace::default());
     let marker = context.i64_type().const_int(EMPTY_MODULE_ARRAY_EXTENT, false);
     let old_backing = state.builder.build_load(ptr, slot, "module_reset_previous_backing")
@@ -5985,18 +5996,18 @@ fn emit_module_empty_reset<'ctx, 'module>(
     emit_checked_place_guard(context, state, unavailable, "module_reset_panic", "module_reset_available")?;
 
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
-        .ok_or("module reset requires an enclosing function")?;
+        .ok_or("module replacement requires an enclosing function")?;
     let release = context.append_basic_block(function, "module_reset_release");
     let install = context.append_basic_block(function, "module_reset_install");
     state.builder.build_conditional_branch(null, install, release).map_err(builder_error)?;
     state.builder.position_at_end(release);
-    let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing core free for module reset")?;
+    let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing core free for module replacement")?;
     state.builder.build_call(free, &[old_backing.into()], "").map_err(builder_error)?;
     state.builder.build_unconditional_branch(install).map_err(builder_error)?;
     state.builder.position_at_end(install);
-    state.builder.build_store(count.as_pointer_value(), marker).map_err(builder_error)?;
-    state.builder.build_store(slot, ptr.const_null()).map_err(builder_error)?;
-    Ok(true)
+    state.builder.build_store(count.as_pointer_value(), next_count).map_err(builder_error)?;
+    state.builder.build_store(slot, next_backing).map_err(builder_error)?;
+    Ok(())
 }
 
 fn emit_assignment<'ctx, 'module>(
@@ -6005,6 +6016,7 @@ fn emit_assignment<'ctx, 'module>(
     assignment: &ScalarAssignment,
 ) -> Result<EmitValue<'ctx>, String> {
     if emit_module_empty_reset(context, state, assignment)?
+        || projected_owner::install_module_field(context, state, assignment)?
         || expression::emit_module_array_alias_assignment(state, assignment)? {
         return Ok(EmitValue::Unit);
     }
@@ -6112,6 +6124,7 @@ fn emit_project_assignment<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     if emit_module_empty_reset(context, state, assignment)?
+        || projected_owner::install_module_field(context, state, assignment)?
         || expression::emit_module_array_alias_assignment(state, assignment)? {
         return Ok(EmitValue::Unit);
     }

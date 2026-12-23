@@ -8130,6 +8130,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,
                         ));
                     }
+                    let prior = self.cursor;
                     let install = self.point(
                         CfgPointKind::Evaluate(ScalarExpression::Name {
                             name: name.clone(),
@@ -8141,6 +8142,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     );
                     if independent_scalar_effect && self.aggregate_facts.array_formal.is_some() {
                         self.aggregate_facts.array_independent_scalar_effects.insert(install);
+                    }
+                    if !block.unsafe_context && self.generic_parameters.is_empty() {
+                        if let Some((destination, rhs, module, owner, field, element)) =
+                            calls.module_field_install_candidate(group, &self.source)
+                        {
+                            if let Some(moved) = prior.filter(|moved| *moved != rhs_point) {
+                                self.proof_points.module_field_installs.insert(install, super::control::ModuleFieldInstall {
+                                    module: module.clone(), destination, rhs, owner: owner.clone(),
+                                    field: field.clone(), element: element.clone(), moved,
+                                });
+                            }
+                        }
                     }
                     self.record_frozen_install(slot.destination, FrozenInstall { rhs: rhs_point, install });
                     continue;
@@ -17287,6 +17300,26 @@ fn module_callable_rebind_places(sites: &FunctionCallSites, call: OccurrenceOrdi
 }
 
 impl FunctionCallSites {
+    pub(super) fn module_field_install_candidate(
+        &self, group: &AssignmentGroup, source: &SourceIdentity,
+    ) -> Option<(OccurrenceOrdinal, OccurrenceOrdinal, &SourceSpan, &ReferenceBindingId, &ScalarStructFieldId, &ScalarType)> {
+        let ([slot], [value]) = (group.destinations().as_slice(), group.rhs_evaluations().as_slice()) else { return None; };
+        if slot.position != 0 || value.position != 0 || group.projected_outputs().len() != 0 {
+            return None;
+        }
+        let DirectDestinationIdentity::Module(module) = self.prepared_direct_destination(slot.destination)? else { return None; };
+        let (owner, field) = self.prepared_lexical_member(value.expression)?;
+        let ty @ ScalarType::RuntimeArray { element, .. } = self.structure.checked_types.places.get(&slot.destination)? else { return None; };
+        let AssignmentReplacement::Resolved(assigned) = &slot.replacement else { return None; };
+        if &module.source != source || &owner.source != source
+            || self.structure.resolved_namespace_places.contains_key(&slot.destination)
+            || !self.structure.module_array_uses.get(module)?.contains(&(slot.destination, ModuleStorageRole::Replace))
+            || !aggregate::same_runtime_array_type(ty, assigned)
+            || !aggregate::same_runtime_array_type(ty, self.structure.checked_types.expressions.get(&value.expression)?)
+        { return None; }
+        Some((slot.destination, value.expression, module, owner, field, element))
+    }
+
     pub(super) fn module_empty_reset(
         &self,
         group: &AssignmentGroup,
@@ -17649,6 +17682,12 @@ impl ProjectCallSiteResults {
                 let mut rebind_uses: HashSet<_> = body.call_occurrences.iter().filter_map(|call|
                     module_callable_rebind_places(body, call.ordinal, source)).flatten().collect();
                 rebind_uses.extend(module_callable_replacement_places(body, source).into_values());
+                for (destination, _, module, _, _, _) in body.assignments.values()
+                    .filter_map(|group| body.module_field_install_candidate(group, source))
+                {
+                    rebind_uses.insert(destination);
+                    lifecycle_owners.insert(module.clone());
+                }
                 for (destination, _, owner) in body.assignments.values()
                     .filter_map(|group| body.module_empty_reset(group, source))
                 {

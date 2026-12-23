@@ -68,6 +68,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) local_borrow: Option<Box<super::reference::local_borrow::Sealed>>,
     pub(super) evaluations: HashMap<OccurrenceOrdinal, super::CfgPointId>,
     pub(super) installs: HashMap<OccurrenceOrdinal, FrozenInstall>,
+    pub(super) module_field_installs: BTreeMap<super::CfgPointId, ModuleFieldInstall>,
     pub(super) generated_array_extents: HashMap<super::CfgPointId, GeneratedArrayExtent>,
     pub(super) generated_array_bindings: HashMap<super::CfgPointId, super::CfgPointId>,
     pub(super) standard_projected_births: HashMap<super::CfgPointId, StandardProjectedBirth>,
@@ -458,6 +459,17 @@ pub(super) struct IndexedOwnerInstall {
 pub(crate) struct FrozenInstall {
     pub(crate) rhs: super::CfgPointId,
     pub(crate) install: super::CfgPointId,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ModuleFieldInstall {
+    pub(super) module: SourceSpan,
+    pub(super) destination: OccurrenceOrdinal,
+    pub(super) rhs: OccurrenceOrdinal,
+    pub(super) owner: super::ReferenceBindingId,
+    pub(super) field: ScalarStructFieldId,
+    pub(super) element: ScalarType,
+    pub(super) moved: super::CfgPointId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
