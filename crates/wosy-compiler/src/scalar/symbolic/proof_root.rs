@@ -2,6 +2,8 @@
 //! proofs. It does not issue Check results or provide reusable summaries.
 //! Other proof rules remain the full driver's responsibility.
 
+mod inventory;
+
 use crate::proof_kernel::{ProofEngine, ProofUse, VerifiedDerivation};
 use crate::{
     verify_prepared_returning, ObservedReturn, PreparedProofArm, PreparedProofEngine,
@@ -253,36 +255,6 @@ impl PreparedExecution<'_> {
             .ok_or(Failure::OpenSymbolicPartition)?;
         self.verify_direct_rows(execution, owner, activation, None,
             rows.map(|index| (index, execution.returns[index].path.clone())), ids)
-    }
-
-    /// Admits one authored ordinary declaration during its scheduler callback,
-    /// not a proof that the child's declaration universe is complete.
-    pub(super) fn verify_drained_leaf_proof(
-        &mut self, execution: &ExecutionPartition, done: &super::CallCompletion,
-        owner: &PreparedProofInstance, ids: &mut EvaluationIds,
-    ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>> {
-        use PreparedProofFailure as Failure;
-        self.with_drained_leaf(execution, done, ids, |eval, leaf, ids| {
-            let population = eval.nominal_declarations(leaf.instance()).map_err(|_| Failure::NotPrepared)?;
-            let mut matching = population.iter().filter(|row| row.owns(owner, leaf.instance(), eval.prepared));
-            let row = matching.next().ok_or(Failure::NotPrepared)?;
-            if matching.next().is_some() { return Err(Failure::NotPrepared); }
-            eval.verify_indexed_leaf(leaf, row, owner, ids)
-        }).ok_or(Failure::OpenSymbolicPartition)?
-    }
-
-    pub(super) fn verify_indexed_leaf(&mut self, leaf: &super::evaluate::DrainedLeafObservation<'_>,
-        row: &super::root_proof_inventory::IndexedDeclaration<'_>, owner: &PreparedProofInstance, ids: &mut EvaluationIds,
-    ) -> Result<Option<VerifiedDerivation<std::convert::Infallible>>, PreparedProofFailure<RootProofReadFailure>> {
-        use PreparedProofFailure as Failure;
-        let done = leaf.completion();
-        let execution = leaf.execution();
-        if !ids.owns_activation(&done.activation) || !execution.matches_prepared(self.prepared)
-            || !self.is_check_policy_scope() || !row.owns(owner, leaf.instance(), self.prepared) {
-            return Err(Failure::NotPrepared);
-        }
-        self.verify_direct_rows(execution, owner, &done.activation, Some(leaf.observation()),
-            done.return_rows.iter().map(|&index| (index, execution.call_returns[index].path.clone())), ids)
     }
 
     fn verify_direct_rows(

@@ -1,13 +1,15 @@
 //! Evidence for one direct nominal root in a live Check session. Neither an
 //! empty inventory nor a local derivation is a job-wide coverage decision.
 
-use super::{ActivationId, EvaluationIds, ExecutionPartition, PreparedExecution};
+use super::ActivationId;
+#[cfg(test)]
+use super::{EvaluationIds, ExecutionPartition, PreparedExecution};
 use super::proof_root::RootProofReadFailure;
-use super::evaluate::DrainedLeafObservation;
 use crate::proof_kernel::VerifiedDerivation;
-use crate::scalar::proof::{PreparedProofInstantiationError, SemanticProofAttachment};
-use crate::{PreparedProofFailure, SemanticInstanceId, SemanticLookup, SemanticModuleId};
-use std::collections::BTreeSet;
+use crate::scalar::proof::PreparedProofInstantiationError;
+use crate::{PreparedProofFailure, SemanticInstanceId, SemanticLookup};
+#[cfg(test)]
+use crate::SemanticModuleId;
 use std::convert::Infallible;
 use wosy_syntax::SourceIdentity;
 
@@ -23,7 +25,7 @@ pub(super) enum InventoryUnknown {
     InconsistentIndex,
 }
 
-fn found<T>(fact: SemanticLookup<T>) -> Result<T, InventoryUnknown> {
+pub(super) fn found<T>(fact: SemanticLookup<T>) -> Result<T, InventoryUnknown> {
     match fact {
         SemanticLookup::Found(value) => Ok(value),
         SemanticLookup::Absent => Err(InventoryUnknown::Absent),
@@ -66,130 +68,6 @@ pub(super) struct LocalChildEvidence {
     pub(super) selector: crate::SemanticInvocationTarget,
     pub(super) instance: SemanticInstanceId,
     pub(super) declarations: Vec<LocalDeclaration>,
-}
-
-pub(super) struct IndexedDeclaration<'p> {
-    ordinal: usize,
-    declaration: &'p crate::ProofDeclaration,
-    selector: &'p crate::PreparedProofSelector,
-}
-
-impl IndexedDeclaration<'_> {
-    pub(super) fn owns(&self, owner: &crate::PreparedProofInstance, instance: &SemanticInstanceId,
-        prepared: &crate::PreparedScalarProject) -> bool {
-        owner.matches_prepared(prepared) && self.selector.external.is_none()
-            && owner.source == self.declaration.source && owner.proof == self.declaration.name
-            && owner.module == SemanticModuleId::from(&self.declaration.source)
-            && owner.binding().instance.as_ref() == Some(instance)
-            && owner.binding().module == self.selector.module && owner.binding().member == self.selector.member
-            && owner.binding().external.is_none()
-    }
-}
-
-enum LocalSite<'a,'c> {
-    Root(&'a ExecutionPartition, &'a ActivationId),
-    Child(&'a DrainedLeafObservation<'c>),
-}
-
-impl<'p> PreparedExecution<'p> {
-    pub(super) fn direct_root_evidence(&mut self, part: &ExecutionPartition, ids: &mut EvaluationIds)
-        -> Result<DirectRootEvidence, InventoryUnknown>
-    {
-        let prepared = self.prepared;
-        if !self.is_check_policy_scope() || !part.matches_prepared(prepared) || !part.has_direct_check_purpose() {
-            return Err(InventoryUnknown::WrongScope);
-        }
-        let root = part.root_call.as_ref().ok_or(InventoryUnknown::UnsupportedRoot)?;
-        if !ids.owns_activation(root.activation.id()) { return Err(InventoryUnknown::WrongScope); }
-        if root.selector.is_some() { return Err(InventoryUnknown::UnsupportedRoot); }
-        let instance = root.activation.target.nominal().ok_or(InventoryUnknown::UnsupportedRoot)?;
-        let declarations = self.local_declarations(instance, LocalSite::Root(part, root.activation.id()), ids)?;
-        Ok(DirectRootEvidence { activation: root.activation.id().clone(), instance: instance.clone(), declarations })
-    }
-
-    pub(super) fn drained_leaf_evidence(&mut self, part: &ExecutionPartition, done: &super::CallCompletion,
-        ids: &mut EvaluationIds) -> Result<LocalChildEvidence, InventoryUnknown> {
-        self.with_drained_leaf(part, done, ids, |eval, leaf, ids| {
-            let instance = leaf.instance();
-            let declarations = eval.local_declarations(instance, LocalSite::Child(leaf), ids)?;
-            let call = leaf.observation();
-            Ok(LocalChildEvidence { activation: done.activation.clone(), observation: done.observation,
-                caller: call.caller.clone(), site: call.site, selector: call.selector.clone(),
-                instance: instance.clone(), declarations })
-        }).ok_or(InventoryUnknown::UnsupportedChild)?
-    }
-
-    pub(super) fn nominal_declarations(&mut self, instance: &SemanticInstanceId)
-        -> Result<Vec<IndexedDeclaration<'p>>, InventoryUnknown> {
-        let prepared = self.prepared;
-        let member = &instance.template.function;
-        if prepared.check_integer_policies().and_then(|scope| scope.lookup(&member.module)).is_some() {
-            return Err(InventoryUnknown::Companion);
-        }
-        let module = found(prepared.semantic_modules().module(prepared.project(), &member.module))?;
-        if prepared.is_runtime_policy_companion(&module.source) { return Err(InventoryUnknown::Companion); }
-        if !found(self.callable_templates(member.clone()))?.contains(&instance.template)
-            || instance.template.instance(instance.type_arguments.clone()).as_ref() != Some(instance)
-        {
-            return Err(InventoryUnknown::UnsupportedRoot);
-        }
-        let facts = found(self.proof_attachment_facts(member))?;
-        let indexed = prepared.proof_attachments(&member.module, &member.name);
-        // Only a successful tracked read for the exact existing member makes
-        // a missing entry in Prepare's sparse index meaningful.
-        let ordinals = match indexed.as_deref() {
-            Some(rows) if rows.len() == facts.len() => rows,
-            None if facts.is_empty() => &[],
-            _ => return Err(InventoryUnknown::InconsistentIndex),
-        };
-        let mut result = Vec::with_capacity(facts.len());
-        let mut seen = BTreeSet::new();
-        for (&ordinal, fact) in ordinals.iter().zip(&facts) {
-            let declaration = prepared.proof_declarations().get(ordinal).ok_or(InventoryUnknown::InconsistentIndex)?;
-            let selector = prepared.proof_binding_selector(ordinal).ok_or(InventoryUnknown::InconsistentIndex)?;
-            if selector.module != module.source || selector.member != member.name || !seen.insert(ordinal)
-                || SemanticProofAttachment::from_prepared(declaration, selector) != *fact
-            {
-                return Err(InventoryUnknown::InconsistentIndex);
-            }
-            result.push(IndexedDeclaration { ordinal, declaration, selector });
-        }
-        Ok(result)
-    }
-
-    fn local_declarations(&mut self, instance: &SemanticInstanceId, site: LocalSite<'_, '_>,
-        ids: &mut EvaluationIds) -> Result<Vec<LocalDeclaration>, InventoryUnknown> {
-        let population = self.nominal_declarations(instance)?;
-        let prepared = self.prepared;
-        let mut declarations = Vec::with_capacity(population.len());
-        for row in population {
-            let ordinal = row.ordinal;
-            let declaration = row.declaration;
-            let outcome = if row.selector.external.is_some() {
-                LocalObligation::UnsupportedOwner
-            } else {
-                match prepared.materialize_proof_instance(ordinal, instance) {
-                    Err(reason) => LocalObligation::MaterializationPending(reason),
-                    Ok(owner) if row.owns(&owner, instance, prepared) => {
-                        let result = match &site {
-                            LocalSite::Root(part, id) => self.verify_direct_root_proof(part, &owner, id, ids),
-                            LocalSite::Child(leaf) => self.verify_indexed_leaf(leaf, &row, &owner, ids),
-                        };
-                        match result {
-                            Ok(Some(proof)) => LocalObligation::Verified(proof),
-                            Ok(None) => LocalObligation::NoApplicableReturn,
-                            Err(reason) => LocalObligation::Pending(reason),
-                        }
-                    }
-                    Ok(_) => LocalObligation::UnsupportedOwner,
-                }
-            };
-            declarations.push(LocalDeclaration {
-                ordinal, source: declaration.source.clone(), name: declaration.name.clone(), outcome,
-            });
-        }
-        Ok(declarations)
-    }
 }
 
 #[cfg(test)]
