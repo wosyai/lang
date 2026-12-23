@@ -2831,7 +2831,7 @@ impl PreparedExecution<'_> {
                     [outer, child, ..] if outer.graph.root() == &result.entry_root => match &child.returns_to {
                         Some(Resume::Call { occurrence, .. }) =>
                             Some(RuntimePendingOrigin::SuspendedContinuation(Point::Execute(Node::Expression(*occurrence)))),
-                        Some(Resume::CheckedAccess { resume, .. }) =>
+                        Some(Resume::CheckedAccess { resume, .. } | Resume::Allocation { resume, .. }) =>
                             Some(RuntimePendingOrigin::SuspendedContinuation(*resume)),
                         _ => None,
                     },
