@@ -818,6 +818,16 @@ impl<'a> ProjectedExtents<'a> {
                 .or_insert((source != destination && moved < bind).then_some(destination));
         }
 
+        for input in self.record_inputs.values() {
+            if let RecordInputOrigin::Formal(receipt) = &input.origin {
+                let nominal = &input.fields.first_key_value()?.0.structure;
+                let RecordCallEndpoint::Bind { destination, point } = &receipt.endpoint else { return None; };
+                let candidate = (destination == &input.destination && receipt.moved < *point)
+                    .then_some(destination);
+                successors.entry((nominal, &receipt.source)).and_modify(|entry| *entry = None)
+                    .or_insert(candidate);
+            }
+        }
         let mut terminals = BTreeSet::new();
         let mut memo = BTreeMap::new();
         for (structure, mut owner) in anchors {
@@ -3223,9 +3233,6 @@ impl<'a> ProjectedExtents<'a> {
         }
         for (structure, terminal) in terminals {
             for &field in groups.get(structure)? {
-                if self.record_inputs.values().any(|input| input.fields.contains_key(field)
-                    && matches!(&input.origin, RecordInputOrigin::Formal(receipt) if &receipt.source == terminal))
-                { continue; }
                 let path = std::slice::from_ref(field);
                 let mut moved_here = false;
                 for movement in returning_record.iter().filter(|record| record.fields.contains(field))

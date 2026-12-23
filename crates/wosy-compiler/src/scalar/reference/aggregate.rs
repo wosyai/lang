@@ -6966,7 +6966,7 @@ impl ClosedAggregates {
         reservations: &AggregateReservations,
         producers: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
         check_move_site: impl Fn(BodyKey, OccurrenceOrdinal, &SourceSpan, &ScalarStructId) -> Option<RecordMoveSite>,
-        check_tail_flow: impl Fn(BodyKey, &RecordMoveSite, &ScalarStructId,
+        check_formal_flow: impl Fn(BodyKey, &RecordMoveSite, &ScalarStructId,
             &[(OccurrenceOrdinal, &SourceSpan, &crate::scalar::control::ClosedProjectedOwner)])
             -> Option<crate::scalar::control::ClosedProjectedOwner>,
         close_receiver: impl Fn(BodyKey, &[(OccurrenceOrdinal, &SourceSpan, &crate::scalar::control::ClosedProjectedOwner)])
@@ -7041,13 +7041,13 @@ impl ClosedAggregates {
                 }
             }
         }
-        let mut closed_identity_tail_sites = BTreeSet::new();
+        let mut closed_identity_sites = BTreeSet::new();
         for (key, candidate) in identity_candidates {
             for (&(caller, ordinal), receipt) in &candidate.calls {
                 let producers = by_receiver.get(&caller).into_iter().flatten().map(|(&call, producer)|
                     (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
-                if check_tail_flow(caller, receipt, &candidate.nominal, &producers).is_some() {
-                    closed_identity_tail_sites.insert((caller, ordinal));
+                if check_formal_flow(caller, receipt, &candidate.nominal, &producers).is_some() {
+                    closed_identity_sites.insert((caller, ordinal));
                 }
             }
             if let Some(proof) = proved.get(&key) {
@@ -7076,8 +7076,8 @@ impl ClosedAggregates {
         let mut closed_receivers = BTreeMap::new();
         for (&receiver, sites) in &by_receiver {
             let receipts = sites.iter().map(|(&call, producer)| (OccurrenceOrdinal(call), &identities[producer], &proved[producer])).collect::<Vec<_>>();
-            if closed_identity_tail_sites.iter().any(|(caller, _)| *caller == receiver) {
-                // The Move-to-tail flow closes, but only a compatible ABI on
+            if closed_identity_sites.iter().any(|(caller, _)| *caller == receiver) {
+                // A formal flow closes, but only a compatible ABI on
                 // every call site may publish it. Never fall back to Fresh.
                 return Err("owning record lacks an exact receiver lifecycle".into());
             }
