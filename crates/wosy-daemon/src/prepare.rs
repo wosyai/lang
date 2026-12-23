@@ -1149,50 +1149,69 @@ mod tests {
         assert_eq!((reachable.files_rederived, reachable.files_reused), (1, 1));
         assert!(reachable.typed_is_resident());
         let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
-        let snapshot = store.snapshot(reachable.snapshot).unwrap().unwrap();
-        let artifact_source = snapshot.roots[&RootKind::ExecutableSource];
-        let artifact_dependencies = snapshot.roots[&RootKind::Dependencies];
-        let policy_sources = {
-            let read = store.read(reachable.snapshot).await.unwrap().unwrap();
-            let routed = NamespacePackages { root_name: "main", root_source: None, dependencies: &packages };
-            PolicySources::resolve(&read, &routed, "worktree", &addresses).unwrap()
-        };
-        // The fixture has no comptime syntax; this is its actual empty
-        // invocation set, not a substitute for any Symbolic/Proof producer.
-        let (comptime, _) = crate::comptime::accept_results(
-            reachable.snapshot.wire(), vec![], vec![], |_, _| unreachable!("source has no comptime"),
-        ).unwrap();
-        let values = comptime.id().unwrap();
-        let target = Node::new(NodeKind::TargetInput, b"native output fixture".to_vec(), vec![]).unwrap();
-        let build_inputs = target.id().unwrap();
-        let build_scope = scope(6);
         let version = [17; 32];
-        let ready = admit_projection(&store, snapshot, build_scope.derive_inputs, Projection::Build,
-            Some(version), reachable.occurrence_context, values, vec![comptime], false).await.unwrap();
+        let admit = async |db: &GraphStore, p: &PreparedRevision, grant: LeaseGrant| {
+            // This routed source has no comptime syntax.
+            let (comptime, _) = crate::comptime::accept_results(
+                p.snapshot.wire(), vec![], vec![], |_, _| unreachable!("source has no comptime"),
+            ).unwrap();
+            let values = comptime.id().unwrap();
+            let ready = admit_projection(db, db.snapshot(p.snapshot).unwrap().unwrap(), grant, Projection::Build,
+                Some(version), p.occurrence_context, values, vec![comptime], false).await.unwrap();
+            (ready, values)
+        };
         let claim = JobClaim { worker_event: [9; 32], expires_unix_millis: 900 };
-        assert!(store.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
-        let emitted = crate::canonical_build::complete(&store, &cas, &reachable, BuildAttempt {
-            ready: &ready, grant: build_scope.result, claim, now_unix_millis: &|| Ok(520), producer: version,
-        }, vec![Variant {
-            package: package.0, source: artifact_source, dependencies: artifact_dependencies,
-            target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
-            backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
-            builder: [7; 32], builder_arguments: vec![], root_exports: None,
-            stdlib: policy_sources,
-            patches: vec![], comptime_values: values, build_inputs, parameters: Default::default(),
-            maximum_ir_bytes: 1_048_576,
-        }], vec![target], |validation| {
-            assert!(validation.prepared().project().modules.len() == 2);
-            Ok(crate::canonical_build::BuildEvidence { roots: Vec::new(), nodes: Vec::new() })
-        }).await.unwrap();
+        let build = async |db: &GraphStore, cas: &CasStore, p: &PreparedRevision,
+            ready: &crate::projection::ReadyProjection, values: crate::graph::NodeId, grant: LeaseGrant| {
+            let snapshot = db.snapshot(p.snapshot).unwrap().unwrap();
+            let artifact_source = snapshot.roots[&RootKind::ExecutableSource];
+            let artifact_dependencies = snapshot.roots[&RootKind::Dependencies];
+            let policy_sources = {
+                let read = db.read(p.snapshot).await.unwrap().unwrap();
+                let routed = NamespacePackages { root_name: "main", root_source: None, dependencies: &packages };
+                PolicySources::resolve(&read, &routed, "worktree", &addresses).unwrap()
+            };
+            let target = Node::new(NodeKind::TargetInput, b"native output fixture".to_vec(), vec![]).unwrap();
+            let build_inputs = target.id().unwrap();
+            assert!(db.claim_job(ready.job.unwrap(), claim, 510).await.unwrap());
+            crate::canonical_build::complete(db, cas, p, BuildAttempt {
+                ready, grant, claim, now_unix_millis: &|| Ok(520), producer: version,
+            }, vec![Variant {
+                package: package.0, source: artifact_source, dependencies: artifact_dependencies,
+                target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
+                backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
+                builder: [7; 32], builder_arguments: vec![], root_exports: None,
+                stdlib: policy_sources,
+                patches: vec![], comptime_values: values, build_inputs, parameters: Default::default(),
+                maximum_ir_bytes: 1_048_576,
+            }], vec![target], |validation| {
+                assert!(validation.prepared().project().modules.len() == 2);
+                Ok(crate::canonical_build::BuildEvidence { roots: Vec::new(), nodes: Vec::new() })
+            }).await.unwrap()
+        };
+        let (ready, values) = admit(&store, &reachable, scope(6).derive_inputs).await;
+        let emitted = build(&store, &cas, &reachable, &ready, values, scope(6).result).await;
         assert_eq!(emitted.outcome, Outcome::Accepted);
         let [artifact] = emitted.artifacts.as_slice() else { panic!("one real partition expected"); };
-        let first = crate::partition::read(&store, &cas, principal, 530, crate::partition::Selection {
-            root: emitted.root.wire(), artifact: artifact.key, partition: artifact.partition,
-            offset: 0, bytes: 1024,
-        }).await.unwrap();
-        assert!(matches!(first, Response::PartitionChunk { total_bytes, bytes, .. }
-            if total_bytes > 0 && !bytes.is_empty()));
+        let entire_ir = async |db: &GraphStore, cas: &CasStore, root: crate::graph::SnapshotId,
+            key: Identity, partition: Identity| {
+            let mut out = Vec::new();
+            loop {
+                let offset = u64::try_from(out.len()).unwrap();
+                let Response::PartitionChunk { offset: start, total_bytes, bytes, .. } = crate::partition::read(
+                    db, cas, principal, 550, crate::partition::Selection {
+                        root: root.wire(), artifact: key, partition, offset, bytes: 1024,
+                    },
+                ).await.unwrap() else { panic!("partition not served by this Build"); };
+                assert_eq!(start, offset);
+                assert!(!bytes.is_empty());
+                out.extend(bytes);
+                let end = u64::try_from(out.len()).unwrap();
+                if end == total_bytes { break out; }
+                assert!(end < total_bytes);
+            }
+        };
+        let first_ir = entire_ir(&store, &cas, emitted.root, artifact.key, artifact.partition).await;
         let restore_grant = LeaseGrant { principal, lease: LeaseId([70; 32]), expires_unix_millis: 1000 };
         let Some(RestoredProjection::Build(_, restored)) =
             restore_projection(&store, &ready, restore_grant, 540).await.unwrap() else {
@@ -1232,6 +1251,30 @@ mod tests {
         // After restart the target can, however, select exactly the accepted
         // kernel without rerunning its compiler until a consumer asks for it.
         let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
+        let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
+        // New request and leases against the persisted store, not a replay
+        // of the old ReadyProjection. No real Build can execute without a claim
+        // or without materializing the typed kernel.
+        let PreparationResponse::Prepared(reopened) = prepare_revision(&store, scope(11), PreparationRequest {
+            projection: Projection::Build, base: Some(old_snapshot.wire()),
+            revision: WorkspaceRevision { previous_observation: Some(revision(7).event), ..revision(11) },
+            deltas: vec![],
+        }, configuration(), route).await.unwrap() else { panic!("unchanged source was not prepared"); };
+        assert_eq!(reopened.occurrence_context, old_context);
+        assert!(!reopened.typed_is_resident());
+        assert!(!store.snapshot(reopened.snapshot).unwrap().unwrap().roots.contains_key(&RootKind::Build));
+        let (request, _) = admit(&store, &reopened, scope(11).derive_inputs).await;
+        assert_ne!(request.inputs, ready.inputs);
+        assert_eq!(request.job, ready.job);
+        let Some(RestoredProjection::Build(root, record)) =
+            restore_projection(&store, &request, scope(11).result, 540).await.unwrap()
+            else { panic!("new request did not restore completed Build after restart"); };
+        assert_eq!(record.outcome, Outcome::Accepted);
+        let [one] = record.artifacts.as_slice() else { panic!("expected one restored partition"); };
+        assert_eq!((one.key, one.partition), (artifact.key, artifact.partition));
+        assert_eq!(entire_ir(&store, &cas, root, one.key, one.partition).await, first_ir);
+        assert!(!store.claim_job(request.job.unwrap(), claim, 550).await.unwrap());
+        assert!(!reopened.typed_is_resident());
         let changed_unused = declared("c.w", "%%start\nmissing = namespace main \"still-missing.w\";\n%%end");
         let PreparationResponse::Prepared(unused_edit) = prepare_revision(&store, scope(8), PreparationRequest {
             projection: Projection::Build, base: Some(old_snapshot.wire()), revision: revision(8),
@@ -1243,7 +1286,6 @@ mod tests {
         let old = store.snapshot(old_snapshot).unwrap().unwrap();
         let new = store.snapshot(unused_edit.snapshot).unwrap().unwrap();
         assert!(old.roots.contains_key(&RootKind::Build), "the reopened base must actually contain the emitted projection");
-        let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
         let read_partition = async |root: crate::graph::SnapshotId| {
             crate::partition::read(&store, &cas, principal, 550, crate::partition::Selection {
                 root: root.wire(), artifact: artifact.key, partition: artifact.partition, offset: 0, bytes: 1024,
@@ -1291,6 +1333,39 @@ mod tests {
         assert_eq!(member(&alias_edit, "g"), SemanticLookup::Absent);
         assert!(matches!(alias_edit.typed(&store).unwrap().semantic_queries().namespace_member(&entry, "renamed", "g"),
             SemanticLookup::Found(SemanticFact::MemberType(_))));
+
+        let (alias_job, values) = admit(&store, &alias_edit, scope(10).derive_inputs).await;
+        assert_ne!(alias_job.job, request.job);
+        assert!(restore_projection(&store, &alias_job, scope(10).result, 510).await.unwrap().is_none());
+        let edited_build = build(&store, &cas, &alias_edit, &alias_job, values, scope(10).result).await;
+        assert_eq!(edited_build.outcome, Outcome::Accepted);
+        let [one] = edited_build.artifacts.as_slice() else { panic!("expected one edited partition"); };
+        let edited_ir = entire_ir(&store, &cas, edited_build.root, one.key, one.partition).await;
+        assert!(!store.claim_job(alias_job.job.unwrap(), claim, 550).await.unwrap());
+
+        // Independent cold database and CAS: submit the same three final
+        // files in full. There is no shared job or previous source root.
+        let cold_path = directory.join("cold-control");
+        let cold_db = GraphStore::open(&cold_path, 1_048_576, 1_048_576).await.unwrap();
+        let cold_cas = CasStore::open(&cold_path.join("cas"), &cold_db).unwrap();
+        let PreparationResponse::Prepared(clean) = prepare_revision(&cold_db, scope(10), PreparationRequest {
+            projection: Projection::Build, base: None, revision: revision(10), deltas: vec![
+                renamed.delta(package, "a.w".into(), None).unwrap(),
+                edited.delta(package, "b.w".into(), None).unwrap(),
+                unreachable.delta(package, "c.w".into(), None).unwrap(),
+            ],
+        }, configuration(), route).await.unwrap() else { panic!("cold control was not prepared"); };
+        let cold_sources = cold_db.snapshot(clean.snapshot).unwrap().unwrap();
+        assert_eq!(cold_sources.roots[&RootKind::ExecutableSource], alias_root.roots[&RootKind::ExecutableSource]);
+        assert_eq!((clean.files_rederived, clean.files_reused), (2, 0));
+        let (cold_job, values) = admit(&cold_db, &clean, scope(10).derive_inputs).await;
+        assert!(restore_projection(&cold_db, &cold_job, scope(10).result, 510).await.unwrap().is_none());
+        let clean_build = build(&cold_db, &cold_cas, &clean, &cold_job, values, scope(10).result).await;
+        assert_eq!(clean_build.outcome, edited_build.outcome);
+        assert_eq!(clean_build.diagnostics, edited_build.diagnostics);
+        let [one] = clean_build.artifacts.as_slice() else { panic!("expected one cold partition"); };
+        assert_eq!(entire_ir(&cold_db, &cold_cas, clean_build.root, one.key, one.partition).await, edited_ir);
+        cold_db.close().await.unwrap();
 
         // The same routing topology is not enough: different reachable AST
         // inputs must run the compiler before publishing a successful Prepare.
