@@ -8828,6 +8828,59 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_domain_on_one_return_does_not_erase_the_sibling_obligation() {
+        use super::super::proof_root::RootProofReadFailure as F;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "siblings.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(bool) choose = fn(flag) { if (flag) { 1 } else { 2 } };
+            proof forward for choose(flag) -> (out)
+                where (if (flag) { true } else { core.div_trunc<u8>(1,0) == 1 })
+                ensures (exists (u8 w) { w == 0 }) { core.witness(out); }
+            proof reverse for choose(flag) -> (out)
+                where (if (flag) { core.div_trunc<u8>(1,0) == 1 } else { true })
+                ensures (exists (u8 w) { w == 0 }) { core.witness(out); }
+            proof matching for choose(flag) -> (out)
+                where (if (flag) { true } else { core.div_trunc<u8>(1,0) == 1 })
+                ensures (exists (u8 w) { w == out }) { core.witness(out); }
+            proof excluded for choose(flag) -> (out)
+                where (if (flag) { false } else { core.div_trunc<u8>(1,0) == 1 })
+                ensures (false) {}
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "choose".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("choose"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut eval = PreparedExecution::new(&prepared);
+        eval.use_check_policy_scope();
+        let mut ids = EvaluationIds::default();
+        let flag = Value::input_bool(BooleanInput(0));
+        let SemanticLookup::Found(run) = eval.evaluate_core(EvalPurpose::Check, &Root::Callable(instance.template.clone()),
+            PathCondition::default(), ready_inputs(&[flag.clone()]), &mut ids, Memory::default(), PlaceObservations::default(),
+            &mut NoDemands, Some(&instance), None, Arc::from([]), None) else { panic!("real root"); };
+        let activation = run.root_call.as_ref().unwrap().activation.id();
+        assert_eq!(run.returns.len(), 2);
+        for (b, n) in [(true,1),(false,2)] {
+            assert!(run.returns.iter().any(|r| r.path.fact(flag.as_bool().unwrap()) ==
+                if b { ConditionFact::AlwaysTrue } else { ConditionFact::AlwaysFalse } &&
+                matches!(r.outputs.as_slice(), [Value::Integer(t)] if t == &Term::constant(n))));
+        }
+        for ordinal in 0..4 {
+            let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+            let result = eval.verify_direct_root_proof(&run, &owner, activation, &mut ids);
+            if ordinal < 2 {
+                assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(s)) if s.span ==
+                    owner.binding().plan.as_ref().unwrap().steps[0].span && s.reason ==
+                    crate::proof_kernel::ProofFailureKind::Goal(F::WitnessPredicateNotEstablished)), "{ordinal}: {result:?}");
+            } else {
+                assert!(matches!(result, Err(crate::PreparedProofFailure::Domain(F::Inconclusive))), "{ordinal}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
     fn direct_proof_binds_its_logical_evaluation_to_the_returning_id_source() {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "stream.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start

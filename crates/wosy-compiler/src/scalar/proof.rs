@@ -22,6 +22,7 @@ mod attachments;
 pub use attachments::{ProofQuantifierAttachment, ProofSyntaxAtom, SemanticProofAttachment};
 mod verify;
 mod domain;
+pub(super) use domain::partition_proof_domain;
 mod rewrite;
 mod diagnostic;
 pub use diagnostic::{RefutedProofObligation, proof_obligation_diagnostic};

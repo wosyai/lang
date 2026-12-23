@@ -57,7 +57,7 @@ pub fn restrict_proof_domain<E: ProofDomainEngine>(
     restrict_plan(engine, plan, &binding.quantified, returned)
 }
 
-pub(super) fn partition_proof_domain<E: ProofDomainEngine>(
+pub(in crate::scalar) fn partition_proof_domain<E: ProofDomainEngine>(
     engine: &mut E, binding: &TypedProofForBinding, returned: E::State,
     unresolved: impl Fn(&E::Failure) -> bool,
 ) -> Result<(Vec<E::State>, Option<ProofDomainFailure<E::Failure>>), ProofDomainFailure<E::Failure>> {

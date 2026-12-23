@@ -439,6 +439,23 @@ impl PreparedProofEngine for RootProofEngine<'_, '_> {
         })
     }
 
+    fn applicable_partition(&mut self, row: RootProofRow, _: &PreparedProofPlan)
+        -> Result<(Vec<RootProofRow>, Option<RootProofReadFailure>), RootProofReadFailure>
+    {
+        // A partial guard on one return (or quantified alternative) must not
+        // hide a rule obligation on a known applicable sibling. Only a
+        // genuinely unresolved observation is deferred; absent authority or
+        // malformed bindings are not converted into empty domain evidence.
+        let binding = self.owner.binding();
+        let failure = |e| match e {
+            ProofDomainFailure::Engine { failure, .. } => failure,
+            ProofDomainFailure::NotPrepared => RootProofReadFailure::Unavailable,
+        };
+        crate::scalar::proof::partition_proof_domain(self, binding, row,
+            |f| *f == RootProofReadFailure::Inconclusive)
+            .map(|(known, pending)| (known, pending.map(failure))).map_err(failure)
+    }
+
 }
 
 impl PreparedExecution<'_> {
