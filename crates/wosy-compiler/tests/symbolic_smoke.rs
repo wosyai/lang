@@ -849,6 +849,45 @@ fn runtime_edge_evidence_executes_the_selected_fixed_guard_and_keeps_unknown_eff
 }
 
 #[test]
+fn runtime_corridor_crosses_a_returning_implicit_access_once() {
+    use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
+    use wosy_compiler::symbolic::RuntimeCorridorEvidence as Evidence;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "access-corridor.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), "%%start u8() probe = fn { u8[2] values = [3, 7]; values[1] }; %%end".into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for (variant, expected) in [("stock", Evidence::Observed), ("stop", Evidence::Impossible), ("missing", Evidence::Unknown)] {
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let stock = include_str!("../../../stdlib/src/checked_access.w");
+        let prepared = if variant == "missing" { prepared } else {
+            prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+                identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), variant.into()),
+                text: if variant == "stop" { stock.replace("if (index >= count)", "if (index >= count || index == 1)") }
+                      else { stock.into() },
+                comment_categories: Vec::new(), used: Default::default(),
+            }).expect("prepared helper")
+        };
+        let id = SemanticBodyId { module: (&source).into(), name: "probe".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("probe body"); };
+        let root = Root::Callable(body.template_id().unwrap().clone());
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("probe flow"); };
+        let entries: Vec<_> = flow.edges.iter().filter(|edge| {
+            let SemanticFlowPoint::Leave(SemanticNode::Place(occurrence)) = edge.to else { return false; };
+            matches!(prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
+                root: root.clone(), occurrence, type_arguments: Vec::new(),
+            }), SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedAuthoredExtent { .. })))
+        }).copied().collect();
+        let [enter] = entries.as_slice() else { panic!("one incoming edge of the checked read"); };
+        let exits: Vec<_> = flow.edges.iter().filter(|edge| edge.from == enter.to).copied().collect();
+        let [leave] = exits.as_slice() else { panic!("one continuation of the checked read"); };
+        assert_eq!(engine.observe_runtime_corridor(&root, None, enter.from, &[*enter, *leave]), expected, "{variant}");
+    }
+}
+
+#[test]
 fn runtime_evidence_keeps_the_actual_caller_cone_of_an_open_child() {
     use wosy_compiler::{SemanticFlowGuard, StdlibPolicySource};
     for implicit in [false, true] {
