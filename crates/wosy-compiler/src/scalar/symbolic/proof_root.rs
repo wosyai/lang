@@ -248,7 +248,12 @@ impl ProofDomainEngine for RootProofEngine<'_, '_> {
     {
         // Only a direct root header may keep results of one partly drained
         // term. A disjoint pending path is still an unclosed obligation.
-        let retain = self.drained_child.is_none() && phase == ProofReadPhase::CallEntry;
+        let retain = self.drained_child.is_none() && self.owner.binding().plan.as_ref().is_some_and(|plan| {
+            match phase {
+                ProofReadPhase::CallEntry => plan.applicability == Some(term),
+                ProofReadPhase::CallReturn => plan.universal_domains.contains(&Some(term)),
+            }
+        });
         let (yes, _, open) = self.predicate_partition(&row, term, phase, retain)?;
         Ok((yes, open.then_some(RootProofReadFailure::Inconclusive)))
     }
