@@ -216,10 +216,8 @@ impl PreparedExecution<'_> {
                 && cycle.caller_activation.as_ref() == Some(parent) && cycle.previous.as_ref() == Some(parent))
             .ok_or_else(wrong)?;
         let path = &cycle.activation.entry_path;
-        // The unit payload grants no fact. Discard the kernel's local
-        // hypothesis and expose only the strict-decrease precondition.
-        authority.induct_lexicographic(
-            &declaration, (), path.clone(),
+        authority.check_lexicographic_descent(
+            &declaration, path.clone(),
             |active| {
                 if &active.observation != parent { return Err(RootMeasureFailure::WrongObservation); }
                 let mut next = Vec::with_capacity(plan.decreases.len());
@@ -246,6 +244,6 @@ impl PreparedExecution<'_> {
                 (compared.covers(path) && path.covers(compared)).then(|| condition.clone())
             },
             |path, condition, sense| path.refine(condition, sense),
-        ).map(|_| ())
+        )
     }
 }

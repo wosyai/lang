@@ -885,18 +885,33 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         compare: impl FnMut(&S, MeasureComparison, &V, &V) -> Option<Q>,
         refine: impl FnMut(&S, &Q, bool) -> Vec<S>,
     ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<InductionMeasureFailure<S, E>>> {
-        self.induct_checked(declaration, conclusion, |context| {
-            let (next, current) = measures(context).map_err(InductionMeasureFailure::Observation)?;
-            match partition_lexicographic_descent(&next, &current, incoming, compare, refine)
-                .map_err(InductionMeasureFailure::InvalidShape)?
-            {
-                DescentPartition::Descending => Ok(true),
-                DescentPartition::Nondecreasing(witness) => {
-                    Err(InductionMeasureFailure::Nondecreasing(witness))
-                }
-                DescentPartition::Open => Err(InductionMeasureFailure::Open),
-            }
-        })
+        self.check_lexicographic_descent(declaration, incoming, measures, compare, refine)?;
+        Ok(ProofUse::Induction(InductiveApplication { conclusion }))
+    }
+
+    /// Check the descent side condition without constructing a hypothesis.
+    /// Eligibility of the conclusion and the call's proof-domain coverage
+    /// belong to the separate return/citation checks.
+    pub fn check_lexicographic_descent<V, S, Q, E>(
+        &self,
+        declaration: &P,
+        incoming: S,
+        measures: impl FnOnce(&ProofContext<P, C>) -> Result<(Vec<V>, Vec<V>), E>,
+        compare: impl FnMut(&S, MeasureComparison, &V, &V) -> Option<Q>,
+        refine: impl FnMut(&S, &Q, bool) -> Vec<S>,
+    ) -> Result<(), ProofAuthorityError<InductionMeasureFailure<S, E>>> {
+        let current = self.stack.last().filter(|active| &active.declaration == declaration)
+            .ok_or(ProofAuthorityError::NotVerifyingCurrentProof)?;
+        let observed = |error| ProofAuthorityError::Derivation(error);
+        let (next, current) = measures(current)
+            .map_err(|error| observed(InductionMeasureFailure::Observation(error)))?;
+        match partition_lexicographic_descent(&next, &current, incoming, compare, refine)
+            .map_err(|error| observed(InductionMeasureFailure::InvalidShape(error)))?
+        {
+            DescentPartition::Descending => Ok(()),
+            DescentPartition::Nondecreasing(witness) => Err(observed(InductionMeasureFailure::Nondecreasing(witness))),
+            DescentPartition::Open => Err(observed(InductionMeasureFailure::Open)),
+        }
     }
 
     /// A pending symbolic comparison is not a counterexample or an
