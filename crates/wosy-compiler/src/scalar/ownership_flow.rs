@@ -1845,6 +1845,43 @@ struct Packet { u8 value; }
     }
 
     #[test]
+    fn reading_a_possibly_replaced_capture_keeps_the_alternative_at_the_actual_read() {
+        use super::super::{ownership_analysis::{derive_from_roots, OriginPort},
+            ownership_effects::{Effect, EffectSource}};
+        for (calls, changed_before_read) in [
+            ("if (choose) { replace(); }; read()", true),
+            ("u8 before = read(); if (choose) { replace(); }; before", false),
+        ] {
+            let source = format!(r#"
+u8(*u8, *u8, bool) inspect = fn(first, second, choose) {{
+    *u8 current = first;
+    unit() replace = fn {{ current = second; }};
+    u8() read = fn {{ *current }};
+    {calls}
+}};
+"#);
+            let (prepared, root) = prepare(&source);
+            let caller = Context::validated(&root, None).unwrap();
+            let closed = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+            let analysis = closed.analysis;
+            let calls = analysis.invocation_effects(&caller);
+            // Reassigning the reference cell is not a read of its referent.
+            let reads: Vec<_> = calls.iter().filter(|row| row.referents.iter()
+                .any(|(mode, _)| *mode == ReferentIntent::Read)).collect();
+            let [read] = reads.as_slice() else { panic!("expected one actual reading invocation: {calls:?}"); };
+            let formal = |position| (ReferentIntent::Read, Some(OriginPort::Formal { position, path: Vec::new() }));
+            assert!(read.referents.contains(&formal(0)), "unchanged path: {read:?}");
+            assert_eq!(read.referents.contains(&(ReferentIntent::Read, None)) || read.referents.contains(&formal(1)),
+                changed_before_read, "caller-local read: {read:?}");
+            let body = &analysis.referent_effects.bodies[&caller];
+            let reads = |referent| body.contains(&Effect { mode: ReferentIntent::Read, referent });
+            assert!(reads(EffectSource::Formal { position: 0, suffix: Vec::new() }));
+            assert_eq!(reads(EffectSource::Open) || reads(EffectSource::Formal { position: 1, suffix: Vec::new() }),
+                changed_before_read, "exported read: {body:?}");
+        }
+    }
+
+    #[test]
     fn a_sibling_that_can_write_on_one_incoming_path_keeps_the_capture_open() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         let (prepared, root) = prepare(r#"
