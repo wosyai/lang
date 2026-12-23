@@ -164,6 +164,7 @@ impl RawAllocation {
                         // A newer typed subarray replaces whole lanes, not the
                         // older image outside it. Visit only authored source
                         // lanes: the selected extent need not be enumerable.
+                        let newer = overlays.len();
                         for source in 0..*length {
                             let address = write.offset.translated(layout.size.checked_mul(source)?);
                             let index = address.relative_element(base, path, layout.size)?;
@@ -173,14 +174,20 @@ impl RawAllocation {
                                 AlwaysTrue => {}
                             }
                             let projected = array.project(path, &Term::constant(source));
-                            if !projected.outside.is_empty() || !projected.unresolved.is_empty()
-                                || !path.uncovered_by(projected.values.iter().map(|(row, _)| row)).is_empty()
-                            { return None; }
-                            let ((_, first), rest) = projected.values.split_first()?;
-                            if !rest.iter().all(|(_, value)| path.same_observed_value(first, value)) {
-                                return None;
+                            if let Some(((_, first), rest)) = projected.values.split_first() {
+                                if projected.outside.is_empty() && projected.unresolved.is_empty()
+                                    && path.uncovered_by(projected.values.iter().map(|(row, _)| row)).is_empty()
+                                    && rest.iter().all(|(_, value)| path.same_observed_value(first, value))
+                                {
+                                    overlays.push((index, first.clone()));
+                                    continue;
+                                }
                             }
-                            overlays.push((index, first.clone()));
+                            // Only one newer whole element at this same view
+                            // coordinate on the entire path can hide the lane.
+                            // Other lanes of this donor are not newer writes.
+                            if !overlays[..newer].iter().any(|(later, _)|
+                                entails(index.condition(path, later, Relation::Eq))) { return None; }
                         }
                         continue;
                     }
@@ -1118,6 +1125,18 @@ mod tests {
         let final_store = store(&changed, 4, &element, 4, n(53));
         expect(&whole(&final_store, &path).expect("the only disagreeing lane was overwritten"),
             &path, [17, 53, 99, 31]);
+
+        // Equal in just one branch is not a shadow on the whole path.
+        let address = at.index(&path, &Value::Integer(i.translate(1)), 4).unwrap();
+        let (mut writes, outside) = changed.written(&path, &address, &element, &layout(4), &n(53)).unwrap();
+        assert!(outside.is_empty() && writes.len() == 1);
+        let conditional = writes.pop().unwrap().1;
+        let shared = whole(&conditional, &path);
+        for (index, expected) in [(0, [17, 53, 99, 31]), (1, [17, 41, 53, 31])] {
+            let lane = path.clone().constrain_integer(&i, index, index).unwrap();
+            expect(&whole(&conditional, &lane).unwrap(), &lane, expected);
+            if let Some(view) = &shared { expect(view, &lane, expected); }
+        }
         expect(&whole(&base, &path).unwrap(), &path, [17, 23, 29, 31]);
     }
 
