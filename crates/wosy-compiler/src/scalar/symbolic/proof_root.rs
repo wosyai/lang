@@ -22,15 +22,22 @@ pub(crate) enum RootProofReadFailure {
 }
 
 #[derive(Clone)]
-pub(super) enum ProofLocals {
-    Witness(wosy_syntax::ByteSpan, Value),
-    Arms(Vec<(wosy_syntax::ByteSpan, std::sync::Arc<[Value]>)>),
+pub(super) struct ObservedProofLocals {
+    witness: Option<(wosy_syntax::ByteSpan, Value)>,
+    arms: Vec<(wosy_syntax::ByteSpan, std::sync::Arc<[Value]>)>,
+    pub(super) observations: PlaceObservations,
 }
 
-#[derive(Clone)]
-pub(super) struct ObservedProofLocals {
-    pub(super) slots: ProofLocals,
-    pub(super) observations: PlaceObservations,
+impl ObservedProofLocals {
+    pub(super) fn input(&self, slot: &crate::PreparedProofInput) -> Option<&Value> {
+        match slot {
+            crate::PreparedProofInput::Existential(binder) => self.witness.as_ref()
+                .filter(|(span, _)| span == binder).map(|(_, value)| value),
+            crate::PreparedProofInput::MatchPayload { arm, position } => self.arms.iter().rev()
+                .find(|(span, _)| span == arm)?.1.get(*position),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -195,7 +202,10 @@ impl ProofEngine for RootProofEngine<'_, '_> {
         let (binder, domain, predicate) = (*binder, *domain, *predicate);
         let selected = self.observed_values(&row, *value, ProofReadPhase::CallReturn)?;
         Ok(selected.into_iter().map(|(path, value, observations)| {
-            let locals = Some(ObservedProofLocals { slots: ProofLocals::Witness(binder, value), observations });
+            let locals = Some(ObservedProofLocals {
+                witness: Some((binder, value)), arms: row.locals.as_ref().map_or_else(Vec::new, |l| l.arms.clone()),
+                observations,
+            });
             (RootProofRow { path, locals, ..row.clone() }, RootGoal::WitnessDomain(domain), RootGoal::WitnessPredicate(predicate))
         }).collect())
     }
@@ -203,7 +213,7 @@ impl ProofEngine for RootProofEngine<'_, '_> {
     fn establish_states(&mut self, row: RootProofRow, goal: &RootGoal) -> Result<Vec<RootProofRow>, RootProofReadFailure> {
         use RootProofReadFailure as F;
         let (term, failure) = match *goal {
-            RootGoal::WitnessDomain(None) if row.locals.is_some() => return Ok(vec![row]),
+            RootGoal::WitnessDomain(None) if row.locals.as_ref().is_some_and(|l| l.witness.is_some()) => return Ok(vec![row]),
             RootGoal::WitnessDomain(Some(term)) => (term, F::WitnessDomainNotEstablished),
             RootGoal::WitnessPredicate(term) => (term, F::WitnessPredicateNotEstablished),
             _ => { self.establish(&row, goal)?; return Ok(vec![row]); }
@@ -239,14 +249,10 @@ impl ProofEngine for RootProofEngine<'_, '_> {
                 });
                 let Some((index, span, arity)) = arms.next() else { return Err(RootProofReadFailure::Unavailable); };
                 if arms.next().is_some() || arity != value.payload.len() { return Err(RootProofReadFailure::Unavailable); }
-                let mut slots = match row.locals.as_ref().map(|locals| &locals.slots) {
-                    None => Vec::new(),
-                    Some(ProofLocals::Arms(slots)) => slots.clone(),
-                    Some(ProofLocals::Witness(..)) => return Err(RootProofReadFailure::Unsupported),
-                };
-                slots.push((span, value.payload));
+                let mut arms = row.locals.as_ref().map_or_else(Vec::new, |l| l.arms.clone());
+                arms.push((span, value.payload));
                 selected.push((index, RootProofRow { path, locals: Some(ObservedProofLocals {
-                    slots: ProofLocals::Arms(slots), observations,
+                    witness: row.locals.as_ref().and_then(|l| l.witness.clone()), arms, observations,
                 }), ..row.clone() }));
             }
             return Ok(selected);
@@ -313,16 +319,13 @@ impl PreparedExecution<'_> {
         let plan = binding.plan.as_ref().ok_or(Failure::NotPrepared)?;
         fn direct_cases(steps: &[crate::PreparedProofStep]) -> bool {
             steps.iter().all(|step| match &step.rule {
-                PreparedProofRule::Show(_) => true,
+                PreparedProofRule::Show(_) | PreparedProofRule::Witness(_) => true,
                 PreparedProofRule::Match { arms, .. } => arms.iter().all(|arm| arm.access.is_none() && direct_cases(&arm.steps)),
                 PreparedProofRule::If { then_steps, else_steps, .. } => direct_cases(then_steps) && direct_cases(else_steps),
                 _ => false,
             })
         }
-        if !plan.decreases.is_empty()
-            || !(direct_cases(&plan.steps)
-                || matches!(plan.steps.as_slice(), [step] if matches!(step.rule, PreparedProofRule::Witness(_))))
-        {
+        if !plan.decreases.is_empty() || !direct_cases(&plan.steps) {
             return Err(Failure::Domain(RootProofReadFailure::Unsupported));
         }
         let mut engine = RootProofEngine { evaluator: self, execution, owner, activation, drained_child, ids };

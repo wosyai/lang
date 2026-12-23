@@ -94,6 +94,75 @@ mod tests {
     }
 
     #[test]
+    fn a_witness_inside_a_case_uses_the_arm_payload_and_preserves_following_steps() {
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "choices.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            enum Choice { first(bool); second(bool); }
+            bool(Choice) pick = fn(item) {
+                match (item) { first(x) { x } second(x) { !x } }
+            };
+            proof choose for pick(item) -> (out) ensures (exists (bool w where w == out) { w == out }) {
+                match (item) {
+                    first(x) { core.witness(x); core.show(x == out); }
+                    second(x) {
+                        if (x) { core.witness(false); } else { core.witness(true); }
+                        core.show(!x == out);
+                    }
+                }
+            }
+            proof wrong_domain for pick(item) -> (out) ensures (exists (bool w where w == out) { true }) {
+                match (item) { first(x) { core.witness(!x); } second(x) { core.witness(!x); } }
+            }
+            proof wrong_predicate for pick(item) -> (out) ensures (exists (bool w) { w == out }) {
+                match (item) { first(x) { core.witness(x); } second(x) { core.witness(x); } }
+            }
+            proof twice for pick(item) -> (out) ensures (exists (bool w) { w == out }) {
+                core.witness(out); core.witness(out);
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut observer = Observer::default();
+        let mut eval = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::Package, &mut observer)
+            else { panic!("package"); };
+        let [extra] = roots.additional.as_slice() else { panic!("one callable"); };
+        assert_eq!(extra.contexts.len(), 2);
+        let mut tags = std::collections::BTreeSet::new();
+        for ctx in &extra.contexts {
+            let SemanticLookup::Found(part) = &ctx.execution else { panic!("executed"); };
+            let activation = &part.root_call.as_ref().unwrap().activation;
+            let [super::super::Value::Enumeration(input)] = activation.arguments.as_slice() else { panic!("enum input"); };
+            assert!(tags.insert(input.tag));
+            let receipt = observer.0.iter().find(|r| &r.activation == activation.id()).unwrap();
+            assert_eq!(receipt.declarations.len(), 4);
+            for item in &receipt.declarations {
+                let plan = prepared.proof_plans(item.ordinal)[0].plan.as_ref().unwrap();
+                let expected = match item.name.as_str() {
+                    "choose" => None,
+                    "twice" => Some((plan.steps[1].span, ProofFailureKind::NoOutstandingGoal)),
+                    "wrong_domain" | "wrong_predicate" => {
+                        let crate::PreparedProofRule::Match { arms, .. } = &plan.steps[0].rule else { panic!("match"); };
+                        let (arm, failure) = if item.name == "wrong_domain" { (&arms[0], RootProofReadFailure::WitnessDomainNotEstablished) }
+                            else { (&arms[1], RootProofReadFailure::WitnessPredicateNotEstablished) };
+                        (arm.tag == input.tag).then(|| (arm.steps[0].span, ProofFailureKind::Goal(failure)))
+                    }
+                    _ => panic!("unexpected proof"),
+                };
+                match (&item.outcome, expected) {
+                    (LocalObligation::Verified(d), None) if d.dependencies().is_empty() => (),
+                    (LocalObligation::Pending(PreparedProofFailure::Step(f)), Some((span, reason))) =>
+                        assert_eq!((f.span, &f.reason), (span, &reason)),
+                    other => panic!("wrong outcome for {} tag {}: {other:?}", item.name, input.tag),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn by_value_match_reads_the_selected_tags_payload_on_the_same_return() {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "variants.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start

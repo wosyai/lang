@@ -2649,15 +2649,7 @@ impl PreparedExecution<'_> {
                 None => Some(RegionInput::Demand(ordinal)),
             },
             Input::Universal(position) => universals.get(*position).cloned().map(RegionInput::Ready),
-            Input::Existential(binder) => match &witness?.slots {
-                super::proof_root::ProofLocals::Witness(span, value) if span == binder => Some(RegionInput::Ready(value.clone())),
-                _ => None,
-            },
-            Input::MatchPayload { arm, position } => match &witness?.slots {
-                super::proof_root::ProofLocals::Arms(scopes) => scopes.iter().rev().find(|(span, _)| span == arm)
-                    .and_then(|(_, payload)| payload.get(*position)).cloned().map(RegionInput::Ready),
-                _ => None,
-            },
+            Input::Existential(_) | Input::MatchPayload { .. } => witness?.input(slot).cloned().map(RegionInput::Ready),
             _ => None,
         }).collect::<Option<Arc<[_]>>>() else { return SemanticLookup::Unavailable; };
         // This is an analysis partition, including unresolved or terminal
