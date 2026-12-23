@@ -1076,6 +1076,63 @@ impl EvalPurpose {
 
 pub(super) struct NoDemands;
 
+/// Only a term bound to a real returning activation can service an entry
+/// observation. A dead operand never requests its old expression.
+struct ProofEntryReads<'a> {
+    owner: &'a crate::PreparedProofInstance,
+    outer_term: usize,
+    activation: &'a CallActivation<Value, ()>,
+    entry: &'a PlaceObservations,
+    universals: &'a [Value],
+    trace: &'a PathTrace,
+}
+
+impl RegionInputs for ProofEntryReads<'_> {
+    fn demand(&mut self, eval: &mut PreparedExecution<'_>, at: RegionDemand<'_>, ids: &mut EvaluationIds)
+        -> Option<Vec<RegionInputOutcome>>
+    {
+        use crate::{PreparedProofInput as Input, ProofLogicalBinding, ProofTypedForm as Form};
+        let binding = self.owner.binding();
+        let outer = binding.region_ordinal(self.outer_term);
+        if self.owner.address(outer).as_ref() != Some(at.root) || at.lexical.owner != at.root
+            || at.reader.is_some() || !self.activation.entry_path.covers(at.path)
+        { return None; }
+        let Input::Logical(ProofLogicalBinding::Entry { expression }) =
+            self.owner.regions.get(outer)?.as_ref()?.parameters.get(at.input)? else { return None; };
+        // The selected operand must itself be a snapshot read, not a call,
+        // raw access, assignment, atomic operation, or nested logical demand.
+        let operand = binding.terms.get(*expression)?;
+        // A memory-backed array/aggregate is not a frozen value just
+        // because its backing identity can be transported to the exit.
+        use crate::ScalarType as T;
+        if !matches!(operand.ty, T::Bool | T::Char | T::I8 | T::I16 | T::I32 | T::I64 | T::I128
+            | T::U8 | T::U16 | T::U32 | T::U64 | T::U128 | T::F32 | T::F64) { return None; }
+        match &operand.graph.form {
+            Form::Bound(Input::CallInput(_)) => (),
+            Form::Dereference { pointer, raw_explicit: false }
+                if matches!(pointer.form, Form::Bound(Input::CallInput(_)))
+                    && matches!(pointer.ty, Some(crate::ScalarType::CheckedReference { .. })) => (),
+            _ => return None,
+        }
+        let obs = self.entry.merge_initial_observations(at.observations)?;
+        let SemanticLookup::Found(read) = eval.partition_bound_proof_region(self.owner, *expression,
+            &self.activation.arguments, None, self.universals, None, at.path.clone(),
+            self.activation.entry_memory(), obs, self.trace.clone(), ids) else { return None; };
+        if !read.pending.is_empty() || !read.terminal_paths.is_empty() || !read.contract_failures.is_empty()
+            || !read.observation_effects.is_empty() || !read.parameter_diagnostics.is_empty()
+            || !read.narrow_discards.is_empty() || !read.deferred_cycles.is_empty() || !read.conditional_returns.is_empty()
+        { return None; }
+        let mut outcomes = Vec::new();
+        for row in read.returns {
+            if !at.path.covers(&row.path) { return None; }
+            let [value] = <[_; 1]>::try_from(row.outputs).ok()?;
+            outcomes.push(RegionInputOutcome { value, path: row.path,
+                observations: at.observations.merge_initial_observations(&row.observations)? });
+        }
+        at.path.uncovered_by(outcomes.iter().map(|row| &row.path)).is_empty().then_some(outcomes)
+    }
+}
+
 impl RegionInputs for NoDemands {
     fn demand(
         &mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds,
@@ -2488,8 +2545,10 @@ impl PreparedExecution<'_> {
             Some(_) => return SemanticLookup::Unavailable,
             None => observations,
         };
-        self.partition_bound_proof_region(owner, term, &activation.arguments, outputs, universals, witness,
-            path, memory, observations, returned.trace.clone(), ids)
+        let mut entries = ProofEntryReads { owner, outer_term: term, activation, entry: entry_observations,
+            universals, trace: &returned.trace };
+        self.read_bound_proof_region(owner, term, &activation.arguments, outputs, universals, witness,
+            path, memory, observations, returned.trace.clone(), ids, Some(&mut entries))
     }
 
     pub(super) fn with_drained_leaf<R>(
@@ -2626,6 +2685,14 @@ impl PreparedExecution<'_> {
         universals: &[Value], witness: Option<&super::proof_root::ObservedProofLocals>, path: PathCondition, memory: &Memory<Value>, observations: PlaceObservations, trace: PathTrace,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.read_bound_proof_region(owner, term, inputs, outputs, universals, witness, path, memory, observations, trace, ids, None)
+    }
+
+    fn read_bound_proof_region(
+        &mut self, owner: &crate::PreparedProofInstance, term: usize, inputs: &[Value], outputs: Option<&[Value]>,
+        universals: &[Value], witness: Option<&super::proof_root::ObservedProofLocals>, path: PathCondition, memory: &Memory<Value>,
+        observations: PlaceObservations, trace: PathTrace, ids: &mut EvaluationIds, entries: Option<&mut ProofEntryReads<'_>>,
+    ) -> SemanticLookup<ExecutionPartition> {
         use crate::{PreparedProofInput as Input, PreparedProofTermEvaluation};
         let binding = owner.binding();
         if !owner.matches_prepared(self.prepared)
@@ -2649,13 +2716,16 @@ impl PreparedExecution<'_> {
                 None => Some(RegionInput::Demand(ordinal)),
             },
             Input::Universal(position) => universals.get(*position).cloned().map(RegionInput::Ready),
+            Input::Logical(crate::ProofLogicalBinding::Entry { .. }) if entries.is_some() => Some(RegionInput::Demand(ordinal)),
             Input::Existential(_) | Input::MatchPayload { .. } => witness?.input(slot).cloned().map(RegionInput::Ready),
             _ => None,
         }).collect::<Option<Arc<[_]>>>() else { return SemanticLookup::Unavailable; };
         // This is an analysis partition, including unresolved or terminal
         // rows, never permission to reuse ordinary returns.
+        let mut none = NoDemands;
+        let resolver: &mut dyn RegionInputs = match entries { Some(entries) => entries, None => &mut none };
         self.evaluate_core_from_trace(EvalPurpose::SnapshotObservation, &root, path, arguments,
-            ids, memory.clone(), observations, &mut NoDemands, None, None, Arc::from([]), None, trace, None)
+            ids, memory.clone(), observations, resolver, None, None, Arc::from([]), None, trace, None)
     }
 
     /// Observe an independently resolved concrete callable using the
@@ -8718,6 +8788,72 @@ mod tests {
         let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(), arguments)
             else { panic!("missing flow"); };
         result
+    }
+
+    #[test]
+    fn old_scalar_dereference_uses_each_activations_entry_store_after_an_actual_write() {
+        use super::super::proof_root::RootProofReadFailure;
+        use crate::proof_kernel::ProofFailureKind;
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "before.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(*!u8) paint = fn(p) { *p = 11; *p };
+            proof seven for paint(p) -> (out) ensures (out == *p) {
+                core.show(core.old(*p) == 7);
+            }
+            proof unchanged for paint(p) -> (out) ensures (out == *p) {
+                core.show(core.old(*p) == *p);
+            }
+            proof dead for paint(p) -> (out) ensures (out == *p) {
+                core.show(true || core.old(core.div_trunc<u8>(1, 0)) == 0);
+            }
+            proof demanded for paint(p) -> (out) ensures (out == *p) {
+                core.show(core.old(core.div_trunc<u8>(1, 0)) == 0);
+            }
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "paint".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed paint"); };
+        let instance = body.template_id().unwrap().instance(vec![]).unwrap();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::default();
+        let cell = memory.reserve(&mut ids);
+        let mut previous = None;
+        for initial in [7, 11] {
+            assert!(memory.write(&mut ids, &cell, Value::Integer(Term::constant(initial))));
+            let SemanticLookup::Found(run) = evaluator.evaluate_core(EvalPurpose::Check,
+                &Root::Callable(instance.template.clone()), PathCondition::default(),
+                ready_inputs(&[Value::Place(SymbolicPlace::Cell(cell.clone()))]), &mut ids, memory.clone(),
+                PlaceObservations::default(), &mut NoDemands, Some(&instance), None, Arc::from([]), None)
+                else { panic!("actual call"); };
+            let [ret] = run.returns.as_slice() else { panic!("one return"); };
+            assert!(matches!(&ret.outputs[..], [Value::Integer(t)] if t == &Term::constant(11)));
+            let activation = &run.root_call.as_ref().unwrap().activation;
+            assert!(matches!(activation.entry_memory().observe(&cell).unwrap().state,
+                CellState::Initialized(Value::Integer(t)) if t == &Term::constant(initial)));
+            assert!(matches!(ret.memory.observe(&cell).unwrap().state,
+                CellState::Initialized(Value::Integer(t)) if t == &Term::constant(11)));
+            for (ordinal, verified) in [(0, initial == 7), (1, initial == 11), (2, true), (3, false)] {
+                let owner = prepared.materialize_proof_instance(ordinal, &instance).unwrap();
+                let result = evaluator.verify_direct_root_proof(&run, &owner, activation.id(), &mut ids);
+                if verified {
+                    assert!(matches!(&result, Ok(Some(d)) if d.dependencies().is_empty()), "proof {ordinal}: {result:?}");
+                } else {
+                    assert!(matches!(&result, Err(crate::PreparedProofFailure::Step(step))
+                        if step.span == owner.binding().plan.as_ref().unwrap().steps[0].span
+                        && step.reason == ProofFailureKind::Goal(RootProofReadFailure::Inconclusive)), "proof {ordinal}: {result:?}");
+                }
+                if let Some(earlier) = &previous {
+                    assert!(matches!(evaluator.verify_direct_root_proof(&run, &owner, earlier, &mut ids),
+                        Err(crate::PreparedProofFailure::OpenSymbolicPartition)));
+                }
+            }
+            previous = Some(activation.id().clone());
+        }
     }
 
     #[test]
