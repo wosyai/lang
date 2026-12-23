@@ -51,7 +51,7 @@ fn signature(
 fn external(
     index: &SemanticModuleIndex, project: &ScalarProject, source: &SourceIdentity, span: ByteSpan,
 ) -> Option<SemanticInvocationTarget> {
-    let symbol = index.symbol(source, span)?;
+    let symbol = index.symbol(project, source, span)?;
     let SemanticSymbolKind::External { binding } = &symbol.kind else { return None; };
     let module = index.exact_source(project, source)?;
     let mut matches = module.items.iter().filter_map(|item| {
@@ -145,14 +145,14 @@ fn describe_callable(
         let target = match target {
             Some(ResolvedCallTarget::Core(core)) => SemanticInvocationTarget::Core(*core),
             Some(ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete }) => {
-                let symbol = index.symbol(source, *declaration_span)?;
+                let symbol = index.symbol(project, source, *declaration_span)?;
                 let args = body.structure.call_type_arguments.get(&key).map_or(&[][..], Vec::as_slice);
                 selected(index, project, symbol, Some(concrete), binders, args)?
             }
             Some(ResolvedCallTarget::ExternCallable { source, declaration_span }) =>
                 external(index, project, source, *declaration_span)?,
             Some(ResolvedCallTarget::LocalCallable(binding)) =>
-                match storage::local_or_capture(body, binding, index)? {
+                match storage::local_or_capture(body, binding, index, project)? {
                     SemanticStorage::Local(slot) => SemanticInvocationTarget::Local(slot),
                     SemanticStorage::Capture { slot } => SemanticInvocationTarget::Capture { slot },
                     SemanticStorage::Module(symbol) => SemanticInvocationTarget::Symbol(symbol.clone()),
@@ -162,7 +162,7 @@ fn describe_callable(
                 if !receiver_place.projections.is_empty() {
                     return None;
                 }
-                let receiver = storage::local_or_capture(body, &receiver_place.binding, index)?;
+                let receiver = storage::local_or_capture(body, &receiver_place.binding, index, project)?;
                 let field = projection::field(index, project, field)?;
                 SemanticInvocationTarget::Field { receiver: receiver.into(), field }
             }
@@ -178,7 +178,7 @@ fn describe_callable(
 fn initialization_storage<'a>(
     init: &SemanticInitialization<'a>, origin: &SourceSpan,
 ) -> Option<SemanticStorage<'a>> {
-    if let Some(symbol) = init.symbols.symbol(&origin.source, origin.range) {
+    if let Some(symbol) = init.symbols.symbol(init.project, &origin.source, origin.range) {
         return Some(SemanticStorage::Module(symbol));
     }
     if origin.source != init.region.source {
@@ -205,7 +205,7 @@ pub(super) fn initialization(
         let checked = init.topology.checked_call_signatures.get(&key)?;
         let signature = signature(index, project, checked, &[])?;
         let choose = |origin: &SourceSpan, concrete, explicit| {
-            selected(index, project, index.symbol(&origin.source, origin.range)?, concrete, &[], explicit)
+            selected(index, project, index.symbol(project, &origin.source, origin.range)?, concrete, &[], explicit)
         };
         let target = match init.topology.call_targets.get(&key) {
             Some(Target::Core(core)) => SemanticInvocationTarget::Core(*core),

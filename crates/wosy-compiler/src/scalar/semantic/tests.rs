@@ -215,7 +215,13 @@ fn identical_bytes_in_distinct_resolved_packages_do_not_merge_occurrences() {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
         body.snapshot(event(0), None).occurrence_id(0).unwrap()
     };
-    assert_ne!(identity(&a), identity(&b));
+    assert_eq!(prepared.semantic_declaration_modules_indexed(), 0);
+    let first = identity(&a);
+    assert_eq!(prepared.semantic_declaration_modules_indexed(), 1);
+    assert_eq!(identity(&a), first);
+    assert_eq!(prepared.semantic_declaration_modules_indexed(), 1);
+    assert_ne!(first, identity(&b));
+    assert_eq!(prepared.semantic_declaration_modules_indexed(), 2);
 }
 
 #[test]

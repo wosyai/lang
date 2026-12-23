@@ -31,7 +31,7 @@ impl<'a> SemanticClosure<'a> {
     }
 
     pub fn occurrences(&self) -> impl Iterator<Item = SemanticOccurrence<'a>> + '_ {
-        callable_occurrences(self.body, self.symbols)
+        callable_occurrences(self.body, self.symbols, self.project)
     }
 
     pub fn captures(&self) -> impl Iterator<Item = SemanticCapture<'a>> + '_ {
@@ -40,7 +40,7 @@ impl<'a> SemanticClosure<'a> {
             ty: &cell.ty,
             provenance: &cell.identity,
             symbol: matches!(cell.identity.kind, ReferenceBindingKind::ModuleStorage)
-                .then(|| self.symbols.symbol(&cell.identity.source, cell.identity.declaration_span)).flatten(),
+                .then(|| self.symbols.symbol(self.project, &cell.identity.source, cell.identity.declaration_span)).flatten(),
         })
     }
 

@@ -393,6 +393,11 @@ impl PreparedScalarProject {
         (self.semantic_directory.get().is_some(), self.semantic_modules.get().is_some())
     }
 
+    #[cfg(test)]
+    pub(super) fn semantic_declaration_modules_indexed(&self) -> usize {
+        self.semantic_modules.get().map_or(0, semantic::SemanticModuleIndex::indexed_modules)
+    }
+
     /// Start independent semantic reads scoped to exactly this snapshot.
     pub fn semantic_queries(&self) -> SemanticQuerySession<'_> {
         SemanticQuerySession::new(self)

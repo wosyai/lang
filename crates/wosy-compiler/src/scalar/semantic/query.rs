@@ -353,9 +353,9 @@ impl<'a> Execution<'a> {
 
     fn storage(&self, ordinal: reference::OccurrenceOrdinal) -> Option<SemanticStorage<'a>> {
         match self {
-            Self::Body(body) => storage::callable(body.prepared, body.symbols, ordinal),
+            Self::Body(body) => storage::callable(body.prepared, body.symbols, body.project, ordinal),
             Self::Initialization(init) => storage::initialization(init, ordinal),
-            Self::Closure(closure) => storage::callable(closure.body, closure.symbols, ordinal),
+            Self::Closure(closure) => storage::callable(closure.body, closure.symbols, closure.project, ordinal),
         }
     }
 
@@ -428,7 +428,7 @@ fn capture_fact(
     };
     let Some(capture) = closure.body.semantic_captures().get(slot) else { return SemanticLookup::Absent; };
     let binding = &capture.identity;
-    if let Some(symbol) = closure.symbols.symbol(&binding.source, binding.declaration_span) {
+    if let Some(symbol) = closure.symbols.symbol(closure.project, &binding.source, binding.declaration_span) {
         let Some(ty) = closure.symbols.resolved_type(closure.project, &capture.ty) else {
             return SemanticLookup::Unavailable;
         };

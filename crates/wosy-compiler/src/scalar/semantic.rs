@@ -799,7 +799,7 @@ impl<'a> SemanticInitialization<'a> {
             let symbol = call.as_ref().and_then(|call| match call.0 {
                 control::ModuleInitializationCallTarget::CallableField { .. } => None,
                 _ => call.declaration_provenance()
-                    .and_then(|origin| self.symbols.symbol(&origin.source, origin.range)),
+                    .and_then(|origin| self.symbols.symbol(self.project, &origin.source, origin.range)),
             });
             SemanticOccurrence {
                 ordinal,
@@ -1098,7 +1098,7 @@ impl<'a> SemanticBody<'a> {
 
     /// Canonically resolved semantic data, not a second CST walk or a Build verdict.
     pub fn occurrences(&self) -> impl Iterator<Item = SemanticOccurrence<'a>> + '_ {
-        callable_occurrences(self.prepared, self.symbols)
+        callable_occurrences(self.prepared, self.symbols, self.project)
     }
 }
 
@@ -1111,7 +1111,7 @@ fn callable_flow(body: &reference::FunctionCallSites) -> SemanticFlow {
     }
 
 fn callable_occurrences<'a>(
-    body: &'a reference::FunctionCallSites, symbols: &'a SemanticModuleIndex,
+    body: &'a reference::FunctionCallSites, symbols: &'a SemanticModuleIndex, project: &'a ScalarProject,
 ) -> impl Iterator<Item = SemanticOccurrence<'a>> + 'a {
         // The Prepare walk registers calls before visiting their arguments.
         // A monotone cursor over those ordinals avoids copying a lookup index
@@ -1127,12 +1127,12 @@ fn callable_occurrences<'a>(
             let symbol = match target {
                 Some(ResolvedCallTarget::ModuleCallable { source, declaration_span, .. }
                     | ResolvedCallTarget::ExternCallable { source, declaration_span }) =>
-                    symbols.symbol(source, *declaration_span),
+                    symbols.symbol(project, source, *declaration_span),
                 _ => match body.prepared_plain_name(ordinal) {
                     Some(PlainNameIdentity::ModuleValue(origin)) =>
-                        symbols.symbol(&origin.source, origin.range),
+                        symbols.symbol(project, &origin.source, origin.range),
                     _ => body.prepared_qualified_value(ordinal)
-                        .and_then(|origin| symbols.symbol(&origin.source, origin.range)),
+                        .and_then(|origin| symbols.symbol(project, &origin.source, origin.range)),
                 },
             };
             SemanticOccurrence {
@@ -1145,7 +1145,7 @@ fn callable_occurrences<'a>(
                 call_target: target,
                 initializer_call: None,
                 symbol,
-                storage: storage::callable(body, symbols, ordinal),
+                storage: storage::callable(body, symbols, project, ordinal),
             }
         })
     }

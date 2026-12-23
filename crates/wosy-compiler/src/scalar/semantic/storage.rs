@@ -25,10 +25,10 @@ pub(super) fn lexical_slot(
 
 pub(super) fn local_or_capture<'a>(
     body: &reference::FunctionCallSites, binding: &ReferenceBindingId,
-    symbols: &'a SemanticModuleIndex,
+    symbols: &'a SemanticModuleIndex, project: &ScalarProject,
 ) -> Option<SemanticStorage<'a>> {
     if matches!(binding.kind, ReferenceBindingKind::ModuleStorage) {
-        return symbols.symbol(&binding.source, binding.declaration_span).map(SemanticStorage::Module);
+        return symbols.symbol(project, &binding.source, binding.declaration_span).map(SemanticStorage::Module);
     }
     if let Some(index) = body.semantic_captures().iter().position(|capture| capture.identity == *binding) {
         return Some(SemanticStorage::Capture { slot: index });
@@ -37,11 +37,11 @@ pub(super) fn local_or_capture<'a>(
 }
 
 pub(super) fn callable<'a>(
-    body: &reference::FunctionCallSites, symbols: &'a SemanticModuleIndex,
+    body: &reference::FunctionCallSites, symbols: &'a SemanticModuleIndex, project: &ScalarProject,
     ordinal: reference::OccurrenceOrdinal,
 ) -> Option<SemanticStorage<'a>> {
     use reference::{DirectDestinationIdentity as D, NamedPlaceRootIdentity as P, PlainNameIdentity as N};
-    let module = |origin: &SourceSpan| symbols.symbol(&origin.source, origin.range).map(SemanticStorage::Module);
+    let module = |origin: &SourceSpan| symbols.symbol(project, &origin.source, origin.range).map(SemanticStorage::Module);
     if let Some(origin) = body.prepared_qualified_value(ordinal)
         .or_else(|| body.structure.qualified_places.get(&ordinal))
     {
@@ -51,25 +51,25 @@ pub(super) fn callable<'a>(
         return match name {
             N::Null => Some(SemanticStorage::Null),
             N::ModuleValue(origin) => module(origin),
-            N::Lexical(binding) => local_or_capture(body, binding, symbols),
+            N::Lexical(binding) => local_or_capture(body, binding, symbols, project),
         };
     }
     if let Some(place) = body.prepared_named_place_root(ordinal) {
         return match place {
             P::ModuleValue(origin) => module(origin),
-            P::Lexical(binding) => local_or_capture(body, binding, symbols),
+            P::Lexical(binding) => local_or_capture(body, binding, symbols, project),
         };
     }
     if let Some(destination) = body.prepared_direct_destination(ordinal) {
         return match destination {
             D::Module(origin) => module(origin),
-            D::Existing(binding) | D::Introduce { binding, .. } => local_or_capture(body, binding, symbols),
+            D::Existing(binding) | D::Introduce { binding, .. } => local_or_capture(body, binding, symbols, project),
         };
     }
     use reference::PreparedMemberIdentity as Member;
     match body.semantic_member(ordinal)? {
         Member::Lexical { binding, .. } | Member::RawLexical { binding, .. } =>
-            local_or_capture(body, binding, symbols),
+            local_or_capture(body, binding, symbols, project),
         Member::ModuleField { receiver, .. } => module(receiver),
         _ => None,
     }
@@ -83,10 +83,10 @@ pub(super) fn initialization<'a>(
     let select = |storage: S| match storage {
         S::Lexical(local) => init.topology.structure.binding_slots
             .get(&(local.declaration_span, local.block_span)).copied().flatten().map(SemanticStorage::Local),
-        S::Module(span) => init.symbols.symbol(&init.region.source, span).map(SemanticStorage::Module),
+        S::Module(span) => init.symbols.symbol(init.project, &init.region.source, span).map(SemanticStorage::Module),
     };
     if let Some(origin) = init.topology.structure.qualified_places.get(&ordinal) {
-        return init.symbols.symbol(&origin.source, origin.range).map(SemanticStorage::Module);
+        return init.symbols.symbol(init.project, &origin.source, origin.range).map(SemanticStorage::Module);
     }
     if let Some(name) = identities.names.get(&ordinal) {
         return match name {
@@ -107,7 +107,7 @@ pub(super) fn initialization<'a>(
     match identities.members.get(&ordinal)? {
         control::InitializationMember::Field { receiver, .. } => select(*receiver),
         control::InitializationMember::Module { declaration, .. } => init.symbols
-            .symbol(&declaration.source, declaration.range).map(SemanticStorage::Module),
+            .symbol(init.project, &declaration.source, declaration.range).map(SemanticStorage::Module),
         control::InitializationMember::Enum { .. } => None,
     }
 }

@@ -9,8 +9,13 @@ pub(in crate::scalar) struct SemanticModuleDirectory {
 
 pub(in crate::scalar) struct SemanticModuleIndex {
     directory: std::sync::Arc<SemanticModuleDirectory>,
-    symbols: HashMap<SourceIdentity, HashMap<ByteSpan, Option<SemanticSymbolId>>>,
-    functions: BTreeMap<SemanticBodyId, Option<(usize, usize)>>,
+    exact_sources: HashMap<SourceIdentity, usize>,
+    modules: Vec<std::sync::OnceLock<ModuleDeclarations>>,
+}
+
+struct ModuleDeclarations {
+    symbols: HashMap<ByteSpan, Option<SemanticSymbolId>>,
+    functions: HashMap<String, Option<usize>>,
 }
 
 impl SemanticModuleDirectory {
@@ -27,13 +32,18 @@ impl SemanticModuleDirectory {
 
 impl SemanticModuleIndex {
     pub(in crate::scalar) fn new(project: &ScalarProject, directory: std::sync::Arc<SemanticModuleDirectory>) -> Self {
-        let mut symbols = HashMap::new();
-        let mut functions = BTreeMap::new();
-        for (module_index, module) in project.modules.iter().enumerate() {
+        let modules = (0..project.modules.len()).map(|_| std::sync::OnceLock::new()).collect();
+        // Only project the directory's unambiguous slots. Exact provenance
+        // lookups then borrow SourceIdentity directly, including its revision.
+        let exact_sources = directory.rows.values().filter_map(|slot| *slot)
+            .map(|ordinal| (project.modules[ordinal].source.clone(), ordinal)).collect();
+        Self { directory, exact_sources, modules }
+    }
+
+    fn declarations(&self, ordinal: usize, module: &ScalarModule) -> &ModuleDeclarations {
+        self.modules[ordinal].get_or_init(|| {
             let id = SemanticModuleId::from(&module.source);
-            if !directory.rows.get(&id).is_some_and(Option::is_some) {
-                continue;
-            }
+            let mut functions = HashMap::new();
             let mut names = HashMap::new();
             let mut add = |span, name: &str, kind| {
                 names.entry(span)
@@ -44,9 +54,8 @@ impl SemanticModuleIndex {
                 match item {
                     ScalarItem::Function(f) => {
                         add(f.name_span, &f.name, SemanticSymbolKind::Function);
-                        let address = SemanticBodyId { module: id.clone(), name: f.name.clone() };
-                        functions.entry(address).and_modify(|row| *row = None)
-                            .or_insert(Some((module_index, item_index)));
+                        functions.entry(f.name.clone()).and_modify(|row| *row = None)
+                            .or_insert(Some(item_index));
                     }
                     ScalarItem::Binding(b) => {
                         if b.receivers.is_empty() {
@@ -68,28 +77,32 @@ impl SemanticModuleIndex {
             for (name, (span, _)) in &module.inferred_storage {
                 add(*span, name, SemanticSymbolKind::Value);
             }
-            symbols.insert(module.source.clone(), names);
-        }
-        Self { directory, symbols, functions }
+            ModuleDeclarations { symbols: names, functions }
+        })
     }
 
-    pub(super) fn symbol(&self, source: &SourceIdentity, span: ByteSpan) -> Option<&SemanticSymbolId> {
-        self.symbols.get(source)?.get(&span).and_then(Option::as_ref)
+    #[cfg(test)]
+    pub(in crate::scalar) fn indexed_modules(&self) -> usize {
+        self.modules.iter().filter(|slot| slot.get().is_some()).count()
+    }
 
+    pub(super) fn symbol(&self, project: &ScalarProject, source: &SourceIdentity, span: ByteSpan) -> Option<&SemanticSymbolId> {
+        let ordinal = *self.exact_sources.get(source)?;
+        self.declarations(ordinal, &project.modules[ordinal]).symbols.get(&span).and_then(Option::as_ref)
     }
 
     pub(super) fn indexed_function<'a>(&self, project: &'a ScalarProject, id: &SemanticBodyId) -> Option<&'a ScalarFunction> {
-        let (module, item) = self.functions.get(id).copied().flatten()?;
+        let SemanticLookup::Found((module, item)) = self.function_slot(project, id) else { return None; };
         let ScalarItem::Function(function) = &project.modules[module].items[item] else { return None; };
         Some(function)
     }
 
-    fn function_slot(&self, id: &SemanticBodyId) -> SemanticLookup<(usize, usize)> {
+    fn function_slot(&self, project: &ScalarProject, id: &SemanticBodyId) -> SemanticLookup<(usize, usize)> {
         match self.directory.rows.get(&id.module) {
             None => SemanticLookup::Absent,
             Some(None) => SemanticLookup::AmbiguousModule,
-            Some(Some(_)) => match self.functions.get(id) {
-                Some(Some(slot)) => SemanticLookup::Found(*slot),
+            Some(Some(ordinal)) => match self.declarations(*ordinal, &project.modules[*ordinal]).functions.get(&id.name) {
+                Some(Some(item)) => SemanticLookup::Found((*ordinal, *item)),
                 Some(None) => SemanticLookup::Unavailable,
                 None => SemanticLookup::Absent,
             },
@@ -196,7 +209,7 @@ impl SemanticModuleIndex {
         &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
         id: &SemanticBodyId,
     ) -> SemanticLookup<SemanticBody<'a>> {
-        let (module, item) = match self.function_slot(id) {
+        let (module, item) = match self.function_slot(project, id) {
             SemanticLookup::Found(slot) => slot,
             SemanticLookup::Absent => return SemanticLookup::Absent,
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
@@ -226,7 +239,7 @@ impl SemanticModuleIndex {
         &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
         id: &SemanticBodyId,
     ) -> SemanticLookup<Vec<SemanticTemplate<'a>>> {
-        let (module, item) = match self.function_slot(id) {
+        let (module, item) = match self.function_slot(project, id) {
             SemanticLookup::Found(slot) => slot,
             SemanticLookup::Absent => return SemanticLookup::Absent,
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
