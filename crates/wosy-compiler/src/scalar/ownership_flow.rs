@@ -2772,6 +2772,41 @@ u8() inspect = fn { relay<u16>(11); relay<u8>(2); relay<u8>(3) };
     }
 
     #[test]
+    fn size_queries_and_indexed_calls_keep_their_own_receipts_but_do_not_expand_bodies() {
+        use crate::scalar::{SemanticFact, SemanticInvocationTarget as Call, SemanticLookup, SemanticQuery};
+        let (project, root) = prepare(r#"
+u64() constant = fn { 7 };
+u64() inspect = fn {
+    u64()[2] choices = [fn { 1 }, fn { 2 }];
+    core.size_of<u8>();
+    constant();
+    choices[0]()
+};
+"#);
+        let selection = super::super::ownership_contexts::selected_contexts(&project,
+            [Context::validated(&root, None).unwrap()]).unwrap();
+        let mut sites = Vec::new();
+        for (query, fact) in selection.reads.reads() {
+            if let (SemanticQuery::Invocation { root: caller, ordinal }, SemanticLookup::Found(SemanticFact::Invocation(call))) =
+                (query, fact) {
+                if caller == &root { sites.push((*ordinal, &call.target)); }
+            }
+        }
+        assert_eq!(sites.len(), 3);
+        assert!(sites.iter().any(|(_, target)| matches!(target, Call::Core(_))));
+        assert!(sites.iter().any(|(_, target)| matches!(target, Call::Instance(_))));
+        let opaque = sites.iter().filter_map(|(ordinal, target)| matches!(target, Call::Indirect).then_some(*ordinal))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(opaque.len(), 1);
+        assert_eq!(selection.opaque_calls.get(&root), Some(&opaque));
+        let named = selection.selected.iter().filter_map(|context| match &context.scope {
+            SemanticExecutionAddress::Callable(id) => Some(id.function.name.as_str()),
+            _ => None,
+        }).collect::<BTreeSet<_>>();
+        assert_eq!(named, BTreeSet::from(["constant", "inspect"]));
+    }
+
+    #[test]
     fn a_binding_retains_the_selected_lane_and_records_the_rest_as_discards() {
         let (prepared, root) = prepare(r#"
 (u8, u8)() pair = fn { 3, 4 };

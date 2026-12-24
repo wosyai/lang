@@ -5,7 +5,7 @@
 use super::ownership_prepare::{self, MissingPlaceFact};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticExecutionAddress as Scope, SemanticFact, SemanticFlowPoint,
-    SemanticInitializationStep, SemanticInvocationTarget as Call, SemanticLexicalRoot, SemanticNode, SemanticOperation,
+    SemanticInitializationStep, SemanticInstanceId, SemanticInvocationTarget as Call, SemanticLexicalRoot, SemanticNode, SemanticOperation,
     SemanticQuery, SemanticReads, SemanticTemplateId, SemanticType};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,10 +69,17 @@ pub(super) fn build_roots(
 
 #[derive(Default)]
 struct PreparedScope {
-    calls: Vec<Call>,
+    // Only these calls expand to another body. All invocation reads, including
+    // core and opaque calls, are retained independently in the query session.
+    calls: Vec<PreparedCallee>,
     lexical: Vec<Scope>,
     // Dispatch rows are owned once, in the same order as the Prepare steps.
     startup: std::ops::Range<usize>,
+}
+
+enum PreparedCallee {
+    Instance(SemanticInstanceId),
+    Template { target: SemanticTemplateId, arguments: Vec<SemanticType> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,20 +199,23 @@ pub(super) fn selected_contexts(
             let SemanticFact::Invocation(call) = ownership_prepare::read(&mut session,
                 SemanticQuery::Invocation { root: scope.clone(), ordinal })?
                 else { return Err(SelectionError::InvalidReceipt); };
-            match &call.target {
-                Call::Instance(id) => { scan.insert(Scope::Callable(id.template.clone())); }
+            match call.target {
+                Call::Instance(id) => {
+                    scan.insert(Scope::Callable(id.template.clone()));
+                    calls.push(PreparedCallee::Instance(id));
+                }
                 Call::Template { target, arguments } => {
                     if let Some(source) = template(&scope) {
-                        dependencies.record(source, target, arguments)?;
+                        dependencies.record(source, &target, &arguments)?;
                     } else if target.instance(arguments.clone()).is_none() {
                         return Err(SelectionError::InvalidReceipt);
                     }
                     scan.insert(Scope::Callable(target.clone()));
+                    calls.push(PreparedCallee::Template { target, arguments });
                 }
                 Call::Core(_) | Call::External { .. } => (),
                 _ => { opaque_calls.entry(scope.clone()).or_default().insert(ordinal); }
             }
-            calls.push(call.target);
         }
         patterns.insert(scope, PreparedScope { calls, lexical, startup: dispatch });
     }
@@ -226,8 +236,8 @@ pub(super) fn selected_contexts(
         for call in &pattern.calls {
             let specialized;
             let id = match call {
-                Call::Instance(id) => id,
-                Call::Template { target, arguments } => {
+                PreparedCallee::Instance(id) => id,
+                PreparedCallee::Template { target, arguments } => {
                     let mut args = arguments.clone();
                     for ty in &mut args {
                         body.instantiate(ty).map_err(|_| SelectionError::InvalidReceipt)?;
@@ -235,7 +245,6 @@ pub(super) fn selected_contexts(
                     specialized = target.instance(args).ok_or(SelectionError::InvalidReceipt)?;
                     &specialized
                 }
-                _ => continue,
             };
             pending.insert(Context::validated(&Scope::Callable(id.template.clone()),
                 (id.template.generic_arity != 0).then_some(id))
