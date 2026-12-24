@@ -8789,6 +8789,28 @@ fn narrowing_a_sparse_scaled_magnitude_does_not_publish_the_skipped_float() {
 }
 
 #[test]
+fn widening_a_sparse_f32_expression_retains_its_real_rounded_value() {
+    // _format_f32 widens the already evaluated caller operand. Here
+    // the caller's multiply has an unattained intermediate rank.
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "format-sparse-operand.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(f32) observe = fn(input) {
+            u32 last = 1065353217;
+            if (input >= 1.0 && input <= core.bitcast<f32>(last)) {
+                f32 scaled = input * 3.0;
+                f64 wide = core.float_extend<f64>(scaled);
+                u32 skipped = 1077936129;
+                f64 middle = core.float_extend<f64>(core.bitcast<f32>(skipped));
+                f32 restored = core.float_trunc<f32>(wide);
+                wide != middle && ((wide > middle) == (input > 1.0))
+                    && restored == scaled
+            } else { true }
+        };
+    %%end"#;
+    assert_decimal_root(source, script.into(), "observe");
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
