@@ -8834,6 +8834,30 @@ fn widening_an_f32_difference_keeps_cancellation_holes() {
 }
 
 #[test]
+fn widening_a_doubled_subnormal_preserves_the_binary32_spacing() {
+    // The first normal value is far above this lane. Doubling mantissas
+    // four through seven yields 8, 10, 12 and 14 subnormal units.
+    // Neither binary32 nor binary64 widening can supply the ninth unit.
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "widen-f32-subnormal.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(f32) observe = fn(input) {
+            u32 first = 4;
+            u32 last = 7;
+            if (input >= core.bitcast<f32>(first) && input <= core.bitcast<f32>(last)) {
+                f32 doubled = input * 2.0;
+                f64 widened = core.float_extend<f64>(doubled);
+                u32 skipped = 9;
+                f64 middle = core.float_extend<f64>(core.bitcast<f32>(skipped));
+                f32 restored = core.float_trunc<f32>(widened);
+                widened != middle && ((widened > middle) == (input > core.bitcast<f32>(first)))
+                    && restored == doubled
+            } else { true }
+        };
+    %%end"#;
+    assert_decimal_root(source, script.into(), "observe");
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
