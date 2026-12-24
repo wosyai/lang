@@ -46,12 +46,15 @@ fn reassemble(header: FileAst, fragments: &[Node]) -> Result<ScalarSourceDeclara
     if fragments.len() != header.fragments as usize {
         return Err(Error::Invalid("retained AST has an incomplete fragment set"));
     }
-    if header.item_offsets.keys().any(|&slot| slot >= header.fragments) {
+    if header.item_offsets.last_key_value().is_some_and(|(&slot, _)| slot >= header.fragments) {
         return Err(Error::Invalid("AST item lies outside the selected file placement table"));
     }
+    // Both streams have ascending slot numbers. Consume sparse placements in
+    // one walk instead of looking each fragment up in a tree during reopen.
+    let mut offsets = header.item_offsets.into_iter().peekable();
     let fragments = fragments.iter().enumerate().map(|(slot, node)| {
         let stored: StoredFragment<'static> = serde_json::from_slice(node.data())?;
-        let offset = header.item_offsets.get(&(slot as u32)).copied();
+        let offset = offsets.next_if(|(placed, _)| *placed == slot as u32).map(|(_, offset)| offset);
         match (stored.relative, offset, stored.value) {
             (false, None, value) => Ok(value),
             (true, Some(offset), wosy_compiler::ScalarSourceFragment::Item(value)) =>
@@ -853,16 +856,27 @@ mod tests {
         assert!(parsed.is_valid(), "{:?}", parsed.errors);
         let expected = wosy_compiler::derive_scalar_declarations_from_cst(&parsed.canonical_cst());
         let mut kinds = [0_usize; 4];
-        let fragments: Vec<_> = expected.fragments().map(|value| {
+        let mut item_offsets = BTreeMap::new();
+        let fragments: Vec<_> = expected.fragments().enumerate().map(|(slot, value)| {
             use wosy_compiler::ScalarSourceFragment::*;
             kinds[match &value { Item(_) => 0, Struct(_) => 1, Enum(_) => 2, SyntaxDiagnostic(_) => 3 }] += 1;
+            // Keep the first item absolute and the second relative. Remaining
+            // struct/enum declarations carry no placement entries.
+            let (relative, value) = match value {
+                Item(item) if kinds[0] == 2 => {
+                    let offset = 1;
+                    item_offsets.insert(slot as u32, offset);
+                    (true, Item(Cow::Owned(relocate_scalar_item(item.into_owned(), offset, 0).unwrap())))
+                }
+                value => (false, value),
+            };
             Node::new(NodeKind::AstFragment, serde_json::to_vec(&StoredFragment {
-                item: None, relative: false, value,
+                item: None, relative, value,
             }).unwrap(), vec![]).unwrap()
         }).collect();
         assert_eq!(kinds, [2, 1, 1, 0]);
         let header = FileAst { source, producer: [12; 32], fragments: fragments.len().try_into().unwrap(),
-            item_offsets: BTreeMap::new() };
+            item_offsets };
         let actual = reassemble(header, &fragments).unwrap();
         assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
     }
