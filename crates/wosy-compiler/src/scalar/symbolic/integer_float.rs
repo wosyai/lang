@@ -229,10 +229,11 @@ pub(super) fn float_from_integer(order: FiniteOrder, integer: &BigInt) -> Option
     }
 }
 
-/// Retain an IEEE result as its original exact integer relation when
-/// both operands and the mathematical result have a representable
-/// integer image. No nonlinear integer relation is added here: the
-/// already shared exact integer transfer must close the operation.
+/// Evaluate the actual IEEE arithmetic of exactly represented integer
+/// operands. The mathematical result is an integer, but the machine
+/// result may cross the precision boundary and need nearest rounding.
+/// No nonlinear integer relation is added here: the existing integer
+/// transfer must first close the mathematical operation.
 pub(super) fn exact_image_arithmetic(
     path: &PathCondition, operation: super::super::BinaryOperator, order: FiniteOrder,
     left: &Value, right: &Value, left_exact: Option<&Value>, right_exact: Option<&Value>,
@@ -278,7 +279,14 @@ pub(super) fn exact_image_arithmetic(
     let transfer = op.transfer(path, &[left, right])?;
     let [(refined, value)] = transfer.values.as_slice() else { return None; };
     if !transfer.arithmetic_violation.is_empty() || !refined.covers(path) { return None; }
-    Some(Value::IntegerFloat(IntegerFloat::new(order, path, value)?))
+    if let Some(exact) = IntegerFloat::new(order, path, value) {
+        return Some(Value::IntegerFloat(exact));
+    }
+    // The mathematical result of adding, subtracting or multiplying two
+    // exactly represented integers is rounded once to the actual output
+    // width. Keep that result's original integer coordinate, rather
+    // than pretending every integer beyond this width is representable.
+    Some(Value::RoundedIntegerFloat(RoundedIntegerFloat::new(order, path, value)?))
 }
 
 /// Compare exact integer images in their original order. A finite
