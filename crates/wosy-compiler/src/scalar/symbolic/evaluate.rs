@@ -9271,6 +9271,7 @@ mod tests {
             bool(bool) echo = fn(v) { v };
             i8(i8,i8) signed_echo = fn(v, limit) { if (v == limit) { limit } else { v } };
             bool(i8,i8) compare = fn(v, limit) { v < limit };
+            u8(u8) unsigned_echo = fn(v) { v };
             proof same for select(v, other) -> (out) ensures (out == v) { core.rewrite(out == v, _ == v); }
             proof reverse for select(v, other) -> (out) ensures (v == out) { core.rewrite(v == out, v == _); }
             proof different for select(v, other) -> (out) ensures (out == other) { core.rewrite(out == v, _ == other); }
@@ -9289,6 +9290,18 @@ mod tests {
                 core.rewrite(out == (v < limit), _);
             }
             proof logical_operand for echo(v) -> (out) ensures (out) { core.rewrite(out == (v || false), _); }
+            proof added for unsigned_echo(v) -> (out) ensures (core.add_wrapping<u8>(out,1) == 0) {
+                core.rewrite(out == v, core.add_wrapping<u8>(_,1) == 0);
+            }
+            proof subtracted for unsigned_echo(v) -> (out) ensures (core.sub_wrapping<u8>(out,1) == 0) {
+                core.rewrite(out == v, core.sub_wrapping<u8>(_,1) == 0);
+            }
+            proof multiplied for unsigned_echo(v) -> (out) ensures (core.mul_wrapping<u8>(out,2) == 0) {
+                core.rewrite(out == v, core.mul_wrapping<u8>(_,2) == 0);
+            }
+            proof odd for unsigned_echo(v) -> (out) ensures (core.rem<u8>(out,2) == 1) {
+                core.rewrite(out == v, core.rem<u8>(_,2) == 1);
+            }
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
@@ -9306,6 +9319,10 @@ mod tests {
             ("signed_echo", vec![Value::Integer(Term::constant(127)), Value::Integer(Term::constant(0))], vec![(4,false),(5,false),(6,false),(7,false),(8,true)]),
             ("compare", vec![Value::Integer(Term::constant(-128)), Value::Integer(Term::constant(0))], vec![(12,true)]),
             ("compare", vec![Value::Integer(Term::constant(127)), Value::Integer(Term::constant(0))], vec![(12,false)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(0))], vec![(14,false),(15,false),(16,true),(17,false)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(1))], vec![(14,false),(15,true),(16,false),(17,true)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(128))], vec![(14,false),(15,false),(16,true),(17,false)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(255))], vec![(14,true),(15,false),(16,false),(17,true)]),
         ] {
             let id = SemanticBodyId { module: (&source).into(), name: name.into() };
             let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("{name}"); };

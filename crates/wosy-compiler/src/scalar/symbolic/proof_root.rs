@@ -84,10 +84,16 @@ impl RootProofEngine<'_, '_> {
         let mut todo = vec![expression];
         while let Some(node) = todo.pop() {
             match &node.form {
-                F::Core { operation: crate::CoreOperationId::DivTrunc, operands, .. } => {
+                F::Core {
+                    operation: crate::CoreOperationId::DivTrunc | crate::CoreOperationId::Rem |
+                        crate::CoreOperationId::AddWrapping | crate::CoreOperationId::SubWrapping |
+                        crate::CoreOperationId::MulWrapping,
+                    operands, ..
+                } => {
                     let [a,b] = operands.as_slice() else { return false; };
                     // Equality operands already have a closed execution receipt.
-                    // Only a partial *context* needs two transport probes.
+                    // For arithmetic in a *context*, demand both actual
+                    // transport probes, including their full coverage.
                     if context { *partial = true; }
                     todo.extend([a,b]);
                 }
