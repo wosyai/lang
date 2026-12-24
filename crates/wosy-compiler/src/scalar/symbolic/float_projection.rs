@@ -252,10 +252,13 @@ impl FloatProjection {
     }
 
     /// Widen the already projected F32 image, not the original scalar
-    /// and not a filled-in F64 interval.
+    /// and not a filled-in F64 interval. Sparse recipes retain their
+    /// holes through the original rank coordinate just as narrowing
+    /// does; widened_f32_bounds is available only for contiguous images.
     pub(super) fn widen_f32_image(&self) -> Option<Self> {
         (self.result == FiniteOrder::F32 && (self.has_contiguous_result_ranks()
-            || self.mapping == FloatMapping::Direct(CoreOperationId::FloatTrunc))).then(|| Self {
+            || matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
+                | FloatMapping::PositiveRoundedScale { .. }))).then(|| Self {
             result: FiniteOrder::F64, lifted_f32: true, ..self.clone()
         })
     }
