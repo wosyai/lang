@@ -894,7 +894,7 @@ mod tests {
 
     fn file(path: &str, name: &str, value: u8) -> FileStructure {
         let source = SourceIdentity::new("worktree".into(), "main".into(), path.into(), String::new());
-        let parsed = wosy_syntax::parse(source, format!("%%start\ni32() {name} = fn {{ {value} }};\ni32() {name}keep = fn {{ 23 }};\n%%end\n"), &[]);
+        let parsed = wosy_syntax::parse(source, format!("%%start\ni32() {name} = fn {{ {value} }};\ni32() {name}keep = fn {{ {name}() + {name}() }};\n%%end\n"), &[]);
         assert!(parsed.errors.is_empty());
         FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
     }
@@ -1327,6 +1327,19 @@ mod tests {
             assert!(matches!(read.read(SemanticQuery::Operation {
                 root: body.template_id().unwrap().clone().into(), ordinal: literal.ordinal,
             }), SemanticLookup::Found(SemanticFact::Operation { .. })));
+            let caller_id = SemanticBodyId { module: module.clone(), name: "fkeep".into() };
+            let SemanticLookup::Found(caller) = typed.semantic_ordinary_body(&caller_id).result else { panic!("source fkeep"); };
+            let caller_root = caller.template_id().unwrap().clone();
+            let mut invocations = Vec::new();
+            for site in caller.occurrences().filter(|op| op.operation == wosy_compiler::SemanticOperation::InvokeName) {
+                let SemanticLookup::Found(SemanticFact::Invocation(row)) = read.read(SemanticQuery::Invocation {
+                    root: caller_root.clone().into(), ordinal: site.ordinal,
+                }) else { panic!("prepared call"); };
+                invocations.push((site.ordinal, row));
+            }
+            assert_eq!(invocations.len(), 2);
+            assert_ne!(invocations[0].0, invocations[1].0);
+            assert_eq!(invocations[0].1, invocations[1].1);
             assert!(matches!(read.read(SemanticQuery::ModuleMember { module, name: "not_declared".into() }),
                 SemanticLookup::Absent));
             let reads = read.finish();
@@ -1342,8 +1355,8 @@ mod tests {
                 Err(Error::Invalid("live compilation evidence belongs to a different selected Prepare"))));
         }
         assert_ne!(initial.root, again.root, "an exact fact is not continuity of a session receipt");
-        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 2);
-        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::ReadReceipt).count(), 3);
+        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 4);
+        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::ReadReceipt).count(), 6);
         let archived_event = same_inputs.occurrence_context;
         let archived_prepare = store.snapshot(same_inputs.snapshot).unwrap().unwrap().roots[&RootKind::Preparation];
         let initial_id = initial.root;
@@ -1522,7 +1535,19 @@ mod tests {
             let archive = history.finish().unwrap();
             assert_eq!((archive.context, archive.preparation), (archived_event, archived_prepare));
             let restored = archive.reads.into_iter().map(|row| (row.query, row.result)).collect::<Vec<_>>();
-            assert_eq!(restored.len(), 3);
+            assert_eq!(restored.len(), 6);
+            let calls = restored.iter().filter_map(|(q, value)| match (q, value) {
+                (SemanticQuery::Invocation { root, ordinal }, SemanticLookup::Found(SemanticFact::Invocation(row)))
+                    => Some((root, ordinal, row)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, calls[1].0);
+            assert_ne!(calls[0].1, calls[1].1);
+            assert_eq!(calls[0].2, calls[1].2);
+            assert!(restored.iter().any(|(q, value)| matches!((q, value),
+                (SemanticQuery::CallableTemplates(owner), SemanticLookup::Found(SemanticFact::CallableTemplates(templates)))
+                    if owner.name == "f" && templates.len() == 1)));
             assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::Operation { .. },
                 SemanticLookup::Found(SemanticFact::Operation {
                     operation: wosy_compiler::SemanticOperation::Integer,
