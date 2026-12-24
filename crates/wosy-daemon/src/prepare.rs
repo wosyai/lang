@@ -1306,9 +1306,16 @@ mod tests {
         let capture = async |prepared: &PreparedRevision| {
             use wosy_compiler::{SemanticLookup, SemanticModuleId, SemanticQuery};
             let typed = prepared.typed(&store).unwrap();
-            let module = SemanticModuleId::from(&typed.project().modules[0].source);
+            let source = &typed.project().modules.iter().find(|row| row.source.path == "a.w").unwrap().source;
+            let module = SemanticModuleId::from(source);
             let mut read = typed.semantic_queries();
             assert!(matches!(read.read(SemanticQuery::TargetLayout(module.clone())), SemanticLookup::Found(_)));
+            let id = SemanticBodyId { module: module.clone(), name: "f".into() };
+            let SemanticLookup::Found(body) = typed.semantic_ordinary_body(&id).result else { panic!("source f"); };
+            let literal = body.occurrences().find(|op| op.operation == wosy_compiler::SemanticOperation::Integer).unwrap();
+            assert!(matches!(read.read(SemanticQuery::Operation {
+                root: body.template_id().unwrap().clone().into(), ordinal: literal.ordinal,
+            }), SemanticLookup::Found(SemanticFact::Operation { .. })));
             assert!(matches!(read.read(SemanticQuery::ModuleMember { module, name: "not_declared".into() }),
                 SemanticLookup::Absent));
             let reads = read.finish();
@@ -1324,8 +1331,8 @@ mod tests {
                 Err(Error::Invalid("live compilation evidence belongs to a different selected Prepare"))));
         }
         assert_ne!(initial.root, again.root, "an exact fact is not continuity of a session receipt");
-        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 1);
-        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::ReadReceipt).count(), 2);
+        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 2);
+        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::ReadReceipt).count(), 3);
         let archived_event = same_inputs.occurrence_context;
         let archived_prepare = store.snapshot(same_inputs.snapshot).unwrap().unwrap().roots[&RootKind::Preparation];
         let initial_id = initial.root;
@@ -1498,7 +1505,12 @@ mod tests {
             assert!(matches!(crate::semantic::RecordedPrepareReads::from_nodes(&set, members().rev()),
                 Err(Error::Invalid("recorded session has a different read at this slot"))));
             let restored = archive.reads.into_iter().map(|row| (row.query, row.result)).collect::<Vec<_>>();
-            assert_eq!(restored.len(), 2);
+            assert_eq!(restored.len(), 3);
+            assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::Operation { .. },
+                SemanticLookup::Found(SemanticFact::Operation {
+                    operation: wosy_compiler::SemanticOperation::Integer,
+                    constant: Some(wosy_compiler::SemanticConstant::Integer(n)), ..
+                })) if n == &42.into())));
             assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::TargetLayout(_),
                 SemanticLookup::Found(SemanticFact::TargetLayout(wosy_compiler::ScalarTargetLayout::NATIVE64))))));
             assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::ModuleMember { name, .. },
