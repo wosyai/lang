@@ -331,26 +331,30 @@ impl SourceCatalog<'_, '_> {
         let output = match self.files.entry(Self::key(selected)) {
             Entry::Occupied(ready) => ready.into_mut(),
             Entry::Vacant(open) => {
-                let Some((file, candidate)) = self.current.selected_file_ast(
-                    selected.package, &selected.path, selected.project_name.clone(), selected.package_name.clone(),
-                    self.producer,
-                )? else { return Ok(None); };
-                let ast = if let Some(cached) = retained_file(file.id, &file.source, self.producer, candidate.as_ref(), self.current)? {
-                    cached
-                } else {
-                    derive_executable(file.id, file.restore()?, self.producer, self.current)?
-                };
+                let Some(ast) = Self::load(self.current, self.producer, selected)? else { return Ok(None); };
                 open.insert(ast)
             }
         };
         Ok(Some(&output.ast))
     }
 
-    fn take(&mut self, selected: &SelectedSource) -> Result<LoweredFile, Error> {
-        if self.declarations(selected)?.is_none() {
-            return Err(Error::Invalid("resolved source is absent from the accepted snapshot"));
+    fn load(current: &crate::graph::GraphRead<'_>, producer: [u8; 32], selected: &SelectedSource)
+        -> Result<Option<LoweredFile>, Error>
+    {
+        let Some((file, candidate)) = current.selected_file_ast(
+            selected.package, &selected.path, selected.project_name.clone(), selected.package_name.clone(), producer,
+        )? else { return Ok(None); };
+        if let Some(cached) = retained_file(file.id, &file.source, producer, candidate.as_ref(), current)? {
+            Ok(Some(cached))
+        } else {
+            Ok(Some(derive_executable(file.id, file.restore()?, producer, current)?))
         }
-        self.files.remove(&Self::key(selected)).ok_or(Error::Invalid("accepted file lacks its derived AST"))
+    }
+
+    fn take(&mut self, selected: &SelectedSource) -> Result<LoweredFile, Error> {
+        if let Some(cached) = self.files.remove(&Self::key(selected)) { return Ok(cached); }
+        Self::load(self.current, self.producer, selected)?
+            .ok_or(Error::Invalid("resolved source is absent from the accepted snapshot"))
     }
 }
 
@@ -880,7 +884,7 @@ mod tests {
             },
             dependency_roots: vec![], dependency_nodes: vec![],
         };
-        let mut selected_files = files.iter().map(|(path, _)| SelectedSource {
+        let selected_files = files.iter().map(|(path, _)| SelectedSource {
             package, path: (*path).into(), project_name: "worktree".into(),
             package_name: "main".into(), bindings: vec![],
         }).collect::<Vec<_>>();
@@ -889,7 +893,10 @@ mod tests {
             blake3::Hash::from_bytes(structure.executable.0).to_hex().to_string(),
         )).collect();
         prepare_revision(store, scope, request, configuration, |catalog| {
-            for selected in &mut selected_files {
+            // The two-file cold/edit/reopen fixture exercises both ways to
+            // hand off a selected file: a catalog hit after resolver discovery
+            // and direct loading of an already selected path.
+            for selected in selected_files.iter().step_by(2) {
                 let declarations = catalog.declarations(selected)?
                     .ok_or(Error::Invalid("fixture file missing from the accepted graph"))?;
                 assert!(declarations.namespaces().next().is_none());
