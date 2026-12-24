@@ -1326,6 +1326,15 @@ mod tests {
         assert_ne!(initial.root, again.root, "an exact fact is not continuity of a session receipt");
         assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 1);
         assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::ReadReceipt).count(), 2);
+        let archived_event = same_inputs.occurrence_context;
+        let archived_prepare = store.snapshot(same_inputs.snapshot).unwrap().unwrap().roots[&RootKind::Preparation];
+        let initial_id = initial.root;
+        let mut nodes = initial.nodes;
+        let set_index = nodes.iter().position(|node| node.id().unwrap() == initial_id).unwrap();
+        let archived_set = nodes.swap_remove(set_index);
+        let archived_snapshot = with_observation(&store, same_inputs.snapshot, LeaseGrant {
+            principal, lease: LeaseId([97; 32]), expires_unix_millis: 1000,
+        }, archived_set, nodes).await;
 
         use crate::canonical_build::{BuildAttempt, PolicySources, Variant};
         use crate::graph::{CasStore, JobClaim, RootKind};
@@ -1470,6 +1479,25 @@ mod tests {
         // After restart the target can, however, select exactly the accepted
         // kernel without rerunning its compiler until a consumer asks for it.
         let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
+        {
+            // Read the recorded results from the reopened graph, without
+            // constructing a current Prepare or using them to satisfy a query.
+            let graph = store.read(archived_snapshot).await.unwrap().unwrap();
+            let provenance = graph.component(RootKind::Provenance).unwrap().unwrap();
+            let set = graph.selected_child_async(&provenance, initial_id.wire()).await.unwrap().unwrap();
+            let mut restored = Vec::new();
+            for receipt in graph.selected_children_async(&set, EdgeKind::Contains).await.unwrap() {
+                let fact = graph.selected_dependency_async(&receipt, 0).await.unwrap();
+                let record = crate::semantic::RecordedPrepareRead::from_nodes(&receipt, fact.as_ref()).unwrap();
+                assert_eq!((record.context, record.preparation), (archived_event, archived_prepare));
+                restored.push((record.query, record.result));
+            }
+            assert_eq!(restored.len(), 2);
+            assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::TargetLayout(_),
+                SemanticLookup::Found(SemanticFact::TargetLayout(wosy_compiler::ScalarTargetLayout::NATIVE64))))));
+            assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::ModuleMember { name, .. },
+                SemanticLookup::Absent) if name == "not_declared")));
+        }
         let cas = CasStore::open(&directory.join("cas"), &store).unwrap();
         // New request and leases against the persisted store, not a replay
         // of the old ReadyProjection. No real Build can execute without a claim

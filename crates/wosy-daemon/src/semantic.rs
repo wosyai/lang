@@ -423,12 +423,50 @@ pub struct LiveReceipts {
     pub nodes: Vec<Node>,
 }
 
-#[derive(Serialize)]
+const LIVE_RECEIPT_SCHEMA: &str = "live-prepare-receipt-v1";
+
+#[derive(Serialize, Deserialize)]
 enum LiveReadStatus {
     Fact,
     Absent,
     Ambiguous,
     Unavailable,
+}
+
+/// Historical observation, not a live read set or a reusable derivation.
+/// Decoding accepts nodes already supplied by the graph reader and performs
+/// no graph lookup or execution.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RecordedPrepareRead {
+    pub context: RevisionEvent,
+    pub preparation: NodeId,
+    pub query: SemanticQuery,
+    pub result: SemanticLookup<SemanticFact>,
+}
+
+impl RecordedPrepareRead {
+    pub fn from_nodes(receipt: &Node, fact: Option<&Node>) -> Result<Self, Error> {
+        if receipt.kind() != NodeKind::ReadReceipt { return Err(Error::Invalid("expected live Prepare receipt")); }
+        let (schema, context, contract, query, status): (&str, _, u32, _, LiveReadStatus) =
+            serde_json::from_slice(receipt.data())?;
+        if schema != LIVE_RECEIPT_SCHEMA || contract != SEMANTIC_QUERY_CONTRACT {
+            return Err(Error::Invalid("unknown live Prepare receipt format"));
+        }
+        let Some(about) = receipt.edge(EdgeKind::About, 0) else {
+            return Err(Error::Invalid("recorded Prepare receipt has no source Prepare"));
+        };
+        let result = match (status, fact) {
+            (LiveReadStatus::Fact, Some(node)) if node.kind() == NodeKind::PreparedFact
+                && node.edges().is_empty() && receipt.edges().len() == 2
+                && receipt.edge(EdgeKind::DerivedFrom, 0).map(|edge| edge.to) == Some(node.id()?) =>
+                SemanticLookup::Found(serde_json::from_slice(node.data())?),
+            (LiveReadStatus::Absent, None) if receipt.edges().len() == 1 => SemanticLookup::Absent,
+            (LiveReadStatus::Ambiguous, None) if receipt.edges().len() == 1 => SemanticLookup::AmbiguousModule,
+            (LiveReadStatus::Unavailable, None) if receipt.edges().len() == 1 => SemanticLookup::Unavailable,
+            _ => return Err(Error::Invalid("recorded lookup and linked Prepare fact do not match")),
+        };
+        Ok(Self { context, preparation: about.to, query, result })
+    }
 }
 
 /// Record what the engine actually observed, including misses. These
@@ -462,7 +500,7 @@ pub fn live_receipts(
             SemanticLookup::Unavailable => LiveReadStatus::Unavailable,
         };
         let receipt = Node::new(NodeKind::ReadReceipt, serde_json::to_vec(&(
-            "live-prepare-receipt-v1", prepared.occurrence_context, SEMANTIC_QUERY_CONTRACT, query, status,
+            LIVE_RECEIPT_SCHEMA, prepared.occurrence_context, SEMANTIC_QUERY_CONTRACT, query, status,
         ))?, edges)?;
         let slot = u32::try_from(slot).map_err(|_| Error::Invalid("read set member exceeds format"))?;
         members.push(Edge { kind: EdgeKind::Contains, slot, to: receipt.id()? });
