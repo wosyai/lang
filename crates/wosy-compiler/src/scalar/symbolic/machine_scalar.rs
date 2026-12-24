@@ -627,9 +627,17 @@ fn finite_float_binary_at(path: &PathCondition, operation: BinaryOperator,
     if matches!(operation, Add | Subtract) {
         let image = exact_r.as_ref().and_then(|constant|
             super::FloatProjection::rounded_translation(path, left, constant, operation))
-            .or_else(|| if operation == Add {
-                super::FloatProjection::rounded_translation(path, right, exact_l.as_ref()?, operation)
-            } else { None });
+            .or_else(|| {
+                let constant = exact_l.as_ref()?;
+                // c - x is c + (-x), not -(x - c): only the former
+                // retains positive zero on exact cancellation.
+                let reflected;
+                let operand = if operation == Subtract {
+                    reflected = FiniteOrder::reflect(path, right)?;
+                    &reflected
+                } else { right };
+                super::FloatProjection::rounded_translation(path, operand, constant, Add)
+            });
         if let Some(image) = image { return Some(Value::FloatProjection(image)); }
     }
     if matches!(operation, Multiply | Divide) {
