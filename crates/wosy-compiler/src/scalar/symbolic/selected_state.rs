@@ -791,12 +791,14 @@ fn select_ranked(order: FiniteOrder, values: &[SelectionRow<'_>]) -> Option<Sele
                 }
                 continue;
             }
-            let (low, high) = image.rank_bounds(path)?;
-            if image.is_integral_round() {
-                let (ranked, exact) = integral_rank_image(order, low, high)?;
-                intervals.extend(ranked);
+            if let Some((lattice, low, high)) = image.integral_round_lattice(path) {
+                let (ranked, exact) = integral_rank_image(lattice, low, high)?;
+                if lattice == order { intervals.extend(ranked); } else { embedded_f32.extend(ranked); }
                 strides.extend(exact);
-            } else if low == high || image.has_contiguous_result_ranks() {
+                continue;
+            }
+            let (low, high) = image.rank_bounds(path)?;
+            if low == high || image.has_contiguous_result_ranks() {
                 intervals.push(IntegerInterval { low: low.into(), high: high.into() });
             } else {
                 // A placeholder exposes only extrema of the selected

@@ -241,10 +241,15 @@ impl FloatProjection {
             | CoreOperationId::FloatRoundNearest))
     }
 
-    pub(super) fn is_integral_round(&self) -> bool {
+    pub(super) fn integral_round_lattice(&self, path: &PathCondition) -> Option<(FiniteOrder, u64, u64)> {
         // Authoring all attainable central integral values additionally
-        // requires a complete source rank interval.
-        self.prior.is_none() && self.rounds_to_integral()
+        // requires a complete source rank interval. Widening preserves
+        // every result bit but does not change the rounding precision.
+        if self.prior.is_some() || !self.rounds_to_integral() { return None; }
+        let original = self.original_f32_image();
+        let image = original.as_ref().unwrap_or(self);
+        let (low, high) = image.rank_bounds(path)?;
+        Some((image.result, low, high))
     }
 
     pub(super) fn is_widening(&self) -> bool {
@@ -258,11 +263,7 @@ impl FloatProjection {
     /// upward dyadic scale can skip subnormal mantissas. The latter
     /// retains its source significand bands through the exact lift.
     pub(super) fn widen_f32_image(&self) -> Option<Self> {
-        (self.result == FiniteOrder::F32 && (self.has_contiguous_result_ranks()
-            || matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
-                | FloatMapping::PowerOfTwoScaleUp { .. }
-                | FloatMapping::PositiveRoundedScale { .. }
-                | FloatMapping::RoundedTranslation { .. }))).then(|| Self {
+        (self.result == FiniteOrder::F32).then(|| Self {
             result: FiniteOrder::F64, lifted_f32: true, ..self.clone()
         })
     }
@@ -452,7 +453,7 @@ impl FloatProjection {
         })
     }
 
-    fn directed_coordinate(value: &Value) -> Option<(FiniteOrder, Value, Directed)> {
+    fn directed_coordinate(value: &Value) -> Option<((FiniteOrder, FiniteOrder), Value, Directed)> {
         if let Value::FloatProjection(image) = value {
             if image.prior.is_some() { return None; }
             let direction = match image.mapping {
@@ -461,11 +462,11 @@ impl FloatProjection {
                 FloatMapping::Direct(CoreOperationId::FloatCeil) => Directed::Upper,
                 _ => return None,
             };
-            return Some((image.order(), image.coordinate().clone(), direction));
+            return Some(((image.source, image.order()), image.coordinate().clone(), direction));
         }
         let (order, coordinate) = FiniteOrder::rank_expression(value)?;
         matches!(order, FiniteOrder::F32 | FiniteOrder::F64)
-            .then_some((order, coordinate, Directed::Identity))
+            .then_some(((order, order), coordinate, Directed::Identity))
     }
 
     /// Results of these operations bracket the same finite observation;

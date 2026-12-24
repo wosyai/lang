@@ -154,11 +154,14 @@ impl FloatIntegerProjection {
                 if let Some(bounds) = image.widened_f32_bounds(path) {
                     return Some((FiniteOrder::F32, bounds));
                 }
-                let (low, high) = image.rank_bounds(path)?;
-                if low != high && !image.has_contiguous_result_ranks() && !image.is_integral_round() { return None; }
                 // Narrowing attains all ranks. Integral rounding only
-                // omits fractions between exact central integers; those
-                // fractions cannot add any new result after truncation.
+                // omits fractions between the original lattice's exact
+                // central integers, even if subsequently widened.
+                if let Some((lattice, low, high)) = image.integral_round_lattice(path) {
+                    return Some((lattice, IntegerBounds { low: Some(low.into()), high: Some(high.into()) }));
+                }
+                let (low, high) = image.rank_bounds(path)?;
+                if low != high && !image.has_contiguous_result_ranks() { return None; }
                 Some((image.order(), IntegerBounds { low: Some(low.into()), high: Some(high.into()) }))
             },
             _ => None,
