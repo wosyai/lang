@@ -265,18 +265,6 @@ fn invocation_candidates(row: &SemanticInvocation) -> Option<SemanticBodyId> {
     }
 }
 
-fn template_body<'a>(
-    prepared: &'a PreparedScalarProject, template: &SemanticTemplateId,
-) -> SemanticLookup<SemanticBody<'a>> {
-    match prepared.semantic_templates(&template.function).result {
-        SemanticLookup::Found(templates) => templates.into_iter().find(|row| row.id == *template)
-            .map_or(SemanticLookup::Absent, |row| SemanticLookup::Found(row.body)),
-        SemanticLookup::Absent => SemanticLookup::Absent,
-        SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
-        SemanticLookup::Unavailable => SemanticLookup::Unavailable,
-    }
-}
-
 enum Execution<'a> {
     Body(SemanticBody<'a>),
     Initialization(SemanticInitialization<'a>),
@@ -318,12 +306,12 @@ fn execution<'a>(
 ) -> SemanticLookup<Execution<'a>> {
     use SemanticExecutionAddress as Address;
     match subject {
-        Address::Callable(template) => template_body(prepared, template).map(Execution::Body),
+        Address::Callable(template) => prepared.semantic_template_body(template).map(Execution::Body),
         Address::ModuleInitialization(module) => prepared.semantic_initialization(module).result.map(Execution::Initialization),
         Address::Closure { root, path } => {
             let Some((first, rest)) = path.split_first() else { return SemanticLookup::Absent; };
             let mut result = match root {
-                SemanticLexicalRoot::Callable(template) => template_body(prepared, template)
+                SemanticLexicalRoot::Callable(template) => prepared.semantic_template_body(template)
                     .bind(|body| body.closure(*first)),
                 SemanticLexicalRoot::ModuleInitialization(module) => prepared.semantic_initialization(module)
                     .result.bind(|body| body.closure(*first)),
@@ -484,8 +472,7 @@ fn compare_query(
         SemanticQuery::ModuleMember { module, name } =>
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),
         SemanticQuery::CallableTemplates(id) =>
-            prepared.semantic_templates(id).result.map(|templates| {
-                let mut identities = templates.into_iter().map(|template| template.id).collect::<Vec<_>>();
+            prepared.semantic_template_ids(id).map(|mut identities| {
                 identities.sort_unstable();
                 SemanticFact::CallableTemplates(identities)
             }),

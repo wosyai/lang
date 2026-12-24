@@ -451,6 +451,14 @@ impl PreparedScalarProject {
         self.semantic_modules().templates(&self.project, &self.calls, id)
     }
 
+    pub(super) fn semantic_template_ids(&self, id: &SemanticBodyId) -> SemanticLookup<Vec<SemanticTemplateId>> {
+        self.semantic_modules().template_ids(&self.project, &self.calls, id)
+    }
+
+    pub(super) fn semantic_template_body(&self, template: &SemanticTemplateId) -> SemanticLookup<SemanticBody<'_>> {
+        self.semantic_modules().template_body(&self.project, &self.calls, template)
+    }
+
     /// Observe the prepared initialization region without binding LLVM
     /// nodes or running startup validation.
     pub fn semantic_initialization(&self, module: &SemanticModuleId) -> SemanticInitializationRead<'_> {

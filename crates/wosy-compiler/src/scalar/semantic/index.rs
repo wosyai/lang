@@ -63,6 +63,24 @@ struct ModuleDeclarations {
     functions: HashMap<String, Option<usize>>,
 }
 
+/// One normalized identity and the backing Prepare rows. Materialize an
+/// owned body address only when the consumer asks for a body.
+struct TemplateRow<'a> {
+    id: SemanticTemplateId,
+    declaration: &'a ScalarFunction,
+    provenance: &'a SourceIdentity,
+    prepared: &'a reference::FunctionCallSites,
+}
+
+impl<'a> TemplateRow<'a> {
+    fn into_body(self, symbols: &'a SemanticModuleIndex, project: &'a ScalarProject) -> SemanticBody<'a> {
+        SemanticBody {
+            id: self.id.function.clone(), declaration: self.declaration, provenance: self.provenance,
+            prepared: self.prepared, template: Some(self.id), symbols, project,
+        }
+    }
+}
+
 impl SemanticModuleDirectory {
     pub(in crate::scalar) fn new(project: &ScalarProject) -> Self {
         let mut rows = BTreeMap::new();
@@ -336,14 +354,30 @@ impl SemanticModuleIndex {
         &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
         id: &SemanticBodyId,
     ) -> SemanticTemplateRead<'a> {
-        let result = self.lookup_templates(project, calls, id);
+        let result = self.lookup_templates(project, calls, id).map(|rows| rows.into_iter().map(|row|
+            SemanticTemplate { id: row.id.clone(), body: row.into_body(self, project) }
+        ).collect());
         SemanticTemplateRead { query: SemanticQuery::CallableTemplates(id.clone()), result }
+    }
+
+    pub(in crate::scalar) fn template_ids(
+        &self, project: &ScalarProject, calls: &reference::ProjectCallSiteResults, id: &SemanticBodyId,
+    ) -> SemanticLookup<Vec<SemanticTemplateId>> {
+        self.lookup_templates(project, calls, id).map(|rows| rows.into_iter().map(|row| row.id).collect())
+    }
+
+    pub(in crate::scalar) fn template_body<'a>(
+        &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults, template: &SemanticTemplateId,
+    ) -> SemanticLookup<SemanticBody<'a>> {
+        self.lookup_templates(project, calls, &template.function).bind(|rows|
+            rows.into_iter().find(|row| row.id == *template)
+                .map_or(SemanticLookup::Absent, |row| SemanticLookup::Found(row.into_body(self, project))))
     }
 
     fn lookup_templates<'a>(
         &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
         id: &SemanticBodyId,
-    ) -> SemanticLookup<Vec<SemanticTemplate<'a>>> {
+    ) -> SemanticLookup<Vec<TemplateRow<'a>>> {
         let (module, item) = match self.function_slot(project, id) {
             SemanticLookup::Found(slot) => slot,
             SemanticLookup::Absent => return SemanticLookup::Absent,
@@ -358,20 +392,14 @@ impl SemanticModuleIndex {
         } else {
             declaration.overload_arms.as_slice()
         };
-        let mut templates: Vec<SemanticTemplate<'_>> = Vec::with_capacity(declarations.len());
+        let mut templates = Vec::with_capacity(declarations.len());
         for (position, declaration) in declarations.iter().enumerate() {
             let Some(template) = self.template_id(project, id, declaration) else {
                 return SemanticLookup::Unavailable;
             };
             let arm = (!ordinary).then_some(position);
             let Some(prepared) = calls.function_body(module, item, arm) else { return SemanticLookup::Unavailable; };
-            templates.push(SemanticTemplate {
-                id: template.clone(),
-                body: SemanticBody {
-                    id: id.clone(), declaration, provenance: &source.source,
-                    prepared, template: Some(template), symbols: self, project,
-                },
-            });
+            templates.push(TemplateRow { id: template, declaration, provenance: &source.source, prepared });
         }
         // Keep authored order and full normalized IDs. Borrow the completed
         // rows so duplicate lookup does not clone their resolved signatures.

@@ -553,6 +553,15 @@ fn overload_family_preserves_authored_order_and_nominal_signatures_after_reorder
     assert_eq!(before.semantic_nominal_kinds_indexed(), (1, 0));
     let SemanticLookup::Found(right) = after.semantic_templates(&id).result else { panic!("reverse"); };
     assert_eq!((left.len(), right.len()), (24, 24));
+    assert_eq!(before.semantic_template_ids(&id),
+        SemanticLookup::Found(left.iter().map(|row| row.id.clone()).collect()));
+    let selected = &left[17].id;
+    let SemanticLookup::Found(body) = after.semantic_template_body(selected) else { panic!("selected after reorder"); };
+    assert_eq!(body.template_id(), Some(selected));
+    assert_eq!(body.occurrences().count(), right[6].body.occurrences().count());
+    let mut absent = selected.clone();
+    absent.generic_arity += 1;
+    assert!(matches!(after.semantic_template_body(&absent), SemanticLookup::Absent));
     for (i, (forward, reverse)) in left.iter().zip(right.iter().rev()).enumerate() {
         let ty = SemanticType::Struct { module: module.clone(), name: format!("Case{i}") };
         assert_eq!(forward.id.signature, SemanticType::Callable { outputs: vec![ty.clone()], parameters: vec![ty] });
