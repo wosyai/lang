@@ -14,11 +14,22 @@ pub(super) enum SelectionError {
     MissingPrepare(MissingPlaceFact),
     InvalidReceipt,
     ExpandingSpecializationCycle,
-    UnresolvedStartupTarget { module: super::SemanticModuleId, item: usize },
+    UnresolvedStartupTarget { module: super::SemanticModuleId, item: usize, binding: String },
 }
 
 impl From<MissingPlaceFact> for SelectionError {
     fn from(value: MissingPlaceFact) -> Self { Self::MissingPrepare(value) }
+}
+
+impl std::fmt::Display for SelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnresolvedStartupTarget { module, item, binding } => write!(f,
+                "unresolved namespace {binding:?} in project {:?}, package {:?}, file {:?} at item {item}",
+                module.project, module.package, module.path),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 pub(super) struct SelectedContexts {
@@ -166,13 +177,13 @@ pub(super) fn selected_contexts(
                 SemanticQuery::InitializationSteps(module.clone()))?
                 else { return Err(SelectionError::InvalidReceipt); };
             for row in steps {
-                let SemanticInitializationStep::Dispatch { item, target, .. } = row else { continue; };
+                let SemanticInitializationStep::Dispatch { item, target, binding } = row else { continue; };
                 let point = SemanticFlowPoint::Dispatch { item };
                 if !flow.edges.iter().any(|edge| edge.from == point || edge.to == point) {
                     return Err(SelectionError::InvalidReceipt);
                 }
                 let target = target.ok_or_else(|| SelectionError::UnresolvedStartupTarget {
-                    module: module.clone(), item,
+                    module: module.clone(), item, binding,
                 })?;
                 let callee = Scope::ModuleInitialization(target);
                 scan.insert(callee.clone());
@@ -318,6 +329,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
         let caller = Context::validated(&Scope::ModuleInitialization((&root).into()), None).unwrap();
         assert_eq!(selected_contexts(&project, [caller]).err(),
-            Some(SelectionError::UnresolvedStartupTarget { module: (&mid).into(), item: 0 }));
+            Some(SelectionError::UnresolvedStartupTarget { module: (&mid).into(), item: 0, binding: "l".into() }));
+        let error = super::super::ownership_emission::PreparedProjectedTransport::derive_for_validation(&project)
+            .err().expect("the host must report the unresolved authored namespace");
+        assert_eq!(error, r#"ownership selection: unresolved namespace "l" in project "project", package "mid", file "main.w" at item 0"#);
     }
 }

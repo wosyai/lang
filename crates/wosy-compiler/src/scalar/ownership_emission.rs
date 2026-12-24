@@ -1238,7 +1238,7 @@ impl<'p> PreparedProjectedTransport<'p> {
         runtime: impl ownership_analysis::RuntimeFacts,
     ) -> Result<Self, String> {
         let plan = ownership_analysis::derive_for_emission(prepared, roots, runtime)
-            .map_err(|why| format!("ownership selection: {why:?}"))?;
+            .map_err(|why| format!("ownership selection: {why}"))?;
         // Keep the reads authenticating a pending body as well as a
         // closed one. Reuse may later notice that the precise unavailable
         // fact changed; emitting a transport from this result is forbidden.
