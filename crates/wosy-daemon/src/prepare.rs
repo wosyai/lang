@@ -1492,18 +1492,24 @@ mod tests {
             let graph = store.read(archived_snapshot).await.unwrap().unwrap();
             let provenance = graph.component(RootKind::Provenance).unwrap().unwrap();
             let set = graph.selected_child_async(&provenance, initial_id.wire()).await.unwrap().unwrap();
-            let mut linked = Vec::new();
-            for receipt in graph.selected_children_async(&set, EdgeKind::Contains).await.unwrap() {
+            let mut history = crate::semantic::RecordedSessionDecoder::new(&set).unwrap();
+            let mut reverse = crate::semantic::RecordedSessionDecoder::new(&set).unwrap();
+            let mut prefix = crate::semantic::RecordedSessionDecoder::new(&set).unwrap();
+            let mut count = 0;
+            for edge in set.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains) {
+                let receipt = graph.selected_relation_async(&set, EdgeKind::Contains, edge.slot).await.unwrap().unwrap();
                 let fact = graph.selected_dependency_async(&receipt, 0).await.unwrap();
-                linked.push((receipt, fact));
+                history.push(&receipt, fact.as_ref()).unwrap();
+                if count == 0 { prefix.push(&receipt, fact.as_ref()).unwrap(); }
+                if count == 2 {
+                    assert!(matches!(reverse.push(&receipt, fact.as_ref()),
+                        Err(Error::Invalid("recorded session has a different read at this slot"))));
+                }
+                count += 1;
             }
-            let members = || linked.iter().map(|(receipt, fact)| (receipt, fact.as_ref()));
-            let archive = crate::semantic::RecordedPrepareReads::from_nodes(&set, members()).unwrap();
+            assert!(matches!(prefix.finish(), Err(Error::Invalid("recorded session lacks a read"))));
+            let archive = history.finish().unwrap();
             assert_eq!((archive.context, archive.preparation), (archived_event, archived_prepare));
-            assert!(matches!(crate::semantic::RecordedPrepareReads::from_nodes(&set, members().take(1)),
-                Err(Error::Invalid("recorded session lacks a read"))));
-            assert!(matches!(crate::semantic::RecordedPrepareReads::from_nodes(&set, members().rev()),
-                Err(Error::Invalid("recorded session has a different read at this slot"))));
             let restored = archive.reads.into_iter().map(|row| (row.query, row.result)).collect::<Vec<_>>();
             assert_eq!(restored.len(), 3);
             assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::Operation { .. },

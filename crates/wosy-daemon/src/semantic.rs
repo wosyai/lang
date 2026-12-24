@@ -478,30 +478,65 @@ pub struct RecordedPrepareReads {
     pub reads: Vec<RecordedPrepareRead>,
 }
 
-impl RecordedPrepareReads {
-    pub fn from_nodes<'a>(
-        set: &Node, members: impl IntoIterator<Item = (&'a Node, Option<&'a Node>)>,
-    ) -> Result<Self, Error> {
+/// A session can be decoded one linked receipt at a time without retaining
+/// graph nodes or serialized fact payloads. It yields only a complete history.
+pub struct RecordedSessionDecoder<'a> {
+    members: &'a [Edge],
+    archive: RecordedPrepareReads,
+}
+
+impl<'a> RecordedSessionDecoder<'a> {
+    pub fn new(set: &'a Node) -> Result<Self, Error> {
         if set.kind() != NodeKind::Provenance { return Err(Error::Invalid("expected live Prepare receipt set")); }
         let (schema, context, preparation): (&str, RevisionEvent, NodeId) = serde_json::from_slice(set.data())?;
         if schema != LIVE_SET_SCHEMA || set.edge(EdgeKind::DerivedFrom, 0).map(|edge| edge.to) != Some(preparation) {
             return Err(Error::Invalid("recorded session has a different Prepare source"));
         }
-        let mut members = members.into_iter();
-        let mut reads = Vec::with_capacity(set.edges().len() - 1);
-        for edge in set.edges().iter().filter(|edge| edge.kind != EdgeKind::DerivedFrom || edge.slot != 0) {
-            let Some((receipt, fact)) = members.next() else { return Err(Error::Invalid("recorded session lacks a read")); };
-            if edge.kind != EdgeKind::Contains || edge.slot as usize != reads.len() || edge.to != receipt.id()? {
-                return Err(Error::Invalid("recorded session has a different read at this slot"));
-            }
-            let row = RecordedPrepareRead::from_nodes(receipt, fact)?;
-            if row.context != context || row.preparation != preparation {
-                return Err(Error::Invalid("recorded read belongs to a different session"));
-            }
-            reads.push(row);
+        // Graph edges are canonicalized by kind and slot. Borrow just the
+        // contiguous receipt edges instead of holding owned nodes.
+        let edges = set.edges();
+        let start = edges.partition_point(|edge| edge.kind < EdgeKind::Contains);
+        let end = edges.partition_point(|edge| edge.kind <= EdgeKind::Contains);
+        let members = &edges[start..end];
+        if members.len() + 1 != edges.len() {
+            return Err(Error::Invalid("recorded session has an unrelated edge"));
         }
-        if members.next().is_some() { return Err(Error::Invalid("recorded session has extra reads")); }
-        Ok(Self { context, preparation, reads })
+        Ok(Self { members, archive: RecordedPrepareReads {
+            context, preparation, reads: Vec::with_capacity(members.len()),
+        } })
+    }
+
+    pub fn push(&mut self, receipt: &Node, fact: Option<&Node>) -> Result<(), Error> {
+        let slot = self.archive.reads.len();
+        let Some(edge) = self.members.get(slot) else {
+            return Err(Error::Invalid("recorded session has extra reads"));
+        };
+        if edge.slot as usize != slot || edge.to != receipt.id()? {
+            return Err(Error::Invalid("recorded session has a different read at this slot"));
+        }
+        let row = RecordedPrepareRead::from_nodes(receipt, fact)?;
+        if row.context != self.archive.context || row.preparation != self.archive.preparation {
+            return Err(Error::Invalid("recorded read belongs to a different session"));
+        }
+        self.archive.reads.push(row);
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<RecordedPrepareReads, Error> {
+        if self.archive.reads.len() != self.members.len() {
+            return Err(Error::Invalid("recorded session lacks a read"));
+        }
+        Ok(self.archive)
+    }
+}
+
+impl RecordedPrepareReads {
+    pub fn from_nodes<'a>(
+        set: &Node, members: impl IntoIterator<Item = (&'a Node, Option<&'a Node>)>,
+    ) -> Result<Self, Error> {
+        let mut decoder = RecordedSessionDecoder::new(set)?;
+        for (receipt, fact) in members { decoder.push(receipt, fact)?; }
+        decoder.finish()
     }
 }
 
