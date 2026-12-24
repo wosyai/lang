@@ -1485,13 +1485,19 @@ mod tests {
             let graph = store.read(archived_snapshot).await.unwrap().unwrap();
             let provenance = graph.component(RootKind::Provenance).unwrap().unwrap();
             let set = graph.selected_child_async(&provenance, initial_id.wire()).await.unwrap().unwrap();
-            let mut restored = Vec::new();
+            let mut linked = Vec::new();
             for receipt in graph.selected_children_async(&set, EdgeKind::Contains).await.unwrap() {
                 let fact = graph.selected_dependency_async(&receipt, 0).await.unwrap();
-                let record = crate::semantic::RecordedPrepareRead::from_nodes(&receipt, fact.as_ref()).unwrap();
-                assert_eq!((record.context, record.preparation), (archived_event, archived_prepare));
-                restored.push((record.query, record.result));
+                linked.push((receipt, fact));
             }
+            let members = || linked.iter().map(|(receipt, fact)| (receipt, fact.as_ref()));
+            let archive = crate::semantic::RecordedPrepareReads::from_nodes(&set, members()).unwrap();
+            assert_eq!((archive.context, archive.preparation), (archived_event, archived_prepare));
+            assert!(matches!(crate::semantic::RecordedPrepareReads::from_nodes(&set, members().take(1)),
+                Err(Error::Invalid("recorded session lacks a read"))));
+            assert!(matches!(crate::semantic::RecordedPrepareReads::from_nodes(&set, members().rev()),
+                Err(Error::Invalid("recorded session has a different read at this slot"))));
+            let restored = archive.reads.into_iter().map(|row| (row.query, row.result)).collect::<Vec<_>>();
             assert_eq!(restored.len(), 2);
             assert!(restored.iter().any(|(q, value)| matches!((q, value), (SemanticQuery::TargetLayout(_),
                 SemanticLookup::Found(SemanticFact::TargetLayout(wosy_compiler::ScalarTargetLayout::NATIVE64))))));

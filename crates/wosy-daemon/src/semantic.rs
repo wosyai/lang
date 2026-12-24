@@ -424,6 +424,7 @@ pub struct LiveReceipts {
 }
 
 const LIVE_RECEIPT_SCHEMA: &str = "live-prepare-receipt-v1";
+const LIVE_SET_SCHEMA: &str = "live-prepare-receipt-set-v1";
 
 #[derive(Serialize, Deserialize)]
 enum LiveReadStatus {
@@ -469,6 +470,41 @@ impl RecordedPrepareRead {
     }
 }
 
+/// Read the complete, ordered history of one observation session. All nodes
+/// are supplied by its existing reader; this is not a graph lookup API.
+pub struct RecordedPrepareReads {
+    pub context: RevisionEvent,
+    pub preparation: NodeId,
+    pub reads: Vec<RecordedPrepareRead>,
+}
+
+impl RecordedPrepareReads {
+    pub fn from_nodes<'a>(
+        set: &Node, members: impl IntoIterator<Item = (&'a Node, Option<&'a Node>)>,
+    ) -> Result<Self, Error> {
+        if set.kind() != NodeKind::Provenance { return Err(Error::Invalid("expected live Prepare receipt set")); }
+        let (schema, context, preparation): (&str, RevisionEvent, NodeId) = serde_json::from_slice(set.data())?;
+        if schema != LIVE_SET_SCHEMA || set.edge(EdgeKind::DerivedFrom, 0).map(|edge| edge.to) != Some(preparation) {
+            return Err(Error::Invalid("recorded session has a different Prepare source"));
+        }
+        let mut members = members.into_iter();
+        let mut reads = Vec::with_capacity(set.edges().len() - 1);
+        for edge in set.edges().iter().filter(|edge| edge.kind != EdgeKind::DerivedFrom || edge.slot != 0) {
+            let Some((receipt, fact)) = members.next() else { return Err(Error::Invalid("recorded session lacks a read")); };
+            if edge.kind != EdgeKind::Contains || edge.slot as usize != reads.len() || edge.to != receipt.id()? {
+                return Err(Error::Invalid("recorded session has a different read at this slot"));
+            }
+            let row = RecordedPrepareRead::from_nodes(receipt, fact)?;
+            if row.context != context || row.preparation != preparation {
+                return Err(Error::Invalid("recorded read belongs to a different session"));
+            }
+            reads.push(row);
+        }
+        if members.next().is_some() { return Err(Error::Invalid("recorded session has extra reads")); }
+        Ok(Self { context, preparation, reads })
+    }
+}
+
 /// Record what the engine actually observed, including misses. These
 /// receipts document a finalized projection; they are not accepted by
 /// `reuse_at` as independently reusable evidence. That requires the live
@@ -507,7 +543,7 @@ pub fn live_receipts(
         nodes.push(receipt);
     }
     let set = Node::new(NodeKind::Provenance, serde_json::to_vec(&(
-        "live-prepare-receipt-set-v1", prepared.occurrence_context, preparation_root,
+        LIVE_SET_SCHEMA, prepared.occurrence_context, preparation_root,
     ))?, members)?;
     let root = set.id()?;
     nodes.extend(facts.into_values());
