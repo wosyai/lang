@@ -444,6 +444,29 @@ fn nested_callable_reads_exact_captured_binding_without_ownership_pass() {
 }
 
 #[test]
+fn nominal_names_share_the_declaration_slots_with_resolved_types() {
+    let from = source("p", "nominal_names");
+    let module = SemanticModuleId::from(&from);
+    let code = "struct Record { u8 item; } enum Tone { quiet; bright; } Record(Record) echo = fn(x) { x };";
+    let prepared = prepare(from, code, ScalarTargetLayout::NATIVE64);
+    let id = |name: &str, kind| SemanticNominalId { module: module.clone(), name: name.into(), kind };
+    let record = id("Record", SemanticNominalKind::Struct);
+    let missing = id("missing", SemanticNominalKind::Struct);
+    assert_eq!(prepared.semantic_nominal_kinds_indexed(), (0, 0));
+    assert!(matches!(prepared.semantic_definition(&record), SemanticLookup::Found(SemanticDefinition::Struct { .. })));
+    assert_eq!(prepared.semantic_nominal_kinds_indexed(), (1, 0));
+    assert!(matches!(prepared.semantic_layout(&record), SemanticLookup::Found(SemanticLayout::Struct { .. })));
+    assert_eq!(prepared.semantic_definition(&missing), SemanticLookup::Absent);
+    let callable = SemanticBodyId { module: module.clone(), name: "echo".into() };
+    assert!(matches!(prepared.semantic_templates(&callable).result, SemanticLookup::Found(_)));
+    assert_eq!(prepared.semantic_nominal_kinds_indexed(), (1, 0));
+    let tone = id("Tone", SemanticNominalKind::Enum);
+    assert!(matches!(prepared.semantic_definition(&tone), SemanticLookup::Found(SemanticDefinition::Enum { .. })));
+    assert!(matches!(prepared.semantic_layout(&tone), SemanticLookup::Found(SemanticLayout::Enum { .. })));
+    assert_eq!(prepared.semantic_nominal_kinds_indexed(), (1, 1));
+}
+
+#[test]
 fn overload_template_keys_do_not_use_source_arm_order() {
     let from = source("p", "overloads");
     let id = SemanticBodyId { module: (&from).into(), name: "convert".into() };

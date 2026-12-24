@@ -55,21 +55,13 @@ fn find<'a>(
         SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
         SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
     };
-    fn one<'a, T>(
-        module: &'a ScalarModule,
-        mut candidates: impl Iterator<Item = T>,
-        declaration: impl FnOnce(T) -> Declaration<'a>,
-    ) -> SemanticLookup<Nominal<'a>> {
-        let Some(candidate) = candidates.next() else { return SemanticLookup::Absent; };
-        if candidates.next().is_some() {
-            return SemanticLookup::Unavailable;
-        }
-        SemanticLookup::Found(Nominal { module, declaration: declaration(candidate) })
-    }
-    match id.kind {
-        SemanticNominalKind::Struct => one(module, module.structs.iter().filter(|s| s.name == id.name), Declaration::Struct),
-        SemanticNominalKind::Enum => one(module, module.enums.iter().filter(|e| e.name == id.name), Declaration::Enum),
-    }
+    index.named_nominal_slot(project, module, id.kind, &id.name).map(|slot| Nominal {
+        module,
+        declaration: match id.kind {
+            SemanticNominalKind::Struct => Declaration::Struct(&module.structs[slot]),
+            SemanticNominalKind::Enum => Declaration::Enum(&module.enums[slot]),
+        },
+    })
 }
 
 pub(in crate::scalar) fn definition(

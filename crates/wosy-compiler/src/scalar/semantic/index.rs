@@ -10,8 +10,45 @@ pub(in crate::scalar) struct SemanticModuleDirectory {
 
 #[derive(Default)]
 struct NominalSlots {
-    structs: std::sync::OnceLock<Box<HashMap<usize, usize>>>,
-    enums: std::sync::OnceLock<Box<HashMap<usize, usize>>>,
+    structs: std::sync::OnceLock<NominalDeclarations>,
+    enums: std::sync::OnceLock<NominalDeclarations>,
+}
+
+struct NominalDeclarations {
+    by_index: HashMap<usize, usize>,
+    by_name: HashMap<String, Option<usize>>,
+}
+
+impl NominalDeclarations {
+    fn new<'a>(rows: impl Iterator<Item = (Option<usize>, &'a str)>) -> Self {
+        let mut by_index = HashMap::new();
+        let mut by_name = HashMap::new();
+        for (slot, (index, name)) in rows.enumerate() {
+            if let Some(index) = index { by_index.entry(index).or_insert(slot); }
+            by_name.entry(name.to_owned()).and_modify(|row| *row = None).or_insert(Some(slot));
+        }
+        Self { by_index, by_name }
+    }
+
+    fn named(&self, name: &str) -> SemanticLookup<usize> {
+        match self.by_name.get(name) {
+            Some(Some(slot)) => SemanticLookup::Found(*slot),
+            Some(None) => SemanticLookup::Unavailable,
+            None => SemanticLookup::Absent,
+        }
+    }
+}
+
+impl NominalSlots {
+    fn structs(&self, module: &ScalarModule) -> &NominalDeclarations {
+        self.structs.get_or_init(|| NominalDeclarations::new(module.structs.iter()
+            .map(|row| ((row.id.source == module.source).then_some(row.id.index), row.name.as_str()))))
+    }
+
+    fn enums(&self, module: &ScalarModule) -> &NominalDeclarations {
+        self.enums.get_or_init(|| NominalDeclarations::new(module.enums.iter()
+            .map(|row| ((row.id.source == module.source).then_some(row.id.index), row.name.as_str()))))
+    }
 }
 
 pub(in crate::scalar) struct SemanticModuleIndex {
@@ -50,26 +87,24 @@ impl SemanticModuleDirectory {
 
     fn struct_declaration<'a>(&self, project: &'a ScalarProject, id: &ScalarStructId) -> Option<&'a ScalarStruct> {
         let (module, slots) = self.nominal_slots_for(project, &id.source)?;
-        let slots = slots.structs.get_or_init(|| {
-            let mut slots = HashMap::new();
-            for (i, row) in module.structs.iter().enumerate().filter(|(_, row)| row.id.source == module.source) {
-                slots.entry(row.id.index).or_insert(i);
-            }
-            Box::new(slots)
-        });
-        module.structs.get(*slots.get(&id.index)?)
+        module.structs.get(*slots.structs(module).by_index.get(&id.index)?)
     }
 
     fn enum_declaration<'a>(&self, project: &'a ScalarProject, id: &ScalarEnumId) -> Option<&'a ScalarEnum> {
         let (module, slots) = self.nominal_slots_for(project, &id.source)?;
-        let slots = slots.enums.get_or_init(|| {
-            let mut slots = HashMap::new();
-            for (i, row) in module.enums.iter().enumerate().filter(|(_, row)| row.id.source == module.source) {
-                slots.entry(row.id.index).or_insert(i);
-            }
-            Box::new(slots)
-        });
-        module.enums.get(*slots.get(&id.index)?)
+        module.enums.get(*slots.enums(module).by_index.get(&id.index)?)
+    }
+
+    pub(super) fn named_nominal_slot(
+        &self, project: &ScalarProject, module: &ScalarModule, kind: SemanticNominalKind, name: &str,
+    ) -> SemanticLookup<usize> {
+        let Some((_, slots)) = self.nominal_slots_for(project, &module.source) else {
+            return SemanticLookup::Unavailable;
+        };
+        match kind {
+            SemanticNominalKind::Struct => slots.structs(module).named(name),
+            SemanticNominalKind::Enum => slots.enums(module).named(name),
+        }
     }
 
     #[cfg(test)]
