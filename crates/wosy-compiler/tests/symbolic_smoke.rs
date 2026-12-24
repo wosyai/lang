@@ -8912,6 +8912,39 @@ fn a_widened_rounded_binary32_keeps_its_own_integral_lattice() {
 }
 
 #[test]
+fn converted_integer_arithmetic_keeps_rounding_at_the_binary_precision_limit() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "integer-float-rounded-sum.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(u32) binary32 = fn(input) {
+            if (input >= 16777214 && input <= 16777216) {
+                f32 value = core.uint_to_float<f32>(input) + 2.0;
+                f64 wide = core.float_extend<f64>(value);
+                (wide == 16777216.0) == (input < 16777216)
+                    && wide != 16777217.0
+                    && ((wide > 16777216.0) == (input == 16777216))
+            } else { true }
+        };
+        bool(u64) binary64 = fn(input) {
+            if (input >= 9007199254740990 && input <= 9007199254740992) {
+                f64 value = core.uint_to_float<f64>(input) + 2.0;
+                (value == 9007199254740992.0) == (input < 9007199254740992)
+                    && ((value > 9007199254740992.0) == (input == 9007199254740992))
+            } else { true }
+        };
+        bool(u64) decimal_scale = fn(input) {
+            if (input >= 900719925474100 && input <= 900719925474102) {
+                f64 value = core.uint_to_float<f64>(input) * 10.0;
+                (value >= 9007199254741010.0) == (input >= 900719925474101)
+                    && value != 9007199254741002.0
+            } else { true }
+        };
+    %%end"#;
+    for root in ["binary32", "binary64", "decimal_scale"] {
+        assert_decimal_root(source.clone(), script.into(), root);
+    }
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
