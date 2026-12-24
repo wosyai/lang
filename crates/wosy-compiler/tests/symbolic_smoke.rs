@@ -8969,6 +8969,39 @@ fn narrowing_an_exact_binary64_integer_preserves_binary32_rounding_and_signed_ze
 }
 
 #[test]
+fn integer_derived_float_products_preserve_the_sign_of_an_exact_zero() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "integer-float-product-sign.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(u16) exact_scale = fn(input) {
+            f32 value = core.uint_to_float<f32>(input);
+            f32 direct = value * -3.0;
+            f32 reverse = -3.0 * value;
+            f32 reflected = -value * 3.0;
+            bool zero = if (input == 0) {
+                core.bitcast<u32>(direct) == 2147483648
+                    && core.bitcast<u32>(reverse) == 2147483648
+                    && core.bitcast<u32>(reflected) == 2147483648
+            } else { true };
+            zero && direct == reverse && reverse == reflected && ((direct <= -9.0) == (input >= 3))
+        };
+        bool(u32) rounded_scale = fn(input) {
+            if (input <= 16777216) {
+                f32 value = core.uint_to_float<f32>(input);
+                f32 product = -3.0 * value;
+                f64 wide = core.float_extend<f64>(product);
+                bool zero = if (input == 0) {
+                    core.bitcast<u64>(wide) == 9223372036854775808
+                } else { true };
+                zero && ((wide < 0.0) == (input != 0)) && wide != -50331645.0
+            } else { true }
+        };
+    %%end"#;
+    for root in ["exact_scale", "rounded_scale"] {
+        assert_decimal_root(source.clone(), script.into(), root);
+    }
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
