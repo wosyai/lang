@@ -8945,6 +8945,30 @@ fn converted_integer_arithmetic_keeps_rounding_at_the_binary_precision_limit() {
 }
 
 #[test]
+fn narrowing_an_exact_binary64_integer_preserves_binary32_rounding_and_signed_zero() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "narrow-f64-integer.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(u32) observe = fn(input) {
+            if (input <= 16777218) {
+                f64 exact = core.uint_to_float<f64>(input);
+                f32 narrowed = core.float_trunc<f32>(exact);
+                f64 widened = core.float_extend<f64>(narrowed);
+                f32 negative = core.float_trunc<f32>(-exact);
+                f64 negative_widened = core.float_extend<f64>(negative);
+                bool ties = ((widened > 16777216.0) == (input == 16777218))
+                    && widened != 16777217.0 && negative_widened != -16777217.0;
+                bool zero = if (input == 0) {
+                    core.bitcast<u32>(negative) == 2147483648
+                        && core.bitcast<u64>(negative_widened) == 9223372036854775808
+                } else { true };
+                ties && zero
+            } else { true }
+        };
+    %%end"#;
+    assert_decimal_root(source, script.into(), "observe");
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
