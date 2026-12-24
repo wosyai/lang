@@ -1,0 +1,1 @@
+Focused baseline for widening sparse f32 after a rounded multiply: 4/5, f64 conversion pending at expression 13. ELF SHA256 e835891665a286400fd693d71a52975d9b38813486eae32576dd0d80b6baa92c, log SHA256 537d20501bbe439c845302ac27e9726ef09270812077923ba5ea64461596030b. Rebuilt using single shared Cargo target; other four numeric controls returned.
