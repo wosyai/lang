@@ -8876,6 +8876,42 @@ fn a_constant_minus_a_binary32_input_keeps_cancellation_sign_and_spacing() {
 }
 
 #[test]
+fn a_widened_rounded_binary32_keeps_its_own_integral_lattice() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "widen-f32-nearest.w".into(), "r1".into());
+    let script = r#"%%start
+        f64(f32) rounded = fn(input) { core.float_extend<f64>(core.float_round_nearest(input)) };
+        bool(f32) cuts = fn(input) {
+            f64 actual = rounded(input);
+            bool negative_zero = if (input == -0.5) {
+                core.bitcast<u64>(actual) == 9223372036854775808
+            } else { true };
+            actual != 16777217.0 && ((actual > 16777216.0) == (input > 16777216.0)) && negative_zero
+        };
+    %%end"#;
+    assert_decimal_root(source.clone(), script.into(), "cuts");
+    let parsed = parse_source(source.clone(), script.into(), &[]);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "rounded".into(),
+    }).result else { panic!("rounded binary32 result"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared ordinary body"); };
+    assert!(run.pending.is_empty() && !run.returns.is_empty());
+    let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &rows).unwrap();
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::WidenedF32 {
+        f64_intervals, f32_intervals, integer_strides,
+    } if f64_intervals.is_empty() && f32_intervals.len() == 3
+        && f32_intervals.iter().any(|range| range.low == 0x7fff_ffff_u32.into() && range.high == 0x8000_0000_u32.into())
+        && integer_strides.len() == 2 && integer_strides.iter().any(|range|
+            range.low == 1.into() && range.high == 16777216.into() && range.step == 1.into())));
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
