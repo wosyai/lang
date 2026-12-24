@@ -71,7 +71,8 @@ pub(super) fn build_roots(
 struct PreparedScope {
     calls: Vec<Call>,
     lexical: Vec<Scope>,
-    startup: Vec<StartupDispatch>,
+    // Dispatch rows are owned once, in the same order as the Prepare steps.
+    startup: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -152,27 +153,23 @@ pub(super) fn selected_contexts(
         if patterns.contains_key(&scope) { continue; }
         let SemanticFact::Flow(flow) = ownership_prepare::read(&mut session, SemanticQuery::Flow(scope.clone()))?
             else { return Err(SelectionError::InvalidReceipt); };
-        let dispatch = match &scope {
-            Scope::ModuleInitialization(module) => {
-                let SemanticFact::InitializationSteps(steps) = ownership_prepare::read(&mut session,
-                    SemanticQuery::InitializationSteps(module.clone()))?
-                    else { return Err(SelectionError::InvalidReceipt); };
-                steps.into_iter().filter_map(|row| match row {
-                    SemanticInitializationStep::Dispatch { item, target, .. } => Some((item, target)),
-                    _ => None,
-                }).map(|(item, target)| {
-                    let point = SemanticFlowPoint::Dispatch { item };
-                    if !flow.edges.iter().any(|edge| edge.from == point || edge.to == point) {
-                        return Err(SelectionError::InvalidReceipt);
-                    }
-                    let callee = Scope::ModuleInitialization(target.ok_or(SelectionError::UnresolvedStartupTarget { item })?);
-                    Ok(StartupDispatch { caller: scope.clone(), point, callee })
-                }).collect::<Result<Vec<_>, _>>()?
+        let first_dispatch = startup.len();
+        if let Scope::ModuleInitialization(module) = &scope {
+            let SemanticFact::InitializationSteps(steps) = ownership_prepare::read(&mut session,
+                SemanticQuery::InitializationSteps(module.clone()))?
+                else { return Err(SelectionError::InvalidReceipt); };
+            for row in steps {
+                let SemanticInitializationStep::Dispatch { item, target, .. } = row else { continue; };
+                let point = SemanticFlowPoint::Dispatch { item };
+                if !flow.edges.iter().any(|edge| edge.from == point || edge.to == point) {
+                    return Err(SelectionError::InvalidReceipt);
+                }
+                let callee = Scope::ModuleInitialization(target.ok_or(SelectionError::UnresolvedStartupTarget { item })?);
+                scan.insert(callee.clone());
+                startup.push(StartupDispatch { caller: scope.clone(), point, callee });
             }
-            _ => Vec::new(),
-        };
-        scan.extend(dispatch.iter().map(|row| row.callee.clone()));
-        startup.extend(dispatch.iter().cloned());
+        }
+        let dispatch = first_dispatch..startup.len();
         // A detached compile-time recipe may share this body's ordinals.
         // It does not instantiate runtime callees, including its closures.
         // This is the same structural reachability used by the body pass,
@@ -219,7 +216,7 @@ pub(super) fn selected_contexts(
             pending.insert(Context::validated(lexical, body.instance.as_ref())
                 .map_err(|_| SelectionError::InvalidReceipt)?);
         }
-        for dispatch in &pattern.startup {
+        for dispatch in &startup[pattern.startup.clone()] {
             pending.insert(Context::validated(&dispatch.callee, None)
                 .map_err(|_| SelectionError::InvalidReceipt)?);
         }
@@ -243,4 +240,52 @@ pub(super) fn selected_contexts(
         }
     }
     Ok(SelectedContexts { selected, opaque_calls, reads: session.finish(), startup })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::{derive_scalar_declarations_from_cst, prepare_scalar_project, ScalarItem,
+        ScalarNamespaceBinding, ScalarPreparationInputs, ScalarTargetLayout};
+    use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn startup_selection_preserves_each_authored_dispatch_to_a_shared_module() {
+        let source = |package: &str| SourceIdentity::new(
+            "project".into(), package.into(), "main.w".into(), "r1".into());
+        let root = source("root");
+        let mid = source("mid");
+        let leaf = source("leaf");
+        let declarations = |from: &SourceIdentity, text: &str| {
+            let parsed = crate::parse_source(from.clone(), format!("%%start\n{text}\n%%end"), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let edge = |item: &ScalarItem, name: &str, target: &SourceIdentity| {
+            let ScalarItem::Namespace(ns) = item else { panic!("expected namespace"); };
+            ScalarNamespaceBinding { binding: name.into(), target: target.clone(), span: ns.span }
+        };
+        let a = declarations(&root, r#"m = namespace mid "main.w"; u8 x = 1; l = namespace leaf "main.w";"#);
+        let b = declarations(&mid, r#"l = namespace leaf "main.w";"#);
+        let c = declarations(&leaf, "u8 y = 2;");
+        let a_edges = vec![edge(&a.items[0], "m", &mid), edge(&a.items[2], "l", &leaf)];
+        let b_edges = vec![edge(&b.items[0], "l", &leaf)];
+        let project = prepare_scalar_project(vec![(a, a_edges), (b, b_edges), (c, vec![])],
+            vec![leaf.clone(), mid.clone(), root.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let initializer = |id: &SourceIdentity| Scope::ModuleInitialization(id.into());
+        let root = initializer(&root);
+        let mid = initializer(&mid);
+        let leaf = initializer(&leaf);
+        let selected = selected_contexts(&project, [Context::validated(&root, None).unwrap()]).unwrap();
+        let expected = [&root, &mid, &leaf].map(|scope| Context::validated(scope, None).unwrap());
+        assert_eq!(selected.selected, expected.into_iter().collect());
+        let calls = |caller: &Scope| selected.startup.iter().filter(|row| row.caller == *caller)
+            .map(|row| (row.point, row.callee.clone())).collect::<Vec<_>>();
+        assert_eq!(calls(&root), [(SemanticFlowPoint::Dispatch { item: 0 }, mid.clone()),
+                                 (SemanticFlowPoint::Dispatch { item: 2 }, leaf.clone())]);
+        assert_eq!(calls(&mid), [(SemanticFlowPoint::Dispatch { item: 0 }, leaf.clone())]);
+        assert!(calls(&leaf).is_empty());
+    }
 }
