@@ -8811,6 +8811,29 @@ fn widening_a_sparse_f32_expression_retains_its_real_rounded_value() {
 }
 
 #[test]
+fn widening_an_f32_difference_keeps_cancellation_holes() {
+    // The two neighboring input floats translate to 0.25 and its
+    // fourth successor. Widening the subtraction result must not
+    // admit any of the three skipped binary32 values between them.
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "widen-f32-difference.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(f32) observe = fn(input) {
+            u32 last = 1065353217;
+            if (input >= 1.0 && input <= core.bitcast<f32>(last)) {
+                f32 translated = input - 0.75;
+                f64 wide = core.float_extend<f64>(translated);
+                u32 skipped = 1048576001;
+                f64 middle = core.float_extend<f64>(core.bitcast<f32>(skipped));
+                f32 restored = core.float_trunc<f32>(wide);
+                wide != middle && ((wide > middle) == (input > 1.0))
+                    && restored == translated
+            } else { true }
+        };
+    %%end"#;
+    assert_decimal_root(source, script.into(), "observe");
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
