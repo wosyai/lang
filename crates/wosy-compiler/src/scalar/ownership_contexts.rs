@@ -9,12 +9,12 @@ use super::{PreparedScalarProject, SemanticExecutionAddress as Scope, SemanticFa
     SemanticQuery, SemanticReads, SemanticTemplateId, SemanticType};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SelectionError {
     MissingPrepare(MissingPlaceFact),
     InvalidReceipt,
     ExpandingSpecializationCycle,
-    UnresolvedStartupTarget { item: usize },
+    UnresolvedStartupTarget { module: super::SemanticModuleId, item: usize },
 }
 
 impl From<MissingPlaceFact> for SelectionError {
@@ -164,7 +164,10 @@ pub(super) fn selected_contexts(
                 if !flow.edges.iter().any(|edge| edge.from == point || edge.to == point) {
                     return Err(SelectionError::InvalidReceipt);
                 }
-                let callee = Scope::ModuleInitialization(target.ok_or(SelectionError::UnresolvedStartupTarget { item })?);
+                let target = target.ok_or_else(|| SelectionError::UnresolvedStartupTarget {
+                    module: module.clone(), item,
+                })?;
+                let callee = Scope::ModuleInitialization(target);
                 scan.insert(callee.clone());
                 startup.push(StartupDispatch { caller: scope.clone(), point, callee });
             }
@@ -246,25 +249,29 @@ pub(super) fn selected_contexts(
 mod tests {
     use super::*;
     use crate::scalar::{derive_scalar_declarations_from_cst, prepare_scalar_project, ScalarItem,
-        ScalarNamespaceBinding, ScalarPreparationInputs, ScalarTargetLayout};
+        ScalarNamespaceBinding, ScalarPreparationInputs, ScalarSourceDeclarations, ScalarTargetLayout};
     use wosy_syntax::SourceIdentity;
+
+    fn source(package: &str) -> SourceIdentity {
+        SourceIdentity::new("project".into(), package.into(), "main.w".into(), "r1".into())
+    }
+
+    fn declarations(from: &SourceIdentity, text: &str) -> ScalarSourceDeclarations {
+        let parsed = crate::parse_source(from.clone(), format!("%%start\n{text}\n%%end"), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    }
+
+    fn edge(item: &ScalarItem, name: &str, target: &SourceIdentity) -> ScalarNamespaceBinding {
+        let ScalarItem::Namespace(ns) = item else { panic!("expected namespace"); };
+        ScalarNamespaceBinding { binding: name.into(), target: target.clone(), span: ns.span }
+    }
 
     #[test]
     fn startup_selection_preserves_each_authored_dispatch_to_a_shared_module() {
-        let source = |package: &str| SourceIdentity::new(
-            "project".into(), package.into(), "main.w".into(), "r1".into());
         let root = source("root");
         let mid = source("mid");
         let leaf = source("leaf");
-        let declarations = |from: &SourceIdentity, text: &str| {
-            let parsed = crate::parse_source(from.clone(), format!("%%start\n{text}\n%%end"), &[]);
-            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
-        };
-        let edge = |item: &ScalarItem, name: &str, target: &SourceIdentity| {
-            let ScalarItem::Namespace(ns) = item else { panic!("expected namespace"); };
-            ScalarNamespaceBinding { binding: name.into(), target: target.clone(), span: ns.span }
-        };
         let a = declarations(&root, r#"m = namespace mid "main.w"; u8 x = 1; l = namespace leaf "main.w";"#);
         let b = declarations(&mid, r#"l = namespace leaf "main.w";"#);
         let c = declarations(&leaf, "u8 y = 2;");
@@ -287,5 +294,21 @@ mod tests {
                                  (SemanticFlowPoint::Dispatch { item: 2 }, leaf.clone())]);
         assert_eq!(calls(&mid), [(SemanticFlowPoint::Dispatch { item: 0 }, leaf.clone())]);
         assert!(calls(&leaf).is_empty());
+    }
+
+    #[test]
+    fn unresolved_startup_names_the_module_containing_the_unbound_item() {
+        let root = source("root");
+        let mid = source("mid");
+        let a = declarations(&root, r#"m = namespace mid "main.w";"#);
+        let b = declarations(&mid, r#"l = namespace leaf "main.w";"#);
+        let a_edges = vec![edge(&a.items[0], "m", &mid)];
+        let project = prepare_scalar_project(vec![(a, a_edges), (b, vec![])],
+            vec![mid.clone(), root.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 })
+            .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let caller = Context::validated(&Scope::ModuleInitialization((&root).into()), None).unwrap();
+        assert_eq!(selected_contexts(&project, [caller]).err(),
+            Some(SelectionError::UnresolvedStartupTarget { module: (&mid).into(), item: 0 }));
     }
 }
