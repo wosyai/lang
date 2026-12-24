@@ -31,10 +31,18 @@ impl IntegerFloat {
     pub(super) fn integer(&self) -> &Value { &self.integer }
     pub(super) fn negative_zero(&self) -> bool { self.negative_zero }
 
-    pub(super) fn into_format(&self, order: FiniteOrder, path: &PathCondition) -> Option<Self> {
-        let mut image = Self::new(order, path, &self.integer)?;
+    pub(super) fn into_format(&self, order: FiniteOrder, path: &PathCondition) -> Option<Value> {
+        if let Some(mut image) = Self::new(order, path, &self.integer) {
+            image.negative_zero = self.negative_zero;
+            return Some(Value::IntegerFloat(image));
+        }
+        // Our source IEEE observation represents the original integer
+        // exactly. Rounding it for the first time at the target width
+        // is the same finite numeric operation as converting that
+        // integer, including its independently observed zero sign.
+        let mut image = RoundedIntegerFloat::new(order, path, &self.integer)?;
         image.negative_zero = self.negative_zero;
-        Some(image)
+        Some(Value::RoundedIntegerFloat(image))
     }
 
     pub(super) fn negated(&self, path: &PathCondition) -> Option<Self> {
