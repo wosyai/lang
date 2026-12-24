@@ -74,15 +74,19 @@ pub(super) fn remove(tx: &mut Transaction, id: NodeId, ast: &Node) -> Result<(),
     Ok(())
 }
 
-fn fragments(tx: &Transaction, ast: &Node) -> Result<Vec<Node>, Error> {
+fn fragment_nodes<'a>(tx: &'a Transaction, ast: &'a Node) -> Result<impl Iterator<Item = Result<Node, Error>> + 'a, Error> {
     if ast.kind() != NodeKind::Ast || entry(ast)?.is_none() { return Err(Error::Invalid("expected file AST")); }
-    ast.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| {
+    Ok(ast.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| {
         let node = load(tx, edge.to)?;
         if node.kind() != NodeKind::AstFragment || !node.edges().is_empty() {
             return Err(Error::Invalid("file AST points to an invalid fragment"));
         }
         Ok(node)
-    }).collect()
+    }))
+}
+
+fn fragments(tx: &Transaction, ast: &Node) -> Result<Vec<Node>, Error> {
+    fragment_nodes(tx, ast)?.collect()
 }
 
 impl GraphRead<'_> {
@@ -125,12 +129,45 @@ impl GraphRead<'_> {
 
 
 #[cfg(feature = "compiler-kernel")]
+pub(crate) struct SelectedAsts<'a> {
+    tx: &'a Transaction,
+    root: &'a Node,
+}
+
+#[cfg(feature = "compiler-kernel")]
+pub(crate) struct SelectedAst<'a> {
+    tx: &'a Transaction,
+    ast: Node,
+}
+
+#[cfg(feature = "compiler-kernel")]
+impl SelectedAst<'_> {
+    pub(crate) fn header(&self) -> &Node { &self.ast }
+
+    pub(crate) fn fragments(&self) -> Result<impl Iterator<Item = Result<Node, Error>> + '_, Error> {
+        fragment_nodes(self.tx, &self.ast)
+    }
+}
+
+#[cfg(feature = "compiler-kernel")]
+impl SelectedAsts<'_> {
+    pub(crate) fn file(&self, slot: usize) -> Result<SelectedAst<'_>, Error> {
+        let edge = self.root.edge(EdgeKind::Contains,
+            u32::try_from(slot).map_err(|_| Error::Invalid("retained Prepare is missing an AST input"))?)
+            .ok_or(Error::Invalid("retained Prepare is missing an AST input"))?;
+        let node = load(self.tx, edge.to)?;
+        if node.kind() != NodeKind::Ast { return Err(Error::Invalid("Prepare input is not canonical AST")); }
+        Ok(SelectedAst { tx: self.tx, ast: node })
+    }
+}
+
+#[cfg(feature = "compiler-kernel")]
 impl super::GraphStore {
-    /// A selected Prepare may lazily load compiler inputs, one node at a time.
-    /// Never expose this lookup by arbitrary node id on the wire.
+    /// A selected Prepare may lazily load compiler inputs, one fragment at
+    /// a time. Never expose this lookup by arbitrary node id on the wire.
     pub(crate) fn with_selected_asts<T>(
         &self, snapshot: super::SnapshotId,
-        read: impl FnOnce(&Node, &mut dyn FnMut(usize) -> Result<(Node, Vec<Node>), Error>) -> Result<T, Error>,
+        read: impl FnOnce(&Node, &SelectedAsts<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let tx = self.tree.begin_with_mode(surrealkv::Mode::ReadOnly)?;
         let root = super::read_root(&tx, snapshot)?.ok_or(Error::Missing(snapshot.0))?;
@@ -139,15 +176,6 @@ impl super::GraphStore {
             .ok_or(Error::Invalid("selected snapshot contains no Prepare"))?;
         let root = load(&tx, *prepare)?;
         if root.kind() != NodeKind::Lowered { return Err(Error::Invalid("selected Prepare has wrong node kind")); }
-        let contains: Vec<_> = root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).copied().collect();
-        let mut next = |slot: usize| {
-            let edge = contains.get(slot).filter(|edge| edge.slot as usize == slot)
-                .ok_or(Error::Invalid("retained Prepare is missing an AST input"))?;
-            let node = load(&tx, edge.to)?;
-            if node.kind() != NodeKind::Ast { return Err(Error::Invalid("Prepare input is not canonical AST")); }
-            let fragments = fragments(&tx, &node)?;
-            Ok((node, fragments))
-        };
-        read(&root, &mut next)
+        read(&root, &SelectedAsts { tx: &tx, root: &root })
     }
 }

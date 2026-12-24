@@ -2,7 +2,7 @@
 //! lowered, validated CST structures, not AST or semantic facts.
 use crate::graph::{Edge, EdgeKind, Error, KnownFile, Node, NodeKind};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
+use std::{borrow::{Borrow, Cow}, collections::BTreeMap, sync::OnceLock};
 use wosy_compiler::{
     derive_scalar_declarations_reusing_items, prepare_scalar_project, relocate_scalar_item, PreparedScalarProject,
     ScalarNamespaceBinding, ScalarPreparationInputs, ScalarProjectPreparationRejection,
@@ -42,19 +42,23 @@ struct StoredFragment<'a> {
     value: wosy_compiler::ScalarSourceFragment<'a>,
 }
 
-fn reassemble(header: FileAst, fragments: &[Node]) -> Result<ScalarSourceDeclarations, Error> {
-    if fragments.len() != header.fragments as usize {
-        return Err(Error::Invalid("retained AST has an incomplete fragment set"));
-    }
+fn reassemble<N: Borrow<Node>>(
+    header: FileAst, fragments: impl IntoIterator<Item = Result<N, Error>>,
+) -> Result<ScalarSourceDeclarations, Error> {
     if header.item_offsets.last_key_value().is_some_and(|(&slot, _)| slot >= header.fragments) {
         return Err(Error::Invalid("AST item lies outside the selected file placement table"));
     }
     // Both streams have ascending slot numbers. Consume sparse placements in
     // one walk instead of looking each fragment up in a tree during reopen.
     let mut offsets = header.item_offsets.into_iter().peekable();
-    let fragments = fragments.iter().enumerate().map(|(slot, node)| {
-        let stored: StoredFragment<'static> = serde_json::from_slice(node.data())?;
-        let offset = offsets.next_if(|(placed, _)| *placed == slot as u32).map(|(_, offset)| offset);
+    let mut count = 0;
+    let fragments = fragments.into_iter().map(|node| {
+        let slot = count;
+        if slot >= header.fragments { return Err(Error::Invalid("retained AST has an incomplete fragment set")); }
+        count += 1;
+        let node = node?;
+        let stored: StoredFragment<'static> = serde_json::from_slice(node.borrow().data())?;
+        let offset = offsets.next_if(|(placed, _)| *placed == slot).map(|(_, offset)| offset);
         match (stored.relative, offset, stored.value) {
             (false, None, value) => Ok(value),
             (true, Some(offset), wosy_compiler::ScalarSourceFragment::Item(value)) =>
@@ -64,7 +68,9 @@ fn reassemble(header: FileAst, fragments: &[Node]) -> Result<ScalarSourceDeclara
             _ => Err(Error::Invalid("AST item coordinate mode does not match its selected placement")),
         }
     });
-    ScalarSourceDeclarations::try_from_fragments(header.source, fragments)
+    let ast = ScalarSourceDeclarations::try_from_fragments(header.source, fragments)?;
+    if count != header.fragments { return Err(Error::Invalid("retained AST has an incomplete fragment set")); }
+    Ok(ast)
 }
 
 fn retained_file(
@@ -77,7 +83,7 @@ fn retained_file(
     let header: FileAst = serde_json::from_slice(cached.data())?;
     if header.producer != producer || &header.source != source { return Ok(None); }
     let additions = graph.ast_fragments(cached)?;
-    let ast = reassemble(header, &additions)?;
+    let ast = reassemble(header, additions.iter().map(Ok))?;
     // Republish the immutable set if its prior root retired between read
     // and publication. Existing nodes still intern to their exact IDs.
     Ok(Some(LoweredFile { value: cached.clone(), ast, additions,
@@ -249,7 +255,7 @@ impl PreparedRevision {
     }
 
     fn load_kernel(&self, store: &crate::graph::GraphStore) -> Result<KernelInputs, Error> {
-        store.with_selected_asts(self.snapshot, |root, next| {
+        store.with_selected_asts(self.snapshot, |root, asts| {
             let record: PreparationRecord = serde_json::from_slice(root.data())?;
             let ast_count = root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).count();
             if ast_count != record.routing.len() {
@@ -257,12 +263,12 @@ impl PreparedRevision {
             }
             let mut declarations = Vec::with_capacity(record.routing.len());
             for (slot, (source, aliases)) in record.routing.into_iter().enumerate() {
-                let (node, fragments) = next(slot)?;
-                let header: FileAst = serde_json::from_slice(node.data())?;
+                let selected = asts.file(slot)?;
+                let header: FileAst = serde_json::from_slice(selected.header().data())?;
                 if header.producer != record.producer || header.source != source {
                     return Err(Error::Invalid("retained AST has different provenance than its Prepare"));
                 }
-                declarations.push((reassemble(header, &fragments)?, aliases));
+                declarations.push((reassemble(header, selected.fragments()?)?, aliases));
             }
             let options = ScalarPreparationInputs { target_layout: record.layout };
             Ok((declarations, record.order, options))
@@ -875,10 +881,15 @@ mod tests {
             }).unwrap(), vec![]).unwrap()
         }).collect();
         assert_eq!(kinds, [2, 1, 1, 0]);
-        let header = FileAst { source, producer: [12; 32], fragments: fragments.len().try_into().unwrap(),
-            item_offsets };
-        let actual = reassemble(header, &fragments).unwrap();
+        let header = || FileAst { source: source.clone(), producer: [12; 32], fragments: fragments.len().try_into().unwrap(),
+            item_offsets: item_offsets.clone() };
+        let actual = reassemble(header(), fragments.iter().map(Ok)).unwrap();
         assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
+        assert!(matches!(reassemble(header(), fragments.iter().take(3).map(Ok)),
+            Err(Error::Invalid("retained AST has an incomplete fragment set"))));
+        assert!(matches!(reassemble(header(), fragments.iter().chain(fragments.first()).map(Ok)),
+            Err(Error::Invalid("retained AST has an incomplete fragment set"))));
+
     }
 
     fn file(path: &str, name: &str, value: u8) -> FileStructure {
@@ -1241,7 +1252,7 @@ mod tests {
             let known = current.selected_file(package, "b.w").unwrap().unwrap();
             let source = known.canonical_cst(after.source.clone(), false).unwrap();
             let fresh = wosy_compiler::derive_scalar_declarations_from_cst(&source);
-            let loaded = reassemble(after, &current.ast_fragments(&new_file).unwrap()).unwrap();
+            let loaded = reassemble(after, current.ast_fragments(&new_file).unwrap().iter().map(Ok)).unwrap();
             assert_eq!(serde_json::to_vec(&loaded).unwrap(), serde_json::to_vec(&fresh).unwrap(),
                 "reused structure must restore all fresh source spans");
 
