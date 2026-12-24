@@ -5,13 +5,14 @@ use super::*;
 /// same slots rather than constructing a second directory.
 pub(in crate::scalar) struct SemanticModuleDirectory {
     rows: BTreeMap<SemanticModuleId, Option<usize>>,
-    nominal_slots: std::sync::OnceLock<Vec<NominalSlots>>,
+    module_slots: std::sync::OnceLock<Vec<ModuleSlots>>,
 }
 
 #[derive(Default)]
-struct NominalSlots {
+struct ModuleSlots {
     structs: std::sync::OnceLock<NominalDeclarations>,
     enums: std::sync::OnceLock<NominalDeclarations>,
+    namespaces: std::sync::OnceLock<Box<HashMap<String, Option<usize>>>>,
 }
 
 struct NominalDeclarations {
@@ -39,7 +40,7 @@ impl NominalDeclarations {
     }
 }
 
-impl NominalSlots {
+impl ModuleSlots {
     fn structs(&self, module: &ScalarModule) -> &NominalDeclarations {
         self.structs.get_or_init(|| NominalDeclarations::new(module.structs.iter()
             .map(|row| ((row.id.source == module.source).then_some(row.id.index), row.name.as_str()))))
@@ -70,19 +71,22 @@ impl SemanticModuleDirectory {
                 .and_modify(|row| *row = None)
                 .or_insert(Some(ordinal));
         }
-        Self { rows, nominal_slots: std::sync::OnceLock::new() }
+        Self { rows, module_slots: std::sync::OnceLock::new() }
+    }
+
+    fn slots(&self, project: &ScalarProject, ordinal: usize) -> &ModuleSlots {
+        &self.module_slots.get_or_init(||
+            (0..project.modules.len()).map(|_| ModuleSlots::default()).collect())[ordinal]
     }
 
     /// A declaration's identity index need not be its position in a retained
     /// collection. Keep the first exact match, as in the declaration scan.
     fn nominal_slots_for<'p>(&self, project: &'p ScalarProject, source: &SourceIdentity)
-        -> Option<(&'p ScalarModule, &NominalSlots)> {
+        -> Option<(&'p ScalarModule, &ModuleSlots)> {
         let ordinal = self.rows.get(&SemanticModuleId::from(source)).copied().flatten()?;
         let module = &project.modules[ordinal];
         if module.source != *source { return None; }
-        let slots = self.nominal_slots.get_or_init(||
-            (0..project.modules.len()).map(|_| NominalSlots::default()).collect());
-        Some((module, &slots[ordinal]))
+        Some((module, self.slots(project, ordinal)))
     }
 
     fn struct_declaration<'a>(&self, project: &'a ScalarProject, id: &ScalarStructId) -> Option<&'a ScalarStruct> {
@@ -109,7 +113,7 @@ impl SemanticModuleDirectory {
 
     #[cfg(test)]
     pub(in crate::scalar) fn indexed_nominal_kinds(&self) -> (usize, usize) {
-        let slots = self.nominal_slots.get().map_or(&[][..], Vec::as_slice);
+        let slots = self.module_slots.get().map_or(&[][..], Vec::as_slice);
         (slots.iter().filter(|slot| slot.structs.get().is_some()).count(),
          slots.iter().filter(|slot| slot.enums.get().is_some()).count())
     }
@@ -220,18 +224,34 @@ impl SemanticModuleDirectory {
     pub(in crate::scalar) fn namespace_target(
         &self, project: &ScalarProject, id: &SemanticModuleId, name: &str,
     ) -> SemanticLookup<SemanticModuleId> {
-        let module = match self.module(project, id) {
-            SemanticLookup::Found(module) => module,
-            SemanticLookup::Absent => return SemanticLookup::Absent,
-            SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
-            SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        let ordinal = match self.rows.get(id) {
+            None => return SemanticLookup::Absent,
+            Some(None) => return SemanticLookup::AmbiguousModule,
+            Some(Some(ordinal)) => *ordinal,
         };
-        let mut rows = module.namespace_bindings.iter().filter(|row| row.binding == name);
-        let Some(first) = rows.next() else { return SemanticLookup::Absent; };
+        let bindings = &project.modules[ordinal].namespace_bindings;
+        let first = match bindings.as_slice() {
+            [] => return SemanticLookup::Absent,
+            [row] if row.binding == name => row,
+            [_] => return SemanticLookup::Absent,
+            rows => {
+                // The resolver owns these bindings. Cache positions, not a
+                // second copy of package provenance, across Prepare reads.
+                let names = self.slots(project, ordinal).namespaces.get_or_init(|| {
+                    let mut names = HashMap::with_capacity(rows.len());
+                    for (slot, row) in rows.iter().enumerate() {
+                        names.entry(row.binding.clone()).and_modify(|slot| *slot = None).or_insert(Some(slot));
+                    }
+                    Box::new(names)
+                });
+                match names.get(name) {
+                    None => return SemanticLookup::Absent,
+                    Some(None) => return SemanticLookup::Unavailable,
+                    Some(Some(slot)) => &rows[*slot],
+                }
+            }
+        };
         let target = SemanticModuleId::from(&first.target);
-        if rows.next().is_some() {
-            return SemanticLookup::Unavailable;
-        }
         match self.module(project, &target) {
             SemanticLookup::Found(actual) if actual.source == first.target => SemanticLookup::Found(target),
             SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,

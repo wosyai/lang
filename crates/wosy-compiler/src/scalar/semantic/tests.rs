@@ -21,6 +21,41 @@ fn event(event: u64) -> SemanticRevision {
 }
 
 #[test]
+fn repeated_namespace_reads_keep_absence_duplicates_and_exact_target_revision_distinct() {
+    let owner = source("consumer", "v1");
+    let target = source("provider", "v2");
+    let colliding = source("collision", "one");
+    let bindings = [
+        ("a", target.clone()), ("b", target.clone()),
+        ("old", source("provider", "v1")),
+        ("duplicate", target.clone()), ("duplicate", target.clone()),
+        ("collision", colliding.clone()),
+    ].into_iter().map(|(name, target)| ScalarNamespaceBinding {
+        binding: name.to_owned(), target, span: ByteSpan::new(0, 0),
+    }).collect();
+    let project = ScalarProject {
+        modules: vec![
+            ScalarModule::new(owner.clone(), vec![], bindings),
+            ScalarModule::new(target.clone(), vec![], vec![]),
+            ScalarModule::new(colliding, vec![], vec![]),
+            ScalarModule::new(source("collision", "two"), vec![], vec![]),
+        ],
+        initialization_order: vec![],
+    };
+    let directory = SemanticModuleDirectory::new(&project);
+    let module = SemanticModuleId::from(&owner);
+    let lookup = |name| directory.namespace_target(&project, &module, name);
+    for _ in 0..2 {
+        assert_eq!(lookup("a"), SemanticLookup::Found((&target).into()));
+        assert_eq!(lookup("absent"), SemanticLookup::Absent);
+        assert_eq!(lookup("duplicate"), SemanticLookup::Unavailable);
+        assert_eq!(lookup("old"), SemanticLookup::Unavailable);
+        assert_eq!(lookup("collision"), SemanticLookup::AmbiguousModule);
+        assert_eq!(lookup("b"), SemanticLookup::Found((&target).into()));
+    }
+}
+
+#[test]
 fn callable_members_preserve_enum_and_raw_field_projection() {
     let from = source("p", "member_kinds");
     let root = SemanticModuleId::from(&from);
