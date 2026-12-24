@@ -9270,6 +9270,7 @@ mod tests {
             u8(u8,u8) select = fn(v, other) { if (v == other) { other } else { v } };
             bool(bool) echo = fn(v) { v };
             i8(i8,i8) signed_echo = fn(v, limit) { if (v == limit) { limit } else { v } };
+            bool(i8,i8) compare = fn(v, limit) { v < limit };
             proof same for select(v, other) -> (out) ensures (out == v) { core.rewrite(out == v, _ == v); }
             proof reverse for select(v, other) -> (out) ensures (v == out) { core.rewrite(v == out, v == _); }
             proof different for select(v, other) -> (out) ensures (out == other) { core.rewrite(out == v, _ == other); }
@@ -9284,6 +9285,10 @@ mod tests {
             proof skipped for echo(v) -> (out) ensures (true || (out && (core.div_trunc<u8>(1, 0) == 0))) {
                 core.rewrite(out == v, true || (_ && (core.div_trunc<u8>(1, 0) == 0)));
             }
+            proof comparison for compare(v, limit) -> (out) ensures (out) {
+                core.rewrite(out == (v < limit), _);
+            }
+            proof logical_operand for echo(v) -> (out) ensures (out) { core.rewrite(out == (v || false), _); }
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
@@ -9294,11 +9299,13 @@ mod tests {
         let mut ids = EvaluationIds::default();
         for (name, args, expected) in [
             ("select", vec![Value::Integer(Term::constant(7)), Value::Integer(Term::constant(11))], vec![(0,true),(1,true),(2,false)]),
-            ("echo", vec![Value::Bool(Condition::Constant(false))], vec![(3,true),(9,false),(10,false),(11,true)]),
-            ("echo", vec![Value::Bool(Condition::Constant(true))], vec![(3,false),(9,true),(10,true),(11,true)]),
+            ("echo", vec![Value::Bool(Condition::Constant(false))], vec![(3,true),(9,false),(10,false),(11,true),(13,false)]),
+            ("echo", vec![Value::Bool(Condition::Constant(true))], vec![(3,false),(9,true),(10,true),(11,true),(13,true)]),
             ("signed_echo", vec![Value::Integer(Term::constant(-128)), Value::Integer(Term::constant(0))], vec![(4,true),(5,true),(6,true),(7,true),(8,true)]),
             ("signed_echo", vec![Value::Integer(Term::constant(0)), Value::Integer(Term::constant(0))], vec![(4,false),(5,true),(6,false),(7,true),(8,false)]),
             ("signed_echo", vec![Value::Integer(Term::constant(127)), Value::Integer(Term::constant(0))], vec![(4,false),(5,false),(6,false),(7,false),(8,true)]),
+            ("compare", vec![Value::Integer(Term::constant(-128)), Value::Integer(Term::constant(0))], vec![(12,true)]),
+            ("compare", vec![Value::Integer(Term::constant(127)), Value::Integer(Term::constant(0))], vec![(12,false)]),
         ] {
             let id = SemanticBodyId { module: (&source).into(), name: name.into() };
             let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("{name}"); };
