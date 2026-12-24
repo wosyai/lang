@@ -8858,6 +8858,24 @@ fn widening_a_doubled_subnormal_preserves_the_binary32_spacing() {
 }
 
 #[test]
+fn a_constant_minus_a_binary32_input_keeps_cancellation_sign_and_spacing() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-constant-minus-input.w".into(), "r1".into());
+    let script = r#"%%start
+        bool(f32) observe = fn(input) {
+            if (input >= 1.0 && input <= 1.5) {
+                f32 delta = 1.25 - input;
+                u32 just_below_quarter = 1048575999;
+                bool sign = (delta < 0.0) == (input > 1.25);
+                bool gap = delta != core.bitcast<f32>(just_below_quarter);
+                bool zero = if (input == 1.25) { core.bitcast<u32>(delta) == 0 } else { true };
+                sign && gap && zero
+            } else { true }
+        };
+    %%end"#;
+    assert_decimal_root(source, script.into(), "observe");
+}
+
+#[test]
 fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
