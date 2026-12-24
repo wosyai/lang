@@ -283,28 +283,28 @@ enum Execution<'a> {
     Closure(SemanticClosure<'a>),
 }
 
-/// A sequence of different occurrence reads often addresses the same
-/// callable, initializer or closure. Its selected view borrows this Prepare;
-/// it is not a fact and never enters a receipt or another comparison pass.
+/// Different occurrence reads can revisit a callable, initializer or
+/// closure after reading another scope. Keep each requested view for this
+/// comparison pass. Views borrow this Prepare and are never persisted as facts.
 struct ExecutionCursor<'a> {
     prepared: &'a PreparedScalarProject,
-    last: Option<(SemanticExecutionAddress, SemanticLookup<Execution<'a>>)>,
+    selected: BTreeMap<SemanticExecutionAddress, SemanticLookup<Execution<'a>>>,
     #[cfg(test)]
     selections: usize,
 }
 
 impl<'a> ExecutionCursor<'a> {
     fn new(prepared: &'a PreparedScalarProject) -> Self {
-        Self { prepared, last: None, #[cfg(test)] selections: 0 }
+        Self { prepared, selected: BTreeMap::new(), #[cfg(test)] selections: 0 }
     }
 
     fn select(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<&Execution<'a>> {
-        if !self.last.as_ref().is_some_and(|(prior, _)| prior == root) {
+        if !self.selected.contains_key(root) {
             #[cfg(test)]
             { self.selections += 1; }
-            self.last = Some((root.clone(), execution(self.prepared, root)));
+            self.selected.insert(root.clone(), execution(self.prepared, root));
         }
-        match &self.last.as_ref().expect("execution was selected").1 {
+        match self.selected.get(root).expect("execution was selected") {
             SemanticLookup::Found(body) => SemanticLookup::Found(body),
             SemanticLookup::Absent => SemanticLookup::Absent,
             SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,

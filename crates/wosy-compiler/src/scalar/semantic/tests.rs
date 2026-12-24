@@ -230,7 +230,8 @@ fn unrelated_callable_edit_keeps_actual_observation_valid() {
     }) if value == 2.into()));
     assert_eq!(reads.execution_selections(), 2);
     assert_eq!(reads.read(SemanticQuery::Storage { root: first_root, ordinal: 0 }), SemanticLookup::Absent);
-    assert_eq!((reads.comparisons, reads.execution_selections()), (5, 3));
+    // Interleaving other scopes must not rebuild the selected view.
+    assert_eq!((reads.comparisons, reads.execution_selections()), (5, 2));
     assert_eq!(reads.finish().changed(&after), vec![first]);
 }
 
