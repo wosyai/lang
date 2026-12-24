@@ -287,8 +287,8 @@ mod tests {
         ScalarNamespaceBinding { binding: name.into(), target: target.clone(), span: ns.span }
     }
 
-    #[test]
-    fn startup_selection_preserves_each_authored_dispatch_to_a_shared_module() {
+    fn shared_namespace_project(layout: ScalarTargetLayout)
+        -> (PreparedScalarProject, [SourceIdentity; 3]) {
         let root = source("root");
         let mid = source("mid");
         let leaf = source("leaf");
@@ -299,8 +299,14 @@ mod tests {
         let b_edges = vec![edge(&b.items[0], "l", &leaf)];
         let project = prepare_scalar_project(vec![(a, a_edges), (b, b_edges), (c, vec![])],
             vec![leaf.clone(), mid.clone(), root.clone()],
-            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 })
+            ScalarPreparationInputs { target_layout: layout })
             .unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        (project, [root, mid, leaf])
+    }
+
+    #[test]
+    fn startup_selection_preserves_each_authored_dispatch_to_a_shared_module() {
+        let (project, [root, mid, leaf]) = shared_namespace_project(ScalarTargetLayout::NATIVE64);
         let initializer = |id: &SourceIdentity| Scope::ModuleInitialization(id.into());
         let root = initializer(&root);
         let mid = initializer(&mid);
@@ -314,6 +320,24 @@ mod tests {
                                  (SemanticFlowPoint::Dispatch { item: 2 }, leaf.clone())]);
         assert_eq!(calls(&mid), [(SemanticFlowPoint::Dispatch { item: 0 }, leaf.clone())]);
         assert!(calls(&leaf).is_empty());
+    }
+
+    #[test]
+    fn ordinary_build_keeps_the_three_namespace_inputs_on_native_and_wasi() {
+        use crate::scalar::{PreparedOwnerBuild, SemanticModuleId};
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let (project, sources) = shared_namespace_project(layout);
+            let build = PreparedOwnerBuild::derive(&project)
+                .unwrap_or_else(|failure| panic!("{layout:?}: {failure:?}"));
+            let observed = build.ownership_read_sets().flat_map(|reads| reads.reads())
+                .filter_map(|(key, _)| match key {
+                    SemanticQuery::InitializationSteps(module) => Some(module.clone()),
+                    _ => None,
+                }).collect::<BTreeSet<_>>();
+            assert_eq!(observed, sources.iter().map(SemanticModuleId::from).collect(), "{layout:?}");
+            let (_, _, producers) = build.inputs().expect("the admitted plan can be read by the emitter");
+            assert!(producers.is_empty(), "ordinary scalar initializers have no result backing");
+        }
     }
 
     #[test]
