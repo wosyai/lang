@@ -9272,6 +9272,7 @@ mod tests {
             i8(i8,i8) signed_echo = fn(v, limit) { if (v == limit) { limit } else { v } };
             bool(i8,i8) compare = fn(v, limit) { v < limit };
             u8(u8) unsigned_echo = fn(v) { v };
+            u16(u16) word_echo = fn(v) { v };
             proof same for select(v, other) -> (out) ensures (out == v) { core.rewrite(out == v, _ == v); }
             proof reverse for select(v, other) -> (out) ensures (v == out) { core.rewrite(v == out, v == _); }
             proof different for select(v, other) -> (out) ensures (out == other) { core.rewrite(out == v, _ == other); }
@@ -9302,6 +9303,15 @@ mod tests {
             proof odd for unsigned_echo(v) -> (out) ensures (core.rem<u8>(out,2) == 1) {
                 core.rewrite(out == v, core.rem<u8>(_,2) == 1);
             }
+            proof widened for unsigned_echo(v) -> (out) ensures (core.int_extend<u16>(out) == 255) {
+                core.rewrite(out == v, core.int_extend<u16>(_) == 255);
+            }
+            proof truncated for word_echo(v) -> (out) ensures (core.int_trunc<u8>(out) == 0) {
+                core.rewrite(out == v, core.int_trunc<u8>(_) == 0);
+            }
+            proof signed_widened for signed_echo(v, limit) -> (out) ensures (core.int_extend<i16>(out) < 0) {
+                core.rewrite(out == v, core.int_extend<i16>(_) < 0);
+            }
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
@@ -9314,15 +9324,17 @@ mod tests {
             ("select", vec![Value::Integer(Term::constant(7)), Value::Integer(Term::constant(11))], vec![(0,true),(1,true),(2,false)]),
             ("echo", vec![Value::Bool(Condition::Constant(false))], vec![(3,true),(9,false),(10,false),(11,true),(13,false)]),
             ("echo", vec![Value::Bool(Condition::Constant(true))], vec![(3,false),(9,true),(10,true),(11,true),(13,true)]),
-            ("signed_echo", vec![Value::Integer(Term::constant(-128)), Value::Integer(Term::constant(0))], vec![(4,true),(5,true),(6,true),(7,true),(8,true)]),
-            ("signed_echo", vec![Value::Integer(Term::constant(0)), Value::Integer(Term::constant(0))], vec![(4,false),(5,true),(6,false),(7,true),(8,false)]),
-            ("signed_echo", vec![Value::Integer(Term::constant(127)), Value::Integer(Term::constant(0))], vec![(4,false),(5,false),(6,false),(7,false),(8,true)]),
+            ("signed_echo", vec![Value::Integer(Term::constant(-128)), Value::Integer(Term::constant(0))], vec![(4,true),(5,true),(6,true),(7,true),(8,true),(20,true)]),
+            ("signed_echo", vec![Value::Integer(Term::constant(0)), Value::Integer(Term::constant(0))], vec![(4,false),(5,true),(6,false),(7,true),(8,false),(20,false)]),
+            ("signed_echo", vec![Value::Integer(Term::constant(127)), Value::Integer(Term::constant(0))], vec![(4,false),(5,false),(6,false),(7,false),(8,true),(20,false)]),
             ("compare", vec![Value::Integer(Term::constant(-128)), Value::Integer(Term::constant(0))], vec![(12,true)]),
             ("compare", vec![Value::Integer(Term::constant(127)), Value::Integer(Term::constant(0))], vec![(12,false)]),
-            ("unsigned_echo", vec![Value::Integer(Term::constant(0))], vec![(14,false),(15,false),(16,true),(17,false)]),
-            ("unsigned_echo", vec![Value::Integer(Term::constant(1))], vec![(14,false),(15,true),(16,false),(17,true)]),
-            ("unsigned_echo", vec![Value::Integer(Term::constant(128))], vec![(14,false),(15,false),(16,true),(17,false)]),
-            ("unsigned_echo", vec![Value::Integer(Term::constant(255))], vec![(14,true),(15,false),(16,false),(17,true)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(0))], vec![(14,false),(15,false),(16,true),(17,false),(18,false)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(1))], vec![(14,false),(15,true),(16,false),(17,true),(18,false)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(128))], vec![(14,false),(15,false),(16,true),(17,false),(18,false)]),
+            ("unsigned_echo", vec![Value::Integer(Term::constant(255))], vec![(14,true),(15,false),(16,false),(17,true),(18,true)]),
+            ("word_echo", vec![Value::Integer(Term::constant(256))], vec![(19,true)]),
+            ("word_echo", vec![Value::Integer(Term::constant(257))], vec![(19,false)]),
         ] {
             let id = SemanticBodyId { module: (&source).into(), name: name.into() };
             let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("{name}"); };

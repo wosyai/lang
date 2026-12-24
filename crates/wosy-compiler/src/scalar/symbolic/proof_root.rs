@@ -97,6 +97,13 @@ impl RootProofEngine<'_, '_> {
                     if context { *partial = true; }
                     todo.extend([a,b]);
                 }
+                F::Core { operation: crate::CoreOperationId::IntTrunc | crate::CoreOperationId::IntExtend, operands, .. } => {
+                    let [value] = operands.as_slice() else { return false; };
+                    // The typed numeric core determines the destination
+                    // width and signedness. Use the prepared region's value.
+                    if context { *partial = true; }
+                    todo.push(value);
+                }
                 F::ExpressionBlock { unsafe_context: false, terminated, expressions } =>
                     match (terminated.as_slice(), expressions.as_slice()) {
                         ([false], [only]) => todo.push(only),
